@@ -33,6 +33,7 @@ from sfra_memory.catalogue_index import (
 from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECTORY_PREFIX
 from sfra_memory.github_gitdata import (
     BranchConflict,
+    GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MEMORY_BRANCH,
@@ -41,6 +42,7 @@ from sfra_memory.github_gitdata import (
 from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
     FacetAssignmentLineageIndex,
     validate_facet_assignment_lineage_head,
 )
@@ -645,6 +647,8 @@ def event_record(
 
 
 class AtomicEventLedgerPort:
+    # In-memory immutable snapshot fixture; budgeted methods only model the adapter boundary.
+    network_backed = False
     """In-memory GitDataPort fake; each commit applies the complete update map once."""
 
     def __init__(self, initial_head: str, initial_files: dict[str, bytes]) -> None:
@@ -3937,6 +3941,8 @@ def test_streaming_audit_rejects_partial_exact_commit_blob_capability(
 
 def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() -> None:
     class BlobEntryAtomicEventLedgerPort(AtomicEventLedgerPort):
+        network_backed = True
+
         def __init__(self, initial_head, initial_files):
             super().__init__(initial_head, initial_files)
             self.blob_entry_scans = []
@@ -7386,3 +7392,465 @@ def test_event_ledger_empty_bootstrap_rejects_hostile_commit_before_port_callbac
 
     assert callbacks == []
 
+
+def test_event_ledger_constructor_rejects_mixed_persisted_commit_bindings() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    parent = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    other = EventLedgerIndexPair.from_root_descriptor(port, "b" * 40, descriptor)
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        EventLedgerIndexPair(
+            parent.ordered,
+            other.event_ids,
+            parent.event_digests,
+            parent.payload_chunks,
+            commit_sha="a" * 40,
+            root_sha=parent.root_sha,
+        )
+
+
+def test_event_ledger_prepare_revalidates_mutated_tree_snapshot_before_port_reads() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    pair = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    pair.event_ids._read_commit_sha = "b" * 40
+    port.calls.clear()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        pair.page(0, 1)
+    assert port.calls == []
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha="a" * 40,
+            event_bytes=b"{}",
+            payload_object_bytes=b"{}",
+        )
+
+    assert port.calls == []
+
+
+def test_event_ledger_prepare_revalidates_mutated_lineage_tree_snapshot() -> None:
+    lineage = FacetAssignmentLineageIndex.create_empty(commit_sha="a" * 40)
+    lineage.assignment_ids._read_port = LedgerPort({})
+    lineage.assignment_ids._read_commit_sha = "b" * 40
+    pair, _descriptor = build_event_ledger_indexes([])
+    pair.commit_sha = "a" * 40
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="lineage indexes are not pinned to one exact shared memory snapshot",
+    ):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha="a" * 40,
+            event_bytes=b"{}",
+            payload_object_bytes=b"{}",
+            facet_assignment_lineage=lineage,
+        )
+
+
+def test_event_ledger_constructor_rejects_split_invocation_budgets() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+
+    for budget_field in ("_read_tree_get_budget", "_read_api_request_budget"):
+        loaded = EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+        )
+        setattr(loaded.event_ids, budget_field, object())
+
+        with pytest.raises(
+            EventLedgerIndexError,
+            match="one exact shared memory snapshot",
+        ):
+            EventLedgerIndexPair(
+                loaded.ordered,
+                loaded.event_ids,
+                loaded.event_digests,
+                loaded.payload_chunks,
+                commit_sha="a" * 40,
+                root_sha=loaded.root_sha,
+            )
+
+
+def test_event_ledger_constructor_rejects_split_read_ports() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    files = persist_all_nodes(source_pair)
+    parent = EventLedgerIndexPair.from_root_descriptor(
+        LedgerPort(files),
+        "a" * 40,
+        descriptor,
+    )
+    other = EventLedgerIndexPair.from_root_descriptor(
+        LedgerPort(files),
+        "a" * 40,
+        descriptor,
+    )
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        EventLedgerIndexPair(
+            parent.ordered,
+            other.event_ids,
+            parent.event_digests,
+            parent.payload_chunks,
+            commit_sha="a" * 40,
+            root_sha=parent.root_sha,
+        )
+
+
+def test_event_ledger_public_read_rejects_noncanonical_shared_path_mode() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    pair = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        tree._read_path_streaming = True
+    port.calls.clear()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="persisted path configuration is not canonical",
+    ):
+        pair.page(0, 1)
+
+    assert port.calls == []
+
+
+def test_event_ledger_constructor_requires_exact_linked_api_tree_budget_pair() -> None:
+    def make_persisted_group(tree_budget, api_budget, *, network_backed=False):
+        pair, _descriptor = build_event_ledger_indexes([])
+        port = LedgerPort({})
+        if network_backed:
+            port.network_backed = True
+        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+            tree._read_port = port
+            tree._read_commit_sha = "c" * 40
+            tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
+            tree._read_node_path_sharded = True
+            tree._read_path_streaming = True
+            tree._read_tree_get_budget = tree_budget
+            tree._read_api_request_budget = api_budget
+        if tree_budget is not None:
+            def read_file_streaming_with_budget(
+                commit_sha: str,
+                exact_path: str,
+                *,
+                tree_get_budget,
+                request_budget,
+            ):
+                assert tree_get_budget is tree_budget
+                assert request_budget is api_budget
+                return port.read_file(commit_sha, exact_path)
+
+            port.read_file_streaming_with_budget = read_file_streaming_with_budget
+        return pair, port
+
+    api_budget = GitHubGetRequestBudget(100)
+    tree_budget = GitTreeRequestBudget(50, parent=api_budget)
+    pair, _port = make_persisted_group(tree_budget, api_budget)
+    # Exact built-in budgets with the direct parent link are accepted.
+    EventLedgerIndexPair(
+        pair.ordered,
+        pair.event_ids,
+        pair.event_digests,
+        pair.payload_chunks,
+        commit_sha="c" * 40,
+    )
+
+    unlinked_api_budget = GitHubGetRequestBudget(100)
+    unlinked_tree_budget = GitTreeRequestBudget(50)
+    unlinked, _port = make_persisted_group(
+        unlinked_tree_budget,
+        unlinked_api_budget,
+    )
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="exact matching API/Tree GET pair",
+    ):
+        EventLedgerIndexPair(
+            unlinked.ordered,
+            unlinked.event_ids,
+            unlinked.event_digests,
+            unlinked.payload_chunks,
+            commit_sha="c" * 40,
+        )
+
+    class SubclassedTreeBudget(GitTreeRequestBudget):
+        def consume(self) -> None:
+            return None
+
+    subclass_api_budget = GitHubGetRequestBudget(100)
+    subclass_tree_budget = SubclassedTreeBudget(50, parent=subclass_api_budget)
+    subclassed, _port = make_persisted_group(
+        subclass_tree_budget,
+        subclass_api_budget,
+    )
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="exact matching API/Tree GET pair",
+    ):
+        EventLedgerIndexPair(
+            subclassed.ordered,
+            subclassed.event_ids,
+            subclassed.event_digests,
+            subclassed.payload_chunks,
+            commit_sha="c" * 40,
+        )
+
+    class SubclassedApiBudget(GitHubGetRequestBudget):
+        def consume(self) -> None:
+            return None
+
+    subclass_api_budget = SubclassedApiBudget(100)
+    subclass_tree_budget = GitTreeRequestBudget(50, parent=subclass_api_budget)
+    subclassed, _port = make_persisted_group(
+        subclass_tree_budget,
+        subclass_api_budget,
+    )
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="exact matching API/Tree GET pair",
+    ):
+        EventLedgerIndexPair(
+            subclassed.ordered,
+            subclassed.event_ids,
+            subclassed.event_digests,
+            subclassed.payload_chunks,
+            commit_sha="c" * 40,
+        )
+
+
+def test_event_ledger_network_reader_requires_budgets_even_when_all_trees_agree() -> None:
+    pair, _descriptor = build_event_ledger_indexes([])
+    port = LedgerPort({})
+    port.network_backed = True
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        tree._read_port = port
+        tree._read_commit_sha = "d" * 40
+        tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
+        tree._read_node_path_sharded = True
+        tree._read_path_streaming = True
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="network-backed reads require a linked API/Tree GET budget pair",
+    ):
+        EventLedgerIndexPair(
+            pair.ordered,
+            pair.event_ids,
+            pair.event_digests,
+            pair.payload_chunks,
+            commit_sha="d" * 40,
+        )
+
+
+def test_event_ledger_root_loader_rejects_unlinked_budgets_before_node_reads() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    port = LedgerPort(persist_all_nodes(source_pair))
+    tree_parent = GitHubGetRequestBudget(100)
+    tree_budget = GitTreeRequestBudget(50, parent=tree_parent)
+    different_api_budget = GitHubGetRequestBudget(100)
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="exact linked Tree/API GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+            tree_get_budget=tree_budget,
+            request_budget=different_api_budget,
+        )
+
+    assert port.calls == []
+
+
+def test_event_ledger_root_loader_rejects_network_port_before_node_reads_without_budgets() -> None:
+    source_pair, descriptor = build_event_ledger_indexes(
+        [(synthetic_id(1), event_sha(1))],
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    port.network_backed = True
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="persisted B\+ tree lost its exact linked API/Tree GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+        )
+
+    assert port.calls == []
+
+
+def test_event_ledger_public_read_rejects_replaced_tree_object() -> None:
+    pair, _descriptor = build_event_ledger_indexes([])
+    pair.event_ids = object()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match=r"exact built-in B\+ tree instances",
+    ):
+        pair.page(0, 1)
+
+
+def test_event_ledger_public_read_rejects_cleared_persisted_ports() -> None:
+    source_pair, descriptor = build_event_ledger_indexes(
+        [(synthetic_id(1), event_sha(1))],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    pair = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        tree._read_port = None
+    port.calls.clear()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        pair.page(0, 1)
+
+    assert port.calls == []
+
+
+def test_event_ledger_empty_bootstrap_keeps_sidecar_port_off_in_memory_indexes() -> None:
+    class LocalPort:
+        def read_file(self, _commit_sha: str, _path: str) -> bytes | None:
+            return None
+
+    port = LocalPort()
+    pair = event_ledger_module.empty_event_ledger_pair_for_commit(
+        port,
+        "a" * 40,
+    )
+
+    assert pair.commit_sha == "a" * 40
+    assert pair._sidecar_read_port is port
+    assert pair._sidecar_read_tree_get_budget is None
+    assert pair._sidecar_read_request_budget is None
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        assert tree._read_port is None
+        assert tree._read_commit_sha is None
+        assert tree._read_path_streaming is False
+    assert pair.page(0, 1) == []
+
+
+def test_event_ledger_network_bootstrap_requires_linked_budgets_before_io() -> None:
+    callbacks: list[str] = []
+
+    class NetworkPort:
+        network_backed = True
+
+        def read_file(self, _commit_sha: str, _path: str) -> bytes | None:
+            callbacks.append("read_file")
+            return None
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="network-backed event-ledger bootstrap requires linked Tree/API GET budgets",
+    ):
+        event_ledger_module.empty_event_ledger_pair_for_commit(
+            NetworkPort(),
+            "a" * 40,
+        )
+
+    assert callbacks == []
+
+
+def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> None:
+    api_budget = GitHubGetRequestBudget(10)
+    tree_budget = GitTreeRequestBudget(5, parent=api_budget)
+    budgeted_calls: list[tuple[str, str]] = []
+    unbudgeted_calls: list[str] = []
+
+    class NetworkPort:
+        network_backed = True
+
+        def read_file(self, _commit_sha: str, _path: str) -> bytes | None:
+            unbudgeted_calls.append("read_file")
+            raise AssertionError("network bootstrap must not use unbudgeted sidecar reads")
+
+        def read_file_streaming(self, _commit_sha: str, _path: str) -> bytes | None:
+            unbudgeted_calls.append("read_file_streaming")
+            raise AssertionError("network bootstrap must not use unbudgeted sidecar reads")
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            assert tree_get_budget is tree_budget
+            assert request_budget is api_budget
+            tree_get_budget.consume()
+            request_budget.consume()
+            budgeted_calls.append((commit_sha, exact_path))
+            return None
+
+    pair = event_ledger_module.empty_event_ledger_pair_for_commit(
+        NetworkPort(),
+        "a" * 40,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    with pytest.raises(EventLedgerIndexError):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha="a" * 40,
+            event_bytes=b"{}",
+            payload_object_bytes=b"{}",
+        )
+
+    assert budgeted_calls == [("a" * 40, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)]
+    assert unbudgeted_calls == []
+    assert api_budget.used == 1
+    assert tree_budget.used >= 1

@@ -204,6 +204,7 @@ def test_persisted_bplus_node_reads_forward_shared_api_and_tree_budgets(
         node_path_sharded=False,
         tree_get_budget=tree_budget,
         request_budget=api_budget,
+        read_path_streaming=True,
     )
 
     # Discard the constructor's root-envelope load so the point lookup itself
@@ -1118,6 +1119,23 @@ def make_persisted_index_port(
             files[INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"] = node_bytes
     port = Port(files)
     return port, ordered, membership, root_bytes
+
+
+def test_catalogue_root_loader_rejects_network_port_before_node_reads_without_budgets() -> None:
+    _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(17)
+    port.network_backed = True
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="persisted B\+ tree lost its exact linked API/Tree GET budget pair",
+    ):
+        CatalogueIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            root_bytes,
+        )
+
+    assert port.calls == []
 
 
 def test_lazy_pair_append_reads_only_touched_paths_and_emits_only_new_nodes():
@@ -2574,3 +2592,235 @@ def test_lazy_catalogue_append_reader_rejects_flat_descendant_inside_sharded_tre
 
     assert ("b" * 40, sharded_path) in port.calls
     assert ("b" * 40, flat_path) not in port.calls
+
+
+@pytest.mark.parametrize(
+    ("budget_factory", "message"),
+    [
+        (
+            "unlinked",
+            "Tree GET budget must be parented to the same API GET budget",
+        ),
+        (
+            "tree_subclass",
+            "tree_get_budget must be an exact GitTreeRequestBudget",
+        ),
+        (
+            "api_subclass",
+            "request_budget must be an exact GitHubGetRequestBudget",
+        ),
+        (
+            "missing_api",
+            "request_budget must be an exact GitHubGetRequestBudget",
+        ),
+    ],
+)
+def test_persisted_bplus_rejects_unlinked_or_overridable_budgets_before_root_read(
+    monkeypatch: pytest.MonkeyPatch,
+    budget_factory: str,
+    message: str,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    class UnlimitedApiBudget(GitHubGetRequestBudget):
+        def consume(self) -> None:
+            return None
+
+    class UnlimitedTreeBudget(GitTreeRequestBudget):
+        def consume(self) -> None:
+            return None
+
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    api_budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
+    if budget_factory == "unlinked":
+        tree_budget = GitTreeRequestBudget(limit=64)
+    elif budget_factory == "tree_subclass":
+        tree_budget = UnlimitedTreeBudget(limit=64, parent=api_budget)
+    elif budget_factory == "api_subclass":
+        api_budget = UnlimitedApiBudget(limit=64)
+        tree_budget = GitTreeRequestBudget(limit=64)
+        # Bypass the constructor guard deliberately so the persisted factory,
+        # not only the budget constructor, must reject this hostile parent.
+        tree_budget.parent = api_budget
+    elif budget_factory == "missing_api":
+        api_budget = None
+        tree_budget = GitTreeRequestBudget(limit=64)
+
+    budgeted_reads = []
+
+    def read_budgeted(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        budgeted_reads.append((exact_commit, exact_path, tree_get_budget, request_budget))
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+
+    with pytest.raises(CatalogueIndexError, match=message):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered.root,
+            leaf_capacity=ordered.leaf_capacity,
+            fanout=ordered.fanout,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.calls == []
+    assert budgeted_reads == []
+
+
+def test_persisted_bplus_rejects_unbudgeted_network_capable_port_before_root_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    budgeted_reads = []
+
+    def read_budgeted(exact_commit, exact_path, *, tree_get_budget, request_budget=None):
+        budgeted_reads.append((exact_commit, exact_path))
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered.root,
+            leaf_capacity=ordered.leaf_capacity,
+            fanout=ordered.fanout,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+        )
+
+    assert port.calls == []
+    assert budgeted_reads == []
+
+
+def test_persisted_bplus_rejects_streaming_read_without_shared_budgets_before_root_read() -> None:
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    port.network_backed = True
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered.root,
+            leaf_capacity=ordered.leaf_capacity,
+            fanout=ordered.fanout,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+            read_path_streaming=True,
+        )
+
+    assert port.calls == []
+
+
+
+@pytest.mark.parametrize("mutation", ["drop_api", "drop_both", "unlink_tree"])
+def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    api_budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
+    budgeted_reads = []
+
+    def read_budgeted(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        budgeted_reads.append((exact_commit, exact_path, tree_get_budget, request_budget))
+        tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+    tree = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+        read_path_streaming=True,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    # Remove the root node from the lazy cache so a subsequent point lookup
+    # would need a persisted read. Direct B+ usage must enforce the same pair
+    # invariant as EventLedger/Lineage composition wrappers.
+    tree.nodes.clear()
+    tree.refs.clear()
+    port.calls.clear()
+    budgeted_reads.clear()
+    api_used_before = api_budget.used
+    tree_used_before = tree_budget.used
+    if mutation == "drop_api":
+        tree._read_api_request_budget = None
+    elif mutation == "drop_both":
+        tree._read_tree_get_budget = None
+        tree._read_api_request_budget = None
+    else:
+        tree._read_tree_get_budget = GitTreeRequestBudget(limit=64)
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="persisted B\+ tree lost its exact linked API/Tree GET budget pair",
+    ):
+        tree.get(17)
+
+    assert port.calls == []
+    assert budgeted_reads == []
+    assert api_budget.used == api_used_before
+    assert tree_budget.used == tree_used_before
+

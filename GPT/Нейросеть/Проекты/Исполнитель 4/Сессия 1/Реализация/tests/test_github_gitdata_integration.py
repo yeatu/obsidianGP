@@ -25,6 +25,7 @@ from sfra_memory.event_ledger import (
 )
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
     FacetAssignmentLineageIndex,
 )
 from sfra_memory.github_gitdata import (
@@ -432,7 +433,7 @@ def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypat
 def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verification(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    budget = GitHubGetRequestBudget(limit=1)
+    budget = GitHubGetRequestBudget(limit=20)
     original_head = fake.branch_head
 
     commit_sha = port.commit_files(
@@ -444,7 +445,9 @@ def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verificati
     )
 
     assert fake.branch_head == commit_sha
-    assert budget.used == 1
+    get_calls = [i for i, call in enumerate(fake.calls) if call[0] == "GET"]
+    assert budget.used == len(get_calls)
+    assert budget.used > 2
     assert list(fake.refs) == [MEMORY_BRANCH]
     assert any(method == "POST" and route.endswith("/graphql") for method, route, *_ in fake.calls)
     assert not any(
@@ -455,11 +458,20 @@ def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verificati
         i for i, call in enumerate(fake.calls)
         if call[0] == "GET" and call[1].endswith("/commits/" + commit_sha)
     )
+    readback_blob = next(
+        i for i, call in enumerate(fake.calls)
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    )
     ref_update = next(
         i for i, call in enumerate(fake.calls)
         if call[0] == "PATCH" and call[1].endswith("/git/refs/heads/sfra-memory")
     )
-    assert commit_read < ref_update
+    assert commit_read < readback_blob < ref_update
+    assert all(
+        i < ref_update
+        for i, call in enumerate(fake.calls)
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    )
 
 
 def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
@@ -467,7 +479,7 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
     fake.created_commit_verified = False
     port = make_port(monkeypatch, fake)
     original_head = fake.branch_head
-    budget = GitHubGetRequestBudget(limit=1)
+    budget = GitHubGetRequestBudget(limit=3)
 
     with pytest.raises(GitDataError, match="verified single-parent"):
         port.commit_files(
@@ -479,7 +491,7 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
         )
 
     assert fake.branch_head == original_head
-    assert budget.used == 1
+    assert budget.used == 3
     assert list(fake.refs) == [MEMORY_BRANCH]
     assert not any(
         method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
@@ -1472,7 +1484,23 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     assert observed_head == empty_head
     root_doc = port.read_file(snapshot_head, event_ledger_root_path(empty_root_sha))
     assert root_doc == empty_root
-    loaded = EventLedgerIndexPair.from_root_descriptor(port, snapshot_head, root_doc)
+    api_budget = GitHubGetRequestBudget(
+        limit=128,
+        purpose="synthetic exact-commit EventLedger reader",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="synthetic exact-commit EventLedger Tree reads",
+        parent=api_budget,
+    )
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        snapshot_head,
+        root_doc,
+        read_path_streaming=True,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
 
     transcript = canonical_json_bytes(
         [{
@@ -2416,3 +2444,35 @@ def test_gitdata_tree_retry_stops_before_request_when_aggregate_budget_is_exhaus
     assert fake.calls == []
     assert api_budget.used == 1
     assert tree_budget.used == 1
+
+
+def test_network_backed_classification_requires_explicit_opt_out_for_local_budgeted_ports() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class ExplicitLocalBudgetPort:
+        network_backed = False
+
+        def read_file_streaming_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class UnmarkedBudgetPort:
+        def read_file_streaming_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class ExplicitNetworkPort:
+        network_backed = True
+
+        def branch_head_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class ContradictoryPort:
+        network_backed = False
+        is_network_backed = True
+
+        def read_file_streaming_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    assert is_network_backed_gitdata_port(ExplicitLocalBudgetPort()) is False
+    assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
+    assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
+    assert is_network_backed_gitdata_port(ContradictoryPort()) is True

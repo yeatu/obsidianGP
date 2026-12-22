@@ -706,3 +706,214 @@ def test_lineage_reader_rejects_oversized_commit_before_root_or_port_access() ->
 
     assert callbacks == []
 
+
+def test_lineage_constructor_rejects_mixed_persisted_commit_bindings() -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, root_sha = persist(index, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    reopened.assignment_ids._read_commit_sha = "2" * 40
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="one exact shared memory snapshot",
+    ):
+        FacetAssignmentLineageIndex(
+            reopened.assignment_sequences,
+            reopened.assignment_ids,
+            reopened.reviewed_successors,
+            reopened.cardinality_groups,
+            commit_sha=COMMIT,
+            root_sha=root_sha,
+        )
+
+
+def test_lineage_public_lookup_revalidates_mutated_tree_snapshot() -> None:
+    index = make_index()
+    assignment_id = sha(b"lineage-snapshot-binding-assignment-id")
+    event_digest = sha(b"lineage-snapshot-binding-event")
+    assignment_digest = sha(b"lineage-snapshot-binding-assignment")
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_digest,
+        assignment_sha256=assignment_digest,
+        assignment_id=assignment_id,
+    )
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    reopened.assignment_ids._read_commit_sha = "2" * 40
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="one exact shared memory snapshot",
+    ):
+        reopened.get_assignment_reference(assignment_id)
+
+
+def test_lineage_iterator_revalidates_binding_when_iteration_starts() -> None:
+    index = make_index()
+    assignment_id = sha(b"lineage-lazy-iterator-assignment-id")
+    event_digest = sha(b"lineage-lazy-iterator-event")
+    assignment_digest = sha(b"lineage-lazy-iterator-assignment")
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_digest,
+        assignment_sha256=assignment_digest,
+        assignment_id=assignment_id,
+    )
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    items = reopened.iter_assignment_id_items()
+    reopened.assignment_ids._read_commit_sha = "2" * 40
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="one exact shared memory snapshot",
+    ):
+        next(items)
+
+
+def test_lineage_object_budgets_must_match_tree_bindings_and_stay_pinned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, root_sha = persist(index, port)
+
+    api_budget = GitHubGetRequestBudget(100)
+    tree_budget = GitTreeRequestBudget(50, parent=api_budget)
+
+    def read_budgeted(
+        commit_sha: str,
+        exact_path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes | None:
+        assert tree_get_budget is tree_budget
+        assert request_budget is api_budget
+        return port.read_file(commit_sha, exact_path)
+
+    monkeypatch.setattr(port, "read_file_streaming_with_budget", read_budgeted, raising=False)
+    opened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    other_api_budget = GitHubGetRequestBudget(100)
+    other_tree_budget = GitTreeRequestBudget(50, parent=other_api_budget)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="object budgets do not match its exact persisted tree bindings",
+    ):
+        FacetAssignmentLineageIndex(
+            opened.assignment_sequences,
+            opened.assignment_ids,
+            opened.reviewed_successors,
+            opened.cardinality_groups,
+            commit_sha=COMMIT,
+            root_sha=root_sha,
+            tree_get_budget=other_tree_budget,
+            request_budget=other_api_budget,
+        )
+
+    opened._request_budget = other_api_budget
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="object budgets do not match its exact persisted tree bindings",
+    ):
+        opened.root_descriptor()
+
+
+@pytest.mark.parametrize("budget_pair", ["missing_api", "missing_tree", "different_parent"])
+def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
+    budget_pair: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    read_calls: list[str] = []
+    original_reader = port.read_file
+
+    def recording_reader(commit_sha: str, exact_path: str) -> bytes | None:
+        read_calls.append(exact_path)
+        return original_reader(commit_sha, exact_path)
+
+    monkeypatch.setattr(port, "read_file", recording_reader)
+
+    api_budget = GitHubGetRequestBudget(100)
+    tree_budget = GitTreeRequestBudget(50, parent=api_budget)
+    if budget_pair == "missing_api":
+        request_budget = None
+    elif budget_pair == "missing_tree":
+        tree_budget = None
+        request_budget = api_budget
+    else:
+        request_budget = GitHubGetRequestBudget(100)
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="exact linked Tree/API GET budget pair|requires its exact linked Tree GET budget",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+            tree_get_budget=tree_budget,
+            request_budget=request_budget,
+        )
+
+    assert read_calls == []
+
+
+def test_lineage_public_read_rejects_replaced_tree_object() -> None:
+    index = make_index()
+    index.assignment_ids = object()
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match=r"exact built-in B\+ tree instances",
+    ):
+        index.root_descriptor()
+
+
+def test_lineage_public_read_rejects_cleared_persisted_ports() -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    opened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    for tree in (
+        opened.assignment_sequences,
+        opened.assignment_ids,
+        opened.reviewed_successors,
+        opened.cardinality_groups,
+    ):
+        tree._read_port = None
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="one exact shared memory snapshot",
+    ):
+        opened.root_descriptor()

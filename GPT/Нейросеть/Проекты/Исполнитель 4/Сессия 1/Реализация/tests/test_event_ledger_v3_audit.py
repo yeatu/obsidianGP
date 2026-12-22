@@ -41,6 +41,8 @@ INTERACTION_MEDIA = "application/vnd.sfra.interaction-entries+json"
 class ExactCommitPort:
     """Small synthetic immutable snapshot port used only by Auditor unit tests."""
 
+    network_backed = False
+
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
         self.calls: list[tuple[str, str]] = []

@@ -2763,6 +2763,23 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         def read_exact(head: str, path: str) -> bytes | None:
+            budgeted_reader = getattr(self.port, "read_file_streaming_with_budget", None)
+            if index_tree_get_budget is not None:
+                if not callable(budgeted_reader):
+                    raise MemoryStoreError(
+                        "network-backed candidate v2 reads require the shared budgeted reader"
+                    )
+                try:
+                    return budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception as exc:
+                    raise MemoryStoreError(
+                        f"bounded candidate v2 exact read failed: {exc}"
+                    ) from exc
             streaming_reader = getattr(self.port, "read_file_streaming", None)
             if callable(streaming_reader):
                 return streaming_reader(head, path)
@@ -2976,7 +2993,12 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "v2 event ledger is missing; only a verified empty candidate catalogue may bootstrap it"
                     )
-                event_pair = empty_event_ledger_pair_for_commit(self.port, head)
+                event_pair = empty_event_ledger_pair_for_commit(
+                    self.port,
+                    head,
+                    tree_get_budget=index_tree_get_budget,
+                    request_budget=index_api_get_budget,
+                )
             else:
                 event_ledger_head = self._json_object(event_ledger_head_raw, "v2 event-ledger HEAD")
                 required_head_fields = {
@@ -3041,7 +3063,17 @@ class MemoryStore:
                 if root_bytes is None or content_digest(root_bytes) != root_sha:
                     raise MemoryStoreError("v2 event-ledger root descriptor is missing or corrupt")
                 try:
-                    event_pair = EventLedgerIndexPair.from_root_descriptor(self.port, head, root_bytes)
+                    event_pair = EventLedgerIndexPair.from_root_descriptor(
+                        self.port,
+                        head,
+                        root_bytes,
+                        read_path_streaming=(
+                            callable(getattr(self.port, "read_file_streaming", None))
+                            or callable(getattr(self.port, "read_file_streaming_with_budget", None))
+                        ),
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                    )
                     if event_pair.event_count != event_count:
                         raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
                     if empty_event_ledger:
@@ -3118,7 +3150,10 @@ class MemoryStore:
                     self.port,
                     head,
                     root_bytes,
-                    read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
+                    read_path_streaming=(
+                        callable(getattr(self.port, "read_file_streaming", None))
+                        or callable(getattr(self.port, "read_file_streaming_with_budget", None))
+                    ),
                     tree_get_budget=index_tree_get_budget,
                     request_budget=index_api_get_budget,
                 )
