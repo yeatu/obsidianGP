@@ -317,7 +317,7 @@ class MemoryAuditor:
         raw = self.port.read_file(head, path)
         if raw is None:
             raise MemoryAuditError(f"required {label} is missing")
-        if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+        if type(raw) is not bytes or len(raw) == 0 or len(raw) > MAX_BLOB_BYTES:
             raise MemoryAuditError(f"{label} is empty or exceeds the configured size limit")
         return raw
 
@@ -457,7 +457,7 @@ class MemoryAuditor:
         combined_size = 0
         for expected_path, digest, byte_size in descriptors:
             chunk = port.read_file(head, expected_path)
-            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
+            if type(chunk) is not bytes or len(chunk) != byte_size or content_digest(chunk) != digest:
                 raise MemoryAuditError("payload chunk integrity verification failed")
             payload_hasher.update(chunk)
             if chunks is not None:
