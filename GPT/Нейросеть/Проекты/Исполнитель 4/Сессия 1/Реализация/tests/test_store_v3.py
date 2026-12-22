@@ -3534,6 +3534,18 @@ def test_v3_append_reuses_captured_budget_and_inventory_capabilities_across_read
                 return delegate.read_blob_entry
             return None
 
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("budgeted append must not resolve the local streaming fallback")
+
+        @property
+        def read_file(self):
+            raise AssertionError("budgeted append must not resolve the direct local fallback")
+
+        @property
+        def branch_head(self):
+            raise AssertionError("budgeted append must not resolve the local branch-head fallback")
+
         def __getattr__(self, name):
             return getattr(delegate, name)
 
