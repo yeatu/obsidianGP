@@ -1283,59 +1283,119 @@ def append_record_v3(
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
-    try:
-        marker_values = (
-            getattr(store.port, "network_backed", None),
-            getattr(store.port, "is_network_backed", None),
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(store.port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    known_network_backed = (
+        issubclass(type(store.port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in marker_values)
+    )
+    capability_lookup_failed = False
+
+    def capture_capability(name: str) -> Any:
+        nonlocal capability_lookup_failed
+        try:
+            return getattr(store.port, name, None)
+        except Exception:
+            capability_lookup_failed = True
+            return None
+
+    captured_capabilities = {
+        "read_file_streaming_with_budget": None,
+        "branch_head_with_budget": None,
+        "iter_file_entries": None,
+        "read_blob_entry": None,
+        "read_file_streaming": None,
+        "read_file": None,
+        "branch_head": None,
+    }
+    if explicitly_local:
+        # Local inventory readers remain necessary for empty-namespace proof,
+        # but their presence must not trigger REST/Tree classification.
+        captured_capabilities["iter_file_entries"] = capture_capability(
+            "iter_file_entries"
         )
-        captured_capabilities = {
-            "read_file_streaming_with_budget": getattr(
-                store.port, "read_file_streaming_with_budget", None
-            ),
-            "branch_head_with_budget": getattr(
-                store.port, "branch_head_with_budget", None
-            ),
-            "iter_file_entries": getattr(store.port, "iter_file_entries", None),
-            "read_blob_entry": getattr(store.port, "read_blob_entry", None),
-            "read_file_streaming": None,
-            "read_file": None,
-            "branch_head": None,
-        }
-    except Exception:
-        raise MemoryStoreError(
-            "candidate v3 adapter capability lookup failed"
-        ) from None
+        captured_capabilities["read_blob_entry"] = capture_capability(
+            "read_blob_entry"
+        )
+        network_backed = False
+    else:
+        # Capture network classification capabilities once. An ambiguous
+        # descriptor is fail-closed rather than a reason to use local fallback.
+        captured_capabilities["read_file_streaming_with_budget"] = (
+            capture_capability("read_file_streaming_with_budget")
+        )
+        captured_capabilities["branch_head_with_budget"] = capture_capability(
+            "branch_head_with_budget"
+        )
+        captured_capabilities["iter_file_entries"] = capture_capability(
+            "iter_file_entries"
+        )
+        captured_capabilities["read_blob_entry"] = capture_capability(
+            "read_blob_entry"
+        )
+        network_backed = (
+            known_network_backed
+            or capability_lookup_failed
+            or any(
+                callable(captured_capabilities[name])
+                for name in (
+                    "read_file_streaming_with_budget",
+                    "branch_head_with_budget",
+                    "iter_file_entries",
+                    "read_blob_entry",
+                )
+            )
+        )
+
     budgeted_reader = captured_capabilities["read_file_streaming_with_budget"]
     branch_head_reader = captured_capabilities["branch_head_with_budget"]
-    capability_values = (
-        budgeted_reader,
-        branch_head_reader,
-        captured_capabilities["iter_file_entries"],
-        captured_capabilities["read_blob_entry"],
-    )
-    network_backed = is_network_backed_gitdata_port(
-        store.port,
-        marker_values=marker_values,
-        capability_values=capability_values,
-    )
-    # Local exact-read and moving-head capabilities are only relevant when
-    # this adapter has no budgeted exact reader. Do not query optional fallback
-    # properties on a path that will never use them.
-    if not callable(budgeted_reader) and not network_backed:
+    if network_backed and capability_lookup_failed:
+        raise MemoryStoreError(
+            "candidate v3 adapter capability lookup failed"
+        )
+    if not network_backed:
+        # Optional local streaming support may be absent or unreadable. The
+        # direct exact-file reader remains the required fallback.
         try:
-            captured_capabilities["read_file_streaming"] = getattr(
-                store.port, "read_file_streaming", None
-            )
-            captured_capabilities["read_file"] = getattr(
-                store.port, "read_file", None
-            )
-            captured_capabilities["branch_head"] = getattr(
-                store.port, "branch_head", None
-            )
+            streaming_reader = getattr(store.port, "read_file_streaming", None)
         except Exception:
+            streaming_reader = None
+        captured_capabilities["read_file_streaming"] = (
+            streaming_reader if callable(streaming_reader) else None
+        )
+        try:
+            exact_reader = getattr(store.port, "read_file", None)
+        except Exception:
+            exact_reader = None
+        captured_capabilities["read_file"] = (
+            exact_reader if callable(exact_reader) else None
+        )
+        try:
+            local_branch_head = getattr(store.port, "branch_head", None)
+        except Exception:
+            local_branch_head = None
+        captured_capabilities["branch_head"] = (
+            local_branch_head if callable(local_branch_head) else None
+        )
+        if (
+            not callable(captured_capabilities["read_file_streaming"])
+            and not callable(captured_capabilities["read_file"])
+        ):
             raise MemoryStoreError(
-                "candidate v3 adapter capability lookup failed"
-            ) from None
+                "candidate v3 local adapter does not expose an exact-path reader"
+            )
     # Every nested exact-path reader and empty-namespace preflight receives
     # this proxy. A stateful property cannot return a callable for preflight
     # and then change or disappear during a later blob/path read.
