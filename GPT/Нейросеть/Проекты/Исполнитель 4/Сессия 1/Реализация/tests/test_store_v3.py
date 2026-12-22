@@ -46,7 +46,13 @@ def _candidate_port(port=None):
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
         return hashlib.sha1(header + raw).hexdigest()
 
-    def iter_file_entries(commit_sha, prefix, *, tree_get_budget=None):
+    def iter_file_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
         # The candidate V3 Auditor requires immutable file-entry enumeration.
         # This fake represents each entry at the requested exact snapshot.
         for path in candidate.iter_paths(commit_sha, prefix):
@@ -60,7 +66,9 @@ def _candidate_port(port=None):
                 size=len(raw),
             )
 
-    def read_blob_entry(entry):
+    def read_blob_entry(entry, *, request_budget=None):
+        if request_budget is not None:
+            request_budget.consume()
         # Model the real GitHub adapter's exact commit/path/blob identity and
         # declared-size checks before returning the in-memory blob bytes.
         commit_sha = getattr(entry, "commit_sha", None)
