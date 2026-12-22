@@ -2366,6 +2366,7 @@ class MemoryStore:
                 continue
         raise BranchConflict("taxonomy activation lost each bounded concurrent update attempt")
 
+    @_budget_v1_memory_store_operation
     def append_interaction_record(
         self,
         record: Mapping[str, Any],
@@ -2432,6 +2433,7 @@ class MemoryStore:
             additional_objects=extra_objects,
         )
 
+    @_budget_v1_memory_store_operation
     def append_artifact_payload(
         self,
         record: Mapping[str, Any],
