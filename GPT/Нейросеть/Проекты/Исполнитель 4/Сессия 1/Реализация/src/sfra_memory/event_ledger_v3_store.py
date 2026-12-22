@@ -1080,7 +1080,8 @@ def append_record_v3(
             )
 
         sequence = writer.event_count + 1
-        facet_assignment_cardinality_one = None
+        facet_assignment_cardinality_one = False
+        replace_cardinality_group = False
         if record_kind == "facet_assignment":
             knowledge_index_pair = None
             knowledge_record_count = None
@@ -1103,7 +1104,10 @@ def append_record_v3(
                 knowledge_record_count = knowledge_pointer["count"]
 
             try:
-                facet_assignment_cardinality_one = store._validate_candidate_facet_assignment_append(
+                (
+                    facet_assignment_cardinality_one,
+                    replace_cardinality_group,
+                ) = store._validate_candidate_facet_assignment_append(
                     head,
                     catalogue,
                     lineage_index,
@@ -1161,6 +1165,7 @@ def append_record_v3(
                     assignment_id=computed_id,
                     predecessor_assignment_id=predecessor_id,
                     cardinality_group_key=cardinality_group_key,
+                    replace_cardinality_group=replace_cardinality_group,
                 ):
                     raise MemoryStoreError(
                         "new v3 facet-assignment event unexpectedly resolved as an exact lineage replay"
