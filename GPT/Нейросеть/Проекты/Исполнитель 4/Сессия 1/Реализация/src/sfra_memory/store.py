@@ -1367,6 +1367,24 @@ class MemoryStore:
             return None, None
         return context.tree_get_budget, context.request_budget
 
+    def _candidate_v3_branch_head(self) -> str:
+        context = _CANDIDATE_V3_READ_BUDGET.get()
+        if context is None or context.port is not self.port:
+            return self.port.branch_head(MEMORY_BRANCH)
+        try:
+            return self.port.branch_head(
+                MEMORY_BRANCH,
+                request_budget=context.request_budget,
+            )
+        except GitDataError as exc:
+            raise MemoryStoreError(
+                f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
+            ) from None
+        except TypeError:
+            raise MemoryStoreError(
+                "budgeted candidate V3 ports must accept request_budget for branch_head()"
+            ) from None
+
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
         context = _CANDIDATE_V3_READ_BUDGET.get()
         if context is not None and context.port is self.port:
