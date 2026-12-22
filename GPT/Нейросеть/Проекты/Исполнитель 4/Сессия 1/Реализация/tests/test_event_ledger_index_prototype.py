@@ -8142,10 +8142,10 @@ def test_payload_chunk_reuse_rejects_network_reader_without_tree_budget() -> Non
         _read_request_budget = None
 
         def get(self, *_args, **_kwargs):
-            return b"already-persisted"
+            return record["transcript_payload"]["parts"][0]["sha256"]
 
         def search(self, *_args, **_kwargs):
-            return b"already-persisted"
+            return record["transcript_payload"]["parts"][0]["sha256"]
 
     class Pair:
         commit_sha = "a" * 40
