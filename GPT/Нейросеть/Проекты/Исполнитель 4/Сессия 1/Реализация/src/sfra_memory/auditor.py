@@ -725,6 +725,12 @@ class MemoryAuditor:
                 raise MemoryAuditError("memory tree returned an invalid non-string path")
             if not path.startswith(MEMORY_ROOT):
                 raise MemoryAuditError("memory tree returned a path outside memory/v1")
+            if (
+                "\\" in path
+                or "\\x00" in path
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+            ):
+                raise MemoryAuditError("memory tree returned an invalid path")
             # Keep local adapters under the same per-path and aggregate inventory
             # budgets as network adapters. Check character length before UTF-8
             # encoding so one enormous local path cannot force an unbounded copy.
