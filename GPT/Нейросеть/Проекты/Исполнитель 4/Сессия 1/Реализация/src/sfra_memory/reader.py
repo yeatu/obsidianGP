@@ -92,6 +92,35 @@ _ARTIFACT_KINDS = frozenset({
 })
 
 
+
+
+
+class _CapturedLocalMemoryReaderPort:
+    """Expose the Reader's captured local exact reader to nested B+ indexes."""
+
+    __slots__ = ("_delegate", "_exact_reader")
+    network_backed = False
+    is_network_backed = False
+
+    def __init__(self, delegate: Any, exact_reader: Any) -> None:
+        self._delegate = delegate
+        self._exact_reader = exact_reader
+
+    @property
+    def read_file_streaming_with_budget(self) -> None:
+        # Explicit local adapters never use the network budgeted path.
+        return None
+
+    def read_file_streaming(self, commit_sha: str, exact_path: str) -> bytes | None:
+        return self._exact_reader(commit_sha, exact_path)
+
+    def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+        return self._exact_reader(commit_sha, exact_path)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._delegate, name)
+
+
 class MemoryReadError(RuntimeError):
     """A durable memory object is missing or fails integrity checks."""
 
@@ -705,8 +734,18 @@ class MemoryReader:
         if canonical_json_bytes(root) != root_bytes or root.get("event_count") != event_count:
             raise MemoryReadError("EventLedger root is non-canonical or disagrees with HEAD event_count")
         try:
+            index_port = self.port
+            if not self._network_backed:
+                if not callable(self._local_exact_path_reader):
+                    raise MemoryReadError(
+                        "EventLedger payload index has no captured local exact-path reader"
+                    )
+                index_port = _CapturedLocalMemoryReaderPort(
+                    self.port,
+                    self._local_exact_path_reader,
+                )
             index = EventLedgerPayloadChunkIndex.from_root_descriptor(
-                self.port,
+                index_port,
                 commit_sha,
                 root_bytes,
             )
