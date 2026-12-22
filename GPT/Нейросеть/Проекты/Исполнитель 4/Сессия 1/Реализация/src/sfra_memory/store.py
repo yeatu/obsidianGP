@@ -22,6 +22,7 @@ from .catalogue_index import (
 )
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    _validated_event_record,
     EventIdempotencyConflict as EventLedgerIdempotencyConflict,
     EventLedgerIndexError,
     EventLedgerIndexPair,
@@ -1323,12 +1324,7 @@ class MemoryStore:
         head: str,
         event_pair: EventLedgerIndexPair,
     ) -> bool:
-        """Detect assignment history through any authoritative EventRecord marker.
-
-        The exact historical prefix is read in bounded pages. The metadata,
-        event-type and target markers are all checked because older candidate
-        envelopes may predate the final metadata convention.
-        """
+        """Validate a bounded legacy EventLedger prefix and detect any assignment marker."""
         event_count = event_pair.event_count
         if (
             type(event_count) is not int
@@ -1341,9 +1337,16 @@ class MemoryStore:
             )
 
         page_size = 128
+        previous_event_sha256: str | None = None
         for start in range(0, event_count, page_size):
             found = False
-            for sequence, digest in event_pair.page(start, page_size):
+            try:
+                page_entries = event_pair.page(start, page_size)
+            except (EventLedgerIndexError, CatalogueIndexError) as exc:
+                raise MemoryStoreError(
+                    f"candidate historical EventLedger page {start} is invalid: {exc}"
+                ) from None
+            for sequence, digest in page_entries:
                 raw = self._read_exact_candidate_file(head, event_record_path(digest))
                 if (
                     not isinstance(raw, bytes)
@@ -1352,23 +1355,34 @@ class MemoryStore:
                     raise MemoryStoreError(
                         f"candidate event history record {sequence} is missing or corrupt"
                     )
-                event = self._json_object(raw, "candidate historical event")
-                if canonical_json_bytes(event) != raw:
-                    raise MemoryStoreError("candidate historical event is not canonical")
-                metadata = event.get("metadata")
-                target = event.get("target")
-                if not isinstance(metadata, Mapping) or not isinstance(target, Mapping):
+                try:
+                    event = _validated_event_record(raw)
+                except EventLedgerIndexError as exc:
                     raise MemoryStoreError(
-                        f"candidate historical event record {sequence} is invalid"
+                        f"candidate historical event record {sequence} is invalid: {exc}"
+                    ) from None
+                if event["sequence"] != sequence:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} disagrees with its ordered index position"
                     )
-                event_type = event.get("event_type")
-                target_type = target.get("target_type")
+                try:
+                    event_pair.verify_event(event["event_id"], digest, sequence)
+                except (EventLedgerIndexError, CatalogueIndexError) as exc:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} does not match all EventLedger indexes: {exc}"
+                    ) from None
+                if event["previous_event_sha256"] != previous_event_sha256:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} breaks the previous-event hash chain"
+                    )
+                previous_event_sha256 = digest
+
+                metadata_kind = event["metadata"].get("record_kind")
+                event_type = event["event_type"]
+                target_type = event["target"]["target_type"]
                 if (
-                    metadata.get("record_kind") == "facet_assignment"
-                    or (
-                        isinstance(event_type, str)
-                        and event_type.startswith("facet_assignment_")
-                    )
+                    metadata_kind == "facet_assignment"
+                    or event_type in {"facet_assignment_proposed", "facet_assignment_reviewed"}
                     or target_type == "facet_assignment"
                 ):
                     found = True
