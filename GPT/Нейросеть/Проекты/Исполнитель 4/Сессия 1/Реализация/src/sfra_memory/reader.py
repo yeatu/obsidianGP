@@ -167,7 +167,15 @@ def _memory_reader_network_capabilities(
             marker_lookup_failed = True
             break
 
-    if marker_lookup_failed or any(value is True for value in marker_values):
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
+    if (
+        marker_lookup_failed
+        or marker_values_invalid
+        or any(value is True for value in marker_values)
+    ):
         network_backed = True
     elif any(value is False for value in marker_values):
         # An explicit local adapter marker means this budgeted capability is unused.
