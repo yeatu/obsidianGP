@@ -2011,51 +2011,44 @@ def _verify_event_ledger_index_append_delta(
                 "EventLedger append child reference is malformed"
             ) from None
 
-    def prove_tree_append(
+    def preflight_tree_insert(
         old_tree: Any,
-        new_tree: Any,
-        *,
+        companion_tree: Any,
         expected_key: int | str,
-        expected_value: str,
-        max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
-    ) -> dict[str, Any]:
-        """Replay the one event-index insertion from the exact immutable parent root.
+        *,
+        max_node_reads: int,
+    ) -> list[str]:
+        """Bound the persisted reads required by one deterministic B+ insertion.
 
-        Reconstructing the path-copy result is stricter and less shape-dependent
-        than recognizing one particular split layout: the resulting root
-        reference must equal the child commit's root exactly, while every
-        untouched sibling remains part of the lazily read parent snapshot.
+        Legacy roots do not authenticate their height. If this insertion splits
+        every full ancestor, the B+ writer must discover the maximum depth of
+        every untouched branch before publishing a new root. Detect that case
+        on the insertion path and meter the legacy scan against the same
+        parent/child read ceiling before it starts.
         """
         if (
             getattr(old_tree, "_read_commit_sha", None) != parent_sha
-            or getattr(new_tree, "_read_commit_sha", None) != child_sha
+            or getattr(companion_tree, "_read_commit_sha", None) != child_sha
             or getattr(old_tree, "_read_port", None) is not port
-            or getattr(new_tree, "_read_port", None) is not port
-            or old_tree.kind != new_tree.kind
-            or old_tree.leaf_capacity != new_tree.leaf_capacity
-            or old_tree.fanout != new_tree.fanout
+            or getattr(companion_tree, "_read_port", None) is not port
+            or old_tree.kind != companion_tree.kind
+            or old_tree.leaf_capacity != companion_tree.leaf_capacity
+            or old_tree.fanout != companion_tree.fanout
             or type(max_node_reads) is not int
             or not 1 <= max_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
-            or type(old_tree.root.count) is not int
-            or type(new_tree.root.count) is not int
-            or new_tree.root.count != old_tree.root.count + 1
         ):
             raise CatalogueTrustError(
                 "EventLedger append tree is not bound to the exact shared commit snapshot"
             )
 
-        old_root_sha256 = old_tree.root.sha256
-        old_count = old_tree.root.count
-
         def current_node_read_count() -> int:
             return (
                 len(old_tree.nodes) - len(old_tree.created_nodes)
-                + len(new_tree.nodes) - len(new_tree.created_nodes)
+                + len(companion_tree.nodes) - len(companion_tree.created_nodes)
             )
 
         def load_parent_node(ref: NodeRef, *, is_root: bool) -> dict[str, Any]:
             # Enforce the proof ceiling before each uncached parent-node read.
-            # The child root was already loaded when its exact snapshot opened.
             if ref.sha256 not in old_tree.nodes and current_node_read_count() >= max_node_reads:
                 raise CatalogueTrustError(
                     "EventLedger append proof exceeded its B+ node-read ceiling"
@@ -2068,8 +2061,8 @@ def _verify_event_ledger_index_append_delta(
         is_root = True
         try:
             # First inspect only the actual insertion path. A legacy root needs
-            # a whole-tree height scan only when this particular insert splits
-            # every full ancestor and therefore splits the root.
+            # a whole-tree height scan only when this insert splits every full
+            # ancestor and therefore splits the root.
             while True:
                 node = load_parent_node(ref, is_root=is_root)
                 if node["leaf"] is True:
@@ -2138,8 +2131,8 @@ def _verify_event_ledger_index_append_delta(
                 visited: set[str] = set()
                 leaf_depth: int | None = None
                 maximum_depth = 0
-                child_node_reads = (
-                    len(new_tree.nodes) - len(new_tree.created_nodes)
+                companion_node_reads = (
+                    len(companion_tree.nodes) - len(companion_tree.created_nodes)
                 )
 
                 while pending:
@@ -2187,7 +2180,7 @@ def _verify_event_ledger_index_append_delta(
                         # the maximum height can be authenticated.
                         if (
                             len(loaded_parent_hashes | pending_hashes)
-                            + child_node_reads
+                            + companion_node_reads
                             > max_node_reads
                         ):
                             raise CatalogueTrustError(
@@ -2199,10 +2192,58 @@ def _verify_event_ledger_index_append_delta(
                         "parent EventLedger append root changed during bounded height verification"
                     )
                 old_tree._maximum_height_cache = (root, maximum_depth)
-
-            inserted = old_tree.insert(expected_key, expected_value)
         except CatalogueTrustError:
             raise
+        except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError, KeyError):
+            raise CatalogueTrustError(
+                "EventLedger append insertion preflight failed strict node validation"
+            ) from None
+
+        return path_parent_node_shas
+
+    def prove_tree_append(
+        old_tree: Any,
+        new_tree: Any,
+        *,
+        expected_key: int | str,
+        expected_value: str,
+        max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
+    ) -> dict[str, Any]:
+        """Replay the one event-index insertion from the exact immutable parent root.
+
+        Reconstructing the path-copy result is stricter and less shape-dependent
+        than recognizing one particular split layout: the resulting root
+        reference must equal the child commit's root exactly, while every
+        untouched sibling remains part of the lazily read parent snapshot.
+        """
+        if (
+            getattr(old_tree, "_read_commit_sha", None) != parent_sha
+            or getattr(new_tree, "_read_commit_sha", None) != child_sha
+            or getattr(old_tree, "_read_port", None) is not port
+            or getattr(new_tree, "_read_port", None) is not port
+            or old_tree.kind != new_tree.kind
+            or old_tree.leaf_capacity != new_tree.leaf_capacity
+            or old_tree.fanout != new_tree.fanout
+            or type(max_node_reads) is not int
+            or not 1 <= max_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
+            or type(old_tree.root.count) is not int
+            or type(new_tree.root.count) is not int
+            or new_tree.root.count != old_tree.root.count + 1
+        ):
+            raise CatalogueTrustError(
+                "EventLedger append tree is not bound to the exact shared commit snapshot"
+            )
+
+        old_root_sha256 = old_tree.root.sha256
+        old_count = old_tree.root.count
+        path_parent_node_shas = preflight_tree_insert(
+            old_tree,
+            new_tree,
+            expected_key,
+            max_node_reads=max_node_reads,
+        )
+        try:
+            inserted = old_tree.insert(expected_key, expected_value)
         except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError, KeyError):
             raise CatalogueTrustError(
                 "EventLedger append path-copy replay failed strict node validation"
@@ -2546,7 +2587,26 @@ def _verify_event_ledger_index_append_delta(
 
     try:
         for map_key, descriptor_or_digest in payload_insertions:
+            # Payload-map insertions use the same legacy-root split preflight as
+            # the three event indexes. The read ceiling is checked before any
+            # full-tree height traversal, not after the insertion has completed.
+            preflight_tree_insert(
+                old_payload_tree,
+                new_payload_tree,
+                map_key,
+                max_node_reads=MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
+            )
             old_payload_tree.insert(map_key, descriptor_or_digest)
+            observed_payload_node_reads = (
+                len(old_payload_tree.nodes) - len(old_payload_tree.created_nodes)
+                + len(new_payload_tree.nodes) - len(new_payload_tree.created_nodes)
+            )
+            if observed_payload_node_reads > MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS:
+                raise CatalogueTrustError(
+                    "successor payload map proof exceeded its B+ node-read ceiling"
+                )
+    except CatalogueTrustError:
+        raise
     except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError):
         raise CatalogueTrustError(
             "successor payload map could not be reconstructed from the exact event manifest"
