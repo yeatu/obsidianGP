@@ -481,3 +481,15 @@ Static code inspection found the production/synthetic parser separation, both ti
 - Gateway implementation remains explicitly out of scope.
 
 Queued, pending, skipped, cancelled and historical checks are not passes. Only successful results attached to the exact candidate SHA named above may update its status.
+
+
+### REST client input boundary dependency — PR #1883
+
+[PR #1883](https://github.com/yeatu/obsidianGP/pull/1883) is an unmerged W1 REST-client hardening candidate at exact HEAD `ed7ded1c0c35e9a57ccb360ccfce4b51208887e7`, based on current `main`. It changes only `github_api.py` and `test_github_api.py`:
+- exact positive built-in signed-64-bit Issue IDs are rejected before URL formatting or REST calls;
+- token, repository and endpoint must be exact built-in strings;
+- comment text is bounded by character count before UTF-8 conversion, normalized through built-in string operations, capped at 60 KiB UTF-8, and rejects unpaired surrogates.
+
+Exact-head fixture [#51060977722](https://github.com/yeatu/obsidianGP/actions/runs/51060977722) and synthetic round-trip [#51060977818](https://github.com/yeatu/obsidianGP/actions/runs/51060977818) remain **QUEUED**. Read-only harness [#51060977775](https://github.com/yeatu/obsidianGP/actions/runs/51060977775) succeeded, but its actual `real-materials-pilot` job was **SKIPPED** on the PR event. No live-source acceptance follows from that harness result.
+
+Treat #1883 as a separate dependency from the production synthetic-Issue guard #1640. Before considering production worker readiness, integrate both onto canonical main, rerun exact-main W1 fixture/synthetic checks, and retain all current source-read/activation gates. No live Issue, comment, source, permission or setting change was made.
