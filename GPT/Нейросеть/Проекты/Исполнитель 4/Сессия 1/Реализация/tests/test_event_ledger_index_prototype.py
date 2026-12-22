@@ -8205,3 +8205,61 @@ def test_public_v2_local_inventory_captures_only_requested_budgeted_capabilities
     assert tree_budgets
     assert all(budget.used > 0 for budget in set(tree_budgets))
 
+
+def test_public_v2_local_inventory_uses_path_only_fallback_without_blob_reader() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+    lookups = {
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+        "iter_paths": 0,
+    }
+    prefixes = []
+
+    class ExplicitLocalPathOnlyPort:
+        network_backed = False
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+        @property
+        def iter_file_entries(self):
+            lookups["iter_file_entries"] += 1
+            return None
+
+        @property
+        def read_blob_entry(self):
+            lookups["read_blob_entry"] += 1
+            raise AssertionError("path-only local inventory must not resolve blob reader")
+
+        @property
+        def iter_paths(self):
+            lookups["iter_paths"] += 1
+            return self._iter_paths
+
+        def _iter_paths(self, commit_sha, prefix):
+            assert commit_sha == delegate.head
+            prefixes.append(prefix)
+            return ()
+
+    port = ExplicitLocalPathOnlyPort()
+    report = audit_event_ledger_stream(
+        port,
+        delegate.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert report.event_count == 0
+    assert lookups == {
+        "iter_file_entries": 1,
+        "read_blob_entry": 0,
+        "iter_paths": 1,
+    }
+    assert prefixes == [
+        EVENT_RECORD_PATH_PREFIX,
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    ]
+
