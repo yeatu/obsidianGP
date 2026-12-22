@@ -1024,23 +1024,17 @@ class GitHubGitDataPort:
         is_payload_location_directory = (
             normalized_prefix == PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY
         )
-        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
-            raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
-        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
-            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
-        if request_budget is not None and tree_get_budget is None:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+        ):
             raise ValueError(
-                "request_budget requires tree_get_budget for exact prefix traversal"
+                "network-backed prefix iteration requires exact API and Tree GET budgets"
             )
-        if tree_get_budget is not None:
-            try:
-                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
-            except ValueError as exc:
-                raise ValueError(str(exc)) from None
-        if request_budget is None:
-            raise ValueError(
-                "request_budget is required for exact prefix traversal"
-            )
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
         if is_payload_chunk_namespace:
             local_budget_limit = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
             local_budget_purpose = f"{prefix_parts[2]} payload chunk namespace inventory"
