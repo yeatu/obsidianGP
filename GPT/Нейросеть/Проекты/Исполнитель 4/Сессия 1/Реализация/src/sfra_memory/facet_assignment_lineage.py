@@ -123,6 +123,8 @@ class FacetAssignmentLineageReference:
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes:
+        raise FacetAssignmentLineageError(f"{label} is not valid unambiguous UTF-8 JSON")
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -146,7 +148,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
 
 
 def _require_sha256(value: Any, label: str) -> str:
-    if not isinstance(value, str) or not SHA256_REF_RE.fullmatch(value):
+    if type(value) is not str or not SHA256_REF_RE.fullmatch(value):
         raise FacetAssignmentLineageError(f"{label} must be a full sha256:<64-hex> reference")
     return value
 
@@ -415,7 +417,7 @@ class FacetAssignmentLineageIndex:
                 "network-backed facet-assignment lineage requires "
                 "read_file_streaming_with_budget()"
             )
-        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise FacetAssignmentLineageError("lineage root is empty or oversized")
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
         required = {
@@ -969,7 +971,7 @@ def build_facet_assignment_lineage_head(
         raise FacetAssignmentLineageError("event ledger count is invalid")
     _require_sha256(event_ledger_root_sha256, "event-ledger root digest")
     if (
-        not isinstance(lineage_root_bytes, bytes)
+        type(lineage_root_bytes) is not bytes
         or not lineage_root_bytes
         or len(lineage_root_bytes) > MAX_BLOB_BYTES
     ):
@@ -1022,7 +1024,7 @@ def validate_facet_assignment_lineage_head(
     expected_event_ledger_root_sha256: str,
 ) -> dict[str, Any]:
     """Validate that the sidecar HEAD is anchored to the exact EventLedger v2 snapshot."""
-    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
         raise FacetAssignmentLineageError("facet-assignment lineage HEAD is empty or oversized")
     head = _strict_json_object(raw, "facet-assignment lineage HEAD")
     required = {
