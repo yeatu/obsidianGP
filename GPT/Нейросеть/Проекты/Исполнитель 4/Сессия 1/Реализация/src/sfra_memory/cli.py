@@ -334,9 +334,9 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MEMORY_AUDIT_API_GETS,
         help=(
-            "maximum GitHub commit/tree/blob GET attempts in this invocation "
+            "maximum shared GitHub commit/tree/blob GET attempts "
             f"(default: {DEFAULT_MEMORY_AUDIT_API_GETS}, "
-            f"maximum: {MAX_MEMORY_AUDIT_API_GETS})"
+            f"hard maximum: {MAX_MEMORY_AUDIT_API_GETS})"
         ),
     )
 
@@ -1997,10 +1997,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "audit":
         try:
             port = GitHubGitDataPort(args.repository, token)
-            report = MemoryAuditor(port).audit(
-                args.commit_sha,
+            report = MemoryAuditor(
+                port,
                 max_api_gets=args.max_api_gets,
-            )
+            ).audit(args.commit_sha)
         except (MemoryAuditError, GitDataError, OSError, ValueError) as exc:
             if isinstance(exc, (MemoryAuditError, GitDataError, ValueError)):
                 detail = str(exc)
