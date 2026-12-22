@@ -3091,11 +3091,16 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         def read_exact(head: str, path: str) -> bytes | None:
-            budgeted_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
-            )
+            try:
+                budgeted_reader = getattr(
+                    self.port,
+                    "read_file_streaming_with_budget",
+                    None,
+                )
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate exact-path budgeted-reader capability lookup failed"
+                ) from None
             if index_tree_get_budget is not None or index_api_get_budget is not None:
                 if (
                     type(index_tree_get_budget) is not GitTreeRequestBudget
