@@ -5553,3 +5553,42 @@ def test_v2_writer_treats_malformed_local_network_marker_as_network_capable() ->
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
 
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v1_writer_treats_malformed_local_network_markers_as_network_capable(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class MalformedMarkerNetworkPort(_BudgetedNetworkFakeGitDataPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.network_backed = network_marker
+            self.is_network_backed = is_network_marker
+
+    port = MalformedMarkerNetworkPort()
+    result = MemoryStore(port).append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-malformed-network-marker",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T13:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+    assert port.budgeted_branch_head_reads
+    assert port.budgeted_reads
+    assert port.commit_budgets
+    api_budget = port.commit_budgets[0]
+    assert all(item[1] is api_budget for item in port.budgeted_branch_head_reads)
+    assert all(item[3] is api_budget for item in port.budgeted_reads)
+

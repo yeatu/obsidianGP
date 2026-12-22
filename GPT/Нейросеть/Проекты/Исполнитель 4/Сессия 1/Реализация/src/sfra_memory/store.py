@@ -1501,8 +1501,13 @@ def _v1_memory_store_network_capabilities(
             marker_lookup_failed = True
             break
 
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
     known_network_backed = (
         marker_lookup_failed
+        or marker_values_invalid
         or any(value is True for value in marker_values)
     )
     if not known_network_backed and any(value is False for value in marker_values):
