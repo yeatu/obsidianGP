@@ -135,6 +135,13 @@ def _bind_status_to_event(
         status["transport_status"] == "REJECTED"
         and status["error_code"] == "invalid_issue_record"
     )
+    live_title_rejection = (
+        status["transport_status"] == "REJECTED"
+        and status["error_code"] == "wrong_title_prefix"
+        and status["request_id"] is None
+        and status["operation"] is None
+        and status["result"] is None
+    )
     if not digest_matches_event and not body_changed_rejection:
         raise ValueError("worker status body digest differs from the opened event")
     if status["worker_commit_sha"] != worker_commit_sha:
@@ -143,7 +150,11 @@ def _bind_status_to_event(
     # Adapter preflight rejections are emitted before request parsing or source
     # indexing. Issue number, event digest (when unchanged), and worker SHA are
     # still bound above; no result projection is permitted for either rejection.
-    if body_changed_rejection or invalid_issue_rejection:
+    if body_changed_rejection or invalid_issue_rejection or live_title_rejection:
+        # The guarded IssueReader turns a title/identity race into the core's
+        # normal wrong_title_prefix rejection. Accept only the no-request,
+        # no-operation, no-result terminal status, still bound to the exact
+        # body bytes from the opened webhook event.
         return
 
     envelope = _event_body_envelope(request)
