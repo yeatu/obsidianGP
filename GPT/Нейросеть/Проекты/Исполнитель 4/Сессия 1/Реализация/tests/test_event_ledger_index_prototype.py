@@ -8125,3 +8125,44 @@ def test_payload_chunk_reuse_rejects_network_reader_without_tree_budget() -> Non
 
     assert network_port.read_calls == []
 
+
+
+def test_event_ledger_root_open_rejects_one_shot_network_reader_without_budgets() -> None:
+    _pair, root_bytes = build_event_ledger_indexes([])
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.read_calls = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_reader_lookups += 1
+                if self.budgeted_reader_lookups == 1:
+                    return lambda *_args, **_kwargs: None
+                return None
+            if name in {"branch_head_with_budget", "iter_file_entries", "read_blob_entry"}:
+                return None
+            if name in {"read_file", "read_file_streaming"}:
+                def read(*args, **kwargs):
+                    self.read_calls.append((name, args, kwargs))
+                    return None
+                return read
+            raise AttributeError(name)
+
+    port = OneShotBudgetedReaderPort()
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event-ledger network-backed reads require a linked API/Tree GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            root_bytes,
+        )
+
+    assert port.budgeted_reader_lookups == 1
+    assert port.read_calls == []
+
