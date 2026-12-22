@@ -1886,6 +1886,8 @@ class MemoryStore:
         if raw_event is None:
             return None
         event = self._json_object(raw_event, "existing taxonomy event")
+        if canonical_json_bytes(event) != raw_event:
+            raise MemoryStoreError("existing taxonomy event is not canonical JSON")
         metadata = event.get("metadata")
         target = event.get("target")
         if (
