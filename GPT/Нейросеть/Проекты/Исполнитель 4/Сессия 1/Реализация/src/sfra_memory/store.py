@@ -3382,6 +3382,15 @@ class MemoryStore:
                         request_budget=index_api_get_budget,
                         tree_get_budget=index_tree_get_budget,
                     )
+                elif index_api_get_budget is not None:
+                    commit_sha = self.port.commit_files(
+                        updates,
+                        expected_head=head,
+                        message=f"SFRA memory v2: {record_kind} {computed_logical_id}",
+                        branch=MEMORY_BRANCH,
+                        request_budget=index_api_get_budget,
+                        tree_get_budget=index_tree_get_budget,
+                    )
                 else:
                     commit_sha = self.port.commit_files(
                         updates,
