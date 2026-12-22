@@ -2736,7 +2736,17 @@ def test_persisted_bplus_rejects_streaming_read_without_shared_budgets_before_ro
 
 
 
-@pytest.mark.parametrize("mutation", ["drop_api", "drop_both", "unlink_tree"])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "drop_api",
+        "drop_both",
+        "unlink_tree",
+        "tree_cycle",
+        "api_cycle",
+        "hostile_parent",
+    ],
+)
 def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
     monkeypatch: pytest.MonkeyPatch,
     mutation: str,
@@ -2748,6 +2758,11 @@ def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
 
     _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
     api_budget = GitHubGetRequestBudget(limit=64)
+    class HostileParent:
+        @property
+        def parent(self):
+            raise AssertionError("untrusted parent object must not be inspected")
+
     tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
     budgeted_reads = []
 
@@ -2798,6 +2813,13 @@ def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
     elif mutation == "drop_both":
         tree._read_tree_get_budget = None
         tree._read_api_request_budget = None
+    elif mutation == "tree_cycle":
+        tree_budget.parent = tree_budget
+        tree._read_api_request_budget = None
+    elif mutation == "api_cycle":
+        api_budget.parent = api_budget
+    elif mutation == "hostile_parent":
+        tree_budget.parent = HostileParent()
     else:
         tree._read_tree_get_budget = GitTreeRequestBudget(limit=64)
 
