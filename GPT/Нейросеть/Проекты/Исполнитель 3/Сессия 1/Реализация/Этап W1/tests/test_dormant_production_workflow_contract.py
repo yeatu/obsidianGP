@@ -139,3 +139,19 @@ def test_synthetic_issue_probe_title_is_excluded_from_production_worker():
     )
     assert "vars.SFRA_W1_PRODUCTION_ENABLED == '1'" in admission_job
     assert "vars.SFRA_W1_PRODUCTION_ENABLED == '1'" in worker_job
+
+
+
+def test_synthetic_probe_parser_is_confined_to_explicit_probe_handler_path():
+    root = _repo_root() / "src" / "sfra_web_adapter"
+    production_worker = (root / "github_worker.py").read_text(encoding="utf-8")
+    handler = (root / "handler.py").read_text(encoding="utf-8")
+    synthetic_probe = (root / "synthetic_issue_probe.py").read_text(encoding="utf-8")
+
+    assert "parse_synthetic_probe_issue_event" not in production_worker
+    assert "prepare_synthetic_probe_opened_event" not in production_worker
+    assert "prepare_opened_event(" in production_worker
+    assert "prepare_synthetic_probe_opened_event" in handler
+    assert "synthetic_probe= False" not in handler
+    assert "prepare_synthetic_probe_opened_event(" in synthetic_probe
+    assert "prepared=prepared" in synthetic_probe
