@@ -1295,12 +1295,22 @@ class AppendResult:
     idempotent_replay: bool
 
 
+_V1_MEMORY_STORE_CAPABILITY_LOOKUP_FAILED = object()
+
+
 class _BudgetedMemoryStorePort:
     """Route one legacy write operation's Git reads through a shared GET budget."""
 
     network_backed = False
 
-    def __init__(self, port: GitDataPort, max_api_gets: int) -> None:
+    def __init__(
+        self,
+        port: GitDataPort,
+        max_api_gets: int,
+        *,
+        branch_head_reader: Any,
+        exact_path_reader: Any,
+    ) -> None:
         self._port: Any = port
         self.request_budget = GitHubGetRequestBudget(
             max_api_gets,
@@ -1311,12 +1321,12 @@ class _BudgetedMemoryStorePort:
             purpose="authoritative V1 MemoryStore write Tree GET",
             parent=self.request_budget,
         )
-        try:
-            branch_head_reader = getattr(port, "branch_head_with_budget", None)
-            exact_path_reader = getattr(port, "read_file_streaming_with_budget", None)
-        except Exception:
+        if (
+            branch_head_reader is _V1_MEMORY_STORE_CAPABILITY_LOOKUP_FAILED
+            or exact_path_reader is _V1_MEMORY_STORE_CAPABILITY_LOOKUP_FAILED
+        ):
             raise MemoryStoreError(
-                "network-backed V1 MemoryStore capability lookup failed"
+                "V1 MemoryStore capability lookup failed"
             ) from None
         if not callable(branch_head_reader) or not callable(exact_path_reader):
             raise MemoryStoreError(
@@ -1324,6 +1334,17 @@ class _BudgetedMemoryStorePort:
             )
         self._branch_head_reader = branch_head_reader
         self._exact_path_reader = exact_path_reader
+        try:
+            commit_files_writer = getattr(port, "commit_files", None)
+        except Exception:
+            raise MemoryStoreError(
+                "V1 MemoryStore commit capability lookup failed"
+            ) from None
+        if not callable(commit_files_writer):
+            raise MemoryStoreError(
+                "network-backed V1 writes require a callable commit_files()"
+            )
+        self._commit_files_writer = commit_files_writer
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
         try:
@@ -1364,7 +1385,7 @@ class _BudgetedMemoryStorePort:
                 "V1 MemoryStore commit cannot substitute a different invocation GET budget"
             )
         try:
-            return self._port.commit_files(
+            return self._commit_files_writer(
                 updates,
                 request_budget=self.request_budget,
                 **kwargs,
@@ -1378,29 +1399,144 @@ class _BudgetedMemoryStorePort:
 
 
 class _ValidatedLocalMemoryStorePort:
-    """Preserve local V1 adapter behavior while validating every returned blob."""
+    """Snapshot direct V1 readers and validate every returned immutable blob."""
 
     network_backed = False
 
     def __init__(self, port: GitDataPort) -> None:
         self._port = port
+        self._branch_head_reader = self._capture_required_reader("branch_head")
+        self._read_file_reader = self._capture_required_reader("read_file")
+        self._commit_files_writer = self._capture_required_reader("commit_files")
+        self._streaming_reader = self._capture_optional_reader("read_file_streaming")
+
+    def _capture_required_reader(self, name: str) -> Any:
+        try:
+            capability = getattr(self._port, name, None)
+        except Exception:
+            raise MemoryStoreError(
+                f"local GitData adapter capability lookup failed: {name}"
+            ) from None
+        if not callable(capability):
+            raise MemoryStoreError(
+                f"local GitData adapter does not expose a callable {name}()"
+            )
+        return capability
+
+    def _capture_optional_reader(self, name: str) -> Any | None:
+        try:
+            capability = getattr(self._port, name, None)
+        except Exception:
+            return None
+        return capability if callable(capability) else None
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
-        return self._port.branch_head(branch)
+        try:
+            return self._branch_head_reader(branch)
+        except Exception:
+            raise MemoryStoreError(
+                "local GitData adapter branch-head read failed"
+            ) from None
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
-        raw = self._port.read_file(commit_sha, path)
+        try:
+            raw = self._read_file_reader(commit_sha, path)
+        except Exception:
+            raise MemoryStoreError(
+                "local GitData adapter exact-path read failed"
+            ) from None
         if raw is not None and type(raw) is not bytes:
             raise MemoryStoreError(
                 "V1 memory exact-path read did not return exact built-in bytes"
             )
         return raw
 
-    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
-        return self.read_file(commit_sha, path)
+    @property
+    def read_file_streaming(self) -> Any | None:
+        return self._streaming_reader
 
     def commit_files(self, updates: Mapping[str, bytes], **kwargs: Any) -> str:
-        return self._port.commit_files(updates, **kwargs)
+        try:
+            return self._commit_files_writer(updates, **kwargs)
+        except BranchConflict:
+            raise
+        except Exception:
+            raise MemoryStoreError("local GitData adapter commit failed") from None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._port, name)
+
+
+def _capture_v1_memory_store_capability(port: Any, name: str) -> Any:
+    """Read one optional adapter descriptor without leaking its exception."""
+    try:
+        return getattr(port, name, None)
+    except Exception:
+        return _V1_MEMORY_STORE_CAPABILITY_LOOKUP_FAILED
+
+
+def _v1_memory_store_network_capabilities(
+    port: Any,
+) -> tuple[bool, Any, Any]:
+    """Classify a V1 write port and capture its budgeted readers exactly once.
+
+    Explicit local markers opt out before network-only getters are resolved.
+    Unmarked adapters are fail-closed: any budgeted, Tree-enumeration or blob
+    capability makes the port network-backed, as does an unreadable capability.
+    """
+    if issubclass(type(port), GitHubGitDataPort):
+        return (
+            True,
+            _capture_v1_memory_store_capability(port, "branch_head_with_budget"),
+            _capture_v1_memory_store_capability(port, "read_file_streaming_with_budget"),
+        )
+
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
+    known_network_backed = (
+        marker_lookup_failed
+        or marker_values_invalid
+        or any(value is True for value in marker_values)
+    )
+    if not known_network_backed and any(value is False for value in marker_values):
+        # Trusted explicit local marker: do not touch REST/Tree/blob getters.
+        # An explicit True marker or an unreadable marker always wins.
+        return False, None, None
+    capability_names = (
+        "branch_head_with_budget",
+        "read_file_streaming_with_budget",
+        "iter_file_entries",
+        "read_blob_entry",
+    )
+    capabilities: dict[str, Any] = {}
+    lookup_failed = False
+    for name in capability_names:
+        capabilities[name] = _capture_v1_memory_store_capability(port, name)
+        if capabilities[name] is _V1_MEMORY_STORE_CAPABILITY_LOOKUP_FAILED:
+            lookup_failed = True
+
+    network_backed = known_network_backed or lookup_failed or any(
+        callable(value) for value in capabilities.values()
+    )
+    if not network_backed:
+        return False, None, None
+
+    return (
+        True,
+        capabilities["branch_head_with_budget"],
+        capabilities["read_file_streaming_with_budget"],
+    )
 
 
 def _budget_v1_memory_store_operation(method: Any) -> Any:
@@ -1409,10 +1545,15 @@ def _budget_v1_memory_store_operation(method: Any) -> Any:
     def wrapped(self: MemoryStore, *args: Any, **kwargs: Any) -> Any:
         if self._operation_port.get() is not None:
             return method(self, *args, **kwargs)
-        if is_network_backed_gitdata_port(self._base_port):
+        network_backed, branch_head_reader, exact_path_reader = (
+            _v1_memory_store_network_capabilities(self._base_port)
+        )
+        if network_backed:
             bounded_port = _BudgetedMemoryStorePort(
                 self._base_port,
                 self.max_api_gets,
+                branch_head_reader=branch_head_reader,
+                exact_path_reader=exact_path_reader,
             )
         else:
             bounded_port = _ValidatedLocalMemoryStorePort(self._base_port)
@@ -1459,6 +1600,31 @@ class MemoryStore:
     @port.setter
     def port(self, value: GitDataPort) -> None:
         self._base_port = value
+
+    @staticmethod
+    def _require_exact_branch_head(head: Any) -> str:
+        if type(head) is not str or re.fullmatch(r"[0-9a-f]{40}", head) is None:
+            raise MemoryStoreError(
+                "GitData adapter branch-head read did not return an exact commit SHA"
+            )
+        return head
+
+    def _read_port_branch_head(self) -> str:
+        try:
+            reader = getattr(self.port, "branch_head", None)
+        except Exception:
+            raise MemoryStoreError(
+                "GitData adapter branch-head capability lookup failed"
+            ) from None
+        if not callable(reader):
+            raise MemoryStoreError(
+                "GitData adapter does not expose a callable branch-head reader"
+            )
+        try:
+            head = reader(MEMORY_BRANCH)
+        except Exception:
+            raise MemoryStoreError("GitData adapter branch-head read failed") from None
+        return self._require_exact_branch_head(head)
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -2283,7 +2449,7 @@ class MemoryStore:
             raise MemoryStoreError("taxonomy version must be a positive integer")
 
         for _attempt in range(self.max_retries):
-            head = self.port.branch_head(MEMORY_BRANCH)
+            head = self._read_port_branch_head()
             try:
                 # Read-only exact replay is permitted after successor cutover.
                 # A missing event is rejected before schemas or other V1 state load.
@@ -2372,7 +2538,7 @@ class MemoryStore:
             raise ValueError("taxonomy review timestamp must equal the activation event timestamp")
         expected_metadata = {"reviewer": reviewer, "reviewed_at": reviewed_at}
         for _attempt in range(self.max_retries):
-            head = self.port.branch_head(MEMORY_BRANCH)
+            head = self._read_port_branch_head()
             # Exact immutable activation replay remains read-only after cutover.
             replay = self._replay_taxonomy_event(
                 head,
@@ -2898,7 +3064,7 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         for _attempt in range(self.max_retries):
-            head = self.port.branch_head(MEMORY_BRANCH)
+            head = self._read_port_branch_head()
             # Look up only the requested event so an exact immutable replay can
             # complete without reopening the legacy V1 write path.
             prior_event = self.port.read_file(head, event_path)
@@ -3355,16 +3521,18 @@ class MemoryStore:
                         "budgeted candidate index reads require branch_head_with_budget()"
                     )
                 try:
-                    head = budgeted_branch_head(
-                        MEMORY_BRANCH,
-                        request_budget=index_api_get_budget,
+                    head = self._require_exact_branch_head(
+                        budgeted_branch_head(
+                            MEMORY_BRANCH,
+                            request_budget=index_api_get_budget,
+                        )
                     )
                 except Exception:
                     raise MemoryStoreError(
                         "candidate memory branch head could not be read within the shared GET budget"
                     ) from None
             else:
-                head = self.port.branch_head(MEMORY_BRANCH)
+                head = self._read_port_branch_head()
             self._schema_validate(
                 head,
                 schema_name,

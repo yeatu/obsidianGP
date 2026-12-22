@@ -4859,6 +4859,13 @@ def test_network_writer_normalizes_budgeted_capability_getter_failures_before_re
             return None
 
         @property
+        def commit_files(self):
+            self.commit_getter_reads += 1
+            if self.commit_getter_reads > 1:
+                raise RuntimeError("V1 commit capability was resolved twice")
+            return super().commit_files
+
+        @property
         def branch_head_with_budget(self):
             if capability == "branch_head_with_budget":
                 raise RuntimeError("untrusted branch capability getter")
@@ -4982,7 +4989,361 @@ class _HostileStoreBytes(bytes):
         raise AssertionError("hostile store bytes decode executed")
 
 
-@pytest.mark.parametrize("network_backed", [False, True])
+def test_v1_store_snapshots_local_branch_read_and_commit_capabilities_once() -> None:
+    delegate = FakeGitDataPort()
+
+    class OneShotLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.branch_getter_reads = 0
+            self.file_getter_reads = 0
+            self.commit_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.read_paths: list[tuple[str, str]] = []
+
+        @property
+        def branch_head(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise RuntimeError("local branch-head descriptor was resolved twice")
+            return delegate.branch_head
+
+        @property
+        def read_file(self):
+            self.file_getter_reads += 1
+            if self.file_getter_reads > 1:
+                raise RuntimeError("local exact-path descriptor was resolved twice")
+
+            def tracked_read(commit_sha: str, exact_path: str):
+                self.read_paths.append((commit_sha, exact_path))
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked_read
+
+        @property
+        def commit_files(self):
+            self.commit_getter_reads += 1
+            if self.commit_getter_reads > 1:
+                raise RuntimeError("local commit descriptor was resolved twice")
+            return delegate.commit_files
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise RuntimeError("local streaming descriptor was resolved twice")
+            return None
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotLocalPort()
+    result = MemoryStore(port).append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-local-capability-snapshot",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:20:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.branch_getter_reads == 1
+    assert port.file_getter_reads == 1
+    assert port.commit_getter_reads == 1
+    assert port.streaming_getter_reads == 1
+    assert len(port.read_paths) > 1
+    assert delegate.commits == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("lookup", "capability lookup failed"),
+        ("read", "branch-head read failed"),
+    ],
+)
+def test_store_normalizes_branch_head_adapter_failures_before_any_file_io(
+    failure: str,
+    message: str,
+) -> None:
+    class FailingBranchHeadPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_calls: list[tuple[str, str]] = []
+            self.commit_calls = 0
+
+        @property
+        def branch_head(self):
+            if failure == "lookup":
+                raise RuntimeError("untrusted branch-head capability getter")
+            return self._read_branch_head
+
+        def _read_branch_head(self, branch: str) -> str:
+            raise RuntimeError("untrusted branch-head adapter failure")
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_calls.append((commit_sha, path))
+            return None
+
+        def commit_files(self, updates, **kwargs) -> str:
+            self.commit_calls += 1
+            raise AssertionError("no commit may occur after branch-head failure")
+
+    port = FailingBranchHeadPort()
+    with pytest.raises(MemoryStoreError, match=message) as exc:
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="branch-head-failure-" + failure,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert "untrusted " not in str(exc.value)
+    assert port.read_calls == []
+    assert port.commit_calls == 0
+
+
+def test_store_rejects_noncanonical_branch_head_before_file_io() -> None:
+    class InvalidBranchHeadPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_calls: list[tuple[str, str]] = []
+            self.commit_calls = 0
+
+        def branch_head(self, branch: str) -> str:
+            return "A" * 40
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_calls.append((commit_sha, path))
+            return None
+
+        def commit_files(self, updates, **kwargs) -> str:
+            self.commit_calls += 1
+            raise AssertionError("no commit may occur after an invalid branch SHA")
+
+    port = InvalidBranchHeadPort()
+    with pytest.raises(
+        MemoryStoreError,
+        match="branch-head read did not return an exact commit SHA",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="branch-head-invalid-sha",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.read_calls == []
+    assert port.commit_calls == 0
+
+
+def test_v1_store_snapshots_budgeted_branch_and_file_capabilities_once() -> None:
+    class OneShotNetworkPort(FakeGitDataPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.network_backed = True
+            self.branch_getter_reads = 0
+            self.file_getter_reads = 0
+            self.commit_getter_reads = 0
+            self.shared_budgets: list[object] = []
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise RuntimeError("V1 branch-head capability was resolved twice")
+            return self._branch_head_with_budget
+
+        def _branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+            self.shared_budgets.append(request_budget)
+            request_budget.consume()
+            return self.branch_head(branch)
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.file_getter_reads += 1
+            if self.file_getter_reads > 1:
+                raise RuntimeError("V1 exact-path capability was resolved twice")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.shared_budgets.append(request_budget)
+            tree_get_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    port = OneShotNetworkPort()
+    store = MemoryStore(port, max_api_gets=64)
+    result = store.append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-one-shot-capability-snapshot",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:10:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.branch_getter_reads == 1
+    assert port.file_getter_reads == 1
+    assert port.commit_getter_reads == 1
+    assert port.shared_budgets
+    shared_budget = port.shared_budgets[0]
+    assert all(budget is shared_budget for budget in port.shared_budgets)
+    assert shared_budget.used == len(port.shared_budgets)
+    assert port.commits == 1
+    assert store.port is port
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v1_writer_rejects_malformed_network_markers_before_local_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = FakeGitDataPort()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed V1 writes require budget-aware branch-head and exact-path readers",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v1-malformed-network-marker",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T13:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.read_paths == []
+    assert port.commits == 0
+
+
+def test_v1_writer_explicit_network_marker_wins_over_local_marker() -> None:
+    class ContradictoryNetworkPort(_BudgetedNetworkFakeGitDataPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.network_backed = False
+            self.is_network_backed = True
+
+    port = ContradictoryNetworkPort()
+    result = MemoryStore(port).append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-conflicting-network-markers",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:13:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+    assert port.budgeted_branch_head_reads
+    assert port.budgeted_reads
+
+
+def test_v1_writer_rejects_unmarked_blob_capability_without_shared_budget_before_reads() -> None:
+    delegate = FakeGitDataPort()
+
+    class UnmarkedBlobCapabilityPort:
+        def __init__(self) -> None:
+            self.capability_lookups = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        def __getattr__(self, name: str):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name in {"branch_head_with_budget", "read_file_streaming_with_budget"}:
+                return None
+            if name == "iter_file_entries":
+                self.capability_lookups += 1
+                return lambda *args, **kwargs: ()
+            if name == "read_blob_entry":
+                return None
+            if name == "read_file":
+                def tracked_read(commit_sha, exact_path):
+                    self.read_calls.append((commit_sha, exact_path))
+                    return delegate.read_file(commit_sha, exact_path)
+                return tracked_read
+            return getattr(delegate, name)
+
+    port = UnmarkedBlobCapabilityPort()
+    original_head = delegate.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed V1 writes require budget-aware branch-head and exact-path readers",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-unmarked-blob-capability",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T11:11:00Z",
+            target_type="interaction",
+        )
+
+    assert port.capability_lookups == 1
+    assert port.read_calls == []
+    assert delegate.head == original_head
+    assert delegate.commits == 0
+
+
+def test_v1_writer_classification_does_not_read_caller_controlled_class_attribute() -> None:
+    delegate = FakeGitDataPort()
+
+    class HostileLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    result = MemoryStore(HostileLocalPort()).append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-hostile-class-attribute",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:12:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+
+
 def test_v1_store_rejects_hostile_adapter_bytes_before_any_byte_hook(
     monkeypatch: pytest.MonkeyPatch,
     network_backed: bool,
