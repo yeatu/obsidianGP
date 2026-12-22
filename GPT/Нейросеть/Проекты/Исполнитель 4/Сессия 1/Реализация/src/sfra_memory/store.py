@@ -1311,17 +1311,23 @@ class _BudgetedMemoryStorePort:
             purpose="authoritative V1 MemoryStore write Tree GET",
             parent=self.request_budget,
         )
-        if (
-            not callable(getattr(port, "branch_head_with_budget", None))
-            or not callable(getattr(port, "read_file_streaming_with_budget", None))
-        ):
+        try:
+            branch_head_reader = getattr(port, "branch_head_with_budget", None)
+            exact_path_reader = getattr(port, "read_file_streaming_with_budget", None)
+        except Exception:
+            raise MemoryStoreError(
+                "network-backed V1 MemoryStore capability lookup failed"
+            ) from None
+        if not callable(branch_head_reader) or not callable(exact_path_reader):
             raise MemoryStoreError(
                 "network-backed V1 writes require budget-aware branch-head and exact-path readers"
             )
+        self._branch_head_reader = branch_head_reader
+        self._exact_path_reader = exact_path_reader
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
         try:
-            return self._port.branch_head_with_budget(
+            return self._branch_head_reader(
                 branch,
                 request_budget=self.request_budget,
             )
@@ -1332,7 +1338,7 @@ class _BudgetedMemoryStorePort:
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         try:
-            return self._port.read_file_streaming_with_budget(
+            return self._exact_path_reader(
                 commit_sha,
                 path,
                 tree_get_budget=self.tree_get_budget,

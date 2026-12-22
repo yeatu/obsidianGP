@@ -116,7 +116,12 @@ class _BudgetedMemoryReaderPort:
         )
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
-        reader = getattr(self._port, "branch_head_with_budget", None)
+        try:
+            reader = getattr(self._port, "branch_head_with_budget", None)
+        except Exception:
+            raise MemoryReadError(
+                "network-backed MemoryReader capability lookup failed"
+            ) from None
         if not callable(reader):
             raise MemoryReadError(
                 "network-backed MemoryReader requires a budget-aware branch-head reader"
@@ -129,7 +134,12 @@ class _BudgetedMemoryReaderPort:
             ) from None
 
     def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
-        reader = getattr(self._port, "read_file_streaming_with_budget", None)
+        try:
+            reader = getattr(self._port, "read_file_streaming_with_budget", None)
+        except Exception:
+            raise MemoryReadError(
+                "network-backed MemoryReader capability lookup failed"
+            ) from None
         if not callable(reader):
             raise MemoryReadError(
                 "network-backed MemoryReader requires read_file_streaming_with_budget()"

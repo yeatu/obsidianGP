@@ -4600,3 +4600,65 @@ def test_v1_store_entrypoints_are_budgeted_without_wrapping_candidate_writers():
         for name in candidate_entrypoints
     )
 
+
+
+
+@pytest.mark.parametrize(
+    "capability",
+    ("branch_head_with_budget", "read_file_streaming_with_budget"),
+)
+def test_network_writer_normalizes_budgeted_capability_getter_failures_before_reads(
+    capability: str,
+) -> None:
+    class UnreadableBudgetedWriterPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def _branch(self, branch: str = BRANCH, *, request_budget):
+            self.calls.append("branch")
+            return HEAD_1
+
+        def _read(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.calls.append("read")
+            return None
+
+        @property
+        def branch_head_with_budget(self):
+            if capability == "branch_head_with_budget":
+                raise RuntimeError("untrusted branch capability getter")
+            return self._branch
+
+        @property
+        def read_file_streaming_with_budget(self):
+            if capability == "read_file_streaming_with_budget":
+                raise RuntimeError("untrusted exact-path capability getter")
+            return self._read
+
+        def commit_files(self, *args, **kwargs):
+            self.calls.append("commit")
+            raise AssertionError("capability preflight must fail before commit")
+
+    port = UnreadableBudgetedWriterPort()
+    store = MemoryStore(port)
+    with pytest.raises(MemoryStoreError, match="V1 MemoryStore capability lookup failed") as exc:
+        store.append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-unreadable-budget-capability",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert "untrusted " not in str(exc.value)
+    assert port.calls == []
