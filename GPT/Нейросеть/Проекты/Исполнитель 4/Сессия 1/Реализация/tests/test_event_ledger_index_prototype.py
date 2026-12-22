@@ -8461,6 +8461,100 @@ def test_public_v2_local_inventory_uses_path_only_fallback_without_blob_reader()
     ]
 
 
+def test_payload_chunk_reuse_normalizes_local_exact_reader_failures() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+    transcript = canonical_json_bytes(
+        [{
+            "entry_id": "failing-local-chunk",
+            "entry_type": "message",
+            "created_at": "2026-12-10T00:00:00Z",
+            "speaker_id": "owner",
+            "content": "local payload reader failure regression",
+            "content_format": "plain_text",
+        }]
+    )
+    digest = content_digest(transcript)
+    chunk_path = (
+        "memory/v1/interactions/chunks/"
+        + digest.split(":", 1)[1]
+        + ".bin"
+    )
+    record = json.loads(event_payload(1))
+    record["transcript_payload"] = {
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+        "sha256": digest,
+        "byte_size": len(transcript),
+        "parts": [{
+            "path": chunk_path,
+            "sha256": digest,
+            "byte_size": len(transcript),
+        }],
+    }
+    payload = canonical_json_bytes(record)
+    payload_sha = content_digest(payload)
+    event_bytes = event_record(synthetic_id(1), 1, payload_sha, None)
+
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+        additional_blobs={chunk_path: transcript},
+    )
+    assert plan is not None
+    commit_sha = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    persisted_pair = load_pair_from_atomic_port(port)
+
+    class ExplicitLocalPortWithFailingStreamingRead:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_lookups = 0
+            self.streaming_reads: list[tuple[str, str]] = []
+            self.fallback_reads: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_lookups += 1
+            if self.streaming_lookups > 1:
+                raise AssertionError("local streaming reader descriptor was resolved twice")
+            return self._read_file_streaming
+
+        def _read_file_streaming(self, exact_commit_sha: str, exact_path: str):
+            self.streaming_reads.append((exact_commit_sha, exact_path))
+            raise RuntimeError("untrusted adapter failure detail")
+
+        def read_file(self, exact_commit_sha: str, exact_path: str):
+            self.fallback_reads.append((exact_commit_sha, exact_path))
+            return port.read_file(exact_commit_sha, exact_path)
+
+    local_port = ExplicitLocalPortWithFailingStreamingRead()
+    persisted_pair.payload_chunks._read_port = local_port
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk reuse exact-path read failed",
+    ) as exc:
+        event_ledger_module._prepare_payload_chunk_refs(
+            record,
+            record_kind="interaction_record",
+            pair=persisted_pair,
+            expected_head_sha=commit_sha,
+            additional_blobs={},
+        )
+
+    assert "untrusted adapter failure detail" not in str(exc.value)
+    assert local_port.streaming_lookups == 1
+    assert local_port.streaming_reads == [(commit_sha, chunk_path)]
+    assert local_port.fallback_reads == []
+
+
 def test_payload_chunk_reuse_falls_back_when_local_streaming_reader_is_unavailable() -> None:
     port, _root = make_empty_atomic_ledger_port()
     record, chunk_path, chunk_bytes = interaction_chunk_record(1)
