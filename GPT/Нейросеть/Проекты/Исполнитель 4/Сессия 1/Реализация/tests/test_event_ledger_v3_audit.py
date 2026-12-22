@@ -2849,3 +2849,42 @@ def test_empty_event_ledger_bootstrap_captures_local_budget_reader_when_tree_bud
     assert port.budgeted_reader_getter_reads == 1
     assert tree_budget.used == 0
     assert api_budget.used == 0
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_event_ledger_audit_rejects_malformed_network_markers_before_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append(exact_path)
+            return None
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed EventLedger auditing requires read_file_streaming_with_budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            COMMIT,
+            page_size=1,
+        )
+
+    assert port.read_paths == []
