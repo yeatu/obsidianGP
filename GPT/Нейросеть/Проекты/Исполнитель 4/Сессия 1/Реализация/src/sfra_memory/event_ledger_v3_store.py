@@ -54,6 +54,7 @@ from .payload_chunk_manifest import (
 )
 from .github_gitdata import (
     BranchConflict,
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
@@ -398,8 +399,12 @@ def _verify_empty_ledger_namespace_inventory(
             else:
                 entries = iter_entries(head, prefix)
             for entry in entries:
-                entry_commit = getattr(entry, "commit_sha", None)
-                path = getattr(entry, "path", None)
+                if type(entry) is not GitBlobEntry:
+                    raise ValueError(
+                        "namespace iterator returned a non-canonical GitBlobEntry descriptor"
+                    )
+                entry_commit = entry.commit_sha
+                path = entry.path
                 if (
                     type(entry_commit) is not str
                     or entry_commit != head
