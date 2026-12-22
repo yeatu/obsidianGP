@@ -108,6 +108,55 @@ def test_reader_rejects_missing_session():
         reader.restore_session("not-found")
 
 
+def test_reader_rejects_duplicate_keys_in_memory_catalogue() -> None:
+    port = ReaderPort(sample_record())
+    raw = port.files[CATALOGUE]
+    assert b'"generation":1' in raw
+    port.files[CATALOGUE] = raw.replace(
+        b'"generation":1',
+        b'"generation":2,"generation":1',
+        1,
+    )
+
+    with pytest.raises(
+        MemoryReadError,
+        match="memory catalogue is not canonical JSON",
+    ):
+        MemoryReader(port).list_interactions()
+
+
+def test_reader_rejects_duplicate_keys_in_content_addressed_record() -> None:
+    port = ReaderPort(sample_record())
+    catalogue = json.loads(port.files[CATALOGUE])
+    old_digest = catalogue["interaction_records"][0]
+    old_path = (
+        "memory/v1/objects/sha256/"
+        f"{old_digest.split(':', 1)[1]}.json"
+    )
+    raw = port.files[old_path]
+    assert b'"sequence":1' in raw
+    ambiguous = raw.replace(
+        b'"sequence":1',
+        b'"sequence":2,"sequence":1',
+        1,
+    )
+    new_digest = content_digest(ambiguous)
+    new_path = (
+        "memory/v1/objects/sha256/"
+        f"{new_digest.split(':', 1)[1]}.json"
+    )
+    del port.files[old_path]
+    port.files[new_path] = ambiguous
+    catalogue["interaction_records"] = [new_digest]
+    port.files[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="memory object is not canonical JSON",
+    ):
+        MemoryReader(port).list_interactions()
+
+
 
 def _facet_reader_port():
     from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
@@ -470,3 +519,10 @@ def test_reader_rejects_oversized_explicit_commit_sha_before_copy(tmp_path) -> N
 
     assert branch_head_calls == []
     assert read_calls == []
+
+
+def test_reader_json_object_rejects_non_finite_json_numbers() -> None:
+    with pytest.raises(MemoryReadError, match="is not valid UTF-8 JSON"):
+        MemoryReader._json_object(b'{"value":NaN}', "synthetic object")
+    with pytest.raises(MemoryReadError, match="is not valid UTF-8 JSON"):
+        MemoryReader._json_object(b'{"value":1e10000}', "synthetic object")

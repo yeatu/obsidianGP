@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import heapq
 import json
+import math
 import re
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -351,12 +352,31 @@ class MemoryReader:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        def reject_non_finite_constant(token: str) -> None:
+            raise ValueError(f"{token} is not a JSON number")
+
+        def parse_finite_float(token: str) -> float:
+            value = float(token)
+            if not math.isfinite(value):
+                raise ValueError("JSON number is outside the finite float range")
+            return value
+
         try:
-            value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                parse_constant=reject_non_finite_constant,
+                parse_float=parse_finite_float,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             raise MemoryReadError(f"{label} is not valid UTF-8 JSON") from None
         if not isinstance(value, dict):
             raise MemoryReadError(f"{label} must be a JSON object")
+        try:
+            canonical_raw = canonical_json_bytes(value)
+        except (TypeError, ValueError, RecursionError):
+            raise MemoryReadError(f"{label} is not canonical JSON") from None
+        if canonical_raw != raw:
+            raise MemoryReadError(f"{label} is not canonical JSON")
         return value
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
