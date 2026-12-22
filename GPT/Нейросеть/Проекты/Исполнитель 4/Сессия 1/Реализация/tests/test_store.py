@@ -3676,3 +3676,72 @@ def test_v2_public_event_ledger_auditor_rejects_typed_assignment_with_wrong_revi
             appended.commit_sha,
             page_size=1,
         )
+
+
+def test_v2_reader_keeps_hashless_legacy_typed_assignment_on_latest_registry_revision(monkeypatch):
+    from sfra_memory.reader import MemoryReader
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_typed_assignment_environment(port, "entity")
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_v1 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/typed-assignment/legacy-latest",
+        "Synthetic legacy Entity v1",
+    )
+    _append_candidate_entity_record(
+        store,
+        entity_v1,
+        "typed-assignment-legacy-entity-v1",
+        "entity",
+    )
+    entity_v2 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/typed-assignment/legacy-latest",
+        "Synthetic legacy Entity v2",
+        supersedes=entity_v1["record_id"],
+    )
+    _append_candidate_entity_record(
+        store,
+        entity_v2,
+        "typed-assignment-legacy-entity-v2",
+        "entity",
+    )
+    assignment = _typed_candidate_assignment(
+        "entity",
+        entity_v1["body"]["entity"]["entity_id"],
+        None,
+        taxonomy_sha,
+    )
+    assignment["target"].pop("content_hash")
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    # Model a historical V2 event that predates mandatory immutable pins.
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_entity_registry_append",
+        lambda *_args, **_kwargs: None,
+    )
+    appended = store.append_record_v2(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="typed-assignment-legacy-hashless",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+
+    query = MemoryReader(port).query_knowledge_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        limit=10,
+        commit_sha=appended.commit_sha,
+    )
+    assert query["total_matches"] == 1
+    assert query["results"][0]["record"]["record_id"] == entity_v2["record_id"]
+    assert query["results"][0]["facet_assignments"] == [assignment]
