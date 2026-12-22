@@ -4100,6 +4100,12 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "facet-assignment blob entry is invalid or not pinned to the audited commit"
                         )
+                else:
+                    # Legacy/local adapters expose exact immutable paths
+                    # directly; only the blob-entry branch derives this from
+                    # the canonical GitBlobEntry descriptor.
+                    reference_path = inventory_item
+                    declared_size = None
                 if (
                     type(reference_path) is not str
                     or not reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
