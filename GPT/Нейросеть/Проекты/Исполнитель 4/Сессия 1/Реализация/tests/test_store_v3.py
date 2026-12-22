@@ -2185,6 +2185,91 @@ def test_v3_artifact_helper_bounds_nested_metadata_before_value_lookup(monkeypat
     assert len(port.snapshots) == 1
 
 
+def test_v3_b1_context_pack_preserves_exact_source_node_bindings_and_payload() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    source_commit = "a" * 40
+    snapshot_id = "sha256:" + "d" * 64
+    node_refs = [
+        {
+            "node_id": "node:project/identity",
+            "content_hash": "sha256:" + "e" * 64,
+            "role": "included",
+        },
+        {
+            "node_id": "node:project/architecture",
+            "content_hash": "sha256:" + "f" * 64,
+            "role": "included",
+        },
+    ]
+    payload = canonical_json_bytes({
+        "format": "sfra.context-pack.v1",
+        "snapshot_id": snapshot_id,
+        "nodes": node_refs,
+        "selection_policy": "explicit-node-bindings",
+    })
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-22T13:15:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "synthetic-b1-context/",
+            "snapshot_id": snapshot_id,
+        },
+        "producer": {
+            "component": "B1",
+            "version": "1.0.0",
+            "schema_version": 1,
+        },
+        "payload": {"media_type": "application/vnd.sfra.context-pack+json"},
+        "node_refs": node_refs,
+    }
+
+    appended = store.append_artifact_payload_v3(
+        artifact,
+        payload,
+        event_id="v3-b1-context-pack-exact-node-bindings",
+        actor_type="system",
+        actor_id="synthetic-b1",
+        created_at=artifact["created_at"],
+    )
+
+    snapshot = port.snapshots[appended.commit_sha]
+    persisted = json.loads(snapshot[appended.object_path])
+    assert persisted["artifact_kind"] == "b1_context_pack"
+    assert persisted["source_binding"]["snapshot_id"] == snapshot_id
+    assert persisted["node_refs"] == node_refs
+    assert persisted["payload"]["sha256"] == content_digest(payload)
+
+    matches = MemoryReader(port).query_artifacts(
+        artifact_kind="b1_context_pack",
+        source_commit_sha=source_commit,
+        source_repository="yeatu/obsidianGP",
+        source_branch="main",
+        source_scope="synthetic-b1-context/",
+        snapshot_id=snapshot_id,
+        producer_component="B1",
+        producer_version="1.0.0",
+        node_id="node:project/architecture",
+        node_content_hash="sha256:" + "f" * 64,
+        node_role="included",
+        commit_sha=appended.commit_sha,
+    )
+    assert len(matches) == 1
+    assert matches[0]["object_sha256"] == appended.object_sha256
+    assert matches[0]["record"]["node_refs"] == node_refs
+    assert MemoryReader(port).load_artifact_payload(
+        appended.object_sha256,
+        commit_sha=appended.commit_sha,
+    ) == payload
+
+
 def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomically() -> None:
     from sfra_memory.reader import MemoryReader
 
