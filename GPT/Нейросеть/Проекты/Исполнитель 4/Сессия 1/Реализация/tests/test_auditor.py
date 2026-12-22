@@ -1530,3 +1530,20 @@ def test_auditor_rejects_bytes_subclasses_before_payload_chunk_len_or_hash() -> 
             namespace="artifacts",
         )
 
+def test_auditor_json_object_parser_rejects_hostile_bytes_before_bool_len_or_decode():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile auditor bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile auditor bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile auditor bytes decode executed")
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="exact built-in bytes",
+    ):
+        MemoryAuditor._json_object(HostileBytes(b"{}"), "hostile document")
+
