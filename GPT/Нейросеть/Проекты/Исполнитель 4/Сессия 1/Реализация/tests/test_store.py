@@ -187,6 +187,7 @@ class FakeGitDataPort:
         self.read_paths = []
         self.read_paths_before_attestation = []
         self.trusted_commit_publications = 0
+        self.commit_request_budgets = []
 
     def branch_head(self, branch=BRANCH):
         assert branch == BRANCH
@@ -207,6 +208,7 @@ class FakeGitDataPort:
     ):
         self.provenance_reads.append((commit_sha, expected_parent_sha, request_budget))
         if request_budget is not None:
+            self.commit_request_budgets.append(request_budget)
             request_budget.consume()
         return self.trusted_memory_commit
 
@@ -228,6 +230,7 @@ class FakeGitDataPort:
         )
         self.read_paths_before_attestation.append(tuple(self.read_paths))
         if request_budget is not None:
+            self.commit_request_budgets.append(request_budget)
             request_budget.consume()
         if self.catalogue_root_attestation_mode == "missing":
             return None
@@ -380,6 +383,7 @@ class FakeGitDataPort:
             self.trusted_commit_publications += 1
             self.provenance_reads.append((next_sha, expected_head, request_budget))
             if request_budget is not None:
+                self.commit_request_budgets.append(request_budget)
                 request_budget.consume()
         current = dict(self.snapshots[self.head])
         current.update(updates)
@@ -1496,7 +1500,10 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     assert port.head == original_head
     assert port.commits == 0
-    assert len(port.budgeted_reads) == 2
+    # The branch-ref GET consumes the sole request first; the following
+    # exact schema read is charged as an attempt but rejected before I/O.
+    assert len(port.budgeted_branch_head_reads) == 1
+    assert len(port.budgeted_reads) == 1
     api_budget = port.budgeted_reads[0][3]
     assert api_budget is not None
     assert all(item[3] is api_budget for item in port.budgeted_reads)
