@@ -1329,8 +1329,6 @@ def _prepare_payload_chunk_refs(
         raise EventLedgerIndexError("payload chunks do not match the aggregate manifest digest/size")
 
     if transcript_bytes is not None:
-        try:
-            entries = json.loads(bytes(transcript_bytes).decode("utf-8", errors="strict"))
         transcript_raw = bytes(transcript_bytes)
         try:
             entries = json.loads(transcript_raw.decode("utf-8", errors="strict"))
