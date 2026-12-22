@@ -333,10 +333,6 @@ def _capture_lineage_read_port(
 
     actual_network_backed = network_backed or detected_network
     if tree_get_budget is not None or actual_network_backed:
-        if not callable(budgeted_reader):
-            raise FacetAssignmentLineageError(
-                "lineage budgeted reads require read_file_streaming_with_budget()"
-            )
         return (
             _LineageCapturedReadPort(
                 network_backed=actual_network_backed,
@@ -507,6 +503,11 @@ class FacetAssignmentLineageIndex:
 
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
+        captured_port, network_backed = _capture_lineage_read_port(
+            port,
+            tree_get_budget=tree_get_budget,
+            network_backed=network_backed,
+        )
         if tree_get_budget is None:
             if request_budget is not None or network_backed:
                 raise FacetAssignmentLineageError(
@@ -527,6 +528,12 @@ class FacetAssignmentLineageIndex:
                 raise FacetAssignmentLineageError(
                     "lineage reader requires an exact linked Tree/API GET budget pair"
                 )
+        if tree_get_budget is not None and not callable(
+            captured_port._budgeted_reader
+        ):
+            raise FacetAssignmentLineageError(
+                "lineage budgeted reads require read_file_streaming_with_budget()"
+            )
         if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise FacetAssignmentLineageError("lineage root is empty or oversized")
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
@@ -594,11 +601,6 @@ class FacetAssignmentLineageIndex:
             _mapping_node_ref(root["assignment_id_root"], "assignment ID", id_count),
             _mapping_node_ref(root["reviewed_successor_root"], "reviewed successor", successor_count),
             _mapping_node_ref(root["cardinality_group_root"], "cardinality group", group_count),
-        )
-        captured_port, network_backed = _capture_lineage_read_port(
-            port,
-            tree_get_budget=tree_get_budget,
-            network_backed=network_backed,
         )
         try:
             trees = [
