@@ -475,3 +475,41 @@ def test_network_backed_v2_catalogue_reader_shares_api_budget_with_bplus_node_re
         tree is port.tree_budget and api is port.api_budget
         for _path, tree, api in port.reads
     )
+
+def test_v2_catalogue_page_reuses_captured_local_reader() -> None:
+    delegate, expected, _catalogue = build_v2_port()
+
+    class OneShotLocalPagePort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise AssertionError("local streaming reader descriptor was resolved twice")
+            return self._read_file_streaming
+
+        def _read_file_streaming(self, commit_sha: str, path: str):
+            return delegate.read_file(commit_sha, path)
+
+        def read_file(self, commit_sha: str, path: str):
+            return delegate.read_file(commit_sha, path)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotLocalPagePort()
+    page = MemoryReader(port).read_catalogue_page(
+        "knowledge_records",
+        limit=5,
+        commit_sha=HEAD_A,
+    )
+
+    assert page["catalogue_format"] == "sfra.memory.catalogue.v2"
+    assert page["items"] == expected["knowledge_records"][:5]
+    assert port.streaming_getter_reads == 1
+    assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in delegate.calls)
+    assert all(commit_sha == HEAD_A for commit_sha, _path in delegate.calls)
