@@ -2520,22 +2520,21 @@ class MemoryStore:
                 )
 
             target_content_hash = expected_target.get("content_hash")
-            if target_content_hash is not None:
-                if (
-                    type(target_content_hash) is not str
-                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
-                ):
-                    raise MemorySchemaError(
-                        "candidate facet assignment typed Registry content hash is malformed"
-                    )
-                if (
-                    target_type,
-                    target_id,
-                    target_content_hash,
-                ) not in typed_record_digests:
-                    raise MemorySchemaError(
-                        "candidate facet assignment typed Registry content hash does not resolve to the exact target revision"
-                    )
+            if (
+                type(target_content_hash) is not str
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
+            ):
+                raise MemorySchemaError(
+                    "candidate facet assignment typed Registry content hash must identify an exact immutable revision"
+                )
+            if (
+                target_type,
+                target_id,
+                target_content_hash,
+            ) not in typed_record_digests:
+                raise MemorySchemaError(
+                    "candidate facet assignment typed Registry content hash does not resolve to the exact target revision"
+                )
 
         if incoming is None:
             return
