@@ -22,7 +22,7 @@ import json
 import re
 from datetime import datetime
 from dataclasses import dataclass
-from types import MappingProxyType
+from types import FunctionType, MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
@@ -2241,31 +2241,168 @@ def audit_event_ledger_stream(
     if max_phase_items_per_invocation is not None and max_work_pages is None:
         raise EventLedgerStreamAuditError(
             "phase-aware continuation requires a finite max_work_pages value "
-            "to bound exact-prefix EventLedger replay"
+            "to bound exact-prefix EventLedger repla    # Resolve adapter capabilities exactly once. Dynamic descriptors are
+    # not a stable interface: a second lookup can return a different callable
+    # and cause nested index readers to classify the same port differently.
+    original_port = port
+    capability_lookup_failed = False
+
+    def read_port_capability(name: str):
+        nonlocal capability_lookup_failed
+        try:
+            value = getattr(original_port, name, None)
+        except Exception:
+            capability_lookup_failed = True
+            return None
+        return value if callable(value) else None
+
+    marker_lookup_failed = False
+    try:
+        network_marker_values = (
+            getattr(original_port, "network_backed", None),
+            getattr(original_port, "is_network_backed", None),
         )
+    except Exception:
+        network_marker_values = (None, None)
+        marker_lookup_failed = True
 
-    read_exact_file_legacy = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file_legacy):
-        read_exact_file_legacy = getattr(port, "read_file", None)
-
-    from .github_gitdata import (
-        GitHubGetRequestBudget,
-        GitHubGitDataPort,
-        GitTreeRequestBudget,
-        MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
-        MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
-        MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+    known_network_backed = (
+        issubclass(type(original_port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or any(value is True for value in network_marker_values)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in network_marker_values)
     )
 
-    budgeted_exact_read, network_backed = (
-        capture_network_backed_gitdata_reader(
-            port,
-            # The audit may discover a V3 root only after reading its descriptor.
-            # Capture a local budgeted reader up front so V3 can still enforce
-            # the invocation Tree budget; V2 local audits retain their fallback.
-            require_budgeted_reader=True,
+    streaming_reader_capability = read_port_capability("read_file_streaming")
+    exact_reader_capability = read_port_capability("read_file")
+    # Network and unmarked adapters must expose the budgeted exact reader
+    # before any I/O. Explicit local V2 adapters can use their ordinary pinned
+    # reader; defer this optional descriptor until a V3 root proves it is needed.
+    def read_explicit_local_budgeted_reader() -> Any | None:
+        """Capture a plain local method without invoking an optional property."""
+        try:
+            instance_dict = object.__getattribute__(original_port, "__dict__")
+        except Exception:
+            instance_dict = None
+        if type(instance_dict) is dict and dict.__contains__(
+            instance_dict,
+            "read_file_streaming_with_budget",
+        ):
+            candidate = dict.__getitem__(
+                instance_dict,
+                "read_file_streaming_with_budget",
+            )
+            return candidate if callable(candidate) else None
+
+        for owner in type(original_port).__mro__:
+            namespace = type.__getattribute__(owner, "__dict__")
+            if "read_file_streaming_with_budget" not in namespace:
+                continue
+            descriptor = namespace["read_file_streaming_with_budget"]
+            if type(descriptor) is FunctionType:
+                candidate = descriptor.__get__(original_port, type(original_port))
+                return candidate if callable(candidate) else None
+            if type(descriptor) in (staticmethod, classmethod):
+                candidate = descriptor.__get__(original_port, type(original_port))
+                return candidate if callable(candidate) else None
+            # A property or custom descriptor is optional for local V2.
+            return None
+        # Dynamic __getattr__ capabilities are also optional on local V2.
+        return None
+
+    budgeted_exact_read = (
+        read_explicit_local_budgeted_reader()
+        if explicitly_local
+        else read_port_capability("read_file_streaming_with_budget")
+    )
+    # Branch-head capability is only a network signal here; the audit is pinned
+    # to the caller-supplied commit and never reads the current branch head.
+    # Do not evaluate a local adapter's unused descriptor.
+    branch_head_with_budget_capability = (
+        None
+        if explicitly_local
+        else read_port_capability("branch_head_with_budget")
+    )
+    needs_path_inventory = any(
+        (
+            scan_orphan_event_records,
+            scan_orphan_payload_chunks,
+            scan_orphan_taxonomy_snapshots,
+            scan_orphan_facet_assignment_references,
+            scan_catalogue_objects,
+            include_historical_index_reachability,
         )
     )
+    capture_inventory_capabilities = not explicitly_local or needs_path_inventory
+    entry_iterator_capability = (
+        read_port_capability("iter_file_entries")
+        if capture_inventory_capabilities
+        else None
+    )
+    blob_reader_capability = (
+        read_port_capability("read_blob_entry")
+        if capture_inventory_capabilities
+        else None
+    )
+    iter_paths_capability = (
+        read_port_capability("iter_paths")
+        if capture_inventory_capabilities
+        else None
+    )
+    read_exact_file_legacy = (
+        streaming_reader_capability
+        if streaming_reader_capability is not None
+        else exact_reader_capability
+    )
+
+    if known_network_backed:
+        network_backed = True
+    elif explicitly_local:
+        # Explicit local adapters may expose budget-aware methods for
+        # deterministic Tree accounting without issuing GitHub REST requests.
+        network_backed = False
+    elif capability_lookup_failed:
+        # An unreadable capability cannot be used to prove an adapter local.
+        network_backed = True
+    else:
+        network_backed = any(
+            capability is not None
+            for capability in (
+                budgeted_exact_read,
+                branch_head_with_budget_capability,
+                entry_iterator_capability,
+                blob_reader_capability,
+            )
+        )
+
+    captured_capabilities = {
+        "read_file_streaming": streaming_reader_capability,
+        "read_file": exact_reader_capability,
+        "read_file_streaming_with_budget": budgeted_exact_read,
+        "branch_head_with_budget": branch_head_with_budget_capability,
+        "iter_file_entries": entry_iterator_capability,
+        "read_blob_entry": blob_reader_capability,
+        "iter_paths": iter_paths_capability,
+    }
+
+    class CapturedEventLedgerAuditPort:
+        """Read-only view that pins nested readers to this audit's capabilities."""
+
+        def __init__(self) -> None:
+            self.network_backed = network_backed
+            self.is_network_backed = network_backed
+
+        def __getattr__(self, name):
+            if name in captured_capabilities:
+                return captured_capabilities[name]
+            return getattr(original_port, name)
+
+    # All later adapter accesses, including nested B+ index construction and
+    # inventory scans, now use the same immutable capability snapshot.
+    port = CapturedEventLedgerAuditPort()
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     # Only network-backed adapters issue GitHub REST GETs. A local adapter
@@ -2347,6 +2484,8 @@ def audit_event_ledger_stream(
                 "network-backed payload inventory requires iter_file_entries() "
                 "and read_blob_entry() together"
             )
+
+           )
 
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
@@ -2454,6 +2593,18 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
+    if (
+        payload_root_contract.schema_version == 3
+        and not callable(budgeted_exact_read)
+        and explicitly_local
+    ):
+        # A local V3 adapter needs the Tree-accounted reader for later B+
+        # nodes, descriptors and chunks. Resolve it only after the root proves
+        # this invocation needs V3 semantics, then pin it in the capability view.
+        budgeted_exact_read = read_port_capability(
+            "read_file_streaming_with_budget"
+        )
+        captured_capabilities["read_file_streaming_with_budget"] = budgeted_exact_read
     if (
         payload_root_contract.schema_version == 3
         and not callable(budgeted_exact_read)
@@ -2569,7 +2720,7 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError("exact-commit payload read identity is invalid")
         if payload_tree_get_budget is None:
             return read_exact_file(pinned_commit, path)
-        bounded_reader = getattr(port, "read_file_streaming_with_budget", None)
+        bounded_reader = budgeted_exact_read
         if not callable(bounded_reader):
             raise EventLedgerStreamAuditError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
