@@ -3312,3 +3312,38 @@ def test_v3_exact_path_reader_normalizes_local_fallback_capability_getter_failur
     assert "untrusted " not in str(exc.value)
     assert delegate.read_paths == []
     assert delegate.budgeted_reads == []
+
+
+def test_v3_store_normalizes_unreadable_candidate_write_capability_before_io():
+    delegate = _candidate_port()
+    calls = []
+
+    class UnreadableCandidateCapabilityPort:
+        @property
+        def candidate_v3_write_enabled(self):
+            raise RuntimeError("untrusted candidate capability getter")
+
+        def __getattr__(self, name):
+            value = getattr(delegate, name)
+            if callable(value):
+                def tracked(*args, **kwargs):
+                    calls.append(name)
+                    return value(*args, **kwargs)
+                return tracked
+            return value
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 adapter capability lookup failed",
+    ) as exc:
+        MemoryStore(UnreadableCandidateCapabilityPort()).append_record_v3(
+            **_append_args(
+                "store-v3-unreadable-candidate-capability",
+                sample_interaction(),
+                {},
+            )
+        )
+
+    assert "untrusted " not in str(exc.value)
+    assert calls == []
+    assert delegate.commits == 0
