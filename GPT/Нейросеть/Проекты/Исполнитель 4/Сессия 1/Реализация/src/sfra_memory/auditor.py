@@ -370,6 +370,36 @@ class MemoryAuditor:
                 raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
         return paths
 
+    @staticmethod
+    def _validate_snapshot_path_inventory(paths: tuple[str, ...]) -> None:
+        """Reject files outside the complete, supported v1 memory namespace."""
+        schema_names = {
+            "catalogue.schema.json",
+            "event.schema.json",
+            "facet-taxonomy.schema.json",
+        }
+        schema_names.update(spec[1] for spec in _RECORD_SPECS.values())
+        fixed_paths = {
+            f"{MEMORY_ROOT}catalogue/current.json",
+            f"{MEMORY_ROOT}ledger/HEAD.json",
+        } | {
+            f"{MEMORY_ROOT}schemas/{name}"
+            for name in schema_names
+        }
+        dynamic_prefixes = (
+            f"{MEMORY_ROOT}events/",
+            f"{MEMORY_ROOT}objects/sha256/",
+            f"{MEMORY_ROOT}taxonomy/",
+            f"{MEMORY_ROOT}interactions/chunks/",
+            f"{MEMORY_ROOT}artifacts/chunks/",
+        )
+        for path in paths:
+            if path in fixed_paths or path.startswith(dynamic_prefixes):
+                continue
+            raise MemoryAuditError(
+                "memory tree contains an unexpected path outside supported v1 namespaces"
+            )
+
     def audit(
         self,
         commit_sha: str | None = None,
@@ -407,6 +437,7 @@ class MemoryAuditor:
             raise MemoryAuditError("memory tree contains duplicate paths")
         if any(not isinstance(path, str) or not path.startswith(MEMORY_ROOT) for path in paths):
             raise MemoryAuditError("memory tree returned a path outside memory/v1")
+        self._validate_snapshot_path_inventory(paths)
         path_set = set(paths)
 
         catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
