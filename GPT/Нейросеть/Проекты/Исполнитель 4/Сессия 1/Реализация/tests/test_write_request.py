@@ -719,3 +719,67 @@ def test_write_request_file_read_is_capped_after_size_preflight(tmp_path, monkey
     assert sum(requested_bytes) == 512 * 1024 + 1
     assert max(requested_bytes) <= 64 * 1024
     assert store.calls == []
+
+
+def test_write_request_schema_loader_normalizes_deep_json_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.write_request as request_module
+
+    class DeepSchemaResource:
+        def with_name(self, _name: str):
+            return self
+
+        def __truediv__(self, _name: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return "[" * 1_500 + "0" + "]" * 1_500
+
+    monkeypatch.setattr(
+        request_module,
+        "Path",
+        lambda _path: DeepSchemaResource(),
+    )
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="write request schema is missing or invalid",
+    ):
+        request_module._schema()
+
+
+def test_write_request_schema_loader_normalizes_recursive_schema_walker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.write_request as request_module
+
+    class SchemaResource:
+        def with_name(self, _name: str):
+            return self
+
+        def __truediv__(self, _name: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return '{"type":"object"}'
+
+    def fail_check_schema(_schema: object) -> None:
+        raise RecursionError("synthetic write-request schema recursion overflow")
+
+    monkeypatch.setattr(
+        request_module,
+        "Path",
+        lambda _path: SchemaResource(),
+    )
+    monkeypatch.setattr(
+        request_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="write request schema is missing or invalid",
+    ):
+        request_module._schema()
