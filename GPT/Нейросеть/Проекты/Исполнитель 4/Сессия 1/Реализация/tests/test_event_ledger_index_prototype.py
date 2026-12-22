@@ -111,6 +111,12 @@ def persist_all_nodes(pair: EventLedgerIndexPair) -> dict[str, bytes]:
     return result
 
 
+def test_ledger_port_is_explicitly_classified_as_local() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    assert is_network_backed_gitdata_port(LedgerPort({})) is False
+
+
 def test_event_ledger_empty_and_single_event_root_contract() -> None:
     pair, descriptor = build_event_ledger_indexes([])
     value = json.loads(descriptor)
@@ -2942,9 +2948,6 @@ def test_streaming_event_audit_optionally_reconciles_catalogue_object_inventory(
     assert port.path_scan_calls == [(commit_sha, OBJECT_DIRECTORY_PREFIX)]
     assert port.read_calls
     assert {read_commit for read_commit, _path in port.read_calls} == {commit_sha}
-    # Explicitly local adapters keep synthetic Tree accounting without an
-    # invocation-wide GitHub REST budget, even when they expose the same
-    # read_file_streaming_with_budget() protocol used by network adapters.
     assert port.read_api_budgets
     assert all(budget is None for budget in port.read_api_budgets)
 
@@ -7790,6 +7793,39 @@ def test_event_ledger_root_loader_rejects_network_port_before_node_reads_without
             port,
             "a" * 40,
             descriptor,
+        )
+
+    assert port.calls == []
+
+
+def test_event_ledger_root_loader_rejects_mutated_tree_budget_cycle_before_node_reads() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+
+    class BudgetedLedgerPort(LedgerPort):
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget=None,
+        ) -> bytes | None:
+            return self.read_file(commit_sha, exact_path)
+
+    port = BudgetedLedgerPort(persist_all_nodes(source_pair))
+    tree_budget = GitTreeRequestBudget(50)
+    tree_budget.parent = tree_budget
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="exact linked Tree/API GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+            tree_get_budget=tree_budget,
+            request_budget=None,
         )
 
     assert port.calls == []

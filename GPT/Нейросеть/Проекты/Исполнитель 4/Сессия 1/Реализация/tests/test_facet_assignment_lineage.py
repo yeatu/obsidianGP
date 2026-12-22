@@ -884,6 +884,26 @@ def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
     assert read_calls == []
 
 
+def test_lineage_root_loader_rejects_mutated_tree_budget_cycle_before_node_reads() -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    tree_budget = GitTreeRequestBudget(50)
+    tree_budget.parent = tree_budget
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="exact linked Tree/API GET budget pair",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+            tree_get_budget=tree_budget,
+            request_budget=None,
+        )
+
+
 def test_lineage_public_read_rejects_replaced_tree_object() -> None:
     index = make_index()
     index.assignment_ids = object()
