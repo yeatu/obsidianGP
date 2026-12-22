@@ -59,6 +59,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
+    is_network_backed_gitdata_port,
 )
 from .facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
 from .payload_chunks import SHA256_PREFIX_2_V1
@@ -116,7 +117,65 @@ def _read_exact(
 ) -> bytes | None:
     from .store import MemoryStoreError
 
-    budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
+    def require_exact_bytes(raw: Any) -> bytes | None:
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryStoreError(
+                "candidate v3 exact-path read did not return exact bytes"
+            )
+        return raw
+
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(store.port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+    known_network_backed = (
+        issubclass(type(store.port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in marker_values)
+    )
+    capability_lookup_failed = False
+
+    def capture_capability(name: str) -> Any:
+        nonlocal capability_lookup_failed
+        try:
+            return getattr(store.port, name, None)
+        except Exception:
+            capability_lookup_failed = True
+            return None
+
+    if explicitly_local and tree_get_budget is None and request_budget is None:
+        budgeted_reader = None
+        branch_head_reader = None
+        iter_entries_reader = None
+        blob_entry_reader = None
+        capability_values = ()
+    else:
+        budgeted_reader = capture_capability("read_file_streaming_with_budget")
+        branch_head_reader = capture_capability("branch_head_with_budget")
+        iter_entries_reader = capture_capability("iter_file_entries")
+        blob_entry_reader = capture_capability("read_blob_entry")
+        capability_values = (
+            budgeted_reader,
+            branch_head_reader,
+            iter_entries_reader,
+            blob_entry_reader,
+        )
+
+    network_backed = is_network_backed_gitdata_port(
+        store.port,
+        marker_values=tuple(marker_values),
+        capability_values=capability_values,
+        marker_lookup_failed=marker_lookup_failed,
+        capability_lookup_failed=capability_lookup_failed,
+    )
     if tree_get_budget is not None or request_budget is not None:
         if (
             type(tree_get_budget) is not GitTreeRequestBudget
@@ -128,7 +187,7 @@ def _read_exact(
                 "candidate v3 exact-path read requires an exact linked Tree/API budget pair and budget-aware reader"
             )
         try:
-            return budgeted_reader(
+            raw = budgeted_reader(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
@@ -138,23 +197,38 @@ def _read_exact(
             raise MemoryStoreError(
                 "candidate v3 exact-path read exceeded the shared GET budget or could not be read"
             ) from None
-    network_backed = (
-        isinstance(store.port, GitHubGitDataPort)
-        or any(
-            getattr(store.port, marker, False) is True
-            for marker in ("network_backed", "is_network_backed")
-        )
-        or callable(budgeted_reader)
-        or callable(getattr(store.port, "branch_head_with_budget", None))
-    )
+        return require_exact_bytes(raw)
+
     if network_backed:
         raise MemoryStoreError(
             "network-backed candidate v3 exact-path reads require the shared Tree/API GET budget pair"
         )
-    streaming_reader = getattr(store.port, "read_file_streaming", None)
+
+    try:
+        streaming_reader = getattr(store.port, "read_file_streaming", None)
+    except Exception:
+        streaming_reader = None
     if callable(streaming_reader):
-        return streaming_reader(commit_sha, path)
-    return store.port.read_file(commit_sha, path)
+        try:
+            raw = streaming_reader(commit_sha, path)
+        except Exception:
+            raise MemoryStoreError("candidate v3 exact-path read failed") from None
+    else:
+        try:
+            exact_reader = getattr(store.port, "read_file", None)
+        except Exception:
+            raise MemoryStoreError(
+                "candidate v3 exact-path reader capability lookup failed"
+            ) from None
+        if not callable(exact_reader):
+            raise MemoryStoreError(
+                "candidate v3 exact-path adapter does not expose a callable reader"
+            )
+        try:
+            raw = exact_reader(commit_sha, path)
+        except Exception:
+            raise MemoryStoreError("candidate v3 exact-path read failed") from None
+    return require_exact_bytes(raw)
 
 
 def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
