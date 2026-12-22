@@ -3541,3 +3541,27 @@ def test_v3_exact_path_reader_rejects_hostile_bytes_before_any_bytes_method(
             v3_store_module._CATALOGUE_PATH,
             **kwargs,
         )
+
+
+def test_v3_writer_classification_does_not_read_caller_controlled_instance_class() -> None:
+    delegate = _candidate_port()
+
+    class HostileLocalPort:
+        network_backed = False
+        candidate_v3_write_enabled = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(HostileLocalPort()).append_record_v3(
+        **_append_args("store-v3-hostile-instance-class", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.head != HEAD_1
