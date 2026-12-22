@@ -3154,6 +3154,60 @@ class MemoryStore:
                 )
                 if index_pair.ordered.root.count != root_count:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
+
+                knowledge_index_pair: CatalogueIndexPair | None = None
+                knowledge_record_count = 0
+                if record_kind == "facet_assignment":
+                    knowledge_pointer = indexes.get("knowledge_records")
+                    if (
+                        not isinstance(knowledge_pointer, Mapping)
+                        or set(knowledge_pointer) != {"count", "path", "sha256"}
+                    ):
+                        raise MemoryStoreError(
+                            "v2 knowledge catalogue root pointer is malformed"
+                        )
+                    knowledge_root_digest = knowledge_pointer.get("sha256")
+                    knowledge_record_count = knowledge_pointer.get("count")
+                    knowledge_root_path = knowledge_pointer.get("path")
+                    if (
+                        not isinstance(knowledge_root_digest, str)
+                        or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", knowledge_root_digest)
+                        or type(knowledge_record_count) is not int
+                        or not 0 <= knowledge_record_count <= 1000
+                        or knowledge_root_path != (
+                            f"{MEMORY_ROOT}catalogue/index-roots/knowledge_records/sha256/"
+                            f"{knowledge_root_digest.split(':', 1)[1]}.json"
+                        )
+                    ):
+                        raise MemoryStoreError(
+                            "v2 knowledge catalogue root pointer is invalid"
+                        )
+                    knowledge_root_bytes = read_exact(head, knowledge_root_path)
+                    if (
+                        knowledge_root_bytes is None
+                        or content_digest(knowledge_root_bytes) != knowledge_root_digest
+                    ):
+                        raise MemoryStoreError(
+                            "v2 knowledge catalogue index root is missing or corrupt"
+                        )
+                    try:
+                        knowledge_index_pair = CatalogueIndexPair.from_root_descriptor(
+                            self.port,
+                            head,
+                            knowledge_root_bytes,
+                            read_path_streaming=callable(
+                                getattr(self.port, "read_file_streaming", None)
+                            ),
+                        )
+                    except CatalogueIndexError:
+                        raise MemoryStoreError(
+                            "v2 knowledge catalogue index failed exact root validation"
+                        ) from None
+                    if knowledge_index_pair.ordered.root.count != knowledge_record_count:
+                        raise MemoryStoreError(
+                            "v2 knowledge catalogue root pointer count mismatch"
+                        )
+
                 prior_event_key = event_id_key(event_id)
                 prior_event_sha = event_pair.event_ids.get(prior_event_key)
                 if (
@@ -3269,6 +3323,10 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "candidate facet assignment cannot append without its lineage sidecar"
                     )
+                if knowledge_index_pair is None:
+                    raise MemoryStoreError(
+                        "candidate facet assignment cannot resolve the exact Knowledge Registry index"
+                    )
                 facet_assignment_cardinality_one = self._validate_candidate_facet_assignment_append(
                     head,
                     catalogue,
@@ -3278,6 +3336,9 @@ class MemoryStore:
                     actor_id=actor_id,
                     event_created_at=created_at,
                     next_sequence=sequence,
+                    knowledge_index_pair=knowledge_index_pair,
+                    knowledge_record_count=knowledge_record_count,
+                    read_exact=read_exact,
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
