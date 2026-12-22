@@ -2613,3 +2613,25 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
     assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
     assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
     assert is_network_backed_gitdata_port(ContradictoryPort()) is True
+
+
+
+def test_network_budgeted_path_read_requires_api_parent_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    tree_budget = module.GitTreeRequestBudget(limit=5)
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort reads require an exact linked API/Tree GET budget pair",
+    ):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=tree_budget,
+        )
+
+    assert tree_budget.used == 0
+    assert fake.calls == []
