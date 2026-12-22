@@ -183,6 +183,42 @@ def test_v3_catalogue_validator_normalizes_recursive_record_validation(monkeypat
 
 
 
+def test_v3_writer_normalizes_deep_packaged_schema_json_before_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_module
+    from sfra_memory.store import MemorySchemaError
+
+    class DeepSchemaResource:
+        def joinpath(self, *_parts: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return '{"value":' + ("[" * 1_500) + "0" + ("]" * 1_500) + "}"
+
+    monkeypatch.setattr(
+        v3_module,
+        "resource_files",
+        lambda _package: DeepSchemaResource(),
+    )
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-deep-packaged-schema-json",
+                sample_interaction(),
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 def test_v3_writer_tail_digest_accessor_remains_a_property():
     # Store append consumes this value directly; a plain method would serialize
     # the bound method into the EventLedger event envelope instead of a digest.
