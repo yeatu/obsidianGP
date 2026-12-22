@@ -197,10 +197,10 @@ def _loads_bounded_facet_lineage_json(text: str) -> Any:
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
-    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
-        raise FacetAssignmentLineageError(
-            f"{label} is empty, oversized or not valid unambiguous UTF-8 JSON"
-        )
+    if type(raw) is not bytes:
+        raise FacetAssignmentLineageError(f"{label} is not valid unambiguous UTF-8 JSON")
+    if len(raw) > MAX_BLOB_BYTES:
+        raise FacetAssignmentLineageError(f"{label} exceeds the Git blob size limit")
 
     try:
         value = _loads_bounded_facet_lineage_json(raw.decode("utf-8", errors="strict"))
