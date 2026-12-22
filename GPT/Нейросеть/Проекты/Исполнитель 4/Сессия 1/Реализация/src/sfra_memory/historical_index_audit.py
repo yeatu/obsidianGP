@@ -190,7 +190,11 @@ def _snapshot_historical_index_audit_capabilities(
     # and does not expose the immutable Git blob-entry interface. When blob
     # entries exist they already provide both paths and bytes; when a
     # budget-aware exact reader exists it replaces the unbudgeted local readers.
-    if not network_backed and resolved["iter_file_entries"] is None:
+    if (
+        not network_backed
+        and resolved["iter_file_entries"] is None
+        and resolved["read_blob_entry"] is None
+    ):
         try:
             value = getattr(port, "iter_paths", None)
         except Exception:
