@@ -1321,7 +1321,12 @@ class MemoryStore:
         head: str,
         event_pair: EventLedgerIndexPair,
     ) -> bool:
-        """Search a pre-sidecar candidate ledger pagewise before first assignment bootstrap."""
+        """Detect assignment history through any authoritative EventRecord marker.
+
+        The exact historical prefix is read in bounded pages. The metadata,
+        event-type and target markers are all checked because older candidate
+        envelopes may predate the final metadata convention.
+        """
         page_size = 128
         for start in range(0, event_pair.event_count, page_size):
             found = False
@@ -1337,7 +1342,22 @@ class MemoryStore:
                 event = self._json_object(raw, "candidate historical event")
                 if canonical_json_bytes(event) != raw:
                     raise MemoryStoreError("candidate historical event is not canonical")
-                if event.get("metadata", {}).get("record_kind") == "facet_assignment":
+                metadata = event.get("metadata")
+                target = event.get("target")
+                if not isinstance(metadata, Mapping) or not isinstance(target, Mapping):
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} is invalid"
+                    )
+                event_type = event.get("event_type")
+                target_type = target.get("target_type")
+                if (
+                    metadata.get("record_kind") == "facet_assignment"
+                    or (
+                        isinstance(event_type, str)
+                        and event_type.startswith("facet_assignment_")
+                    )
+                    or target_type == "facet_assignment"
+                ):
                     found = True
             self._clear_event_pair_caches(event_pair)
             if found:
@@ -1446,9 +1466,22 @@ class MemoryStore:
         actor_id: str,
         event_created_at: str,
         next_sequence: int,
+        knowledge_index_pair: CatalogueIndexPair | None = None,
+        knowledge_record_count: int | None = None,
+        replay_reference: tuple[int, str, str] | None = None,
     ) -> bool:
-        """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
+        """Validate one candidate assignment using bounded sidecar and Registry reads."""
         try:
+            state = assignment.get("state")
+            if state == "superseded":
+                raise FacetValidationError(
+                    "candidate lineage does not yet support superseded assignment transitions"
+                )
+            if state == "proposed" and assignment.get("supersedes") is not None:
+                raise FacetValidationError(
+                    "proposed assignments cannot carry a predecessor edge"
+                )
+
             taxonomy = self._read_current_taxonomy(
                 head,
                 self._taxonomy_ref(catalogue),
@@ -1458,6 +1491,25 @@ class MemoryStore:
                 taxonomy,
                 existing_assignments=(),
             )
+
+            target = assignment.get("target")
+            if (
+                isinstance(target, Mapping)
+                and target.get("target_type") in {"entity", "relation"}
+            ):
+                if knowledge_index_pair is None or knowledge_record_count is None:
+                    raise MemorySchemaError(
+                        "candidate facet assignment knowledge target cannot be checked without its exact catalogue root"
+                    )
+                self._validate_candidate_entity_registry_append(
+                    head,
+                    knowledge_index_pair,
+                    knowledge_record_count,
+                    None,
+                    self._read_exact_candidate_file,
+                    expected_target=target,
+                )
+
             facet_id = assignment.get("facet_id")
             facet = next(
                 (item for item in taxonomy.get("facets", []) if item.get("facet_id") == facet_id),
@@ -1478,7 +1530,7 @@ class MemoryStore:
                     ),
                 )
 
-            if assignment.get("state") in {"confirmed", "rejected", "disputed"}:
+            if state in {"confirmed", "rejected", "disputed"}:
                 predecessor_id = assignment.get("supersedes")
                 predecessor_ref = lineage.get_assignment_reference(predecessor_id)
                 if predecessor_ref is None or predecessor_ref.sequence >= next_sequence:
@@ -1490,7 +1542,15 @@ class MemoryStore:
                     predecessor_ref.assignment_sha256,
                     expected_assignment_id=predecessor_id,
                 )
-                if lineage.get_reviewed_successor_reference(predecessor_id) is not None:
+                successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
+                if successor_reference is not None and (
+                    replay_reference is None
+                    or (
+                        successor_reference.sequence,
+                        successor_reference.event_sha256,
+                        successor_reference.assignment_sha256,
+                    ) != replay_reference
+                ):
                     raise FacetValidationError(
                         "a proposed assignment can have only one reviewed successor"
                     )
@@ -1502,6 +1562,8 @@ class MemoryStore:
                     event_created_at=event_created_at,
                 )
             return cardinality_one
+        except MemoryStoreError:
+            raise
         except (FacetValidationError, FacetAssignmentLineageError) as exc:
             raise MemorySchemaError(
                 f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}"
@@ -2253,21 +2315,34 @@ class MemoryStore:
         head: str,
         index_pair: CatalogueIndexPair,
         existing_count: int,
-        incoming: Mapping[str, Any],
+        incoming: Mapping[str, Any] | None,
         read_exact,
+        *,
+        expected_target: Mapping[str, Any] | None = None,
     ) -> None:
-        """Validate one candidate Entity/Relation write using bounded exact-commit pages.
+        """Validate candidate Entity/Relation history or resolve a typed target.
 
-        The v1 contract caps the complete knowledge catalogue at 1,000 records
-        while enforcing stable entity/relation revision chains and relation
-        endpoint integrity. Candidate v2 keeps those semantics but obtains the
-        append-ordered object references from its immutable B+ index rather
-        than a materialized catalogue array.
+        The exact Knowledge catalogue is consumed in bounded pages. The same
+        pass validates all existing revision chains and relation endpoints,
+        and can additionally prove that a facet assignment targets a current
+        Entity or Relation rather than a generic Knowledge record.
         """
-        incoming_kind = incoming.get("record_kind")
-        if incoming_kind not in {"entity", "relation"}:
+        incoming_kind = incoming.get("record_kind") if incoming is not None else None
+        if (
+            incoming is not None
+            and incoming_kind not in {"entity", "relation"}
+            and expected_target is None
+        ):
             return
-        if type(existing_count) is not int or not 0 <= existing_count < 1000:
+        if (
+            type(existing_count) is not int
+            or existing_count < 0
+            or existing_count > 1000
+            or (
+                incoming_kind in {"entity", "relation"}
+                and existing_count >= 1000
+            )
+        ):
             raise MemorySchemaError(
                 "candidate entity registry exceeds the v1 knowledge-record bound"
             )
@@ -2344,23 +2419,17 @@ class MemoryStore:
                 record_positions[record_id] = sequence
                 existing.append(previous)
 
-            # Bound cached tree material to one page even if this catalogue
-            # later grows to the full v1-compatible Entity Registry ceiling.
             for tree in (index_pair.ordered, index_pair.membership):
                 tree.nodes.clear()
                 tree.refs.clear()
 
-        # The streaming Auditor uses EventLedger order to validate revision
-        # chronology. Catalogue append order is the same sequence in candidate
-        # v2, so the Writer must reject a pre-existing chain whose predecessor
-        # is not strictly earlier before it accepts another revision.
-        for record in existing:
-            if record.get("record_kind") not in {"entity", "relation"}:
+        for previous in existing:
+            if previous.get("record_kind") not in {"entity", "relation"}:
                 continue
-            predecessor_id = record.get("supersedes")
+            predecessor_id = previous.get("supersedes")
             if predecessor_id is None:
                 continue
-            record_position = record_positions[record["record_id"]]
+            record_position = record_positions[previous["record_id"]]
             predecessor_position = record_positions.get(predecessor_id)
             if (
                 predecessor_position is not None
@@ -2372,6 +2441,32 @@ class MemoryStore:
 
         try:
             current = build_entity_registry(existing)
+        except EntityRegistryValidationError:
+            raise MemorySchemaError(
+                "candidate entity registry failed identity, revision or relation validation"
+            ) from None
+
+        if expected_target is not None:
+            target_type = expected_target.get("target_type")
+            target_id = expected_target.get("target_id")
+            if (
+                target_type not in {"entity", "relation"}
+                or not isinstance(target_id, str)
+                or not target_id
+            ):
+                raise MemorySchemaError(
+                    "candidate facet assignment knowledge target identity is malformed"
+                )
+            target_registry = current["entities"] if target_type == "entity" else current["relations"]
+            if target_id not in target_registry:
+                raise MemorySchemaError(
+                    f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
+                )
+
+        if incoming is None:
+            return
+
+        try:
             if incoming_kind == "entity":
                 validate_entity_record(incoming)
                 validate_entity_revision(existing, incoming)
