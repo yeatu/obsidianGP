@@ -13,7 +13,7 @@ import json
 import re
 import sqlite3
 import tempfile
-from typing import Any, Iterator, Mapping, Protocol
+from typing import Any, Callable, Iterator, Mapping, Protocol
 
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
@@ -210,6 +210,7 @@ def _iter_exact_files(
     tree_get_budget: GitTreeRequestBudget,
     request_budget: GitHubGetRequestBudget,
     network_backed: bool,
+    before_read: Callable[[str, int | None], None] | None = None,
 ) -> Iterator[tuple[str, bytes]]:
     entry_iterator = getattr(port, "iter_file_entries", None)
     blob_reader = getattr(port, "read_blob_entry", None)
@@ -258,6 +259,8 @@ def _iter_exact_files(
                     raise HistoricalIndexAuditError(
                         f"{label} iterator returned an invalid or differently pinned entry"
                     )
+                if before_read is not None:
+                    before_read(path, size)
                 raw = (
                     blob_reader(entry, request_budget=request_budget)
                     if network_backed else blob_reader(entry)
@@ -315,6 +318,8 @@ def _iter_exact_files(
                 raise HistoricalIndexAuditError(
                     f"{label} iterator returned a path outside its fixed namespace"
                 )
+            if before_read is not None:
+                before_read(path, None)
             raw = reader(commit_sha, path)
             if (
                 not isinstance(raw, bytes)
@@ -1243,6 +1248,28 @@ def audit_historical_index_nodes(
     root_counts = {"catalogue": 0, "event_ledger": 0, "facet_lineage": 0}
     reachable_node_count = 0
 
+    def preflight_node_blob(_path: str, declared_size: int | None) -> None:
+        # Apply aggregate limits while Tree metadata is available and before
+        # fetching the next immutable blob. A rejected inventory must not spend
+        # another REST GET or materialize an over-budget payload.
+        if node_file_count >= max_node_files:
+            raise HistoricalIndexAuditError(
+                "historical B+ node inventory exceeded its file-count bound"
+            )
+        if (
+            declared_size is not None
+            and node_total_bytes + declared_size > max_node_total_bytes
+        ):
+            raise HistoricalIndexAuditError(
+                "historical B+ node inventory exceeded its total byte budget"
+            )
+
+    def preflight_root_blob(_path: str, _declared_size: int | None) -> None:
+        if sum(root_counts.values()) >= max_root_descriptors:
+            raise HistoricalIndexAuditError(
+                "historical B+ root inventory exceeded its descriptor-count bound"
+            )
+
     try:
         with tempfile.TemporaryDirectory(prefix="sfra-historical-index-audit-") as directory:
             connection = sqlite3.connect(f"{directory}/historical-index.sqlite3")
@@ -1307,6 +1334,7 @@ def audit_historical_index_nodes(
                             tree_get_budget=tree_get_budget,
                             request_budget=api_get_budget,
                             network_backed=network_backed,
+                            before_read=preflight_node_blob,
                         ):
                             digest = _digest_from_path(
                                 node_path,
@@ -1380,6 +1408,7 @@ def audit_historical_index_nodes(
                             tree_get_budget=tree_get_budget,
                             request_budget=api_get_budget,
                             network_backed=network_backed,
+                            before_read=preflight_root_blob,
                         ):
                             if sum(root_counts.values()) >= max_root_descriptors:
                                 raise HistoricalIndexAuditError(
