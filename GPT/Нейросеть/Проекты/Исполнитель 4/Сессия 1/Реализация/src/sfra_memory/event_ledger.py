@@ -78,6 +78,7 @@ from .github_gitdata import (
     GitHubGitDataPort,
     GitTreeRequestBudget,
     is_network_backed_gitdata_port,
+    _validate_tree_request_budget_chain,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -485,12 +486,11 @@ class EventLedgerIndexPair:
                     "budgeted EventLedger reads require read_file_streaming_with_budget()"
                 )
             if request_budget is None:
-                ancestor = tree_get_budget.parent
-                while ancestor is not None and not isinstance(
-                    ancestor, GitHubGetRequestBudget
-                ):
-                    ancestor = ancestor.parent
-                if network_backed or ancestor is not None:
+                try:
+                    _validate_tree_request_budget_chain(tree_get_budget, None)
+                except ValueError as exc:
+                    raise EventLedgerIndexError(str(exc)) from None
+                if network_backed:
                     raise EventLedgerIndexError(
                         "event-ledger reader requires an exact linked Tree/API GET budget pair"
                     )
@@ -1042,12 +1042,11 @@ def _prepare_payload_chunk_refs(
                 "payload chunk reuse requires a bounded Tree GET reader"
             )
         if request_budget is None:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and not isinstance(
-                ancestor, GitHubGetRequestBudget
-            ):
-                ancestor = ancestor.parent
-            if network_backed or ancestor is not None:
+            try:
+                _validate_tree_request_budget_chain(tree_get_budget, None)
+            except ValueError as exc:
+                raise EventLedgerIndexError(str(exc)) from None
+            if network_backed:
                 raise EventLedgerIndexError(
                     "payload chunk reuse requires the exact linked Tree/API GET budget pair"
                 )
@@ -1195,12 +1194,11 @@ def prepare_event_ledger_commit(
                         "facet-assignment sidecar read requires a bounded Tree GET reader"
                     )
                 if sidecar_api_budget is None:
-                    ancestor = sidecar_tree_budget.parent
-                    while ancestor is not None and not isinstance(
-                        ancestor, GitHubGetRequestBudget
-                    ):
-                        ancestor = ancestor.parent
-                    if network_backed or ancestor is not None:
+                    try:
+                        _validate_tree_request_budget_chain(sidecar_tree_budget, None)
+                    except ValueError as exc:
+                        raise EventLedgerIndexError(str(exc)) from None
+                    if network_backed:
                         raise EventLedgerIndexError(
                             "facet-assignment sidecar read requires the exact linked Tree/API GET budget pair"
                         )
@@ -5093,12 +5091,11 @@ def empty_event_ledger_pair_for_commit(
                 "event-ledger bootstrap requires a bounded Tree GET reader"
             )
         if request_budget is None:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and not isinstance(
-                ancestor, GitHubGetRequestBudget
-            ):
-                ancestor = ancestor.parent
-            if network_backed or ancestor is not None:
+            try:
+                _validate_tree_request_budget_chain(tree_get_budget, None)
+            except ValueError as exc:
+                raise EventLedgerIndexError(str(exc)) from None
+            if network_backed:
                 raise EventLedgerIndexError(
                     "event-ledger bootstrap requires an exact linked Tree/API GET budget pair"
                 )
