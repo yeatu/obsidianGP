@@ -4168,3 +4168,26 @@ def test_gitdata_exact_path_reader_requires_api_budget_for_commit_tree_and_blob_
     # GETs. Reject the incomplete budget pair before any request is made.
     assert tree_budget.used == 0
     assert fake.calls == []
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        pytest.param(False, 1, id="local-plus-integer"),
+        pytest.param(0, False, id="integer-plus-local"),
+        pytest.param(False, "false", id="local-plus-string"),
+    ],
+)
+def test_event_ledger_network_classifier_rejects_malformed_marker_values(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class MalformedMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+    assert is_network_backed_gitdata_port(MalformedMarkerPort()) is True
