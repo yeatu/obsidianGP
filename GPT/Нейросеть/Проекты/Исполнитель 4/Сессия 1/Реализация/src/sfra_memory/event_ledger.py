@@ -2162,7 +2162,7 @@ def audit_event_ledger_stream(
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     api_request_budget = (
         GitHubGetRequestBudget(max_api_gets, purpose="EventLedger audit")
-        if network_backed
+        if network_backed or callable(budgeted_exact_read)
         else None
     )
     bootstrap_tree_get_budget = GitTreeRequestBudget(
@@ -2349,7 +2349,11 @@ def audit_event_ledger_stream(
     # namespace child; local synthetic v2 adapters retain their legacy path reads.
     payload_tree_get_budget = (
         bootstrap_tree_get_budget
-        if payload_root_contract.schema_version == 3 or network_backed
+        if (
+            payload_root_contract.schema_version == 3
+            or network_backed
+            or callable(budgeted_exact_read)
+        )
         else None
     )
     # Exact-path descriptor resolution and manifest-part reads are separate
@@ -2627,7 +2631,11 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 lineage_root_bytes,
-                tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
+                tree_get_budget=(
+                    bootstrap_tree_get_budget
+                    if network_backed or callable(budgeted_exact_read)
+                    else None
+                ),
                 request_budget=api_request_budget,
                 network_backed=network_backed,
             )
