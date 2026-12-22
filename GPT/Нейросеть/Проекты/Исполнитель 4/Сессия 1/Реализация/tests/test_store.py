@@ -5073,6 +5073,49 @@ def test_v2_writer_snapshots_local_read_file_capability_once() -> None:
     assert delegate.commits == 1
 
 
+def test_v2_writer_treats_unmarked_blob_capability_as_network_before_local_reads() -> None:
+    delegate = make_v2_fake_port()
+
+    class UnmarkedBlobCapabilityPort:
+        def __init__(self) -> None:
+            self.capability_lookups = 0
+
+        def __getattr__(self, name: str):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name in {"read_file_streaming_with_budget", "branch_head_with_budget"}:
+                return None
+            if name == "iter_file_entries":
+                self.capability_lookups += 1
+                return lambda *args, **kwargs: ()
+            if name == "read_blob_entry":
+                return None
+            return getattr(delegate, name)
+
+    port = UnmarkedBlobCapabilityPort()
+    original_head = delegate.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-unmarked-blob-capability",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T11:01:00Z",
+            target_type="interaction",
+        )
+
+    assert port.capability_lookups == 1
+    assert delegate.head == original_head
+    assert delegate.commits == 0
+    assert delegate.read_paths == []
+    assert delegate.budgeted_branch_head_reads == []
+    assert delegate.budgeted_reads == []
+
+
 def test_v2_writer_classifies_from_one_captured_network_capability_snapshot() -> None:
     delegate = make_v2_fake_port()
 
