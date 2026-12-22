@@ -1499,16 +1499,27 @@ class _CountingReadPort:
                 raise CatalogueTrustError(
                     "budgeted Catalogue path-copy read requires the exact budget-aware adapter"
                 )
-            value = self.budgeted_reader(
-                commit_sha,
-                path,
-                tree_get_budget=self.tree_get_budget,
-                request_budget=self.request_budget,
-            )
+            try:
+                value = self.budgeted_reader(
+                    commit_sha,
+                    path,
+                    tree_get_budget=self.tree_get_budget,
+                    request_budget=self.request_budget,
+                )
+            except Exception:
+                raise CatalogueTrustError(
+                    "budgeted Catalogue path-copy read requires the exact budget-aware adapter"
+                ) from None
         elif callable(self.streaming_reader):
-            value = self.streaming_reader(commit_sha, path)
+            try:
+                value = self.streaming_reader(commit_sha, path)
+            except Exception:
+                raise CatalogueTrustError("Catalogue path-copy streaming read failed") from None
         elif callable(self.exact_reader):
-            value = self.exact_reader(commit_sha, path)
+            try:
+                value = self.exact_reader(commit_sha, path)
+            except Exception:
+                raise CatalogueTrustError("Catalogue path-copy exact read failed") from None
         else:
             raise CatalogueTrustError("local Catalogue path-copy exact read is unavailable")
         if value is not None and type(value) is not bytes:
