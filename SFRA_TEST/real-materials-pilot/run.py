@@ -245,7 +245,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
         "td|tfoot|th|thead|title|tr|track|ul"
     )
     raw_html_block_start = re.compile(
-        r"^ {0,3}</?(?:" + raw_html_block_tags + r")(?=[\\s/>])",
+        r"^ {0,3}</?(?:" + raw_html_block_tags + r")(?=[\s/>])",
         re.IGNORECASE,
     )
     backtick = chr(96)
