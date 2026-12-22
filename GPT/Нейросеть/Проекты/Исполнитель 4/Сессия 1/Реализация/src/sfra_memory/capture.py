@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -44,6 +45,17 @@ _ARTIFACT_KINDS = {
 
 class CaptureError(ValueError):
     """An input does not satisfy the computation-artifact capture contract."""
+
+
+def _reject_non_finite_manifest_constant(token: str) -> None:
+    raise ValueError(f"E1 manifest contains a non-standard numeric constant: {token}")
+
+
+def _parse_finite_manifest_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("E1 manifest contains a non-finite floating-point number")
+    return value
 
 
 def _reject_duplicate_manifest_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -456,6 +468,8 @@ def build_e1_index_snapshot_request(
         manifest = json.loads(
             manifest_bytes.decode("utf-8", errors="strict"),
             object_pairs_hook=_reject_duplicate_manifest_pairs,
+            parse_constant=_reject_non_finite_manifest_constant,
+            parse_float=_parse_finite_manifest_float,
         )
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
         raise CaptureError(
