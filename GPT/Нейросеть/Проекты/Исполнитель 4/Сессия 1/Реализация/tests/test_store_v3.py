@@ -4,6 +4,7 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     event_id_key,
@@ -117,6 +118,7 @@ def _install_candidate_knowledge_schema(port) -> None:
             },
             "provenance": {"type": "array", "items": {"type": "object"}},
             "record_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "supersedes": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         },
     }
     port.snapshots[port.head][KNOWLEDGE_SCHEMA_PATH] = canonical_json_bytes(schema)
@@ -136,6 +138,79 @@ def _generic_candidate_knowledge_note():
         "facet_assignments": [],
         "provenance": [{"origin": "synthetic_fixture"}],
     }
+
+
+def _candidate_v3_entity_record(
+    identity_key: str,
+    label: str,
+    *,
+    supersedes: str | None = None,
+) -> dict:
+    entity = {
+        "entity_id": entity_id_for("sfra", "person", identity_key),
+        "namespace": "sfra",
+        "entity_type": "person",
+        "identity_key": identity_key,
+        "preferred_label": label,
+        "aliases": [],
+    }
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "entity",
+        "created_at": "2026-12-22T13:20:00Z",
+        "source": None,
+        "body": {
+            "label": label,
+            "content": "Synthetic V3 Entity Registry fixture.",
+            "entity": entity,
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    if supersedes is not None:
+        record["supersedes"] = supersedes
+    return record
+
+
+def _candidate_v3_relation_record(
+    source_entity_id: str,
+    target_entity_id: str,
+    *,
+    relation_type: str = "member_of",
+    qualifiers: dict | None = None,
+    supersedes: str | None = None,
+) -> dict:
+    qualifiers = {} if qualifiers is None else dict(qualifiers)
+    relation = {
+        "relation_id": relation_id_for(
+            relation_type,
+            source_entity_id,
+            target_entity_id,
+            qualifiers,
+        ),
+        "relation_type": relation_type,
+        "source_entity_id": source_entity_id,
+        "target_entity_id": target_entity_id,
+        "qualifiers": qualifiers,
+    }
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "relation",
+        "created_at": "2026-12-22T13:20:00Z",
+        "source": None,
+        "body": {
+            "label": f"Synthetic {relation_type} relationship",
+            "content": "Synthetic V3 Relation Registry fixture.",
+            "relation": relation,
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    if supersedes is not None:
+        record["supersedes"] = supersedes
+    return record
 
 
 def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, content=None):
@@ -501,6 +576,168 @@ def test_v3_store_rejects_entity_and_relation_knowledge_until_registry_validatio
             )
 
         assert port.commits == 0
+
+
+def test_v3_store_appends_entity_and_relation_records_with_registry_validation() -> None:
+    port = _candidate_port()
+    seed_candidate_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    ada = _candidate_v3_entity_record("fixture/person/ada", "Synthetic Ada")
+    bob = _candidate_v3_entity_record("fixture/person/bob", "Synthetic Bob")
+    ada_id = ada["body"]["entity"]["entity_id"]
+    bob_id = bob["body"]["entity"]["entity_id"]
+
+    ada_result = store.append_record_v3(
+        ada,
+        record_kind="knowledge_record",
+        event_id="store-v3-entity-ada",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=ada["created_at"],
+        target_type="entity",
+    )
+    bob_result = store.append_record_v3(
+        bob,
+        record_kind="knowledge_record",
+        event_id="store-v3-entity-bob",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=bob["created_at"],
+        target_type="entity",
+    )
+    relation = _candidate_v3_relation_record(ada_id, bob_id)
+    relation_result = store.append_record_v3(
+        relation,
+        record_kind="knowledge_record",
+        event_id="store-v3-relation-ada-bob",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=relation["created_at"],
+        target_type="relation",
+    )
+
+    assert [ada_result.sequence, bob_result.sequence, relation_result.sequence] == [1, 2, 3]
+    assert port.commits == 3
+
+    replay = store.append_record_v3(
+        relation,
+        record_kind="knowledge_record",
+        event_id="store-v3-relation-ada-bob",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=relation["created_at"],
+        target_type="relation",
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == relation_result.commit_sha
+    assert port.commits == 3
+
+    queried = MemoryReader(port).query_knowledge_records(
+        commit_sha=relation_result.commit_sha,
+    )
+    assert queried["memory_commit_sha"] == relation_result.commit_sha
+    assert queried["total_matches"] == 3
+    assert {
+        item["record"]["record_kind"] for item in queried["results"]
+    } == {"entity", "relation"}
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        relation_result.commit_sha,
+        page_size=1,
+    )
+    assert audited.commit_sha == relation_result.commit_sha
+    assert audited.event_count == 3
+    assert audited.complete is True
+
+
+def test_v3_store_rejects_relation_with_missing_entity_endpoint_before_commit() -> None:
+    port = _candidate_port()
+    seed_candidate_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    missing_source = entity_id_for("sfra", "person", "fixture/person/missing-source")
+    missing_target = entity_id_for("sfra", "person", "fixture/person/missing-target")
+    relation = _candidate_v3_relation_record(missing_source, missing_target)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate entity identity or relation link failed validation",
+    ):
+        MemoryStore(port).append_record_v3(
+            relation,
+            record_kind="knowledge_record",
+            event_id="store-v3-relation-missing-endpoint",
+            actor_type="user",
+            actor_id="synthetic-owner",
+            created_at=relation["created_at"],
+            target_type="relation",
+        )
+
+    assert port.commits == 0
+
+
+def test_v3_store_requires_entity_revision_to_supersede_exact_current_record() -> None:
+    port = _candidate_port()
+    seed_candidate_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    original = _candidate_v3_entity_record(
+        "fixture/person/revision-chain",
+        "Synthetic Person v1",
+    )
+    first = store.append_record_v3(
+        original,
+        record_kind="knowledge_record",
+        event_id="store-v3-entity-revision-1",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=original["created_at"],
+        target_type="entity",
+    )
+    revised = _candidate_v3_entity_record(
+        "fixture/person/revision-chain",
+        "Synthetic Person v2",
+        supersedes=first.logical_id,
+    )
+    second = store.append_record_v3(
+        revised,
+        record_kind="knowledge_record",
+        event_id="store-v3-entity-revision-2",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=revised["created_at"],
+        target_type="entity",
+    )
+
+    assert first.sequence == 1
+    assert second.sequence == 2
+
+    forked = _candidate_v3_entity_record(
+        "fixture/person/revision-chain",
+        "Synthetic Person invalid fork",
+        supersedes="sha256:" + "f" * 64,
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate entity identity or relation link failed validation",
+    ):
+        store.append_record_v3(
+            forked,
+            record_kind="knowledge_record",
+            event_id="store-v3-entity-revision-invalid-fork",
+            actor_type="user",
+            actor_id="synthetic-owner",
+            created_at=forked["created_at"],
+            target_type="entity",
+        )
+
+    assert port.commits == 2
 
 
 def test_v3_store_bootstraps_and_commits_object_chunks_descriptors_and_four_roots_atomically():
