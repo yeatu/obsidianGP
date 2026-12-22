@@ -4983,6 +4983,74 @@ class _HostileStoreBytes(bytes):
 
 
 @pytest.mark.parametrize("network_backed", [False, True])
+def test_v1_store_snapshots_local_branch_read_and_commit_capabilities_once() -> None:
+    delegate = FakeGitDataPort()
+
+    class OneShotLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.branch_getter_reads = 0
+            self.file_getter_reads = 0
+            self.commit_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.read_paths: list[tuple[str, str]] = []
+
+        @property
+        def branch_head(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise RuntimeError("local branch-head descriptor was resolved twice")
+            return delegate.branch_head
+
+        @property
+        def read_file(self):
+            self.file_getter_reads += 1
+            if self.file_getter_reads > 1:
+                raise RuntimeError("local exact-path descriptor was resolved twice")
+
+            def tracked_read(commit_sha: str, exact_path: str):
+                self.read_paths.append((commit_sha, exact_path))
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked_read
+
+        @property
+        def commit_files(self):
+            self.commit_getter_reads += 1
+            if self.commit_getter_reads > 1:
+                raise RuntimeError("local commit descriptor was resolved twice")
+            return delegate.commit_files
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise RuntimeError("local streaming descriptor was resolved twice")
+            return None
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotLocalPort()
+    result = MemoryStore(port).append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-local-capability-snapshot",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:20:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.branch_getter_reads == 1
+    assert port.file_getter_reads == 1
+    assert port.commit_getter_reads == 1
+    assert port.streaming_getter_reads == 1
+    assert len(port.read_paths) > 1
+    assert delegate.commits == 1
+
+
 def test_v1_store_snapshots_budgeted_branch_and_file_capabilities_once() -> None:
     class OneShotNetworkPort(FakeGitDataPort):
         def __init__(self) -> None:
