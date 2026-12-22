@@ -476,7 +476,14 @@ def audit_catalogue_object_files(
                 local_entry_error = True
                 value = None
             capabilities[name] = value if callable(value) else None
-        if local_entry_error:
+        if (
+            local_entry_error
+            or not callable(capabilities["iter_file_entries"])
+            or not callable(capabilities["read_blob_entry"])
+        ):
+            # A partial immutable-entry interface is not usable. Explicitly
+            # local adapters retain their exact-path fallback; network-backed
+            # and unmarked adapters still fail closed above/below.
             capabilities["iter_file_entries"] = None
             capabilities["read_blob_entry"] = None
         capabilities["read_file_streaming_with_budget"] = None
