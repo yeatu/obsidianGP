@@ -333,7 +333,7 @@ class FacetAssignmentLineageIndex:
                 expected_path_config=(
                     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                     True,
-                    assignment_sequences._read_tree_get_budget is not None,
+                    assignment_sequences._read_path_streaming,
                 ),
             )
         except CatalogueIndexError:
@@ -555,7 +555,7 @@ class FacetAssignmentLineageIndex:
                 expected_path_config=(
                     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                     True,
-                    self.assignment_sequences._read_tree_get_budget is not None,
+                    self.assignment_sequences._read_path_streaming,
                 ),
             )
         except CatalogueIndexError:
