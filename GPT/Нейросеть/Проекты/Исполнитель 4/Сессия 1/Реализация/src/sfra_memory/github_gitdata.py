@@ -2242,7 +2242,7 @@ def is_network_backed_gitdata_port(
     surface and classify the port as local even though the captured callable
     will still be used by the operation.
     """
-    if isinstance(port, GitHubGitDataPort):
+    if issubclass(type(port), GitHubGitDataPort):
         return True
     if marker_lookup_failed:
         return True
