@@ -122,6 +122,67 @@ def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, cont
     return record, additional
 
 
+
+def test_v3_catalogue_schema_loader_rejects_duplicate_json_keys(monkeypatch) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_module
+    from sfra_memory.store import MemorySchemaError
+
+    class SchemaResource:
+        def read_text(self, *, encoding):
+            assert encoding == "utf-8"
+            return '{"type":"object","type":"array"}'
+
+    class PackageResources:
+        def joinpath(self, *_parts):
+            return SchemaResource()
+
+    monkeypatch.setattr(v3_module, "resource_files", lambda _package: PackageResources())
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: ValueError",
+    ):
+        v3_module._validate_catalogue({})
+
+
+def test_v3_catalogue_schema_loader_normalizes_recursive_schema_walker(monkeypatch) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_module
+    from sfra_memory.store import MemorySchemaError
+
+    def fail_check_schema(*_args, **_kwargs):
+        raise RecursionError("synthetic V3 catalogue schema recursion overflow")
+
+    monkeypatch.setattr(
+        v3_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        v3_module._validate_catalogue({})
+
+
+def test_v3_catalogue_validator_normalizes_recursive_record_validation(monkeypatch) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_module
+    from sfra_memory.store import MemorySchemaError
+
+    def fail_validate(_validator, _catalogue):
+        raise RecursionError("synthetic V3 catalogue record validation recursion overflow")
+
+    monkeypatch.setattr(
+        v3_module.Draft202012Validator,
+        "validate",
+        fail_validate,
+    )
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        v3_module._validate_catalogue({})
+
+
+
 def test_v3_writer_tail_digest_accessor_remains_a_property():
     # Store append consumes this value directly; a plain method would serialize
     # the bound method into the EventLedger event envelope instead of a digest.
