@@ -4026,7 +4026,7 @@ def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_reg
     taxonomy_path = "memory/v1/taxonomy/core-v1.json"
     taxonomy = json.loads(snapshot[taxonomy_path])
     facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
-    facet["applies_to"] = sorted(set(facet["applies_to"]) | {"relation"})
+    facet["applies_to"] = sorted(set(facet["applies_to"]) | {"entity", "relation"})
     taxonomy_bytes = canonical_json_bytes(taxonomy)
     taxonomy_sha = content_digest(taxonomy_bytes)
     snapshot[taxonomy_path] = taxonomy_bytes
@@ -4039,7 +4039,7 @@ def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_reg
     assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
     assignment_schema = json.loads(snapshot[assignment_schema_path])
     assignment_schema["properties"]["target"]["properties"]["target_type"] = {
-        "enum": ["artifact", "relation"],
+        "enum": ["artifact", "entity", "relation"],
     }
     snapshot[assignment_schema_path] = canonical_json_bytes(assignment_schema)
 
@@ -4149,6 +4149,43 @@ def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_reg
     }
     assert sidecar["event_count"] == 5
     assert sidecar["assignment_event_count"] == 1
+
+    entity_assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-09T12:02:30Z",
+    )
+    entity_assignment["target"].update({
+        "target_type": "entity",
+        "target_id": entity_a["body"]["entity"]["entity_id"],
+        "content_hash": first.object_sha256,
+    })
+    entity_assignment["assignment_id"] = logical_record_id(
+        entity_assignment,
+        "assignment_id",
+    )
+    entity_appended = store.append_record_v3(
+        **_v3_assignment_args(
+            entity_assignment,
+            "v3-entity-assignment-valid-exact-target",
+        )
+    )
+    assert entity_appended.sequence == 6
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        entity_appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 6
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
 
     missing_relation_assignment = dict(assignment)
     missing_relation_assignment["target"] = dict(assignment["target"])
