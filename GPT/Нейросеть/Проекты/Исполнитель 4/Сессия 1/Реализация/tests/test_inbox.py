@@ -226,6 +226,8 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
     original_fstat = os.fstat
     original_lstat = path.lstat
     original_read = os.read
+    target_stat = original_lstat()
+    target_identity = (target_stat.st_dev, target_stat.st_ino)
     read_sizes: list[int] = []
     read_bytes: list[int] = []
 
@@ -238,7 +240,10 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
             return getattr(self._value, name)
 
     def stale_fstat(descriptor):
-        return StaleSmallStat(original_fstat(descriptor))
+        value = original_fstat(descriptor)
+        if (value.st_dev, value.st_ino) == target_identity:
+            return StaleSmallStat(value)
+        return value
 
     original_lstat_for = type(path).lstat
 
@@ -692,11 +697,13 @@ def test_rejection_reader_rechecks_link_count_after_bounded_read(
     original_read = os.read
     linked = False
     read_sizes: list[int] = []
+    read_bytes: list[int] = []
 
     def add_link_after_read(descriptor: int, size: int) -> bytes:
         nonlocal linked
         read_sizes.append(size)
         chunk = original_read(descriptor, size)
+        read_bytes.append(len(chunk))
         if chunk and not linked:
             os.link(rejection, outside)
             linked = True
@@ -712,7 +719,8 @@ def test_rejection_reader_rechecks_link_count_after_bounded_read(
     assert linked is True
     assert outside.samefile(rejection)
     assert read_sizes
-    assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
+    assert max(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
+    assert sum(read_bytes) <= inbox_module._MAX_REJECTION_BYTES + 1
 
 def test_rejection_file_replacement_after_inventory_is_rejected(
     tmp_path,
