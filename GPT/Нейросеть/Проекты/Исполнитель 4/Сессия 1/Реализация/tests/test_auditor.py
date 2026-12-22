@@ -1170,7 +1170,7 @@ def test_network_backed_audit_bounds_aggregate_path_bytes(monkeypatch):
         MemoryAuditError,
         match="configured path-byte inventory limit",
     ):
-        MemoryAuditor(port).audit(commit_sha=commit_sha, max_api_gets=16)
+        MemoryAuditor(port, max_api_gets=16).audit(commit_sha=commit_sha)
 
     assert len(port.yielded_paths) == 3
     assert sum(len(path.encode("utf-8")) for path in port.yielded_paths[:2]) <= 200
