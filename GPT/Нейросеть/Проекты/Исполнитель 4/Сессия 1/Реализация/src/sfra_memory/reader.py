@@ -112,7 +112,7 @@ def _memory_reader_network_capabilities(
     port: Any,
 ) -> tuple[bool, Any, Any]:
     """Classify a Reader port and capture its branch/file methods in one pass."""
-    if isinstance(port, GitHubGitDataPort):
+    if issubclass(type(port), GitHubGitDataPort):
         return (
             True,
             _capture_memory_reader_capability(port, "branch_head_with_budget"),
