@@ -80,11 +80,11 @@ def parse_payload_chunk_root_value_contract(
     This validates the payload-map version gate only. The EventLedger parser
     remains responsible for validating every other root field and B+ reference.
     """
-    if (
-        not isinstance(root_bytes, bytes)
-        or not root_bytes
-        or len(root_bytes) > MAX_ROOT_DESCRIPTOR_BYTES
-    ):
+    if type(root_bytes) is not bytes:
+        raise PayloadChunkRootContractError(
+            "EventLedger root descriptor must be exact built-in bytes"
+        )
+    if not root_bytes or len(root_bytes) > MAX_ROOT_DESCRIPTOR_BYTES:
         raise PayloadChunkRootContractError(
             "EventLedger root descriptor is empty or exceeds the configured size limit"
         )
