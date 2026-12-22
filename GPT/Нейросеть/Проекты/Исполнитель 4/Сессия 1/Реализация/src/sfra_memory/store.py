@@ -1334,6 +1334,17 @@ class _BudgetedMemoryStorePort:
             )
         self._branch_head_reader = branch_head_reader
         self._exact_path_reader = exact_path_reader
+        try:
+            commit_files_writer = getattr(port, "commit_files", None)
+        except Exception:
+            raise MemoryStoreError(
+                "V1 MemoryStore commit capability lookup failed"
+            ) from None
+        if not callable(commit_files_writer):
+            raise MemoryStoreError(
+                "network-backed V1 writes require a callable commit_files()"
+            )
+        self._commit_files_writer = commit_files_writer
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
         try:
@@ -1374,7 +1385,7 @@ class _BudgetedMemoryStorePort:
                 "V1 MemoryStore commit cannot substitute a different invocation GET budget"
             )
         try:
-            return self._port.commit_files(
+            return self._commit_files_writer(
                 updates,
                 request_budget=self.request_budget,
                 **kwargs,
