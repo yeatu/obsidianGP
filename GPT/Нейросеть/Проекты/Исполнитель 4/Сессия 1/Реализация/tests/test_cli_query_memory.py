@@ -128,8 +128,8 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
             return "b" * 40
 
     class FakeReader:
-        def __init__(self, _port):
-            pass
+        def __init__(self, _port, *, max_api_gets=800):
+            self.port = _port
 
         def query_memory_records(self, **kwargs):
             observed["query"] = kwargs
@@ -260,8 +260,8 @@ def test_query_memory_cli_rejects_result_from_different_memory_commit(monkeypatc
             return "b" * 40
 
     class FakeReader:
-        def __init__(self, _port):
-            pass
+        def __init__(self, _port, *, max_api_gets=800):
+            self.port = _port
 
         def query_memory_records(self, **_kwargs):
             return _query_result(memory_sha="c" * 40)
