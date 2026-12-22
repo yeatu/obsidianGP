@@ -235,6 +235,19 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
     fence_length = 0
     in_html_comment = False
     in_indented_code = False
+    in_raw_html_block = False
+    raw_html_block_tags = (
+        "address|article|aside|base|basefont|blockquote|body|caption|center|col|"
+        "colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|"
+        "footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|"
+        "iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|"
+        "optgroup|option|p|param|search|section|source|summary|table|tbody|"
+        "td|tfoot|th|thead|title|tr|track|ul"
+    )
+    raw_html_block_start = re.compile(
+        r"^ {0,3}</?(?:" + raw_html_block_tags + r")(?=[\\s/>])",
+        re.IGNORECASE,
+    )
     backtick = chr(96)
     for line in re.split(r"\r\n|\r|\n", raw_text):
         if fence_char is not None:
@@ -248,20 +261,33 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 fence_length = 0
             continue
 
-        opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line)
-        if not in_html_comment and opening is not None:
-            marker = opening.group(1)
-            info = opening.group(2)
-            if marker[0] != backtick or backtick not in info:
-                fence_char = marker[0]
-                fence_length = len(marker)
+        if not in_raw_html_block:
+            opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line)
+            if not in_html_comment and opening is not None:
+                marker = opening.group(1)
+                info = opening.group(2)
+                if marker[0] != backtick or backtick not in info:
+                    fence_char = marker[0]
+                    fence_length = len(marker)
+                    in_indented_code = False
+                    continue
+
+            if not in_html_comment and raw_html_block_start.match(line):
+                in_raw_html_block = True
                 in_indented_code = False
-                continue
+
+        # A CommonMark raw HTML block is opaque to Markdown block parsing
+        # until its terminating blank line. Its indented text is still HTML
+        # content, not an indented Markdown code block.
+        inside_raw_html_block = in_raw_html_block
+        if inside_raw_html_block and not line.strip():
+            in_raw_html_block = False
+            inside_raw_html_block = True
 
         # CommonMark indented code blocks are non-rendered source code too.
         # Preserve their blank-line boundaries but never feed their contents
         # to semantic, heading, task-marker, or HTML-comment extraction.
-        if not in_html_comment:
+        if not in_html_comment and not inside_raw_html_block:
             if in_indented_code:
                 if not line.strip():
                     visible_lines.append("")
