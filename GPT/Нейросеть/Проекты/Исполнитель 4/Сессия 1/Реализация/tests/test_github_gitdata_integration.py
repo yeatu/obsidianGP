@@ -3918,6 +3918,29 @@ def test_non_boolean_network_markers_fail_closed_even_with_local_opt_out(
     assert is_network_backed_gitdata_port(InvalidMarkerPort()) is True
 
 
+@pytest.mark.parametrize(
+    "captured_markers",
+    [
+        [False, False],
+        (False,),
+        (False, False, None),
+    ],
+)
+def test_network_marker_snapshot_requires_exact_two_value_tuple(
+    captured_markers: object,
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class ExplicitLocalPort:
+        network_backed = False
+        is_network_backed = False
+
+    assert is_network_backed_gitdata_port(
+        ExplicitLocalPort(),
+        marker_values=captured_markers,  # type: ignore[arg-type]
+    ) is True
+
+
 def test_network_backed_classification_does_not_read_caller_controlled_class_attribute() -> None:
     from sfra_memory.github_gitdata import is_network_backed_gitdata_port
 
