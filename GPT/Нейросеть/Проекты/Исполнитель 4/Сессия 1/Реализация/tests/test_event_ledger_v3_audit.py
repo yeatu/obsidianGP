@@ -2518,6 +2518,7 @@ def test_event_ledger_stream_treats_unmarked_blob_capabilities_as_network_before
     class UnmarkedBlobCapabilityPort:
         def __init__(self) -> None:
             self.io_calls: list[str] = []
+            self.capability_lookups = 0
 
         def __getattr__(self, name):
             if name in {
@@ -2531,6 +2532,10 @@ def test_event_ledger_stream_treats_unmarked_blob_capabilities_as_network_before
                 return None
             if name == "read_blob_entry" and capability == "iter_file_entries":
                 return None
+            if name == capability:
+                self.capability_lookups += 1
+                if self.capability_lookups > 1:
+                    raise RuntimeError("captured capability was queried more than once")
             value = getattr(delegate, name)
             if callable(value):
                 def tracked(*args, **kwargs):
@@ -2550,4 +2555,5 @@ def test_event_ledger_stream_treats_unmarked_blob_capabilities_as_network_before
             page_size=1,
         )
 
+    assert port.capability_lookups == 1
     assert port.io_calls == []
