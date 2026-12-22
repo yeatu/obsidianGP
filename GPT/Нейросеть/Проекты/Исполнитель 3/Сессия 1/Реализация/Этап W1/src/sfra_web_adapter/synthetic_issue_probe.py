@@ -33,7 +33,7 @@ from sfra_indexer import (
 )
 from sfra_search.runtime import search_structural_database
 
-from .event import parse_opened_issue_event, EventRejection
+from .event import parse_synthetic_probe_issue_event, EventRejection
 from .github_api import GitHubREST
 from .handler import handle_opened_event
 from .content_response import (
@@ -177,7 +177,7 @@ class _CapturingRead:
 
 def validate_probe_event(payload: Mapping[str, object], *, event_name: str, action: str):
     """Validate the webhook envelope and exact, allowlisted v1 request."""
-    event = parse_opened_issue_event(payload, event_name=event_name, action=action)
+    event = parse_synthetic_probe_issue_event(payload, event_name=event_name, action=action)
     issue_data = payload.get("issue")
     repository_data = payload.get("repository")
     if not isinstance(issue_data, Mapping) or not isinstance(repository_data, Mapping):
