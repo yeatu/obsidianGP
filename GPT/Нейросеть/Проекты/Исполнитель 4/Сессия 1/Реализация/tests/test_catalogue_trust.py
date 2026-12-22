@@ -424,6 +424,7 @@ class FakeGitDataPort:
         self.snapshots: dict[str, dict[str, bytes]] = {}
         self.commit_parents: dict[str, str | None] = {}
         self.read_order: list[tuple[str, str]] = []
+        self.tree_delta_prefixes: list[str] = []
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self.read_order.append((commit_sha, path))
@@ -454,6 +455,7 @@ class FakeGitDataPort:
         request_budget=None,
         max_changed_paths: int = 1024,
     ) -> dict[str, str]:
+        self.tree_delta_prefixes.append(prefix)
         parent_files = self.snapshots[parent_commit_sha]
         child_files = self.snapshots[child_commit_sha]
         changed: dict[str, str] = {}
@@ -1979,7 +1981,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     )
     with pytest.raises(
         CatalogueTrustError,
-        match="parent audit attestation EventLedger/lineage snapshot is not bound",
+        match="parent audit attestation EventLedger/Lineage snapshot is not bound",
     ):
         build_successor_predicate(
             mismatched_parent_bundle,
@@ -2198,6 +2200,7 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         fanout=3,
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier, port=port)
     child_root, changed = append_pair(
         port, parent_sha, child_sha, parent_root, digest_number(999)
@@ -2501,6 +2504,9 @@ def make_event_ledger_append_delta_fixture(
     port: FakeGitDataPort,
     *,
     prior_event_count: int = 128,
+    child_payload_object_bytes: bytes | None = None,
+    chunk_refs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
+    chunk_files: dict[str, bytes] | None = None,
 ):
     parent_sha = "e" * 40
     child_sha = "f" * 40
@@ -2566,6 +2572,7 @@ def make_event_ledger_append_delta_fixture(
         "synthetic-appended-event",
         sequence=prior_event_count + 1,
         previous_event_sha256=parent_event_sha,
+        payload_bytes=child_payload_object_bytes,
     )
     child_event = json.loads(child_event_raw.decode("utf-8"))
     pair = EventLedgerIndexPair.from_root_descriptor(
@@ -2576,6 +2583,7 @@ def make_event_ledger_append_delta_fixture(
     assert pair.append(
         child_event_head["event_id"],
         child_event_head["event_sha256"],
+        chunk_refs=chunk_refs,
     )
     child_root_bytes = pair.root_descriptor()
     child_root_sha = content_digest(child_root_bytes)
@@ -2586,11 +2594,14 @@ def make_event_ledger_append_delta_fixture(
     child_files[child_root_path] = child_root_bytes
     child_files[event_record_path(child_event_head["event_sha256"])] = child_event_raw
     child_payload_raw = (
-        b"synthetic event payload "
-        + str(child_event["sequence"]).encode("ascii")
+        child_payload_object_bytes
+        if child_payload_object_bytes is not None
+        else b"synthetic event payload " + str(child_event["sequence"]).encode("ascii")
     )
     assert content_digest(child_payload_raw) == child_event["payload_sha256"]
     child_files[event_payload_object_path(child_event["payload_sha256"])] = child_payload_raw
+    if chunk_files is not None:
+        child_files.update(chunk_files)
     child_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
         "event_count": prior_event_count + 1,
         "event_id_key": event_id_key(child_event["event_id"]),
@@ -2720,18 +2731,12 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
         {"knowledge_records": parent_root},
         include_empty_lineage=False,
     )
-    legacy_profile = AuditProfile(
-        required_phases=tuple(
-            phase
-            for phase in SUPPORTED_AUDIT_PHASES
-            if phase != "orphan_assignment_references"
-        )
-    )
+    # A trusted bootstrap must use the complete current audit profile.
+    # The child scenario below is what exercises the legacy no-sidecar case.
     policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
         port=port,
-        profile=legacy_profile,
     )
 
     child_root, _changed = append_pair(
@@ -2783,7 +2788,6 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
     profile, report, historical = make_audit_evidence(
         child_subject,
         port=port,
-        profile=legacy_profile,
     )
 
     with pytest.raises(
@@ -3988,7 +3992,9 @@ def test_lineage_append_delta_proves_bounded_four_root_path_copy_and_splits():
 
     assert proof["sha256"].startswith("sha256:")
     assert proof["node_reads"] < 100
-    assert proof["unchanged_sibling_refs"] > 0
+    # The parent is one root leaf with two entries. Splitting it into two
+    # child leaves replaces that whole leaf, so no untouched sibling reference exists.
+    assert proof["unchanged_sibling_refs"] == 0
     assert proof["tree_proofs"]["assignment_event_sequence"]["new_height"] == 1
     assert proof["tree_proofs"]["assignment_id"]["new_height"] == 1
     assert proof["tree_proofs"]["cardinality_group"]["new_height"] == 1
