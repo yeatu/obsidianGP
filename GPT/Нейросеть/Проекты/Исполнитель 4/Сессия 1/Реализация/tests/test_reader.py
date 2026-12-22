@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 
@@ -1095,4 +1096,859 @@ def test_reader_rejects_hostile_class_attribute_from_branch_head_before_catalogu
         MemoryReader(port)._snapshot()
 
     assert port.read_paths == []
+
+def test_memory_reader_snapshots_explicit_local_readers_once() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class OneShotLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.branch_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise AssertionError("local streaming reader descriptor was resolved twice")
+            return self._read_file_streaming
+
+        def _read_file_streaming(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return delegate.read_file(commit_sha, path)
+
+        @property
+        def branch_head(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise AssertionError("local branch-head descriptor was resolved twice")
+            return self._branch_head
+
+        def _branch_head(self, branch: str = BRANCH) -> str:
+            return delegate.branch_head(branch)
+
+    port = OneShotLocalPort()
+    reader = MemoryReader(port)
+
+    first = reader.restore_session("session-restored")
+    second = reader.restore_session("session-restored")
+
+    assert first["records"][0]["entries"][0]["content"].startswith("We decided")
+    assert second["records"][0]["entries"][0]["content"].startswith("We decided")
+    assert port.streaming_getter_reads == 1
+    assert port.branch_getter_reads == 1
+    assert len(port.read_calls) >= 4
+
+def test_memory_reader_local_reader_falls_back_when_streaming_descriptor_raises() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class LocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.branch_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise AssertionError("local exact reader descriptor was resolved twice")
+            return self._read_file
+
+        def _read_file(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return delegate.read_file(commit_sha, path)
+
+        @property
+        def branch_head(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise AssertionError("local branch-head descriptor was resolved twice")
+            return self._branch_head
+
+        def _branch_head(self, branch: str = BRANCH) -> str:
+            return delegate.branch_head(branch)
+
+    port = LocalPortWithUnavailableStreamingReader()
+    reader = MemoryReader(port)
+    restored = reader.restore_session("session-restored")
+
+    assert restored["records"][0]["entries"][0]["content"].startswith("We decided")
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.branch_getter_reads == 1
+    assert len(port.read_calls) >= 2
+
+
+def test_memory_reader_exact_commit_does_not_resolve_local_branch_head() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class ExactCommitOnlyLocalPort:
+        network_backed = False
+
+        @property
+        def branch_head(self):
+            raise AssertionError("an exact commit read must not resolve branch_head")
+
+        @property
+        def read_file_streaming(self):
+            return self._read_file_streaming
+
+        def _read_file_streaming(self, commit_sha: str, path: str):
+            return delegate.read_file(commit_sha, path)
+
+    reader = MemoryReader(ExactCommitOnlyLocalPort())
+    head, catalogue = reader._snapshot(HEAD)
+
+    assert head == HEAD
+    assert catalogue["branch"] == BRANCH
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_reader_rejects_malformed_network_markers_before_local_io(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.local_branch_head_reads = 0
+            self.local_file_reads = 0
+
+        def branch_head(self, branch=BRANCH):
+            self.local_branch_head_reads += 1
+            return HEAD
+
+        def read_file(self, commit_sha, path):
+            self.local_file_reads += 1
+            return None
+
+    port = InvalidMarkerPort()
+    reader = MemoryReader(port)
+
+    with pytest.raises(MemoryReadError, match="budget-aware branch-head reader"):
+        reader._snapshot()
+
+    assert reader._network_backed is True
+    assert port.local_branch_head_reads == 0
+    assert port.local_file_reads == 0
+
+
+
+
+def test_reader_normalizes_deep_packaged_catalogue_schema_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import reader as reader_module
+
+    class DeepSchemaResource:
+        def joinpath(self, *_parts: str):
+            return self
+
+        def read_bytes(self) -> bytes:
+            return b"[" * 2_000 + b"0" + b"]" * 2_000
+
+    monkeypatch.setattr(
+        reader_module,
+        "files",
+        lambda _package: DeepSchemaResource(),
+    )
+    reader_module._catalogue_v2_validator.cache_clear()
+    try:
+        with pytest.raises(
+            MemoryReadError,
+            match="packaged v2 catalogue schema is missing or invalid",
+        ):
+            reader_module._catalogue_v2_validator()
+    finally:
+        reader_module._catalogue_v2_validator.cache_clear()
+
+
+def test_memory_reader_json_object_rejects_ambiguous_or_over_bound_json(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(raw, "synthetic reader object")
+
+
+def test_memory_reader_json_object_has_an_explicit_depth_boundary() -> None:
+    maximum_array_depth = 63  # plus the root object: 64 nested containers total
+    accepted = b'{"value":' + b"[" * maximum_array_depth + b"0" + b"]" * maximum_array_depth + b"}"
+    rejected = b'{"value":' + b"[" * (maximum_array_depth + 1) + b"0" + b"]" * (maximum_array_depth + 1) + b"}"
+
+    assert isinstance(MemoryReader._json_object(accepted, "bounded reader object"), dict)
+    with pytest.raises(
+        MemoryReadError,
+        match="bounded reader object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(rejected, "bounded reader object")
+
+
+def test_memory_reader_integer_limit_is_independent_of_cpython_setting() -> None:
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(0)
+        accepted = b'{"value":' + b"9" * 4300 + b"}"
+        parsed = MemoryReader._json_object(accepted, "bounded reader object")
+        assert parsed["value"].bit_length() > 0
+
+        for digit_count in (4301, 5000):
+            rejected = b'{"value":' + b"9" * digit_count + b"}"
+            with pytest.raises(
+                MemoryReadError,
+                match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+            ):
+                MemoryReader._json_object(rejected, "synthetic reader object")
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan-constant"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity-constant"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity-constant"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_memory_reader_json_object_rejects_non_finite_numbers(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(raw, "synthetic reader object")
+
+
+def test_memory_reader_json_depth_scanner_ignores_brackets_inside_strings() -> None:
+    raw = b'{"value":"' + b"[" * 100 + b'"}'
+    assert MemoryReader._json_object(raw, "synthetic reader object") == {
+        "value": "[" * 100
+    }
+
+
+
+def _typed_entity_revision_reader_port():
+    from sfra_memory.entity_registry import entity_id_for
+
+    files = {}
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "typed-entities",
+        "version": 1,
+        "status": "review",
+        "facets": [{
+            "facet_id": "entity.kind",
+            "parent_id": None,
+            "label": "Entity kind",
+            "definition": "Classification of a stable entity identity.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{"value_id": "person", "label": "Person"}],
+            "applies_to": ["entity"],
+            "cardinality": "many",
+        }],
+    }
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_digest = content_digest(taxonomy_raw)
+    taxonomy_path = "memory/v1/taxonomy/typed-entities-v1.json"
+    files[taxonomy_path] = taxonomy_raw
+
+    identity = {
+        "namespace": "sfra",
+        "entity_type": "person",
+        "identity_key": "fixture/person/ada",
+    }
+    entity_id = entity_id_for(**identity)
+
+    def entity_record(label, created_at, supersedes=None):
+        record = {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "record_kind": "entity",
+            "created_at": created_at,
+            "source": None,
+            "body": {
+                "label": label,
+                "content": "Synthetic entity description.",
+                "entity": {
+                    "entity_id": entity_id,
+                    **identity,
+                    "preferred_label": label,
+                    "aliases": [],
+                },
+            },
+            "facet_assignments": [],
+            "provenance": [{"origin": "synthetic_fixture"}],
+        }
+        if supersedes is not None:
+            record["supersedes"] = supersedes
+        record["record_id"] = logical_record_id(record, "record_id")
+        return record
+
+    first = entity_record("Ada", "2026-12-09T12:00:00Z")
+    legacy = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "entity",
+            "target_id": entity_id,
+            "content_hash": None,
+            "source_commit_sha": None,
+        },
+        "taxonomy": {
+            "taxonomy_id": "typed-entities",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_digest,
+        },
+        "facet_id": "entity.kind",
+        "value": "person",
+        "state": "proposed",
+        "origin": "model",
+        "confidence": 0.9,
+        "created_at": "2026-12-11T12:00:00Z",
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"evidence_type": "rule", "reference": "synthetic-legacy-revision-test"}],
+        "review": None,
+    }
+    legacy["assignment_id"] = logical_record_id(legacy, "assignment_id")
+
+    def add_object(value):
+        raw = canonical_json_bytes(value)
+        digest = content_digest(raw)
+        files[f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"] = raw
+        return digest
+
+    legacy_digest = add_object(legacy)
+    # The old immutable record may retain a hashless assignment reference.
+    # Its stable identity remains valid, while the assignment is surfaced on
+    # the latest revision in the Reader projection.
+    first["facet_assignments"] = [legacy_digest]
+    first.pop("record_id")
+    first["record_id"] = logical_record_id(first, "record_id")
+    latest = entity_record(
+        "Ada Lovelace",
+        "2026-12-10T12:00:00Z",
+        supersedes=first["record_id"],
+    )
+    first_digest = add_object(first)
+    latest_digest = add_object(latest)
+
+    exact = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "entity",
+            "target_id": entity_id,
+            "content_hash": first_digest,
+            "source_commit_sha": None,
+        },
+        "taxonomy": {
+            "taxonomy_id": "typed-entities",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_digest,
+        },
+        "facet_id": "entity.kind",
+        "value": "person",
+        "state": "proposed",
+        "origin": "model",
+        "confidence": 0.9,
+        "created_at": "2026-12-11T12:00:01Z",
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"evidence_type": "rule", "reference": "synthetic-exact-revision-test"}],
+        "review": None,
+    }
+    exact["assignment_id"] = logical_record_id(exact, "assignment_id")
+    exact_digest = add_object(exact)
+
+    head = "2" * 40
+    files[CATALOGUE] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+        "generation": 4,
+        "branch": BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "typed-entities",
+            "version": 1,
+            "path": taxonomy_path,
+            "sha256": taxonomy_digest,
+            "status": "review",
+        },
+        "source_snapshots": [],
+        "computation_artifacts": [],
+        "knowledge_records": [first_digest, latest_digest],
+        "interaction_records": [],
+        "facet_assignments": [legacy_digest, exact_digest],
+        "event_head": {
+            "sequence": 4,
+            "event_id": "typed-entity-revision",
+            "event_sha256": "sha256:" + "d" * 64,
+        },
+        "updated_at": "2026-12-11T12:00:00Z",
+    })
+
+    class Port:
+        def branch_head(self, branch="sfra-memory"):
+            assert branch == BRANCH
+            return head
+
+        def read_file(self, commit_sha, path):
+            assert commit_sha == head
+            return files.get(path)
+
+    return Port(), first["record_id"], latest["record_id"], exact, legacy
+
+
+def test_typed_entity_assignments_resolve_exact_and_legacy_revision_targets():
+    port, first_id, latest_id, exact, legacy = _typed_entity_revision_reader_port()
+
+    records = MemoryReader(port).list_knowledge_records()
+
+    assert [item["record"]["record_id"] for item in records] == [
+        first_id,
+        latest_id,
+    ]
+    assert records[0]["facet_assignments"] == [exact]
+    assert records[1]["facet_assignments"] == [legacy]
+
+
+def test_typed_relation_assignments_resolve_exact_and_legacy_revision_targets():
+    relation_id = "rel:synthetic-stable"
+    prior = {
+        "record_kind": "relation",
+        "record_id": "sha256:" + "1" * 64,
+        "body": {"relation": {"relation_id": relation_id}},
+    }
+    latest = {
+        "record_kind": "relation",
+        "record_id": "sha256:" + "2" * 64,
+        "body": {"relation": {"relation_id": relation_id}},
+    }
+    legacy_assignment = {
+        "target": {"target_type": "relation", "target_id": relation_id, "content_hash": None}
+    }
+    exact_assignment = {
+        "target": {
+            "target_type": "relation",
+            "target_id": relation_id,
+            "content_hash": "sha256:" + "1" * 64,
+        }
+    }
+
+    assert not MemoryReader._assignment_targets_record(
+        legacy_assignment,
+        prior,
+        object_sha256="sha256:" + "1" * 64,
+        legacy_latest_object_sha256="sha256:" + "2" * 64,
+    )
+    assert MemoryReader._assignment_targets_record(
+        legacy_assignment,
+        latest,
+        object_sha256="sha256:" + "2" * 64,
+        legacy_latest_object_sha256="sha256:" + "2" * 64,
+    )
+    assert MemoryReader._assignment_targets_record(
+        exact_assignment,
+        prior,
+        object_sha256="sha256:" + "1" * 64,
+        legacy_latest_object_sha256="sha256:" + "2" * 64,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        exact_assignment,
+        latest,
+        object_sha256="sha256:" + "2" * 64,
+        legacy_latest_object_sha256="sha256:" + "2" * 64,
+    )
+
+
+
+def test_memory_reader_catalogue_schema_loader_rejects_duplicate_schema_keys(
+    monkeypatch,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class PackagedResource:
+        def read_bytes(self):
+            return b'{"type":"object","type":"array"}'
+
+    class PackagedFiles:
+        def joinpath(self, *_parts):
+            return PackagedResource()
+
+    monkeypatch.setattr(reader_module, "files", lambda _package: PackagedFiles())
+    reader_module._catalogue_v2_validator.cache_clear()
+    try:
+        with pytest.raises(
+            MemoryReadError,
+            match="packaged v2 catalogue schema is missing or invalid",
+        ):
+            reader_module._catalogue_v2_validator()
+    finally:
+        reader_module._catalogue_v2_validator.cache_clear()
+
+
+
+def test_memory_reader_catalogue_validator_normalizes_recursive_validation(
+    monkeypatch,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class RecursiveValidator:
+        @staticmethod
+        def validate(_catalogue):
+            raise RecursionError("synthetic catalogue validation recursion overflow")
+
+    monkeypatch.setattr(
+        reader_module,
+        "_catalogue_v2_validator",
+        lambda: RecursiveValidator(),
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="v2 catalogue failed strict schema validation",
+    ):
+        reader_module._validate_catalogue_v2({})
+
+
+
+
+def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records() -> None:
+    from sfra_memory.entity_registry import entity_id_for, relation_id_for
+
+    port = ReaderPort(sample_record())
+    taxonomy_created_at = "2026-12-09T12:00:00Z"
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "reader.typed-fixture",
+        "version": 1,
+        "status": "active",
+        "facets": [
+            {
+                "facet_id": "entity.kind",
+                "parent_id": None,
+                "label": "Entity kind",
+                "definition": "A stable entity classification.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "person", "label": "Person"}],
+                "applies_to": ["entity"],
+                "cardinality": "many",
+            },
+            {
+                "facet_id": "relation.kind",
+                "parent_id": None,
+                "label": "Relation kind",
+                "definition": "A stable relation classification.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "membership", "label": "Membership"}],
+                "applies_to": ["relation"],
+                "cardinality": "many",
+            },
+        ],
+    }
+    taxonomy_path = "memory/v1/taxonomy/reader-typed-fixture.json"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_digest = content_digest(taxonomy_bytes)
+    port.files[taxonomy_path] = taxonomy_bytes
+
+    def add_object(value):
+        raw = canonical_json_bytes(value)
+        digest = content_digest(raw)
+        port.files[
+            f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+        ] = raw
+        return digest
+
+    def make_entity(
+        identity_key: str,
+        label: str,
+        created_at: str,
+        *,
+        supersedes: str | None = None,
+    ):
+        identity = {
+            "namespace": "reader-fixture",
+            "entity_type": "person",
+            "identity_key": identity_key,
+        }
+        entity = {
+            "entity_id": entity_id_for(**identity),
+            **identity,
+            "preferred_label": label,
+            "aliases": [],
+        }
+        record = {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "record_kind": "entity",
+            "created_at": created_at,
+            "source": None,
+            "body": {
+                "label": label,
+                "content": "Synthetic entity fixture.",
+                "entity": entity,
+            },
+            "facet_assignments": [],
+            "provenance": [{"origin": "synthetic_reader_test"}],
+        }
+        if supersedes is not None:
+            record["supersedes"] = supersedes
+        record["record_id"] = logical_record_id(record, "record_id")
+        return record
+
+    ada_v1 = make_entity(
+        "reader/person/ada",
+        "Synthetic Ada",
+        "2026-12-09T11:00:00Z",
+    )
+    ada_v2 = make_entity(
+        "reader/person/ada",
+        "Synthetic Ada Lovelace",
+        "2026-12-09T12:00:00Z",
+        supersedes=ada_v1["record_id"],
+    )
+    bob = make_entity(
+        "reader/person/bob",
+        "Synthetic Bob",
+        "2026-12-09T12:00:00Z",
+    )
+    ada_id = ada_v1["body"]["entity"]["entity_id"]
+    bob_id = bob["body"]["entity"]["entity_id"]
+
+    relation_type = "member_of"
+    relation_id = relation_id_for(relation_type, ada_id, bob_id, {})
+    relation_record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "relation",
+        "created_at": taxonomy_created_at,
+        "source": None,
+        "body": {
+            "label": "Synthetic membership relation",
+            "content": "Synthetic relation fixture.",
+            "relation": {
+                "relation_id": relation_id,
+                "relation_type": relation_type,
+                "source_entity_id": ada_id,
+                "target_entity_id": bob_id,
+                "qualifiers": {},
+            },
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_reader_test"}],
+    }
+    relation_record["record_id"] = logical_record_id(
+        relation_record,
+        "record_id",
+    )
+
+    ada_v1_digest = add_object(ada_v1)
+    ada_v2_digest = add_object(ada_v2)
+    bob_digest = add_object(bob)
+    relation_digest = add_object(relation_record)
+
+    def make_assignment(
+        target_type: str,
+        target_id: str,
+        facet_id: str,
+        value: str,
+        *,
+        content_hash: str | None = None,
+    ):
+        assignment = {
+            "format": "sfra.facet-assignment.v1",
+            "schema_version": 1,
+            "target": {
+                "target_type": target_type,
+                "target_id": target_id,
+                "content_hash": content_hash,
+                "source_commit_sha": None,
+            },
+            "taxonomy": {
+                "taxonomy_id": taxonomy["taxonomy_id"],
+                "version": taxonomy["version"],
+                "taxonomy_sha256": taxonomy_digest,
+            },
+            "facet_id": facet_id,
+            "value": value,
+            "state": "proposed",
+            "origin": "model",
+            "confidence": 0.91,
+            "created_at": taxonomy_created_at,
+            "valid_from": None,
+            "valid_until": None,
+            "supersedes": None,
+            "evidence": [{"evidence_type": "rule", "reference": "reader-test"}],
+            "review": None,
+        }
+        assignment["assignment_id"] = logical_record_id(
+            assignment,
+            "assignment_id",
+        )
+        return assignment
+
+    # Legacy hashless references resolve only onto the latest stable revision.
+    entity_assignment = make_assignment(
+        "entity",
+        ada_id,
+        "entity.kind",
+        "person",
+    )
+    # New references bind to the exact immutable object, not just the stable ID.
+    relation_assignment = make_assignment(
+        "relation",
+        relation_id,
+        "relation.kind",
+        "membership",
+        content_hash=relation_digest,
+    )
+    entity_assignment_digest = add_object(entity_assignment)
+    relation_assignment_digest = add_object(relation_assignment)
+
+    port.files[CATALOGUE] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+        "generation": 6,
+        "branch": BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": taxonomy["taxonomy_id"],
+            "version": taxonomy["version"],
+            "path": taxonomy_path,
+            "sha256": taxonomy_digest,
+            "status": "active",
+        },
+        "source_snapshots": [],
+        "computation_artifacts": [],
+        "knowledge_records": [
+            ada_v1_digest,
+            ada_v2_digest,
+            bob_digest,
+            relation_digest,
+        ],
+        "interaction_records": [],
+        "facet_assignments": [
+            entity_assignment_digest,
+            relation_assignment_digest,
+        ],
+        "event_head": {
+            "sequence": 1,
+            "event_id": "reader-typed-assignment-test",
+            "event_sha256": "sha256:" + "d" * 64,
+        },
+        "updated_at": taxonomy_created_at,
+    })
+
+    records = MemoryReader(port).list_knowledge_records()
+    by_id = {item["record"]["record_id"]: item for item in records}
+    assert by_id[ada_v1["record_id"]]["facet_assignments"] == []
+    assert by_id[ada_v2["record_id"]]["facet_assignments"] == [entity_assignment]
+    assert by_id[relation_record["record_id"]]["facet_assignments"] == [relation_assignment]
+    assert by_id[bob["record_id"]]["facet_assignments"] == []
+
+
+
+
+def test_assignment_targets_entity_record_require_matching_type_and_stable_id() -> None:
+    entity_id = "ent:synthetic"
+    record = {
+        "record_kind": "entity",
+        "record_id": "sha256:" + "1" * 64,
+        "body": {"entity": {"entity_id": entity_id}},
+    }
+
+    assert MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": record["record_id"]}},
+        record,
+    )
+
+
+
+def test_assignment_targets_relation_record_require_matching_type_and_stable_id() -> None:
+    relation_id = "rel:synthetic"
+    record = {
+        "record_kind": "relation",
+        "record_id": "sha256:" + "2" * 64,
+        "body": {"relation": {"relation_id": relation_id}},
+    }
+
+    assert MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": record["record_id"]}},
+        record,
+    )
+
+
+
+def test_generic_knowledge_record_cannot_match_typed_registry_targets() -> None:
+    entity_id = "ent:embedded-but-not-typed"
+    relation_id = "rel:embedded-but-not-typed"
+    record = {
+        "record_kind": "knowledge_note",
+        "record_id": "sha256:" + "3" * 64,
+        "body": {
+            "entity": {"entity_id": entity_id},
+            "relation": {"relation_id": relation_id},
+        },
+    }
+
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": record["record_id"]}},
+        record,
+    )
+
+
 
