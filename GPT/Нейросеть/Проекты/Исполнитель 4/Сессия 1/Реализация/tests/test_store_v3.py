@@ -2706,3 +2706,86 @@ def test_v3_facet_assignment_cardinality_one_conflict_fails_before_commit():
     assert port.head == before
     assert port.commits == 1
     assert len(port.snapshots) == 2
+
+
+def test_v3_writer_appends_authenticated_facet_review_as_single_lineage_successor():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    store = MemoryStore(port)
+
+    proposed = store.append_record_v3(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="v3-facet-review-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    reviewed_at = "2026-12-09T12:30:00Z"
+    review = make_candidate_assignment(
+        proposal["value"],
+        state="confirmed",
+        origin="reviewer",
+        created_at=reviewed_at,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": reviewed_at,
+            "outcome": "confirmed",
+        },
+    )
+    review["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    review["assignment_id"] = logical_record_id(review, "assignment_id")
+
+    confirmed = store.append_record_v3(
+        review,
+        record_kind="facet_assignment",
+        event_id="v3-facet-review-confirmed",
+        actor_type="user",
+        actor_id="owner",
+        created_at=reviewed_at,
+        target_type="facet_assignment",
+    )
+    assert confirmed.sequence == 2
+
+    snapshot = port.snapshots[confirmed.commit_sha]
+    lineage_head = json.loads(snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    lineage_root = json.loads(snapshot[lineage_head["lineage_root_path"]])
+    assert lineage_head["event_count"] == 2
+    assert lineage_head["assignment_event_count"] == 2
+    assert lineage_root["assignment_id_count"] == 2
+    assert lineage_root["reviewed_successor_count"] == 1
+    assert lineage_root["cardinality_group_count"] == 1
+
+    replay = store.append_record_v3(
+        review,
+        record_kind="facet_assignment",
+        event_id="v3-facet-review-confirmed",
+        actor_type="user",
+        actor_id="owner",
+        created_at=reviewed_at,
+        target_type="facet_assignment",
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == confirmed.commit_sha
+
+    audited = audit_event_ledger_stream(
+        port,
+        confirmed.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.facet_assignment_id_entries_verified == 2
+    assert audited.facet_assignment_cardinality_groups_verified == 1
