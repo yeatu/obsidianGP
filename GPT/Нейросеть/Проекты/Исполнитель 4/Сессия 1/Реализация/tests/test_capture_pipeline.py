@@ -368,7 +368,6 @@ def test_inbox_reader_rejects_hard_link_added_after_path_check_before_open(
 ) -> None:
     import os
 
-    from pathlib import Path
     from sfra_memory import write_request as write_request_module
     from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
 
@@ -384,8 +383,7 @@ def test_inbox_reader_rejects_hard_link_added_after_path_check_before_open(
 
     def link_before_open(file, flags, mode=0o777, *, dir_fd=None):
         nonlocal linked
-        candidate = Path(file) if isinstance(file, (str, bytes, os.PathLike)) else None
-        if dir_fd is None and candidate == target.resolve() and not linked:
+        if dir_fd is not None and file == "request.json" and not linked:
             os.link(target, outside)
             linked = True
         return original_open(file, flags, mode, dir_fd=dir_fd)
@@ -401,6 +399,56 @@ def test_inbox_reader_rejects_hard_link_added_after_path_check_before_open(
 
     assert linked is True
     assert outside.samefile(target)
+    assert body_reads == []
+
+
+def test_inbox_reader_rejects_intermediate_directory_symlink_swap_before_open(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    requests = root / "requests"
+    outside = tmp_path / "outside-requests"
+    requests.mkdir(parents=True)
+    outside.mkdir()
+    target = requests / "request.json"
+    outside_file = outside / "request.json"
+    target.write_bytes(b'{"request":"inside"}')
+    outside_file.write_bytes(b'{"request":"outside"}')
+
+    original_open = os.open
+    original_read = os.read
+    swapped = False
+    body_reads: list[int] = []
+
+    def swap_requests_before_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if dir_fd is not None and file == "requests" and not swapped:
+            os.rename(requests, root / "requests-original")
+            os.symlink(outside, requests, target_is_directory=True)
+            swapped = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    def recording_read(descriptor: int, size: int) -> bytes:
+        body_reads.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_requests_before_open)
+    monkeypatch.setattr(write_request_module.os, "read", recording_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input must not traverse symlinks or replaced directories",
+    ):
+        _read_regular_file(target, root, max_bytes=1024)
+
+    assert swapped is True
+    assert (root / "requests").is_symlink()
     assert body_reads == []
 
 
