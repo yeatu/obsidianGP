@@ -2747,7 +2747,7 @@ def test_query_summary_row_escapes_markdown_table_delimiters() -> None:
         "stable_node_id_on_fresh_build": True,
     }
 
-    assert "tasks/a\\\\|b.md" in format_query_summary_row(item)
+    assert "tasks/a\\|b.md" in format_query_summary_row(item)
 
 
 
