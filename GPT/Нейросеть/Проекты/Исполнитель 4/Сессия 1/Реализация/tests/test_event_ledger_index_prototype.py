@@ -80,6 +80,9 @@ def synthetic_id(number: int) -> str:
 
 
 class LedgerPort(CatalogueIndexReadPort):
+    # Immutable in-memory fixture; it never performs GitHub or network I/O.
+    network_backed = False
+
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)
         self.calls: list[tuple[str, str]] = []
@@ -87,6 +90,17 @@ class LedgerPort(CatalogueIndexReadPort):
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self.calls.append((commit_sha, path))
         return self.files.get(path)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes | None:
+        # The fixture is local and therefore consumes no simulated REST GETs.
+        return self.read_file(commit_sha, path)
 
 
 def persist_all_nodes(pair: EventLedgerIndexPair) -> dict[str, bytes]:
@@ -674,6 +688,7 @@ class AtomicEventLedgerPort:
         path: str,
         *,
         tree_get_budget,
+        request_budget=None,
     ) -> bytes | None:
         if commit_sha not in self.snapshots:
             raise ValueError("unknown immutable commit")
@@ -3941,7 +3956,9 @@ def test_streaming_audit_rejects_partial_exact_commit_blob_capability(
 
 def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() -> None:
     class BlobEntryAtomicEventLedgerPort(AtomicEventLedgerPort):
-        network_backed = True
+        # Seed the immutable snapshot locally; enable network budget enforcement
+        # only after the fixture is complete and the public Auditor is invoked.
+        network_backed = False
 
         def __init__(self, initial_head, initial_files):
             super().__init__(initial_head, initial_files)
@@ -4939,12 +4956,14 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         budgeted_read_budgets.append(tree_get_budget)
         return original_budgeted_read(
             commit_sha,
             path,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     def iter_file_entries(
@@ -4952,6 +4971,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         nonlocal inventory_started
         assert commit_sha == exact_commit
@@ -4971,7 +4991,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
                     blob_sha="a" * 40,
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
         assert entry.commit_sha == exact_commit
         blob_entry_reads.append(entry.path)
         raw = snapshot.get(entry.path)
@@ -5093,6 +5113,7 @@ def test_assignment_reference_inventory_rejects_network_path_only_adapter_before
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         tree_get_budget.consume()
         return original_read_file(commit_sha, path)
@@ -5161,6 +5182,7 @@ def test_network_terminal_inventory_rejects_incomplete_blob_entry_capability_bef
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         iterator_calls.append(prefix)
         raise AssertionError("half-advertised blob-entry capability must fail before iteration")
@@ -7685,40 +7707,43 @@ def test_event_ledger_network_reader_requires_budgets_even_when_all_trees_agree(
         )
 
 
-def test_event_ledger_root_loader_preserves_local_streaming_compatibility() -> None:
-    source_pair, descriptor = build_event_ledger_indexes([])
+def test_event_ledger_root_loader_accepts_nested_tree_budget_with_exact_api_ancestor() -> None:
+    source_pair, descriptor = build_event_ledger_indexes(
+        [(synthetic_id(1), event_sha(1)), (synthetic_id(2), event_sha(2))]
+    )
     port = LedgerPort(persist_all_nodes(source_pair))
+    api_budget = GitHubGetRequestBudget(256)
+    invocation_tree_budget = GitTreeRequestBudget(128, parent=api_budget)
+    namespace_tree_budget = invocation_tree_budget.child(
+        64,
+        purpose="synthetic EventLedger root namespace reads",
+    )
+    exact_path_tree_budget = namespace_tree_budget.child(
+        32,
+        purpose="synthetic EventLedger exact root reads",
+    )
 
     loaded = EventLedgerIndexPair.from_root_descriptor(
         port,
         "a" * 40,
         descriptor,
-        read_path_streaming=True,
+        tree_get_budget=exact_path_tree_budget,
+        request_budget=api_budget,
     )
 
-    assert loaded.ordered._read_path_streaming is True
-    assert loaded.event_ids._read_path_streaming is True
-    assert loaded.event_digests._read_path_streaming is True
-    assert loaded.payload_chunks._read_path_streaming is True
-
-
-def test_event_ledger_root_loader_does_not_let_local_streaming_flag_bypass_network_budgets() -> None:
-    source_pair, descriptor = build_event_ledger_indexes([])
-    port = LedgerPort(persist_all_nodes(source_pair))
-    port.network_backed = True
-
-    with pytest.raises(
-        EventLedgerIndexError,
-        match="network-backed event-ledger reads require linked Tree/API GET budgets",
-    ):
-        EventLedgerIndexPair.from_root_descriptor(
-            port,
-            "a" * 40,
-            descriptor,
-            read_path_streaming=True,
-        )
-
-    assert port.calls == []
+    assert loaded.commit_sha == "a" * 40
+    assert loaded.event_count == 2
+    assert loaded.validate() == 2
+    assert loaded.page(0, 2) == [
+        (1, event_sha(1)),
+        (2, event_sha(2)),
+    ]
+    assert port.calls
+    assert all(call[0] == "a" * 40 for call in port.calls)
+    assert exact_path_tree_budget.used == 0
+    assert namespace_tree_budget.used == 0
+    assert invocation_tree_budget.used == 0
+    assert api_budget.used == 0
 
 
 def test_event_ledger_root_loader_rejects_unlinked_budgets_before_node_reads() -> None:
@@ -7738,6 +7763,26 @@ def test_event_ledger_root_loader_rejects_unlinked_budgets_before_node_reads() -
             descriptor,
             tree_get_budget=tree_budget,
             request_budget=different_api_budget,
+        )
+
+    assert port.calls == []
+
+
+def test_event_ledger_root_loader_rejects_network_port_before_node_reads_without_budgets() -> None:
+    source_pair, descriptor = build_event_ledger_indexes(
+        [(synthetic_id(1), event_sha(1))],
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    port.network_backed = True
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
         )
 
     assert port.calls == []
@@ -7846,8 +7891,10 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
         ) -> bytes | None:
             assert tree_get_budget is tree_budget
             assert request_budget is api_budget
-            tree_get_budget.consume()
+            # Model the direct commit-tree lookup plus one Tree GET.
+            # The Tree scope consumes its own linked API-parent allowance.
             request_budget.consume()
+            tree_get_budget.consume()
             budgeted_calls.append((commit_sha, exact_path))
             return None
 
@@ -7868,5 +7915,6 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
 
     assert budgeted_calls == [("a" * 40, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)]
     assert unbudgeted_calls == []
-    assert api_budget.used == 1
+    # One direct commit lookup plus one Tree lookup are separate API GETs.
+    assert api_budget.used == 2
     assert tree_budget.used >= 1
