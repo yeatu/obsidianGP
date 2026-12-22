@@ -519,3 +519,85 @@ def test_reader_rejects_oversized_explicit_commit_sha_before_copy(tmp_path) -> N
 
     assert branch_head_calls == []
     assert read_calls == []
+
+
+def test_reader_rejects_hostile_bytes_subclass_at_exact_read_boundary() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    port = ReaderPort(sample_record())
+    original_read = port.read_file
+
+    def hostile_read(commit_sha, path):
+        raw = original_read(commit_sha, path)
+        if path == CATALOGUE and raw is not None:
+            return HostileBytes(raw)
+        return raw
+
+    port.read_file = hostile_read
+
+    with pytest.raises(
+        MemoryReadError,
+        match="exact-commit memory read did not return exact bytes",
+    ):
+        MemoryReader(port).list_interactions()
+
+
+def test_reader_rejects_hostile_bytes_subclass_from_streaming_reader() -> None:
+    class HostileBytes(bytes):
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    port = ReaderPort(sample_record())
+
+    def hostile_streaming_read(commit_sha, path):
+        assert commit_sha == HEAD
+        assert path == CATALOGUE
+        return HostileBytes(port.read_file(commit_sha, path))
+
+    port.read_file_streaming = hostile_streaming_read
+
+    with pytest.raises(
+        MemoryReadError,
+        match="exact-commit memory read did not return exact bytes",
+    ):
+        MemoryReader(port).list_interactions()
+
+
+def test_interaction_transcript_projector_rejects_hostile_bytes_before_decode() -> None:
+    from sfra_memory.reader import _JsonArrayObjectProjector
+
+    class HostileBytes(bytes):
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    projected = []
+    projector = _JsonArrayObjectProjector(projected.append)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript chunk is not exact bytes",
+    ):
+        projector.feed(HostileBytes(b"[]"))
+
+    assert projected == []
+
+
+def test_reader_normalizes_streaming_reader_capability_getter_failure() -> None:
+    class UnreadableStreamingReaderPort(ReaderPort):
+        @property
+        def read_file_streaming(self):
+            raise RuntimeError("untrusted streaming-reader capability getter")
+
+    with pytest.raises(
+        MemoryReadError,
+        match="exact-commit memory streaming-reader capability lookup failed",
+    ):
+        MemoryReader(UnreadableStreamingReaderPort(sample_record())).list_interactions()
