@@ -213,12 +213,11 @@ class AuditPort:
         taxonomy_raw = canonical_json_bytes(taxonomy)
         self.head = INITIAL_HEAD
         files = {
-            path: (json.dumps(schema, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            path: canonical_json_bytes(schema)
             for path, schema in _schema_bundle().items()
         }
-        taxonomy_raw = (json.dumps(taxonomy, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         files[TAXONOMY_PATH] = taxonomy_raw
-        files[CATALOGUE_PATH] = (json.dumps({
+        files[CATALOGUE_PATH] = canonical_json_bytes({
             "format": "sfra.memory.catalogue.v1",
             "schema_version": 1,
             "generation": 0,
@@ -238,15 +237,15 @@ class AuditPort:
             "facet_assignments": [],
             "event_head": None,
             "updated_at": None,
-        }, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        files[LEDGER_PATH] = (json.dumps({
+        })
+        files[LEDGER_PATH] = canonical_json_bytes({
             "format": "sfra.memory.event-head.v1",
             "schema_version": 1,
             "sequence": 0,
             "event_id": None,
             "event_sha256": None,
             "previous_event_sha256": None,
-        }, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        })
         self.snapshots = {self.head: files}
         self.commit_count = 0
 
@@ -1215,3 +1214,107 @@ def test_auditor_rejects_non_string_inventory_entries_before_deduplication():
         match="invalid non-string path",
     ):
         MemoryAuditor(MalformedInventoryPort()).audit()
+
+
+@pytest.mark.parametrize(
+    "capability",
+    ("branch_head_with_budget", "iter_file_entries", "read_blob_entry"),
+)
+def test_network_memory_auditor_normalizes_capability_getter_failures_before_reads(
+    capability: str,
+) -> None:
+    class UnreadableAuditPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def _branch_head(self, branch: str = BRANCH, *, request_budget):
+            self.calls.append("branch-head")
+            return "f" * 40
+
+        def _iter_file_entries(
+            self,
+            commit_sha: str,
+            prefix: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.calls.append("path-iterator")
+            return iter(())
+
+        def _read_blob_entry(self, entry, *, request_budget):
+            self.calls.append("blob-read")
+            return b"{}"
+
+        @property
+        def branch_head_with_budget(self):
+            if capability == "branch_head_with_budget":
+                raise RuntimeError("untrusted branch capability getter")
+            return self._branch_head
+
+        @property
+        def iter_file_entries(self):
+            if capability == "iter_file_entries":
+                raise RuntimeError("untrusted path iterator capability getter")
+            return self._iter_file_entries
+
+        @property
+        def read_blob_entry(self):
+            if capability == "read_blob_entry":
+                raise RuntimeError("untrusted blob reader capability getter")
+            return self._read_blob_entry
+
+    port = UnreadableAuditPort()
+    exact_commit = None if capability == "branch_head_with_budget" else "f" * 40
+    with pytest.raises(
+        MemoryAuditError,
+        match="network-backed memory audit capability lookup failed",
+    ) as exc:
+        MemoryAuditor(port, max_api_gets=16).audit(exact_commit)
+
+    assert "untrusted " not in str(exc.value)
+    assert port.calls == []
+
+@pytest.mark.parametrize(
+    ("path", "expected_error"),
+    [
+        (CATALOGUE_PATH, "memory catalogue is not stored in canonical JSON form"),
+        (LEDGER_PATH, "event ledger head is not stored in canonical JSON form"),
+        (
+            TAXONOMY_SCHEMA_PATH,
+            "facet-taxonomy.schema.json schema is not stored in canonical JSON form",
+        ),
+        (TAXONOMY_PATH, "taxonomy snapshot is not stored in canonical JSON form"),
+    ],
+    ids=("catalogue", "ledger-head", "taxonomy-schema", "taxonomy-snapshot"),
+)
+def test_auditor_rejects_noncanonical_v1_state_documents(
+    path: str,
+    expected_error: str,
+) -> None:
+    port = AuditPort()
+    raw = port.snapshots[port.head][path]
+    parsed = json.loads(raw.decode("utf-8"))
+    # Pretty JSON is semantically equivalent, but not the persisted canonical
+    # representation. The old Auditor accepted these bytes after json.loads().
+    port.snapshots[port.head][path] = (
+        json.dumps(parsed, ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8")
+
+    with pytest.raises(MemoryAuditError, match=expected_error):
+        MemoryAuditor(port).audit()
+
+
+def test_auditor_rejects_noncanonical_schema_bytes_before_schema_validation() -> None:
+    port = AuditPort()
+    raw = port.snapshots[port.head][EVENT_SCHEMA_PATH]
+    port.snapshots[port.head][EVENT_SCHEMA_PATH] = raw + b" "
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="event.schema.json schema is not stored in canonical JSON form",
+    ):
+        MemoryAuditor(port).audit()
+
