@@ -460,10 +460,12 @@ class MemoryAuditor:
             paths = tuple(self.port.list_paths(head, MEMORY_ROOT))
         except (AttributeError, TypeError, ValueError):
             raise MemoryAuditError("Git-data port cannot enumerate the exact memory snapshot") from None
+        if any(type(path) is not str for path in paths):
+            raise MemoryAuditError("memory tree returned an invalid non-string path")
+        if any(not path.startswith(MEMORY_ROOT) for path in paths):
+            raise MemoryAuditError("memory tree returned a path outside memory/v1")
         if len(paths) != len(set(paths)):
             raise MemoryAuditError("memory tree contains duplicate paths")
-        if any(not isinstance(path, str) or not path.startswith(MEMORY_ROOT) for path in paths):
-            raise MemoryAuditError("memory tree returned a path outside memory/v1")
         self._validate_snapshot_path_inventory(paths)
         path_set = set(paths)
 
