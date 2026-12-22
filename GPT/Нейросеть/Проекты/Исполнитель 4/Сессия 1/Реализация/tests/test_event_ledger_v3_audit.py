@@ -2444,6 +2444,7 @@ def test_event_ledger_stream_uses_one_captured_budget_reader_for_nested_indexes(
     class DynamicBudgetedReaderPort:
         def __init__(self) -> None:
             self.budgeted_getter_reads = 0
+            self.branch_head_getter_reads = 0
             self.request_budgets = []
             self.budgeted_paths: list[str] = []
 
@@ -2452,14 +2453,22 @@ def test_event_ledger_stream_uses_one_captured_budget_reader_for_nested_indexes(
             raise AssertionError("caller-controlled __class__ must not be inspected")
 
         def __getattr__(self, name):
-            if name in {"network_backed", "is_network_backed", "branch_head_with_budget"}:
+            if name in {"network_backed", "is_network_backed"}:
                 raise AttributeError(name)
+            if name == "branch_head_with_budget":
+                self.branch_head_getter_reads += 1
+                if self.branch_head_getter_reads > 1:
+                    raise RuntimeError("branch-head reader descriptor was resolved twice")
+                return self._branch_head_with_budget
             if name == "read_file_streaming_with_budget":
                 self.budgeted_getter_reads += 1
                 if self.budgeted_getter_reads > 1:
                     raise RuntimeError("budgeted reader descriptor was resolved twice")
                 return self._read_file_streaming_with_budget
             return getattr(delegate, name)
+
+        def _branch_head_with_budget(self, branch, *, request_budget):
+            raise AssertionError("audit must stay pinned to the supplied commit")
 
         def _read_file_streaming_with_budget(
             self,
@@ -2484,6 +2493,7 @@ def test_event_ledger_stream_uses_one_captured_budget_reader_for_nested_indexes(
     )
 
     assert port.budgeted_getter_reads == 1
+    assert port.branch_head_getter_reads == 1
     assert port.budgeted_paths
     assert port.request_budgets
     shared_budget = port.request_budgets[0]
