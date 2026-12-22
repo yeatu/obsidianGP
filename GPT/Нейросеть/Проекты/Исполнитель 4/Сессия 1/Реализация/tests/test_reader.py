@@ -1187,3 +1187,27 @@ def test_memory_reader_local_reader_falls_back_when_streaming_descriptor_raises(
     assert port.exact_getter_reads == 1
     assert port.branch_getter_reads == 1
     assert len(port.read_calls) >= 2
+
+
+def test_memory_reader_exact_commit_does_not_resolve_local_branch_head() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class ExactCommitOnlyLocalPort:
+        network_backed = False
+
+        @property
+        def branch_head(self):
+            raise AssertionError("an exact commit read must not resolve branch_head")
+
+        @property
+        def read_file_streaming(self):
+            return self._read_file_streaming
+
+        def _read_file_streaming(self, commit_sha: str, path: str):
+            return delegate.read_file(commit_sha, path)
+
+    reader = MemoryReader(ExactCommitOnlyLocalPort())
+    head, catalogue = reader._snapshot(HEAD)
+
+    assert head == HEAD
+    assert catalogue["branch"] == BRANCH
