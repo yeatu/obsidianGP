@@ -371,7 +371,7 @@ def test_integrity_validation_fails_closed_on_missing_or_modified_nodes() -> Non
 def test_catalogue_strict_json_parser_enforces_stable_bytes_depth_and_integer_bounds() -> None:
     previous_digit_limit = sys.get_int_max_str_digits()
     try:
-        sys.set_int_max_str_digits(0)
+        sys.set_int_max_str_digits(640)
         accepted_positive = b'{"value":' + b"9" * 4300 + b"}"
         accepted_negative = b'{"value":-' + b"9" * 4300 + b"}"
         assert _strict_json_object(accepted_positive, "synthetic catalogue")["value"] > 0
