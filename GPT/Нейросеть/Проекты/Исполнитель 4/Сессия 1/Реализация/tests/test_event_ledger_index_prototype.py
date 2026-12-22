@@ -8644,3 +8644,44 @@ def test_public_v2_local_inventory_uses_path_only_fallback_without_blob_reader()
         "memory/v1/interactions/chunks/",
         "memory/v1/artifacts/chunks/",
     ]
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+        (1, "unknown"),
+    ],
+)
+def test_event_ledger_audit_rejects_malformed_network_markers_before_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_paths.append(path)
+            return delegate.read_file(commit_sha, path)
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed EventLedger auditing requires read_file_streaming_with_budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            delegate.head,
+            page_size=1,
+        )
+
+    assert port.read_paths == []
+
