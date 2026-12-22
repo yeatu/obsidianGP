@@ -381,3 +381,8 @@ The W1 semantic pilot is not yet a unified runtime revision. As of the current e
 - Production synthetic-Issue isolation — PR #1640 at `89875c5c1b0f545a9712f6bc581763d0e7dd1629`; exact-head fixture and synthetic runs are pending and the pilot harness is queued.
 
 Integration gate: integrate and review the E2 and B1 runtime boundaries first; restack/rebase the pilot onto the resulting canonical `main`; resolve the hidden-HTML semantic-evidence gap; run all exact-head fixture/harness checks; keep the live source pilot manual and read-only; only then consider a separate production enablement decision. Do not treat individual PR green checks as evidence that the combined runtime tree is validated.
+
+
+### Hidden-HTML structural acceptance follow-up — 22 December 2026
+
+The hidden-HTML false-acceptance finding on W1 pilot PR #1648 is implemented in stacked [PR #1675](https://github.com/yeatu/obsidianGP/pull/1675), based on #1648 exact HEAD `3c01098c0ac172d11db406f73f8faecc803ce147`. It applies the existing hidden-HTML visibility projection to both Markdown heading and task-bullet inventories and adds tests for all ten hidden tags plus hidden subheading/bullet/bullet-count evidence. Exact follow-up HEAD: `a60a4edb2d27abfda632f43b57be42bf5e7ca9b5`. PR #1675 is Draft and has no exact-head CI result; it must be restacked if parent #1648 advances. No acceptance or live-source run is claimed.
