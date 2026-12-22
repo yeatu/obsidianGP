@@ -32,6 +32,7 @@ from sfra_memory.github_gitdata import (
     PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY,
     BranchConflict,
     GitHubGetRequestBudget,
+    GitBlobEntry,
     GitHubGitDataPort,
     GitTreeRequestBudget,
 )
@@ -196,7 +197,7 @@ def _candidate_port(port=None):
             raw = candidate.snapshots[commit_sha].get(exact_path)
             if raw is None:
                 raise KeyError(exact_path)
-            yield SimpleNamespace(
+            yield GitBlobEntry(
                 commit_sha=commit_sha,
                 path=exact_path,
                 blob_sha=git_blob_sha(raw),
@@ -846,6 +847,46 @@ def test_v3_writer_rejects_legacy_history_after_v3_bootstrap_without_commit(
         for commit_sha, exact_path, _tree_budget, _api_budget
         in port.budgeted_reads[reads_before:]
     )
+
+
+def test_v3_writer_rejects_duplicate_keys_in_candidate_catalogue_before_write() -> None:
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+    first = store.append_record_v3(
+        **_append_args("store-v3-canonical-catalogue-first", record, chunks)
+    )
+    assert first.sequence == 1
+
+    snapshot = port.snapshots[first.commit_sha]
+    catalogue_path = "memory/v1/catalogue/current.json"
+    raw = snapshot[catalogue_path]
+    assert b'"generation":1' in raw
+    snapshot[catalogue_path] = raw.replace(
+        b'"generation":1',
+        b'"generation":2,"generation":1',
+        1,
+    )
+
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+    next_record, next_chunks = _chunked_interaction()
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v2 catalogue is not canonical JSON",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                "store-v3-canonical-catalogue-second",
+                next_record,
+                next_chunks,
+            )
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
 
 
 def test_v3_writer_rejects_duplicate_keys_in_existing_event_ledger_head_before_write() -> None:

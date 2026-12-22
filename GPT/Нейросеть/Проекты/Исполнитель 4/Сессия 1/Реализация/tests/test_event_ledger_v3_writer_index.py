@@ -296,7 +296,17 @@ def test_v3_writer_normalizes_catalogue_preflight_lookup_error(monkeypatch: pyte
     def fail_get(_key: str) -> str | None:
         raise CatalogueIndexError("synthetic payload-map preflight read failure")
 
-    monkeypatch.setattr(writer._pair.payload_chunks, "get", fail_get)
+    tree_type = type(writer._pair.payload_chunks)
+    original_get = tree_type.get
+
+    def fail_payload_get(self, key: str) -> str | None:
+        if self is writer._pair.payload_chunks:
+            return fail_get(key)
+        return original_get(self, key)
+
+    # Patch the built-in type, not the exact tree instance. Instance-level
+    # method shadowing is intentionally rejected by the writer's boundary.
+    monkeypatch.setattr(tree_type, "get", fail_payload_get)
     with pytest.raises(EventLedgerV3WriterError, match="payload location index lookup failed"):
         writer.append_event(
             "event-preflight-failure",

@@ -35,6 +35,7 @@ from sfra_memory.github_gitdata import (
     BranchConflict,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
+    GitBlobEntry,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -1227,6 +1228,23 @@ def test_streaming_event_audit_rejects_duplicate_keys_in_exact_commit_record_sch
         audit_event_ledger_stream(port, exact_head, page_size=1)
 
 
+def test_streaming_event_audit_rejects_noncanonical_record_schema_bytes() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    exact_head = port.head
+    schema_path = "memory/v1/schemas/interaction-record.schema.json"
+    raw = port.snapshots[exact_head][schema_path]
+    # The JSON remains valid and has unique keys, but a leading space is not
+    # part of the canonical serializer output accepted by Store.
+    port.snapshots[exact_head][schema_path] = b" " + raw
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="required interaction_record schema is invalid",
+    ):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
 def test_streaming_event_ledger_auditor_rejects_missing_corrupt_event_and_payload() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
@@ -1704,11 +1722,16 @@ def append_candidate_taxonomy_event(
     reviewer: str | None = None,
     reviewed_at: str | None = None,
     actor_id: str = "yeatu",
+    snapshot_raw: bytes | None = None,
 ) -> str:
     from sfra_memory.event_ledger import prepare_event_ledger_commit
 
     pair = load_pair_from_atomic_port(port)
-    snapshot_bytes = canonical_json_bytes(snapshot)
+    snapshot_bytes = (
+        canonical_json_bytes(snapshot)
+        if snapshot_raw is None
+        else snapshot_raw
+    )
     snapshot_digest = content_digest(snapshot_bytes)
     taxonomy_id = snapshot["taxonomy_id"]
     version = snapshot["version"]
@@ -1839,6 +1862,79 @@ def test_streaming_event_audit_replays_taxonomy_proposal_activation_and_snapshot
     assert report.orphan_taxonomy_snapshot_count == 0
     assert report.event_record_file_count == 2
     assert report.orphan_event_record_count == 0
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_taxonomy_schema() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    raw = port.snapshots[port.head][schema_path]
+    assert b'"type":"object"' in raw
+    # json.loads() would keep the final "object" value and validate this schema.
+    port.snapshots[port.head][schema_path] = raw.replace(
+        b'"type":"object"',
+        b'"type":"array","type":"object"',
+        1,
+    )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="facet taxonomy schema is invalid"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_initial_taxonomy_snapshot() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    initial_path = "memory/v1/taxonomy/core-v1.json"
+    raw = port.snapshots[port.head][initial_path]
+    assert b'"version":1' in raw
+    port.snapshots[port.head][initial_path] = raw.replace(
+        b'"version":1',
+        b'"version":2,"version":1',
+        1,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="initial facet taxonomy snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_historical_taxonomy_snapshot() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Synthetic duplicate-key review proposal.",
+    })
+    raw = canonical_json_bytes(proposed)
+    assert b'"version":2' in raw
+    raw = raw.replace(
+        b'"version":2',
+        b'"version":3,"version":2',
+        1,
+    )
+    append_candidate_taxonomy_event(
+        port,
+        proposed,
+        event_id="taxonomy-proposal-duplicate-key",
+        event_type="facet_taxonomy_proposed",
+        created_at=created_at,
+        snapshot_raw=raw,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="taxonomy event snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
 
 
 def test_streaming_event_audit_rejects_taxonomy_proposal_with_wrong_parent_digest():
@@ -4042,7 +4138,7 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
                 raise ValueError("unknown immutable commit")
             for path in sorted(snapshot):
                 if path.startswith(prefix):
-                    yield SimpleNamespace(
+                    yield GitBlobEntry(
                         commit_sha=commit_sha,
                         path=path,
                         size=len(snapshot[path]),
@@ -4237,7 +4333,7 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
             snapshot = self.snapshots[commit_sha]
             for path in sorted(snapshot):
                 if path.startswith(prefix):
-                    yield SimpleNamespace(
+                    yield GitBlobEntry(
                         commit_sha=commit_sha,
                         path=path,
                         size=len(snapshot[path]),
@@ -5030,7 +5126,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         for reference_path in sorted(snapshot):
             if reference_path.startswith(prefix):
                 raw = snapshot[reference_path]
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=reference_path,
                     size=len(raw),
@@ -5300,7 +5396,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         tree_get_budget.consume()
         for entry_path in sorted(snapshot):
             if entry_path.startswith(prefix):
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=entry_path,
                     blob_sha="a" * 40,
@@ -6670,7 +6766,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         tree_get_budget.consume()
         for path in sorted(snapshot):
             if path.startswith(prefix):
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=path,
                     size=len(snapshot[path]),
@@ -8000,3 +8096,14 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     assert unbudgeted_calls == []
     assert api_budget.used == 2
     assert tree_budget.used >= 1
+
+
+def test_event_ledger_strict_json_parser_normalizes_non_finite_numbers() -> None:
+    from sfra_memory.event_ledger import _strict_json_object
+
+    for raw in (b'{"value":NaN}', b'{"value":1e10000}'):
+        with pytest.raises(
+            EventLedgerIndexError,
+            match="is not a canonical JSON object",
+        ):
+            _strict_json_object(raw, "synthetic EventLedger object")

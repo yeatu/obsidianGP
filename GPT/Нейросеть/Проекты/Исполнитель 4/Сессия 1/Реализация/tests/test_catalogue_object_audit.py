@@ -1035,3 +1035,34 @@ def test_audit_catalogue_objects_normalizes_unreadable_capabilities_before_reads
     assert api_budget.used == 0
     assert tree_budget.used == 0
 
+
+
+
+def test_catalogue_object_audit_rejects_duplicate_keys_in_packaged_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_object_audit as audit_module
+
+    ambiguous_schema = (
+        b'{"$schema":"https://json-schema.org/draft/2020-12/schema",'
+        b'"type":"array","type":"object"}'
+    )
+
+    class FakeSchemaResource:
+        def joinpath(self, _relative_path: str):
+            return self
+
+        def read_bytes(self) -> bytes:
+            return ambiguous_schema
+
+    monkeypatch.setattr(
+        audit_module,
+        "files",
+        lambda _package: FakeSchemaResource(),
+    )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="packaged catalogue-v2 schema is unavailable or invalid",
+    ):
+        audit_module._load_catalogue_v2_validator()

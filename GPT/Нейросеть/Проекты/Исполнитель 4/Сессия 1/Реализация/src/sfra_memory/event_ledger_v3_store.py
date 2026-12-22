@@ -158,7 +158,12 @@ def _read_exact(
 
 
 def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
-    return store._json_object(raw, label)
+    from .store import MemoryStoreError
+
+    value = store._json_object(raw, label)
+    if canonical_json_bytes(value) != raw:
+        raise MemoryStoreError(f"{label} is not canonical JSON")
+    return value
 
 
 def _validate_catalogue(catalogue: dict[str, Any]) -> None:
@@ -189,7 +194,12 @@ def _is_empty_legacy_event_head(
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
-    legacy = _parse_object(store, raw, "legacy event head") if raw is not None else None
+    if raw is None:
+        return False
+    try:
+        legacy = _parse_object(store, raw, "legacy event head")
+    except Exception:
+        return False
     return (
         isinstance(legacy, Mapping)
         and set(legacy) == {

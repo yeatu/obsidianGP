@@ -187,6 +187,7 @@ class FakeGitDataPort:
         self.read_paths = []
         self.read_paths_before_attestation = []
         self.trusted_commit_publications = 0
+        self.commit_request_budgets = []
 
     def branch_head(self, branch=BRANCH):
         assert branch == BRANCH
@@ -207,6 +208,7 @@ class FakeGitDataPort:
     ):
         self.provenance_reads.append((commit_sha, expected_parent_sha, request_budget))
         if request_budget is not None:
+            self.commit_request_budgets.append(request_budget)
             request_budget.consume()
         return self.trusted_memory_commit
 
@@ -228,6 +230,7 @@ class FakeGitDataPort:
         )
         self.read_paths_before_attestation.append(tuple(self.read_paths))
         if request_budget is not None:
+            self.commit_request_budgets.append(request_budget)
             request_budget.consume()
         if self.catalogue_root_attestation_mode == "missing":
             return None
@@ -380,6 +383,7 @@ class FakeGitDataPort:
             self.trusted_commit_publications += 1
             self.provenance_reads.append((next_sha, expected_head, request_budget))
             if request_budget is not None:
+                self.commit_request_budgets.append(request_budget)
                 request_budget.consume()
         current = dict(self.snapshots[self.head])
         current.update(updates)
@@ -1496,7 +1500,10 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     assert port.head == original_head
     assert port.commits == 0
-    assert len(port.budgeted_reads) == 2
+    # The branch-ref GET consumes the sole request first; the following
+    # exact schema read is charged as an attempt but rejected before I/O.
+    assert len(port.budgeted_branch_head_reads) == 1
+    assert len(port.budgeted_reads) == 1
     api_budget = port.budgeted_reads[0][3]
     assert api_budget is not None
     assert all(item[3] is api_budget for item in port.budgeted_reads)
@@ -3079,6 +3086,7 @@ def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
     })
     port.snapshots[port.head][LEDGER] = canonical_json_bytes(legacy)
     before = port.head
+    initial_v2_head = port.snapshots[before][EVENT_LEDGER_HEAD_PATH]
 
     with pytest.raises(MemoryStoreError, match="only a verified empty candidate catalogue"):
         MemoryStore(port).append_record_v2(
@@ -3092,7 +3100,7 @@ def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
         )
     assert port.head == before
     assert len(port.snapshots) == 1
-    assert EVENT_LEDGER_HEAD_PATH not in port.snapshots[before]
+    assert port.snapshots[before][EVENT_LEDGER_HEAD_PATH] == initial_v2_head
 
 
 def test_v2_writer_rejects_duplicate_keys_in_empty_legacy_event_head_before_write():
@@ -4020,6 +4028,67 @@ def test_v3_store_rejects_valid_but_wrong_attested_lineage_root_digest() -> None
     assert port.trusted_commit_publications == 0
 
 
+def test_v3_store_rejects_duplicate_keys_in_lineage_root_before_attestation_comparison() -> None:
+    from sfra_memory.facet_assignment_lineage import (
+        FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
+        FACET_ASSIGNMENT_LINEAGE_FORMAT,
+        facet_assignment_lineage_root_path,
+    )
+
+    port = make_v2_fake_port()
+    _seed_empty_lineage_sidecar(port)
+    original_head = port.head
+    snapshot = port.snapshots[original_head]
+    sidecar_head = json.loads(snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    old_path = sidecar_head["lineage_root_path"]
+    raw_root = snapshot[old_path]
+    root = json.loads(raw_root)
+    duplicate_root = raw_root.replace(
+        b'"format":"' + FACET_ASSIGNMENT_LINEAGE_FORMAT.encode("ascii") + b'"',
+        b'"format":"sfra.memory.facet-assignment-lineage-index.legacy",'
+        b'"format":"' + FACET_ASSIGNMENT_LINEAGE_FORMAT.encode("ascii") + b'"',
+        1,
+    )
+    assert duplicate_root != raw_root
+    new_root_sha = content_digest(duplicate_root)
+    new_root_path = facet_assignment_lineage_root_path(new_root_sha)
+    del snapshot[old_path]
+    snapshot[new_root_path] = duplicate_root
+    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = canonical_json_bytes({
+        "assignment_event_count": root["assignment_event_count"],
+        "event_count": sidecar_head["event_count"],
+        "event_ledger_root_sha256": sidecar_head["event_ledger_root_sha256"],
+        "format": FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
+        "lineage_root_path": new_root_path,
+        "lineage_root_sha256": new_root_sha,
+        "schema_version": 1,
+    })
+
+    before_head = port.head
+    before_commit_count = port.commits
+    with pytest.raises(
+        MemoryStoreError,
+        match="facet-assignment lineage root is not canonical JSON",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-noncanonical-lineage-root",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commit_count
+    assert not any(
+        path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
+        for _commit_sha, path in port.index_node_reads
+    )
+    assert port.trusted_commit_publications == 0
+
+
 @pytest.mark.parametrize("mutation", ["head", "root"])
 def test_v3_store_rejects_lineage_sidecar_mutation_after_attestation_before_node_reads(
     mutation: str,
@@ -4436,3 +4505,495 @@ def test_store_v2_rejects_branch_budget_only_adapter_before_any_reads() -> None:
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+
+def test_store_rejects_duplicate_keys_in_current_taxonomy_snapshot():
+    port = FakeGitDataPort()
+    seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    raw = snapshot[taxonomy_path]
+    assert b'"version":1' in raw
+    ambiguous = raw.replace(
+        b'"version":1',
+        b'"version":2,"version":1',
+        1,
+    )
+    snapshot[taxonomy_path] = ambiguous
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"]["sha256"] = content_digest(ambiguous)
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    taxonomy_ref = store._taxonomy_ref(catalogue)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="current taxonomy snapshot is not canonical JSON",
+    ):
+        store._read_current_taxonomy(port.head, taxonomy_ref)
+
+
+def test_store_rejects_duplicate_keys_in_facet_taxonomy_schema():
+    port = FakeGitDataPort()
+    seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    raw = snapshot[schema_path]
+    assert b'"type":"object"' in raw
+    snapshot[schema_path] = raw.replace(
+        b'"type":"object"',
+        b'"type":"array","type":"object"',
+        1,
+    )
+
+    store = MemoryStore(port)
+    catalogue = json.loads(snapshot[CATALOGUE])
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet taxonomy schema is not canonical JSON",
+    ):
+        store._read_current_taxonomy(
+            port.head,
+            store._taxonomy_ref(catalogue),
+        )
+
+
+def test_store_taxonomy_event_replay_rejects_duplicate_keys_in_historical_snapshot():
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    initial = json.loads(snapshot["memory/v1/taxonomy/core-v1.json"])
+    initial_raw = snapshot["memory/v1/taxonomy/core-v1.json"]
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+        "description": "Synthetic historical taxonomy snapshot.",
+    })
+    raw = canonical_json_bytes(proposed)
+    assert b'"version":2' in raw
+    ambiguous = raw.replace(
+        b'"version":2',
+        b'"version":3,"version":2',
+        1,
+    )
+    digest = content_digest(ambiguous)
+    taxonomy_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{digest.split(':', 1)[1]}.json"
+    )
+    event_id = "taxonomy-replay-duplicate-key"
+    metadata = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "review",
+        "taxonomy_path": taxonomy_path,
+    }
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": 1,
+        "event_type": "facet_taxonomy_proposed",
+        "created_at": created_at,
+        "actor": {"actor_type": "user", "actor_id": "owner"},
+        "target": {
+            "target_type": "facet_taxonomy",
+            "target_id": "sfra.core@v2",
+        },
+        "payload_sha256": digest,
+        "previous_event_sha256": None,
+        "metadata": metadata,
+    }
+    snapshot[taxonomy_path] = ambiguous
+    snapshot[f"memory/v1/events/{event_id}.json"] = canonical_json_bytes(event)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="existing taxonomy snapshot is not canonical JSON",
+    ):
+        MemoryStore(port)._replay_taxonomy_event(
+            port.head,
+            event_id=event_id,
+            event_type="facet_taxonomy_proposed",
+            taxonomy_id="sfra.core",
+            version=2,
+            actor_type="user",
+            actor_id="owner",
+            expected_digest=digest,
+            expected_metadata=metadata,
+            expected_event_created_at=created_at,
+        )
+
+
+
+def test_store_taxonomy_event_replay_rejects_duplicate_keys_in_event_record():
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    initial = json.loads(port.snapshots[port.head]["memory/v1/taxonomy/core-v1.json"])
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+        "description": "Synthetic taxonomy event replay.",
+    })
+    taxonomy_raw = canonical_json_bytes(proposed)
+    digest = content_digest(taxonomy_raw)
+    taxonomy_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{digest.split(':', 1)[1]}.json"
+    )
+    event_id = "taxonomy-replay-duplicate-event-key"
+    metadata = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "review",
+        "taxonomy_path": taxonomy_path,
+    }
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": 1,
+        "event_type": "facet_taxonomy_proposed",
+        "created_at": created_at,
+        "actor": {"actor_type": "user", "actor_id": "owner"},
+        "target": {
+            "target_type": "facet_taxonomy",
+            "target_id": "sfra.core@v2",
+        },
+        "payload_sha256": digest,
+        "previous_event_sha256": None,
+        "metadata": metadata,
+    }
+    raw_event = canonical_json_bytes(event)
+    assert b'"version":2' in raw_event
+    ambiguous_event = raw_event.replace(
+        b'"version":2',
+        b'"version":3,"version":2',
+        1,
+    )
+    snapshot = port.snapshots[port.head]
+    snapshot[taxonomy_path] = taxonomy_raw
+    snapshot[f"memory/v1/events/{event_id}.json"] = ambiguous_event
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="existing taxonomy event is not canonical JSON",
+    ):
+        MemoryStore(port)._replay_taxonomy_event(
+            port.head,
+            event_id=event_id,
+            event_type="facet_taxonomy_proposed",
+            taxonomy_id="sfra.core",
+            version=2,
+            actor_type="user",
+            actor_id="owner",
+            expected_digest=digest,
+            expected_metadata=metadata,
+            expected_event_created_at=created_at,
+        )
+
+
+@pytest.mark.parametrize("state_file", ["catalogue", "legacy_event_head"])
+def test_v1_store_rejects_duplicate_keys_in_catalogue_or_event_head_before_write(
+    state_file: str,
+) -> None:
+    port = FakeGitDataPort()
+    original_head = port.head
+    path = CATALOGUE if state_file == "catalogue" else LEDGER
+    raw = port.snapshots[original_head][path]
+    key = b'"generation":0' if state_file == "catalogue" else b'"sequence":0'
+    replacement = (
+        b'"generation":1,"generation":0'
+        if state_file == "catalogue"
+        else b'"sequence":1,"sequence":0'
+    )
+    assert key in raw
+    port.snapshots[original_head][path] = raw.replace(key, replacement, 1)
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="catalogue is not canonical JSON|event head is not canonical JSON",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-duplicate-state-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+
+def test_v1_taxonomy_proposal_rejects_duplicate_keys_in_legacy_event_head() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    candidate = candidate_assignment_taxonomy()
+    created_at = "2026-12-09T10:00:00Z"
+    candidate.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+    })
+    original_head = port.head
+    raw = port.snapshots[original_head][LEDGER]
+    assert b'"sequence":0' in raw
+    port.snapshots[original_head][LEDGER] = raw.replace(
+        b'"sequence":0',
+        b'"sequence":1,"sequence":0',
+        1,
+    )
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(MemoryStoreError, match="event head is not canonical JSON"):
+        MemoryStore(port).propose_taxonomy(
+            candidate,
+            event_id="taxonomy-proposal-duplicate-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at=created_at,
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+
+def test_v1_taxonomy_activation_rejects_duplicate_keys_in_legacy_event_head() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    created_at = "2026-12-09T10:00:00Z"
+    candidate = candidate_assignment_taxonomy()
+    candidate.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+    })
+    proposed = store.propose_taxonomy(
+        candidate,
+        event_id="taxonomy-proposal-before-duplicate-head",
+        actor_type="user",
+        actor_id="owner",
+        created_at=created_at,
+    )
+    snapshot = port.snapshots[proposed.commit_sha]
+    raw = snapshot[LEDGER]
+    ledger = json.loads(raw)
+    assert ledger["sequence"] == 1
+    snapshot[LEDGER] = raw.replace(
+        b'"sequence":1',
+        b'"sequence":2,"sequence":1',
+        1,
+    )
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(MemoryStoreError, match="event head is not canonical JSON"):
+        store.activate_taxonomy(
+            taxonomy_id="sfra.core",
+            version=2,
+            reviewer="owner",
+            reviewed_at="2026-12-09T10:15:00Z",
+            event_id="taxonomy-activation-duplicate-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T10:15:00Z",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+
+
+def test_v1_store_rejects_duplicate_keys_in_record_schema_before_commit() -> None:
+    port = FakeGitDataPort()
+    original_head = port.head
+    raw = port.snapshots[original_head][SCHEMA]
+    assert b'"type":"object"' in raw
+    port.snapshots[original_head][SCHEMA] = raw.replace(
+        b'"type":"object"',
+        b'"type":"array","type":"object"',
+        1,
+    )
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="record schema is not canonical JSON: interaction-record.schema.json",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-duplicate-record-schema-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+
+def test_v1_facet_assignment_append_rejects_duplicate_keys_in_pinned_taxonomy_before_commit() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    original_head = port.head
+    snapshot = port.snapshots[original_head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    raw = snapshot[taxonomy_path]
+    assert b'"version":1' in raw
+    ambiguous = raw.replace(
+        b'"version":1',
+        b'"version":2,"version":1',
+        1,
+    )
+    new_digest = content_digest(ambiguous)
+    snapshot[taxonomy_path] = ambiguous
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"]["sha256"] = new_digest
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    record = make_candidate_assignment()
+    record["taxonomy"]["taxonomy_sha256"] = new_digest
+    record["assignment_id"] = logical_record_id(record, "assignment_id")
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet assignment taxonomy is not canonical JSON",
+    ):
+        MemoryStore(port).append_record(
+            record,
+            record_kind="facet_assignment",
+            event_id="facet-assignment-duplicate-taxonomy-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T10:00:00Z",
+            target_type="facet_assignment",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+
+def test_facet_review_rejects_duplicate_keys_in_existing_assignment_object() -> None:
+    port = FakeGitDataPort()
+    record = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "assignment_id": "placeholder",
+    }
+    record["assignment_id"] = logical_record_id(record, "assignment_id")
+    raw = canonical_json_bytes(record)
+    assert b'"format":"sfra.facet-assignment.v1"' in raw
+    ambiguous = raw.replace(
+        b'"format":"sfra.facet-assignment.v1"',
+        b'"format":"sfra.legacy-facet-assignment.v1","format":"sfra.facet-assignment.v1"',
+        1,
+    )
+    digest = content_digest(ambiguous)
+    path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    port.snapshots[port.head][path] = ambiguous
+    catalogue = {"facet_assignments": [digest]}
+    incoming = {"state": "confirmed"}
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet review predecessor assignment is not canonical JSON",
+    ):
+        MemoryStore(port)._validate_facet_assignment_review_append(
+            port.head,
+            catalogue,
+            incoming,
+            actor_type="user",
+            actor_id="owner",
+            event_created_at="2026-12-09T12:00:00Z",
+        )
+
+
+def test_entity_registry_rejects_duplicate_keys_in_existing_knowledge_object() -> None:
+    port = FakeGitDataPort()
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "entity",
+        "record_id": "placeholder",
+    }
+    record["record_id"] = logical_record_id(record, "record_id")
+    raw = canonical_json_bytes(record)
+    assert b'"format":"sfra.knowledge-record.v1"' in raw
+    ambiguous = raw.replace(
+        b'"format":"sfra.knowledge-record.v1"',
+        b'"format":"sfra.legacy-knowledge-record.v1","format":"sfra.knowledge-record.v1"',
+        1,
+    )
+    digest = content_digest(ambiguous)
+    path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    port.snapshots[port.head][path] = ambiguous
+    catalogue = {"knowledge_records": [digest]}
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="existing knowledge record is not canonical JSON",
+    ):
+        MemoryStore(port)._validate_entity_registry_append(
+            port.head,
+            catalogue,
+            {"record_kind": "entity"},
+        )
+
+
+
+def test_store_json_object_rejects_non_finite_json_numbers() -> None:
+    store = MemoryStore(FakeGitDataPort())
+    with pytest.raises(MemoryStoreError, match="is not valid UTF-8 JSON"):
+        store._json_object(b'{"value":NaN}', "synthetic object")
+    with pytest.raises(MemoryStoreError, match="is not valid UTF-8 JSON"):
+        store._json_object(b'{"value":1e10000}', "synthetic object")
