@@ -663,3 +663,55 @@ def test_stream_auditor_does_not_skip_duplicate_normalized_record_kind_keys() ->
 
     assert audit.entity_revision_count == 0
     assert audit.relation_revision_count == 0
+
+
+def test_entity_registry_stream_snapshots_mapping_without_reading_instance_class() -> None:
+    from collections.abc import Mapping
+
+    source = entity_record("hostile-instance-class-mapping", "Hostile Mapping")
+
+    class HostileClassMapping(Mapping):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled mapping __class__ must not be read")
+
+        def __getitem__(self, key):
+            return source[key]
+
+        def __iter__(self):
+            return iter(source)
+
+        def __len__(self):
+            return len(source)
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(HostileClassMapping())
+
+    assert audit.validate() == {
+        "entity_revision_count": 1,
+        "entity_count": 1,
+        "relation_revision_count": 0,
+        "relation_count": 0,
+    }
+
+
+def test_entity_registry_stream_normalizes_hostile_string_subclass_without_instance_class_lookup() -> None:
+    class HostileText(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled string __class__ must not be read")
+
+    source = entity_record("hostile-instance-class-string", "Hostile Text")
+    source[HostileText("record_kind")] = HostileText("entity")
+    del source["record_kind"]
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(source)
+
+    assert audit.validate() == {
+        "entity_revision_count": 1,
+        "entity_count": 1,
+        "relation_revision_count": 0,
+        "relation_count": 0,
+    }
+
