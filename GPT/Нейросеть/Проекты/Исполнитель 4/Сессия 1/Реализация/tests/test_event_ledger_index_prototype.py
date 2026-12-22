@@ -8531,3 +8531,14 @@ def test_public_v2_local_inventory_falls_back_when_blob_entry_pair_is_partial() 
     ]
 
 
+def test_event_ledger_network_classifier_does_not_read_untrusted_class_attribute() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class HostilePort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+    assert is_network_backed_gitdata_port(HostilePort()) is True
