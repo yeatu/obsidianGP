@@ -162,7 +162,10 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         descriptors: list[int] = []
         identities: list[tuple[int, int]] = []
         try:
-            current = os.open(os.path.sep, directory_flags)
+            try:
+                current = os.open(os.path.sep, directory_flags)
+            except OSError:
+                raise MemoryWriteRequestError(failure_message) from None
             descriptors.append(current)
             for component in components:
                 try:
@@ -171,6 +174,10 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
                         directory_flags,
                         dir_fd=current,
                     )
+                except OSError:
+                    raise MemoryWriteRequestError(failure_message) from None
+                descriptors.append(child)
+                try:
                     opened = os.fstat(child)
                     named = os.stat(
                         component,
@@ -185,9 +192,7 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
                     or not stat.S_ISDIR(named.st_mode)
                     or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
                 ):
-                    os.close(child)
                     raise MemoryWriteRequestError(failure_message)
-                descriptors.append(child)
                 identities.append((opened.st_dev, opened.st_ino))
                 current = child
             return descriptors, identities
