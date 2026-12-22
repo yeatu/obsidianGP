@@ -4426,3 +4426,59 @@ def test_v3_legacy_lineage_bootstrap_detects_assignment_event_type_prefix() -> N
         "a" * 40,
         LegacyEventPair(),
     ) is True
+
+
+def test_v3_auditor_rejects_overlapping_cardinality_values_even_with_future_representative(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+    from sfra_memory.event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-09T10:00:00Z",
+    )
+    first["valid_from"] = "2026-12-01T00:00:00Z"
+    first["valid_until"] = "2026-12-10T00:00:00Z"
+    first["assignment_id"] = logical_record_id(first, "assignment_id")
+    store.append_record_v3(
+        **_v3_assignment_args(first, "store-v3-audit-overlap-first")
+    )
+
+    # Deliberately bypass only the Store's cardinality decision to simulate a
+    # corrupt/legacy writer. Taxonomy, record schema, event and lineage checks
+    # remain enabled; the exact-commit Auditor must detect the conflict.
+    monkeypatch.setattr(
+        store_module,
+        "validate_cardinality_one_assignment",
+        lambda *args, **kwargs: True,
+    )
+    conflicting = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-09T10:05:00Z",
+    )
+    conflicting["valid_from"] = "2026-12-09T23:59:59Z"
+    conflicting["valid_until"] = "2026-12-15T00:00:00Z"
+    conflicting["assignment_id"] = logical_record_id(conflicting, "assignment_id")
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            conflicting,
+            "store-v3-audit-overlap-conflicting",
+        )
+    )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="single-cardinality facet"):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            page_size=1,
+            scan_orphan_event_records=True,
+            scan_orphan_facet_assignment_references=True,
+            scan_catalogue_objects=True,
+        )
