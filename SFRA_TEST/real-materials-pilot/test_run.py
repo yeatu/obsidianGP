@@ -947,3 +947,60 @@ def test_inline_code_is_visible_semantically_but_not_counted_as_markdown_structu
     assert "literal code token" in visible
     assert headings(raw_text) == {"Visible heading"}
     assert bullets(raw_text) == ("- [ ] Visible task",)
+
+
+
+def test_w1_filter_projection_exempts_required_context_but_checks_retrieval_candidates():
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    items = [
+        {
+            "source_path": "Projects/Parent.md",
+            "raw_text": "Context without a task marker.",
+            "inclusion_reason": "required_parent_context",
+        },
+        {
+            "source_path": "Projects/Task.md",
+            "raw_text": "## Tasks\n- [ ] requested task",
+            "inclusion_reason": "retrieval_candidate",
+        },
+        {
+            "source_path": "Projects/Dependency.md",
+            "raw_text": "Required dependency without a task marker.",
+            "inclusion_reason": "required_dependency",
+        },
+    ]
+
+    assert verify(
+        "required-context-filter",
+        items,
+        literal_line_markers=("- [ ] ",),
+        allow_required_context=True,
+    ) == 3
+
+
+def test_w1_filter_projection_rejects_unknown_inclusion_reason_and_still_excludes_paths():
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    with pytest.raises(PilotFailure, match="unsupported inclusion reason"):
+        verify(
+            "unknown-inclusion-reason",
+            [{
+                "source_path": "Projects/Other.md",
+                "raw_text": "No marker",
+                "inclusion_reason": "unknown",
+            }],
+            literal_line_markers=("- [ ] ",),
+            allow_required_context=True,
+        )
+
+    with pytest.raises(PilotFailure, match="explicitly excluded path"):
+        verify(
+            "required-context-exclusion",
+            [{
+                "source_path": "Projects/Parent.md",
+                "raw_text": "Context without a marker",
+                "inclusion_reason": "required_parent_context",
+            }],
+            excluded_paths=("Projects/Parent.md",),
+            literal_line_markers=("- [ ] ",),
+            allow_required_context=True,
+        )
