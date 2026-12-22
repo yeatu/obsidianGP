@@ -478,6 +478,57 @@ def test_sidecar_head_is_bound_to_exact_event_ledger_root_and_count() -> None:
         )
 
 
+def test_local_lineage_reference_reads_reuse_direct_reader_when_optional_streaming_is_unavailable() -> None:
+    class ExplicitLocalPortWithUnavailableOptionalReaders(MemoryPort):
+        network_backed = False
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.reference_reads: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local lineage must not resolve unused budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise AssertionError("unavailable local streaming reader must fall back")
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            if path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX):
+                self.reference_reads.append(path)
+            return super().read_file(commit_sha, path)
+
+    port = ExplicitLocalPortWithUnavailableOptionalReaders()
+    index = make_index()
+    assignment_id = sha(b"local-lineage-reader-snapshot-assignment-id")
+    assignment_sha = sha(b"local-lineage-reader-snapshot-assignment")
+    assert index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"local-lineage-reader-snapshot-event"),
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(index, port)
+
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    reference = reopened.get_assignment_reference(assignment_id)
+
+    assert reference is not None
+    assert reference.assignment_sha256 == assignment_sha
+    assert port.budgeted_getter_reads == 0
+    assert port.streaming_getter_reads == 1
+    assert len(port.reference_reads) == 1
+
+
 def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets() -> None:
     class BudgetedMemoryPort(MemoryPort):
         def __init__(self) -> None:
