@@ -21,6 +21,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
+    MAX_MEMORY_PATH_LENGTH,
     GitBlobEntry,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
@@ -699,15 +700,62 @@ class MemoryAuditor:
             raise MemoryAuditError("memory commit SHA is invalid")
 
         try:
-            paths = tuple(self.port.list_paths(head, MEMORY_ROOT))
-        except (AttributeError, TypeError, ValueError):
-            raise MemoryAuditError("Git-data port cannot enumerate the exact memory snapshot") from None
-        if any(type(path) is not str for path in paths):
-            raise MemoryAuditError("memory tree returned an invalid non-string path")
-        if any(not path.startswith(MEMORY_ROOT) for path in paths):
-            raise MemoryAuditError("memory tree returned a path outside memory/v1")
-        if len(paths) != len(set(paths)):
-            raise MemoryAuditError("memory tree contains duplicate paths")
+            path_iterator = iter(self.port.list_paths(head, MEMORY_ROOT))
+        except Exception:
+            raise MemoryAuditError(
+                "Git-data port cannot enumerate the exact memory snapshot"
+            ) from None
+        observed_paths: list[str] = []
+        observed_path_set: set[str] = set()
+        total_path_bytes = 0
+        while True:
+            try:
+                path = next(path_iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise MemoryAuditError(
+                    "Git-data port cannot enumerate the exact memory snapshot"
+                ) from None
+            if len(observed_paths) >= _MAX_MEMORY_AUDIT_PATHS:
+                raise MemoryAuditError(
+                    "memory snapshot exceeded the configured path inventory limit"
+                )
+            if type(path) is not str:
+                raise MemoryAuditError("memory tree returned an invalid non-string path")
+            # Bound exact built-in strings before split/encoding can allocate
+            # memory proportional to an attacker-controlled local path.
+            if len(path) > MAX_MEMORY_PATH_LENGTH:
+                raise MemoryAuditError(
+                    "memory tree path exceeds the configured path length limit"
+                )
+            if not path.startswith(MEMORY_ROOT):
+                raise MemoryAuditError("memory tree returned a path outside memory/v1")
+            if (
+                "\\" in path
+                or "\x00" in path
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+            ):
+                raise MemoryAuditError("memory tree returned an invalid path")
+            # Keep local adapters under the same per-path and aggregate inventory
+            # budgets as network adapters. The character ceiling above is checked
+            # before path splitting or UTF-8 encoding.
+            try:
+                path_size = len(path.encode("utf-8", errors="strict"))
+            except UnicodeEncodeError:
+                raise MemoryAuditError(
+                    "memory tree contains a non-UTF-8 path"
+                ) from None
+            if path_size > _MAX_MEMORY_AUDIT_PATH_BYTES - total_path_bytes:
+                raise MemoryAuditError(
+                    "memory snapshot exceeded the configured path-byte inventory limit"
+                )
+            if path in observed_path_set:
+                raise MemoryAuditError("memory tree contains duplicate paths")
+            observed_paths.append(path)
+            observed_path_set.add(path)
+            total_path_bytes += path_size
+        paths = tuple(observed_paths)
         self._validate_snapshot_path_inventory(paths)
         path_set = set(paths)
 

@@ -1144,6 +1144,81 @@ def test_auditor_rejects_relation_event_before_entity_endpoints() -> None:
     with pytest.raises(MemoryAuditError, match="relation endpoints are invalid"):
         MemoryAuditor(port).audit()
 
+def test_local_memory_audit_bounds_path_inventory_before_materializing_all_paths(monkeypatch):
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_MEMORY_AUDIT_PATHS", 2)
+    port = AuditPort()
+    yielded = 0
+
+    def oversized_inventory(commit_sha, prefix="memory/v1/"):
+        nonlocal yielded
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        for index in range(10):
+            yielded += 1
+            yield f"memory/v1/unknown/{index}"
+
+    port.list_paths = oversized_inventory
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured path inventory limit",
+    ):
+        MemoryAuditor(port).audit()
+
+    # One-item lookahead rejects the first entry beyond the configured bound.
+    assert yielded == 3
+
+
+def test_local_memory_audit_bounds_aggregate_path_bytes_before_file_reads(monkeypatch):
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_MEMORY_AUDIT_PATH_BYTES", 200)
+    port = AuditPort()
+    yielded = 0
+
+    def oversized_path_inventory(commit_sha, prefix="memory/v1/"):
+        nonlocal yielded
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        for suffix in ("a" * 80, "b" * 80, "c" * 30):
+            yielded += 1
+            yield "memory/v1/" + suffix
+
+    port.list_paths = oversized_path_inventory
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured path-byte inventory limit",
+    ):
+        MemoryAuditor(port).audit()
+
+    assert yielded == 3
+
+
+@pytest.mark.parametrize(
+    "invalid_path",
+    [
+        "memory/v1/events/../catalogue/current.json",
+        "memory/v1/events" + chr(92) + "entry.json",
+        "memory/v1/events/" + chr(0) + "entry.json",
+        "memory/v1/events//entry.json",
+    ],
+)
+def test_local_memory_audit_rejects_noncanonical_inventory_paths_before_reads(
+    invalid_path: str,
+) -> None:
+    port = AuditPort()
+
+    def invalid_inventory(commit_sha, prefix="memory/v1/"):
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        yield invalid_path
+
+    port.list_paths = invalid_inventory
+    with pytest.raises(MemoryAuditError, match="memory tree returned an invalid path"):
+        MemoryAuditor(port).audit()
+
+
 def test_network_backed_audit_bounds_path_inventory_during_streaming(monkeypatch):
     from sfra_memory import auditor as auditor_module
 
@@ -1776,3 +1851,73 @@ def test_memory_auditor_record_validator_normalizes_recursive_schema_walker_fail
 
     with pytest.raises(MemoryAuditError, match="synthetic record failed its versioned schema"):
         MemoryAuditor._validate(RecursiveValidator(), {}, "synthetic record")
+
+
+def test_local_memory_audit_rejects_oversized_path_before_component_split_allocation(
+    monkeypatch,
+) -> None:
+    import tracemalloc
+
+    from sfra_memory import auditor as auditor_module
+
+    port = AuditPort()
+    oversized_path = "memory/v1/" + ("component/" * 50_000)
+
+    def oversized_inventory(commit_sha, prefix="memory/v1/"):
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        yield oversized_path
+
+    def unexpected_file_read(_commit_sha, _path):
+        pytest.fail("oversized path must be rejected before any memory file read")
+
+    port.list_paths = oversized_inventory
+    port.read_file = unexpected_file_read
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            MemoryAuditError,
+            match="configured path length limit",
+        ):
+            MemoryAuditor(port).audit()
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def test_local_memory_audit_rejects_nul_path_before_namespace_inventory_validation(
+    monkeypatch,
+) -> None:
+    from sfra_memory import auditor as auditor_module
+
+    port = AuditPort()
+    nul_path = "memory/v1/events/" + chr(0) + "entry.json"
+
+    def invalid_inventory(commit_sha, prefix="memory/v1/"):
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        yield nul_path
+
+    port.list_paths = invalid_inventory
+
+    def unexpected_namespace_validation(_paths):
+        pytest.fail("NUL path must be rejected before the general namespace pass")
+
+    monkeypatch.setattr(
+        auditor_module.MemoryAuditor,
+        "_validate_snapshot_path_inventory",
+        staticmethod(unexpected_namespace_validation),
+    )
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="memory tree returned an invalid path",
+    ):
+        MemoryAuditor(port).audit()
