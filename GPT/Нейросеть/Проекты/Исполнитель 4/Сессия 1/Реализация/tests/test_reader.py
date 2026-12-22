@@ -698,3 +698,136 @@ def test_reader_normalizes_streaming_reader_capability_getter_failure() -> None:
         match="exact-commit memory streaming-reader capability lookup failed",
     ):
         MemoryReader(UnreadableStreamingReaderPort(sample_record())).list_interactions()
+
+
+def _budgeted_network_reader_port():
+    catalogue = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+        "generation": 0,
+        "branch": BRANCH,
+        "root": "memory/v1",
+        "knowledge_records": [],
+        "interaction_records": [],
+        "facet_assignments": [],
+        "computation_artifacts": [],
+    })
+
+    class BudgetedNetworkReaderPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.files = {CATALOGUE: catalogue}
+            self.api_budget = None
+            self.tree_budget = None
+            self.file_reads: list[str] = []
+            self.branch_head_calls = 0
+
+        def branch_head_with_budget(self, branch: str, *, request_budget):
+            assert branch == BRANCH
+            self.branch_head_calls += 1
+            self.api_budget = request_budget
+            request_budget.consume()
+            return HEAD
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == HEAD
+            self.api_budget = request_budget
+            self.tree_budget = tree_get_budget
+            # One exact read models one uncached Tree request plus one blob
+            # request. Tree consumption also charges its linked API parent.
+            tree_get_budget.consume()
+            request_budget.consume()
+            self.file_reads.append(path)
+            return self.files.get(path)
+
+    return BudgetedNetworkReaderPort()
+
+
+def test_network_backed_reader_shares_one_api_budget_across_branch_and_snapshot_reads() -> None:
+    port = _budgeted_network_reader_port()
+    reader = MemoryReader(port, max_api_gets=8)
+
+    # The CLI resolves an optional moving branch through this same proxy.
+    commit_sha = reader.port.branch_head(BRANCH)
+    page = reader.read_catalogue_page(
+        "knowledge_records",
+        commit_sha=commit_sha,
+    )
+
+    assert page["items"] == []
+    assert port.branch_head_calls == 1
+    assert port.file_reads == [CATALOGUE]
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.tree_budget.parent is port.api_budget
+    assert port.api_budget.used == 3
+    assert port.tree_budget.used == 1
+
+
+def test_network_backed_reader_stops_before_exact_read_when_shared_api_budget_is_exhausted() -> None:
+    port = _budgeted_network_reader_port()
+    reader = MemoryReader(port, max_api_gets=1)
+
+    assert reader.port.branch_head(BRANCH) == HEAD
+    with pytest.raises(MemoryReadError, match="shared GitHub GET budget"):
+        reader.read_catalogue_page(
+            "knowledge_records",
+            commit_sha=HEAD,
+        )
+
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.api_budget.used == 1
+    assert port.tree_budget.used == 0
+    assert port.file_reads == []
+
+
+@pytest.mark.parametrize("invalid_limit", [True, 0, -1, 4097, 1.5, "10"])
+def test_memory_reader_rejects_invalid_shared_api_get_budget_before_adapter_reads(
+    invalid_limit,
+) -> None:
+    port = _budgeted_network_reader_port()
+
+    with pytest.raises(MemoryReadError, match="maximum MemoryReader API GETs"):
+        MemoryReader(port, max_api_gets=invalid_limit)
+
+    assert port.branch_head_calls == 0
+    assert port.file_reads == []
+
+
+def test_memory_reader_keeps_explicit_local_adapters_unwrapped() -> None:
+    port = ReaderPort(sample_record())
+    reader = MemoryReader(port)
+    assert reader.port is port
+
+
+def test_memory_read_cli_commands_expose_shared_api_get_budget() -> None:
+    from sfra_memory.cli import _parser
+
+    parser = _parser()
+    commands = [
+        ("query-artifacts", []),
+        ("query-knowledge", []),
+        ("list-entities", []),
+        ("resolve-entity", ["--identifier", "entity:test"]),
+        ("query-relations", []),
+        ("query-memory", []),
+        ("facet-review-queue", []),
+        (
+            "facet-review-preview",
+            ["--assignment-id", "sha256:" + "a" * 64, "--outcome", "confirmed"],
+        ),
+    ]
+    for command, extra in commands:
+        defaults = parser.parse_args([command, *extra])
+        explicit = parser.parse_args([command, *extra, "--max-api-gets", "37"])
+        assert defaults.max_api_gets == 800
+        assert explicit.max_api_gets == 37
