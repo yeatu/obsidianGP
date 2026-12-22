@@ -2397,3 +2397,55 @@ def test_event_ledger_exact_read_rejects_bytes_subclasses_before_parser_methods(
         match="exact-commit EventLedger read did not return exact bytes",
     ):
         audit_event_ledger_stream(port, result.commit_sha, page_size=1)
+
+
+@pytest.mark.parametrize(
+    "capability",
+    (
+        "read_file_streaming",
+        "read_file",
+        "read_file_streaming_with_budget",
+        "iter_file_entries",
+        "read_blob_entry",
+        "iter_paths",
+    ),
+)
+def test_event_ledger_stream_normalizes_capability_getters_before_reads(
+    capability: str,
+) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class UnreadableCapabilityPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def __getattr__(self, name):
+            if name == capability:
+                raise RuntimeError("untrusted EventLedger capability getter")
+            if name == "read_file_streaming" and capability == "read_file":
+                return None
+            value = getattr(delegate, name)
+            if callable(value):
+                def tracked(*args, **kwargs):
+                    self.calls.append(name)
+                    return value(*args, **kwargs)
+                return tracked
+            return value
+
+    port = UnreadableCapabilityPort()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="event-ledger audit adapter capability lookup failed",
+    ) as exc:
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+        )
+
+    assert "untrusted " not in str(exc.value)
+    assert port.calls == []

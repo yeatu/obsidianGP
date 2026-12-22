@@ -2147,9 +2147,21 @@ def audit_event_ledger_stream(
             "to bound exact-prefix EventLedger replay"
         )
 
-    read_exact_file_legacy = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file_legacy):
-        read_exact_file_legacy = getattr(port, "read_file", None)
+    def read_port_capability(name: str):
+        try:
+            capability = getattr(port, name, None)
+        except Exception:
+            raise EventLedgerStreamAuditError(
+                "event-ledger audit adapter capability lookup failed"
+            ) from None
+        return capability if callable(capability) else None
+
+    # Capture the adapter read surface once, before branch, Tree or blob access.
+    # This normalizes hostile descriptor getters and prevents one audit from
+    # switching implementations midway through replay or physical inventory.
+    read_exact_file_legacy = read_port_capability("read_file_streaming")
+    if read_exact_file_legacy is None:
+        read_exact_file_legacy = read_port_capability("read_file")
 
     from .github_gitdata import (
         GitHubGetRequestBudget,
@@ -2160,7 +2172,10 @@ def audit_event_ledger_stream(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
-    budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
+    budgeted_exact_read = read_port_capability("read_file_streaming_with_budget")
+    entry_iterator_capability = read_port_capability("iter_file_entries")
+    blob_reader_capability = read_port_capability("read_blob_entry")
+    iter_paths_capability = read_port_capability("iter_paths")
     network_backed = is_network_backed_gitdata_port(port)
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
@@ -2186,8 +2201,8 @@ def audit_event_ledger_stream(
     if network_backed and (
         scan_orphan_event_records or scan_orphan_taxonomy_snapshots
     ):
-        has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
-        has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+        has_entry_iterator = callable(entry_iterator_capability)
+        has_blob_reader = callable(blob_reader_capability)
         if has_entry_iterator != has_blob_reader or not has_entry_iterator:
             # Event-record/taxonomy scans do not hydrate file blobs, but the
             # network adapter still must expose the complete immutable-entry
@@ -2197,8 +2212,8 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
     if network_backed and scan_catalogue_objects:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-        blob_reader = getattr(port, "read_blob_entry", None)
+        entry_iterator = entry_iterator_capability
+        blob_reader = blob_reader_capability
         has_entry_iterator = callable(entry_iterator)
         has_blob_reader = callable(blob_reader)
         if has_entry_iterator != has_blob_reader:
@@ -2214,8 +2229,8 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
     if network_backed and scan_orphan_facet_assignment_references:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-        blob_reader = getattr(port, "read_blob_entry", None)
+        entry_iterator = entry_iterator_capability
+        blob_reader = blob_reader_capability
         has_entry_iterator = callable(entry_iterator)
         has_blob_reader = callable(blob_reader)
         if has_entry_iterator != has_blob_reader:
@@ -2233,8 +2248,8 @@ def audit_event_ledger_stream(
             )
 
     if network_backed and scan_orphan_payload_chunks:
-        has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
-        has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+        has_entry_iterator = callable(entry_iterator_capability)
+        has_blob_reader = callable(blob_reader_capability)
         if has_entry_iterator != has_blob_reader or not has_entry_iterator:
             # V2 and v3 physical chunk walks must use immutable blob entries.
             # A path-only network fallback would re-resolve each chunk without
@@ -2459,7 +2474,7 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError("exact-commit payload read identity is invalid")
         if payload_tree_get_budget is None:
             return read_exact_file(pinned_commit, path)
-        bounded_reader = getattr(port, "read_file_streaming_with_budget", None)
+        bounded_reader = budgeted_exact_read
         if not callable(bounded_reader):
             raise EventLedgerStreamAuditError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
@@ -2510,7 +2525,7 @@ def audit_event_ledger_stream(
         directory walk is charged to the invocation budget. Legacy path-only
         adapters remain supported for local synthetic fixtures.
         """
-        entry_iterator = getattr(port, "iter_file_entries", None)
+        entry_iterator = entry_iterator_capability
         if callable(entry_iterator):
             tree_get_budget = payload_tree_get_budget or bootstrap_tree_get_budget
             # Exact payload reads during event replay and the later physical
@@ -2563,7 +2578,7 @@ def audit_event_ledger_stream(
                 f"network-backed {phase} inventory requires iter_file_entries() "
                 "with the invocation-owned tree request budget"
             )
-        iter_paths = getattr(port, "iter_paths", None)
+        iter_paths = iter_paths_capability
         if not callable(iter_paths):
             raise EventLedgerStreamAuditError(
                 f"{phase} inventory requires exact-commit iter_paths() or iter_file_entries()"
@@ -3991,8 +4006,8 @@ def audit_event_ledger_stream(
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
     if scan_orphan_facet_assignment_references:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-        blob_reader = getattr(port, "read_blob_entry", None)
+        entry_iterator = entry_iterator_capability
+        blob_reader = blob_reader_capability
         has_entry_iterator = callable(entry_iterator)
         has_blob_reader = callable(blob_reader)
         if has_entry_iterator != has_blob_reader:
@@ -4006,7 +4021,7 @@ def audit_event_ledger_stream(
                 "network-backed facet-assignment reference scan requires "
                 "iter_file_entries() and read_blob_entry() together"
             )
-        iter_paths = getattr(port, "iter_paths", None)
+        iter_paths = iter_paths_capability
         if not use_blob_entries and not callable(iter_paths):
             raise EventLedgerStreamAuditError(
                 "orphan facet-assignment reference scan requires exact-commit "
@@ -4591,8 +4606,8 @@ def audit_event_ledger_stream(
                 f"{max_items_per_invocation}"
             )
 
-        iter_file_entries = getattr(port, "iter_file_entries", None)
-        read_blob_entry = getattr(port, "read_blob_entry", None)
+        iter_file_entries = entry_iterator_capability
+        read_blob_entry = blob_reader_capability
         has_file_entries = callable(iter_file_entries)
         has_blob_reader = callable(read_blob_entry)
         if has_file_entries != has_blob_reader:
@@ -4601,7 +4616,7 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
         use_blob_entries = has_file_entries and has_blob_reader
-        iter_paths = getattr(port, "iter_paths", None)
+        iter_paths = iter_paths_capability
         if not use_blob_entries and not callable(iter_paths):
             raise EventLedgerStreamAuditError(
                 "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
