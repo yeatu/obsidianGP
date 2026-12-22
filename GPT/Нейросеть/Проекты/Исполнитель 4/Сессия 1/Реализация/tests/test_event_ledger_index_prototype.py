@@ -8001,3 +8001,46 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     assert unbudgeted_calls == []
     assert api_budget.used == 2
     assert tree_budget.used >= 1
+
+def test_local_assignment_reference_inventory_uses_exact_path_fallback() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_digest = catalogue["taxonomy"]["sha256"]
+    proposal_time = "2026-12-10T11:00:00Z"
+    proposal = make_candidate_assignment_record(
+        taxonomy_digest,
+        state="proposed",
+        created_at=proposal_time,
+    )
+    append_candidate_assignment(
+        port,
+        proposal,
+        event_id="local-path-fallback-assignment-reference",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=proposal_time,
+    )
+
+    exact_commit = port.head
+    scans_before = len(port.path_scan_calls)
+    assert port.network_backed is False
+    assert callable(port.iter_paths)
+    assert not callable(getattr(port, "iter_file_entries", None))
+    assert not callable(getattr(port, "read_blob_entry", None))
+
+    result = audit_event_ledger_stream(
+        port,
+        exact_commit,
+        scan_orphan_facet_assignment_references=True,
+        max_items_per_invocation=10,
+    )
+
+    assert result.complete is True
+    assert result.facet_assignment_reference_file_count == 2
+    assert result.orphan_facet_assignment_reference_count == 0
+    assert port.path_scan_calls[scans_before:] == [
+        (exact_commit, FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX),
+    ]
+
