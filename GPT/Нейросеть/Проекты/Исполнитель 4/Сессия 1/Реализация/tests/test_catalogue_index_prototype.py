@@ -2826,3 +2826,40 @@ def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
     assert api_budget.used == api_used_before
     assert tree_budget.used == tree_used_before
 
+
+
+def test_catalogue_root_loader_captures_one_shot_network_reader_before_classifying() -> None:
+    _values, _ordered, _membership, root_bytes, delegate, _reader = make_pinned_reader(17)
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.read_calls = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_reader_lookups += 1
+                if self.budgeted_reader_lookups == 1:
+                    return lambda *_args, **_kwargs: None
+                return None
+            if name in {"branch_head_with_budget", "iter_file_entries", "read_blob_entry"}:
+                return None
+            if name in {"read_file", "read_file_streaming"}:
+                def read(*args, **kwargs):
+                    self.read_calls.append((name, args, kwargs))
+                    return getattr(delegate, name)(*args, **kwargs)
+                return read
+            raise AttributeError(name)
+
+    port = OneShotBudgetedReaderPort()
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        CatalogueIndexPair.from_root_descriptor(port, "a" * 40, root_bytes)
+
+    assert port.budgeted_reader_lookups == 1
+    assert port.read_calls == []
+
