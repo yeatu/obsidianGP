@@ -3613,3 +3613,58 @@ def test_v2_writer_and_reader_bind_assignment_to_a_prior_immutable_entity_revisi
     assert audited.complete is True
     assert audited.event_count == 3
     assert audited.facet_assignment_events_verified == 1
+
+
+def test_v2_public_event_ledger_auditor_rejects_typed_assignment_with_wrong_revision_hash(monkeypatch):
+    from sfra_memory.event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_typed_assignment_environment(port, "entity")
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+    entity = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/typed-assignment/auditor-wrong-hash",
+        "Synthetic auditor target",
+    )
+    target = _append_candidate_entity_record(
+        store,
+        entity,
+        "typed-assignment-auditor-entity",
+        "entity",
+    )
+    assignment = _typed_candidate_assignment(
+        "entity",
+        entity["body"]["entity"]["entity_id"],
+        "sha256:" + "f" * 64,
+        taxonomy_sha,
+    )
+
+    # Bypass only the new Store boundary check to model a persisted corrupted
+    # or legacy snapshot. The independent stream Auditor must reject the pin.
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_entity_registry_append",
+        lambda *_args, **_kwargs: None,
+    )
+    appended = store.append_record_v2(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="typed-assignment-auditor-wrong-hash",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+
+    assert target.object_sha256 != assignment["target"]["content_hash"]
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="facet assignment entity target content hash does not match a prior Entity Registry revision",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            page_size=1,
+        )
