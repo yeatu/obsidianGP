@@ -8263,3 +8263,206 @@ def test_public_v2_local_inventory_uses_path_only_fallback_without_blob_reader()
         "memory/v1/artifacts/chunks/",
     ]
 
+
+def test_payload_chunk_reuse_rejects_hostile_bytes_before_len_or_hash() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port, _root = make_empty_atomic_ledger_port()
+    first_record, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=first_record,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    original_read = port.read_file
+
+    def hostile_read(commit_sha: str, path: str):
+        raw = original_read(commit_sha, path)
+        if path == chunk_path and raw is not None:
+            return HostileBytes(raw)
+        return raw
+
+    port.read_file = hostile_read
+    second_record = dict(first_record)
+    second_record["interaction_id"] = "interaction-2"
+    second_record["record_key"] = "payload-0002"
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk bytes do not match the manifest",
+    ):
+        append_synthetic_payload_event(
+            port,
+            number=2,
+            record_kind="interaction_record",
+            payload_record=second_record,
+        )
+
+    assert port.commit_count == 1
+    assert port.head != "a" * 40
+
+
+def test_payload_chunk_reuse_classifies_from_the_captured_budgeted_reader() -> None:
+    from sfra_memory.event_ledger import _prepare_payload_chunk_refs
+
+    delegate, _root = make_empty_atomic_ledger_port()
+    pair = load_pair_from_atomic_port(delegate)
+    record, chunk_path, _chunk_bytes = interaction_chunk_record(1)
+    digest = record["transcript_payload"]["parts"][0]["sha256"]
+    pair.payload_chunks.insert(payload_chunk_key("interactions", digest), digest)
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.read_calls = 0
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_reader_lookups += 1
+                if self.budgeted_reader_lookups == 1:
+                    def captured_reader(
+                        commit_sha,
+                        path,
+                        *,
+                        tree_get_budget,
+                        request_budget=None,
+                    ):
+                        self.read_calls += 1
+                        raise AssertionError(
+                            "network-backed payload reuse must not read without an API GET budget"
+                        )
+                    return captured_reader
+                return None
+            if name in {"branch_head_with_budget", "iter_file_entries", "read_blob_entry"}:
+                return None
+            return getattr(delegate, name)
+
+    port = OneShotBudgetedReaderPort()
+    pair._sidecar_read_port = port
+    pair._sidecar_read_tree_get_budget = GitTreeRequestBudget(
+        10,
+        purpose="one-shot EventLedger payload reuse",
+    )
+    pair._sidecar_read_request_budget = None
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk reuse requires the exact linked Tree/API GET budget pair",
+    ):
+        _prepare_payload_chunk_refs(
+            record,
+            record_kind="interaction_record",
+            pair=pair,
+            expected_head_sha=pair.commit_sha,
+            additional_blobs={},
+        )
+
+    assert port.budgeted_reader_lookups == 1
+    assert port.read_calls == 0
+
+
+def test_payload_chunk_reuse_rejects_network_reader_without_tree_budget() -> None:
+    from sfra_memory.event_ledger import _prepare_payload_chunk_refs
+
+    record, _chunk_path, _chunk_bytes = interaction_chunk_record(1)
+
+    class NetworkReadPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.read_calls = []
+
+        def read_file(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return b"already-persisted"
+
+        def read_file_streaming(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return b"already-persisted"
+
+    network_port = NetworkReadPort()
+
+    class ExistingPayloadTree:
+        _read_port = network_port
+        _read_tree_get_budget = None
+        _read_request_budget = None
+
+        def get(self, *_args, **_kwargs):
+            return record["transcript_payload"]["parts"][0]["sha256"]
+
+        def search(self, *_args, **_kwargs):
+            return record["transcript_payload"]["parts"][0]["sha256"]
+
+    class Pair:
+        commit_sha = "a" * 40
+        _sidecar_read_port = network_port
+        _sidecar_tree_get_budget = None
+        _sidecar_api_get_budget = None
+        payload_chunks = ExistingPayloadTree()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk reuse requires the exact linked Tree/API GET budget pair",
+    ):
+        _prepare_payload_chunk_refs(
+            record,
+            record_kind="interaction_record",
+            pair=Pair(),
+            expected_head_sha="a" * 40,
+            additional_blobs={},
+        )
+
+    assert network_port.read_calls == []
+
+
+def test_event_ledger_root_open_rejects_one_shot_network_reader_without_budgets() -> None:
+    _empty_port, root_bytes = make_empty_atomic_ledger_port()
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.read_calls = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_reader_lookups += 1
+                if self.budgeted_reader_lookups == 1:
+                    return lambda *_args, **_kwargs: None
+                return None
+            if name in {"branch_head_with_budget", "iter_file_entries", "read_blob_entry"}:
+                return None
+            if name in {"read_file", "read_file_streaming"}:
+                def read(*args, **kwargs):
+                    self.read_calls.append((name, args, kwargs))
+                    return None
+                return read
+            raise AttributeError(name)
+
+    port = OneShotBudgetedReaderPort()
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event-ledger network-backed reads require a linked API/Tree GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            root_bytes,
+        )
+
+    assert port.budgeted_reader_lookups == 1
+    assert port.read_calls == []
