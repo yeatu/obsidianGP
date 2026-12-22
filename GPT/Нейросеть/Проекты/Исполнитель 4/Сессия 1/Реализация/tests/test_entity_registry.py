@@ -470,6 +470,10 @@ def test_relation_record_validator_snapshots_hostile_qualifier_mappings() -> Non
     from sfra_memory.entity_registry import validate_relation_record
 
     class HostileKey(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled relation key __class__ must not be read")
+
         def __hash__(self):
             raise AssertionError("caller key hash override must not run")
 
@@ -480,6 +484,10 @@ def test_relation_record_validator_snapshots_hostile_qualifier_mappings() -> Non
             raise AssertionError("caller key inequality override must not run")
 
     class HostileMapping(Mapping):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled relation mapping __class__ must not be read")
+
         def __init__(self, backing: dict) -> None:
             self.backing = backing
             self.lookups: list[str] = []
@@ -577,6 +585,10 @@ def test_build_entity_registry_snapshots_list_subclasses_with_builtin_accessors(
     from sfra_memory.entity_registry import build_entity_registry
 
     class HostileRecordList(list):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled record-list __class__ must not be read")
+
         def __iter__(self):
             raise AssertionError("caller list iterator override must not run")
 
