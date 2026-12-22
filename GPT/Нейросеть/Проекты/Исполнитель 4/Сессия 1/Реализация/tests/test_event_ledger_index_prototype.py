@@ -8119,13 +8119,13 @@ def test_payload_chunk_reuse_rejects_network_reader_without_tree_budget() -> Non
     from sfra_memory.event_ledger import _prepare_payload_chunk_refs
 
     port, _root = make_empty_atomic_ledger_port()
-    record, _chunk_path, chunk_bytes = interaction_chunk_record(1)
+    record, chunk_path, chunk_bytes = interaction_chunk_record(1)
     append_synthetic_payload_event(
         port,
         number=1,
         record_kind="interaction_record",
         payload_record=record,
-        chunk_path=record["transcript_payload"]["parts"][0]["path"],
+        chunk_path=chunk_path,
         chunk_bytes=chunk_bytes,
     )
     pair = load_pair_from_atomic_port(port)
@@ -8160,7 +8160,7 @@ def test_payload_chunk_reuse_rejects_network_reader_without_tree_budget() -> Non
 
 
 def test_event_ledger_root_open_rejects_one_shot_network_reader_without_budgets() -> None:
-    _pair, root_bytes = build_event_ledger_indexes([])
+    _empty_port, root_bytes = make_empty_atomic_ledger_port()
 
     class OneShotBudgetedReaderPort:
         def __init__(self) -> None:
