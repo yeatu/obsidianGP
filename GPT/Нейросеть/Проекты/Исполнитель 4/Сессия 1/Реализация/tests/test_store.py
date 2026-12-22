@@ -4440,11 +4440,11 @@ def test_authoritative_v1_writer_keeps_one_get_budget_across_branch_conflict_ret
             require_trusted_memory_commit=False,
             request_budget=None,
         ):
-            self.commit_budgets.append(request_budget)
             if not self.force_used:
+                self.commit_budgets.append(request_budget)
                 self.force_used = True
                 raise BranchConflict("synthetic first-attempt conflict")
-            return super(FakeGitDataPort, self).commit_files(
+            return super().commit_files(
                 updates,
                 expected_head=expected_head,
                 message=message,
