@@ -1153,7 +1153,7 @@ def prepare_event_ledger_commit(
                 cardinality_one=facet_assignment_cardinality_one,
             )
             assignment_state = payload_record.get("state")
-            reviewed_states = {"confirmed", "rejected", "disputed"}
+            reviewed_states = {"confirmed", "rejected", "disputed", "superseded"}
             predecessor_id = (
                 payload_record.get("supersedes")
                 if assignment_state in reviewed_states
@@ -3496,7 +3496,7 @@ def audit_event_ledger_stream(
                 child = read_assignment_object(reference.assignment_sha256)
                 predecessor_id = child.get("supersedes")
                 if (
-                    child.get("state") not in {"confirmed", "rejected", "disputed"}
+                    child.get("state") not in {"confirmed", "rejected", "disputed", "superseded"}
                     or not isinstance(predecessor_id, str)
                     or predecessor_key != facet_assignment_predecessor_key(predecessor_id)
                     or lineage.assignment_sequences.get(
