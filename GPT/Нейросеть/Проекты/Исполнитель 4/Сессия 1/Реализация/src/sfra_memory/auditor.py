@@ -723,6 +723,12 @@ class MemoryAuditor:
                 )
             if type(path) is not str:
                 raise MemoryAuditError("memory tree returned an invalid non-string path")
+            # Bound exact built-in strings before split/encoding can allocate
+            # memory proportional to an attacker-controlled local path.
+            if len(path) > MAX_MEMORY_PATH_LENGTH:
+                raise MemoryAuditError(
+                    "memory tree path exceeds the configured path length limit"
+                )
             if not path.startswith(MEMORY_ROOT):
                 raise MemoryAuditError("memory tree returned a path outside memory/v1")
             if (
@@ -732,12 +738,8 @@ class MemoryAuditor:
             ):
                 raise MemoryAuditError("memory tree returned an invalid path")
             # Keep local adapters under the same per-path and aggregate inventory
-            # budgets as network adapters. Check character length before UTF-8
-            # encoding so one enormous local path cannot force an unbounded copy.
-            if len(path) > MAX_MEMORY_PATH_LENGTH:
-                raise MemoryAuditError(
-                    "memory tree path exceeds the configured path length limit"
-                )
+            # budgets as network adapters. The character ceiling above is checked
+            # before path splitting or UTF-8 encoding.
             try:
                 path_size = len(path.encode("utf-8", errors="strict"))
             except UnicodeEncodeError:
