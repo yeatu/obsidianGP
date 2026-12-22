@@ -489,6 +489,27 @@ def test_inventory_budget_callback_runs_before_exact_blob_hydration() -> None:
     assert len(port.blob_reads) == 1
 
 
+
+
+def test_catalogue_object_audit_rejects_non_callable_inventory_consumer_before_reads() -> None:
+    port = BlobEntryFixturePort(populated_fixture().files)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="inventory item consumer must be callable",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            consume_inventory_item=object(),
+            preflight_total_items=lambda _count: None,
+        )
+
+    assert port.entry_paths == []
+    assert port.blob_reads == []
+    assert port.object_path_reads == []
+
+
 def test_audit_catalogue_objects_rejects_file_entry_from_another_commit() -> None:
     fixture = populated_fixture()
     port = BlobEntryFixturePort(fixture.files, tamper_commit=True)
