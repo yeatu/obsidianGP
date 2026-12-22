@@ -4499,11 +4499,12 @@ def test_gh_attestation_verifier_rejects_signer_workflow_ref_prefix_collision() 
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
     policy = make_policy(profile.sha256)
-    attestation_bundle = canonical_json_bytes({
+    attestation_bundle = {
         "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
         "verificationMaterial": {"synthetic": True},
         "dsseEnvelope": {"payload": "synthetic-envelope"},
-    })
+    }
+    attestation_bundle_bytes = canonical_json_bytes(attestation_bundle)
     output = [{
         "attestation": attestation_bundle,
         "verificationResult": {
@@ -4533,7 +4534,7 @@ def test_gh_attestation_verifier_rejects_signer_workflow_ref_prefix_collision() 
         GhAttestationVerifier(
             popen_factory=_fake_verifier_factory(process, [])
         ).verify(
-            attestation_bundle,
+            attestation_bundle_bytes,
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
@@ -4543,11 +4544,12 @@ def test_gh_attestation_verifier_rejects_wrong_signer_workflow_ref() -> None:
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
     policy = make_policy(profile.sha256)
-    attestation_bundle = canonical_json_bytes({
+    attestation_bundle = {
         "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
         "verificationMaterial": {"synthetic": True},
         "dsseEnvelope": {"payload": "synthetic-envelope"},
-    })
+    }
+    attestation_bundle_bytes = canonical_json_bytes(attestation_bundle)
     output = [{
         "attestation": attestation_bundle,
         "verificationResult": {
@@ -4577,7 +4579,7 @@ def test_gh_attestation_verifier_rejects_wrong_signer_workflow_ref() -> None:
         GhAttestationVerifier(
             popen_factory=_fake_verifier_factory(process, [])
         ).verify(
-            attestation_bundle,
+            attestation_bundle_bytes,
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
