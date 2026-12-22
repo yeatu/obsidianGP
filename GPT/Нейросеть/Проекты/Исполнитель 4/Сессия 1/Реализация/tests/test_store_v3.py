@@ -2674,6 +2674,171 @@ def _v3_assignment_with_taxonomy(taxonomy_sha, **kwargs):
     return assignment
 
 
+def test_v3_assignment_validates_entity_and_relation_targets_against_exact_knowledge_registry() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    taxonomy_sha = _seed_v3_knowledge_target_assignment_environment(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra", "person", "fixture/person/v3-assignment-target-a", "Synthetic target A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra", "person", "fixture/person/v3-assignment-target-b", "Synthetic target B",
+    )
+
+    def append_knowledge(record, event_id, kind):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-v3-assignment-target-test",
+            created_at=record["created_at"],
+            target_type=kind,
+        )
+
+    first_entity = append_knowledge(entity_a, "v3-assignment-target-entity-a", "entity")
+    second_entity = append_knowledge(entity_b, "v3-assignment-target-entity-b", "entity")
+    relation_record = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-v3-assignment-target"},
+    )
+    relation_record["created_at"] = "2026-12-09T12:03:00Z"
+    relation_record["record_id"] = logical_record_id(relation_record, "record_id")
+    relation = append_knowledge(
+        relation_record,
+        "v3-assignment-target-relation",
+        "relation",
+    )
+
+    def assignment_for(target_type, target_id, facet_id, value, event_id):
+        assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
+        assignment["target"]["target_type"] = target_type
+        assignment["target"]["target_id"] = target_id
+        assignment["facet_id"] = facet_id
+        assignment["value"] = value
+        assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+        return store.append_record_v3(**_v3_assignment_args(assignment, event_id))
+
+    entity_assignment = assignment_for(
+        "entity",
+        entity_a["body"]["entity"]["entity_id"],
+        "entity.role",
+        "entity.role.person",
+        "v3-assignment-target-entity",
+    )
+    relation_assignment = assignment_for(
+        "relation",
+        relation_record["body"]["relation"]["relation_id"],
+        "relation.kind",
+        "relation.kind.supports",
+        "v3-assignment-target-relation",
+    )
+    assert (
+        first_entity.sequence,
+        second_entity.sequence,
+        relation.sequence,
+        entity_assignment.sequence,
+        relation_assignment.sequence,
+    ) == (1, 2, 3, 4, 5)
+
+    page = MemoryReader(port).read_catalogue_page(
+        "facet_assignments",
+        limit=10,
+        commit_sha=relation_assignment.commit_sha,
+    )
+    assert page["items"] == [
+        entity_assignment.object_sha256,
+        relation_assignment.object_sha256,
+    ]
+    audited = audit_event_ledger_stream(
+        port,
+        relation_assignment.commit_sha,
+        page_size=2,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 5
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 3,
+        "interaction_records": 0,
+        "facet_assignments": 2,
+        "computation_artifacts": 0,
+    }
+
+    missing = _v3_assignment_with_taxonomy(taxonomy_sha)
+    missing["target"]["target_type"] = "entity"
+    missing["target"]["target_id"] = "ent:" + "f" * 64
+    missing["facet_id"] = "entity.role"
+    missing["value"] = "entity.role.person"
+    missing["assignment_id"] = logical_record_id(missing, "assignment_id")
+    before_head = port.head
+    before_commits = port.commits
+    with pytest.raises(MemorySchemaError, match="entity target is missing from the exact knowledge registry"):
+        store.append_record_v3(
+            **_v3_assignment_args(missing, "v3-assignment-target-missing-entity")
+        )
+    assert port.head == before_head
+    assert port.commits == before_commits
+
+
+def _seed_v3_knowledge_target_assignment_environment(port) -> str:
+    """Extend the synthetic fixture with typed Entity and Relation assignment scopes."""
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+
+    schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(snapshot[schema_path])
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"],
+    }
+    snapshot[schema_path] = canonical_json_bytes(assignment_schema)
+
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    taxonomy["facets"].extend([
+        {
+            "facet_id": "entity.role",
+            "parent_id": None,
+            "label": "Entity role",
+            "definition": "Synthetic role classification for an Entity.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{"value_id": "entity.role.person", "label": "Person"}],
+            "applies_to": ["entity"],
+            "cardinality": "many",
+        },
+        {
+            "facet_id": "relation.kind",
+            "parent_id": None,
+            "label": "Relation kind",
+            "definition": "Synthetic classification for a Relation.",
+            "kind": "relation",
+            "value_type": "controlled",
+            "values": [{"value_id": "relation.kind.supports", "label": "Supports"}],
+            "applies_to": ["relation"],
+            "cardinality": "many",
+        },
+    ])
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    snapshot[taxonomy_path] = taxonomy_raw
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot["memory/v1/catalogue/current.json"] = canonical_json_bytes(catalogue)
+    return taxonomy_sha
+
+
 def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_anchor() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
