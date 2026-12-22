@@ -1048,6 +1048,7 @@ def append_record_v3(
                     next_sequence=assignment_reference.sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
+                    candidate_v3=True,
                     replay_reference=(
                         assignment_reference.sequence,
                         assignment_reference.event_sha256,
@@ -1118,6 +1119,7 @@ def append_record_v3(
                     next_sequence=sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
+                    candidate_v3=True,
                 )
             except MemoryStoreError:
                 raise
