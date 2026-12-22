@@ -508,7 +508,7 @@ def test_gitdata_does_not_publish_when_trusted_readback_budget_is_exhausted(monk
     # resolve and read the complete nested path from the unpublished commit.
     budget = GitHubGetRequestBudget(limit=5)
 
-    with pytest.raises(GitDataError, match="GitHub GET request budget"):
+    with pytest.raises(GitDataError, match="GitHub GET budget"):
         port.commit_files(
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=original_head,
