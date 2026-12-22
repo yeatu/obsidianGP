@@ -26,6 +26,7 @@ from sfra_memory.store import MemoryStore, MemoryStoreError
 from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
+from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
 from sfra_memory.event_ledger_v3_store import _load_v3_writer
 from sfra_memory.payload_chunk_location_objects import build_payload_chunk_location_object
 from types import SimpleNamespace
@@ -2561,3 +2562,40 @@ def test_v3_knowledge_rejects_missing_relation_endpoint_before_commit():
     assert port.head == before
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_writer_bootstraps_and_refreshes_exact_facet_lineage_anchor_for_ordinary_events():
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+
+    first = store.append_record_v3(
+        **_append_args("v3-lineage-anchor-first-event", record, chunks)
+    )
+    first_snapshot = port.snapshots[first.commit_sha]
+    first_event_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
+    first_lineage_head = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+
+    assert first_lineage_head["event_count"] == 1
+    assert first_lineage_head["assignment_event_count"] == 0
+    assert first_lineage_head["event_ledger_root_sha256"] == first_event_head["root_sha256"]
+    first_lineage_root = first_snapshot[first_lineage_head["lineage_root_path"]]
+    assert content_digest(first_lineage_root) == first_lineage_head["lineage_root_sha256"]
+    assert json.loads(first_lineage_root)["assignment_event_count"] == 0
+
+    second = store.append_record_v3(
+        **_append_args("v3-lineage-anchor-second-event", record, chunks)
+    )
+    second_snapshot = port.snapshots[second.commit_sha]
+    second_event_head = json.loads(second_snapshot[EVENT_LEDGER_HEAD_PATH])
+    second_lineage_head = json.loads(second_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+
+    assert second.sequence == 2
+    assert second_lineage_head["event_count"] == 2
+    assert second_lineage_head["assignment_event_count"] == 0
+    assert second_lineage_head["event_ledger_root_sha256"] == second_event_head["root_sha256"]
+    assert second_lineage_head["event_ledger_root_sha256"] != first_lineage_head["event_ledger_root_sha256"]
+    second_lineage_root = second_snapshot[second_lineage_head["lineage_root_path"]]
+    assert content_digest(second_lineage_root) == second_lineage_head["lineage_root_sha256"]
+    assert json.loads(second_lineage_root)["assignment_event_count"] == 0
+    assert second.commit_sha == port.head
