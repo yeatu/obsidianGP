@@ -2895,6 +2895,119 @@ def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_v
 
 
 
+def test_v3_typed_assignment_content_hash_must_resolve_exact_registry_revision() -> None:
+    store = MemoryStore(_candidate_port())
+    entity_a_v1 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/typed-content-hash-a",
+        "Synthetic Typed Hash A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/typed-content-hash-b",
+        "Synthetic Typed Hash B",
+    )
+    entity_a_v2 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/typed-content-hash-a",
+        "Synthetic Typed Hash A revised",
+        supersedes=entity_a_v1["record_id"],
+    )
+    entity_a_v2["created_at"] = "2026-12-09T12:01:00Z"
+    entity_a_v2["record_id"] = logical_record_id(entity_a_v2, "record_id")
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a_v1["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "exact-typed-target-digest"},
+    )
+    relation["created_at"] = "2026-12-09T12:02:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+
+    records = [entity_a_v1, entity_b, entity_a_v2, relation]
+    raw_by_digest = {
+        content_digest(raw): raw
+        for raw in (canonical_json_bytes(record) for record in records)
+    }
+    ordered_entries = [
+        (sequence, digest)
+        for sequence, digest in enumerate(raw_by_digest)
+    ]
+    paths_by_digest = {
+        f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json": raw
+        for digest, raw in raw_by_digest.items()
+    }
+
+    class OrderedIndex:
+        def __init__(self) -> None:
+            self.nodes = {}
+            self.refs = {}
+
+        def page(self, start: int, count: int):
+            return ordered_entries[start:start + count]
+
+    class MembershipIndex:
+        def __init__(self) -> None:
+            self.nodes = {}
+            self.refs = {}
+
+        def get(self, digest: str):
+            return digest if digest in raw_by_digest else None
+
+    def validate_target(target_type: str, target_id: str, content_hash) -> None:
+        index_pair = SimpleNamespace(
+            ordered=OrderedIndex(),
+            membership=MembershipIndex(),
+        )
+        store._validate_candidate_entity_registry_append(
+            "a" * 40,
+            index_pair,
+            len(ordered_entries),
+            None,
+            lambda _head, path: paths_by_digest.get(path),
+            expected_target={
+                "target_type": target_type,
+                "target_id": target_id,
+                "content_hash": content_hash,
+            },
+        )
+
+    entity_id = entity_a_v1["body"]["entity"]["entity_id"]
+    relation_id = relation["body"]["relation"]["relation_id"]
+    entity_a_v1_sha = content_digest(canonical_json_bytes(entity_a_v1))
+    entity_a_v2_sha = content_digest(canonical_json_bytes(entity_a_v2))
+    relation_sha = content_digest(canonical_json_bytes(relation))
+
+    # Explicit hashes bind to one exact immutable revision, including a
+    # historical revision. Hashless legacy references remain resolvable by
+    # stable identity and are projected to the latest revision by Reader.
+    validate_target("entity", entity_id, entity_a_v1_sha)
+    validate_target("entity", entity_id, entity_a_v2_sha)
+    validate_target("entity", entity_id, None)
+    validate_target("relation", relation_id, relation_sha)
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="content hash does not resolve to the exact target revision",
+    ):
+        validate_target("entity", entity_id, "sha256:" + "f" * 64)
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="content hash does not resolve to the exact target revision",
+    ):
+        validate_target("entity", entity_id, relation_sha)
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="content hash is malformed",
+    ):
+        validate_target("entity", entity_id, "not-a-sha256")
+
+
 # Exact-snapshot, retry and fail-closed lineage regressions.
 
 def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> None:
