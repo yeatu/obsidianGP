@@ -170,8 +170,8 @@ class _JsonArrayObjectProjector:
         self._after_comma = False
 
     def feed(self, chunk: bytes) -> None:
-        if not isinstance(chunk, bytes):
-            raise MemoryReadError("interaction transcript chunk is not bytes")
+        if type(chunk) is not bytes:
+            raise MemoryReadError("interaction transcript chunk is not exact bytes")
         try:
             text = self._utf8.decode(chunk, final=False)
         except UnicodeDecodeError:
@@ -351,6 +351,8 @@ class MemoryReader:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        if type(raw) is not bytes:
+            raise MemoryReadError(f"{label} is not exact bytes")
         try:
             value = json.loads(raw.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -366,11 +368,32 @@ class MemoryReader:
         return value
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one blob at an exact commit without requiring a commit-wide path index."""
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        """Read one exact-commit blob and validate immutable bytes at the adapter edge."""
+        try:
+            streaming_reader = getattr(self.port, "read_file_streaming", None)
+        except Exception:
+            raise MemoryReadError(
+                "exact-commit memory streaming-reader capability lookup failed"
+            ) from None
         if callable(streaming_reader):
-            return streaming_reader(commit_sha, path)
-        return self.port.read_file(commit_sha, path)
+            raw = streaming_reader(commit_sha, path)
+        else:
+            try:
+                exact_reader = getattr(self.port, "read_file", None)
+            except Exception:
+                raise MemoryReadError(
+                    "exact-commit memory reader capability lookup failed"
+                ) from None
+            if not callable(exact_reader):
+                raise MemoryReadError(
+                    "memory adapter does not expose a callable exact-commit reader"
+                )
+            raw = exact_reader(commit_sha, path)
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryReadError(
+                "exact-commit memory read did not return exact bytes"
+            )
+        return raw
 
     def _load_payload_chunk_index(
         self,
