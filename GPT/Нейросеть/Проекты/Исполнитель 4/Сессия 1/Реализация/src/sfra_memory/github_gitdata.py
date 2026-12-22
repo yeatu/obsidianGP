@@ -726,7 +726,10 @@ class GitHubGitDataPort:
         one exact parent. The independent Historical Index Auditor still
         recomputes every stored height from the immutable graph.
         """
-        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        try:
+            commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        except ValueError:
+            raise ValueError("commit_sha must be a full Git SHA") from None
         if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
         if expected_parent_sha is not None:
