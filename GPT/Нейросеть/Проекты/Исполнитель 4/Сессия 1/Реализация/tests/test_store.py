@@ -1482,7 +1482,7 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     with pytest.raises(
         MemoryStoreError,
-        match="shared GET budget",
+        match="shared index GET budget",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -1505,6 +1505,11 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
 def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
     port = make_v2_fake_port()
+    initial_snapshot = port.snapshots[port.head]
+    initial_event_nodes = {
+        path for path in initial_snapshot
+        if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+    }
     store = MemoryStore(port)
 
     result = store.append_record_v2(
@@ -1562,7 +1567,9 @@ def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
         path for path in snapshot
         if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
     }
-    assert actual_event_nodes == expected_event_nodes
+    # Immutable parent nodes remain present in the child Git tree even when
+    # a path-copy append creates replacement roots.
+    assert actual_event_nodes == initial_event_nodes | expected_event_nodes
     pair = EventLedgerIndexPair.from_root_descriptor(port, result.commit_sha, event_root)
     pair.verify_event("session-27-turn-1", result.event_sha256, 1)
 
@@ -3088,6 +3095,56 @@ def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
     assert EVENT_LEDGER_HEAD_PATH not in port.snapshots[before]
 
 
+def test_v2_writer_rejects_legacy_history_even_when_v2_ledger_already_exists():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-33-existing-v2",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    # The candidate already has a valid V2 HEAD and non-empty event graph.
+    assert first.sequence == 1
+    assert EVENT_LEDGER_HEAD_PATH in port.snapshots[port.head]
+
+    # Simulate a legacy V1 history appearing in the exact current snapshot.
+    # This is deliberately a post-bootstrap conflict: the writer must inspect
+    # the V1 head on every append, not only while creating the first V2 root.
+    legacy = json.loads(port.snapshots[port.head][LEDGER])
+    legacy.update({
+        "sequence": 1,
+        "event_id": "preexisting-v1-event",
+        "event_sha256": "sha256:" + ("a" * 64),
+    })
+    port.snapshots[port.head][LEDGER] = canonical_json_bytes(legacy)
+
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commit_count
+    with pytest.raises(
+        MemoryStoreError,
+        match="only a verified empty candidate catalogue",
+    ):
+        store.append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-33-attempted-mixed-history",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:01:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commit_count == before_commit_count
+
+
 def test_v2_idempotent_replay_requires_identical_event_metadata():
     port = make_v2_fake_port()
     store = MemoryStore(port)
@@ -3181,7 +3238,7 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     assert "memory/v1/schemas/facet-assignment.schema.json" in budgeted_paths
     assert "memory/v1/taxonomy/core-v1.json" in budgeted_paths
     assert "memory/v1/schemas/facet-taxonomy.schema.json" in budgeted_paths
-    assert first.object_path in budgeted_paths
+    assert proposed.object_path in budgeted_paths
     assert len(port.budgeted_reads) == len(port.read_paths)
 
     lineage_root = second_snapshot[sidecar_head["lineage_root_path"]]
@@ -4051,6 +4108,13 @@ def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -
     assert port.commits == 1
     assert observed_subjects == [HEAD_1]
 
+    # Snapshot the first append's counters before attempting the second append.
+    # The second attempt must add exactly four root-descriptor reads and no
+    # index-node reads before its exact-child trust attestation is rejected.
+    first_append_node_reads = len(port.index_node_reads)
+    first_append_root_descriptors = len(port.catalogue_root_descriptor_reads)
+    first_append_read_count = len(port.read_paths)
+
     with pytest.raises(
         MemoryStoreError,
         match="sealed attestation for the exact parent commit and family roots",
@@ -4065,12 +4129,8 @@ def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -
             target_type="interaction",
         )
 
-    # Counters are cumulative across both appends. Record the first append's
-    # completed reads, then assert the second attempt adds no node reads before
-    # the exact-child attestation and reads only the four Catalogue descriptors.
-    first_append_node_reads = len(port.index_node_reads)
-    first_append_root_descriptors = len(port.catalogue_root_descriptor_reads)
-    first_append_read_count = len(port.read_paths)
+    # Counters are cumulative across both appends. The second attempt must
+    # not read index nodes before the exact-child attestation.
     assert observed_subjects == [HEAD_1, first.commit_sha]
     assert port.catalogue_root_attestation_reads[-1][0].memory_commit_sha == first.commit_sha
     assert port.head == first.commit_sha
@@ -4241,7 +4301,7 @@ def test_store_rejects_budgeted_v2_adapter_without_branch_head_budget_before_io(
 
     with pytest.raises(
         MemoryStoreError,
-        match="budgeted candidate v2 writes require branch_head_with_budget",
+        match="budgeted candidate index reads require branch_head_with_budget",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),

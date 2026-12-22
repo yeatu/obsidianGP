@@ -411,9 +411,9 @@ def _load_empty_v2_ledger_for_v3_bootstrap(
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
-    except (EventLedgerIndexError, CatalogueIndexError):
+    except (EventLedgerIndexError, CatalogueIndexError) as exc:
         raise MemoryStoreError(
-            "empty candidate EventLedger v2 root failed exact index validation"
+            f"empty candidate EventLedger v2 root failed exact index validation: {exc}"
         ) from None
     # Reject a non-empty declared graph before loading even its first node.
     # A legitimate empty descriptor needs only four bounded root-leaf checks.
@@ -428,9 +428,9 @@ def _load_empty_v2_ledger_for_v3_bootstrap(
         )
     try:
         verified_count = pair.validate()
-    except (EventLedgerIndexError, CatalogueIndexError):
+    except (EventLedgerIndexError, CatalogueIndexError) as exc:
         raise MemoryStoreError(
-            "empty candidate EventLedger v2 root failed exact index validation"
+            f"empty candidate EventLedger v2 root failed exact index validation: {exc}"
         ) from None
     if verified_count != 0:
         raise MemoryStoreError(

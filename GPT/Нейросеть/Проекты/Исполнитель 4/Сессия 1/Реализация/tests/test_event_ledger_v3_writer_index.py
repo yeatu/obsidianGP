@@ -268,7 +268,15 @@ def test_v3_writer_normalizes_catalogue_index_insert_errors(monkeypatch: pytest.
     def fail_insert(_key: str, _value: str) -> bool:
         raise CatalogueIndexError("synthetic B+ tree insertion failure")
 
-    monkeypatch.setattr(writer._pair.payload_chunks, "insert", fail_insert)
+    tree_type = type(writer._pair.payload_chunks)
+    original_insert = tree_type.insert
+
+    def fail_payload_insert(self, key: str, value: str) -> bool:
+        if self is writer._pair.payload_chunks:
+            return fail_insert(key, value)
+        return original_insert(self, key, value)
+
+    monkeypatch.setattr(tree_type, "insert", fail_payload_insert)
     with pytest.raises(
         EventLedgerV3WriterError,
         match=r"v3 payload location index append failed: synthetic B\+ tree insertion failure",
@@ -303,7 +311,15 @@ def test_v3_writer_normalizes_catalogue_event_id_append_lookup_error(monkeypatch
     def fail_get(_key: str) -> str | None:
         raise CatalogueIndexError("synthetic event-ID B+ read failure")
 
-    monkeypatch.setattr(writer._pair.event_ids, "get", fail_get)
+    tree_type = type(writer._pair.event_ids)
+    original_get = tree_type.get
+
+    def fail_event_id_get(self, key: str) -> str | None:
+        if self is writer._pair.event_ids:
+            return fail_get(key)
+        return original_get(self, key)
+
+    monkeypatch.setattr(tree_type, "get", fail_event_id_get)
     with pytest.raises(EventLedgerV3WriterError, match="event index append failed"):
         writer.append_event(
             "event-id-read-failure",
@@ -324,17 +340,20 @@ def test_v3_writer_normalizes_catalogue_idempotent_replay_lookup_error(
         chunk_locations=[(item[0], item[1], item[2])],
     )
 
-    original_get = writer._pair.payload_chunks.get
+    tree_type = type(writer._pair.payload_chunks)
+    original_get = tree_type.get
     calls = 0
 
-    def fail_replay_get(key: str) -> str | None:
+    def fail_replay_get(self, key: str) -> str | None:
         nonlocal calls
+        if self is not writer._pair.payload_chunks:
+            return original_get(self, key)
         calls += 1
         if calls == 1:
-            return original_get(key)
+            return original_get(self, key)
         raise CatalogueIndexError("synthetic replay B+ read failure")
 
-    monkeypatch.setattr(writer._pair.payload_chunks, "get", fail_replay_get)
+    monkeypatch.setattr(tree_type, "get", fail_replay_get)
     with pytest.raises(EventLedgerV3WriterError, match="idempotent payload location lookup failed"):
         writer.append_event(
             event_id,
@@ -351,7 +370,15 @@ def test_v3_writer_normalizes_catalogue_root_serialization_error(
     def fail_root() -> bytes:
         raise CatalogueIndexError("synthetic root serialization read failure")
 
-    monkeypatch.setattr(writer._pair, "root_descriptor", fail_root)
+    pair_type = type(writer._pair)
+    original_root_descriptor = pair_type.root_descriptor
+
+    def fail_pair_root(self) -> bytes:
+        if self is writer._pair:
+            return fail_root()
+        return original_root_descriptor(self)
+
+    monkeypatch.setattr(pair_type, "root_descriptor", fail_pair_root)
     with pytest.raises(EventLedgerV3WriterError, match="root serialization failed"):
         writer.root_descriptor()
 
@@ -364,7 +391,15 @@ def test_v3_writer_normalizes_catalogue_pending_updates_error(
     def fail_updates() -> dict[str, bytes]:
         raise CatalogueIndexError("synthetic pending node serialization failure")
 
-    monkeypatch.setattr(writer._pair, "pending_updates", fail_updates)
+    pair_type = type(writer._pair)
+    original_pending_updates = pair_type.pending_updates
+
+    def fail_pair_updates(self) -> dict[str, bytes]:
+        if self is writer._pair:
+            return fail_updates()
+        return original_pending_updates(self)
+
+    monkeypatch.setattr(pair_type, "pending_updates", fail_pair_updates)
     with pytest.raises(EventLedgerV3WriterError, match="pending index updates could not be serialized"):
         writer.pending_updates()
 
@@ -372,7 +407,15 @@ def test_v3_writer_normalizes_catalogue_pending_updates_error(
 def test_v3_writer_normalizes_catalogue_empty_bootstrap_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_bootstrap(_port, _commit_sha):
+    def fail_bootstrap(
+        _port,
+        _commit_sha,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        # The public writer forwards the same bounded-read scope used by its
+        # empty bootstrap; accept that current contract and fail at the target.
         raise CatalogueIndexError("synthetic empty bootstrap B+ creation failure")
 
     monkeypatch.setattr(

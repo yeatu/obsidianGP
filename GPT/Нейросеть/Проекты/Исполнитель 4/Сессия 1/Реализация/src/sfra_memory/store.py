@@ -3372,37 +3372,45 @@ class MemoryStore:
                 if pinned_sidecar_snapshot is not None
                 else read_exact(head, EVENT_LEDGER_HEAD_PATH)
             )
+
+            # V2/V3 are successor formats, not a way to silently take over a
+            # catalogue whose legacy V1 event history is already populated.
+            # Check this on every append, including when a V2 EventLedger HEAD
+            # already exists, so a stale/hidden legacy history cannot coexist
+            # with the candidate index and later be mistaken for an empty base.
+            legacy_head_raw = read_exact(head, ledger_path)
+            legacy_head = (
+                self._json_object(legacy_head_raw, "legacy event head")
+                if legacy_head_raw is not None
+                else None
+            )
+            if (
+                not isinstance(legacy_head, Mapping)
+                or set(legacy_head) != {
+                    "event_id",
+                    "event_sha256",
+                    "format",
+                    "previous_event_sha256",
+                    "schema_version",
+                    "sequence",
+                }
+                or legacy_head.get("format") != "sfra.memory.event-head.v1"
+                or type(legacy_head.get("schema_version")) is not int
+                or legacy_head.get("schema_version") != 1
+                or type(legacy_head.get("sequence")) is not int
+                or legacy_head.get("sequence") != 0
+                or legacy_head.get("event_id") is not None
+                or legacy_head.get("event_sha256") is not None
+                or legacy_head.get("previous_event_sha256") is not None
+            ):
+                raise MemoryStoreError(
+                    "v2 event ledger is missing; only a verified empty candidate catalogue may bootstrap it"
+                )
+
             if event_ledger_head_raw is None:
                 # The first candidate v2 append may bootstrap an empty four-root
-                # ledger in this same commit. A non-empty v1 ledger must never
-                # be silently adopted or migrated by this writer.
-                legacy_head_raw = read_exact(head, ledger_path)
-                legacy_head = (
-                    self._json_object(legacy_head_raw, "legacy event head")
-                    if legacy_head_raw is not None
-                    else None
-                )
-                if (
-                    sequence_now != 0
-                    or catalogue_event_head is not None
-                    or not isinstance(legacy_head, Mapping)
-                    or set(legacy_head) != {
-                        "event_id",
-                        "event_sha256",
-                        "format",
-                        "previous_event_sha256",
-                        "schema_version",
-                        "sequence",
-                    }
-                    or legacy_head.get("format") != "sfra.memory.event-head.v1"
-                    or type(legacy_head.get("schema_version")) is not int
-                    or legacy_head.get("schema_version") != 1
-                    or type(legacy_head.get("sequence")) is not int
-                    or legacy_head.get("sequence") != 0
-                    or legacy_head.get("event_id") is not None
-                    or legacy_head.get("event_sha256") is not None
-                    or legacy_head.get("previous_event_sha256") is not None
-                ):
+                # ledger only from generation zero with no catalogue event head.
+                if sequence_now != 0 or catalogue_event_head is not None:
                     raise MemoryStoreError(
                         "v2 event ledger is missing; only a verified empty candidate catalogue may bootstrap it"
                     )
