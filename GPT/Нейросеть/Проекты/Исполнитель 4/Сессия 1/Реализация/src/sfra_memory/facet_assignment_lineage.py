@@ -145,16 +145,48 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             raise ValueError("JSON number is outside the finite float range")
         return value
 
+    def preflight_json_depth(text: str) -> None:
+        depth = 0
+        in_string = False
+        escaped = False
+        for character in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif character == "\\\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+                continue
+            if character == '"':
+                in_string = True
+            elif character == "{" or character == "[":
+                depth += 1
+                if depth > 64:
+                    raise ValueError("JSON nesting exceeds the configured depth limit")
+            elif character == "}" or character == "]":
+                if depth:
+                    depth -= 1
+
     def parse_bounded_integer(token: str) -> int:
-        # Keep integer parsing bounded even when CPython's process-wide
-        # int_max_str_digits setting has been relaxed or disabled.
-        if len(token) > 4_301:
+        # Count digits rather than token characters so the sign is not part
+        # of the 4,300-digit contract. Convert in small chunks so parsing does
+        # not depend on CPython's process-wide int_max_str_digits setting.
+        negative = token.startswith("-")
+        digits = token[1:] if negative else token
+        if len(digits) > 4_300:
             raise ValueError("JSON integer exceeds the configured digit limit")
-        return int(token)
+        value = 0
+        for offset in range(0, len(digits), 9):
+            chunk = digits[offset:offset + 9]
+            value = value * (10 ** len(chunk)) + int(chunk)
+        return -value if negative else value
 
     try:
+        text = raw.decode("utf-8", errors="strict")
+        preflight_json_depth(text)
         value = json.loads(
-            raw.decode("utf-8", errors="strict"),
+            text,
             object_pairs_hook=reject_duplicate_keys,
             parse_constant=reject_non_finite_constant,
             parse_float=parse_finite_float,
