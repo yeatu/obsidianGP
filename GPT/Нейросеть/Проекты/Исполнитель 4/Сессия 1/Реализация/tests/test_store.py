@@ -4920,3 +4920,11 @@ def test_entity_registry_rejects_duplicate_keys_in_existing_knowledge_object() -
             {"record_kind": "entity"},
         )
 
+
+
+def test_store_json_object_rejects_non_finite_json_numbers() -> None:
+    store = MemoryStore(FakeGitDataPort())
+    with pytest.raises(MemoryStoreError, match="is not valid UTF-8 JSON"):
+        store._json_object(b'{"value":NaN}', "synthetic object")
+    with pytest.raises(MemoryStoreError, match="is not valid UTF-8 JSON"):
+        store._json_object(b'{"value":1e10000}', "synthetic object")
