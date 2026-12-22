@@ -38,6 +38,51 @@ def test_handler_rejects_reserved_synthetic_probe_title_before_ledger_or_worker(
     assert worker.calls == 0
 
 
+def test_synthetic_probe_handler_requires_explicit_synthetic_preparation():
+    from sfra_web_adapter.event import EventRejection
+    from sfra_web_adapter.handler import (
+        prepare_opened_event,
+        prepare_synthetic_probe_opened_event,
+    )
+
+    event = payload()
+    event["issue"]["title"] = "[SFRA] [SYNTHETIC-TEST] isolated probe"
+    comments, worker = Comments(), Worker()
+
+    with pytest.raises(EventRejection, match="synthetic_issue_not_allowed"):
+        prepare_opened_event(
+            event,
+            event_name="issues",
+            action="opened",
+            comments=comments,
+        )
+    assert comments.items == []
+
+    prepared = prepare_synthetic_probe_opened_event(
+        event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+    )
+    assert prepared.synthetic_probe is True
+    assert "state=STARTED" in comments.items[0]["body"]
+
+    outcome = handle_opened_event(
+        event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=worker,
+        snapshot=object(),
+        worker_commit_sha="a" * 40,
+        prepared=prepared,
+    )
+
+    assert outcome == "COMPLETED"
+    assert worker.calls == 1
+    assert any("state=COMPLETED" in item["body"] for item in comments.items)
+
+
 def test_issue_event_parser_rejects_hostile_string_subclasses_before_string_methods():
     from sfra_web_adapter.event import EventRejection, parse_opened_issue_event
 
