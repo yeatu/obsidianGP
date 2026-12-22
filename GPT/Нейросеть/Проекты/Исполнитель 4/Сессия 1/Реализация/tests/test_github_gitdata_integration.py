@@ -1225,7 +1225,7 @@ def test_gitdata_rejects_nested_tree_budget_without_api_budget_before_http(
 
     with pytest.raises(
         ValueError,
-        match="request_budget is required when tree_get_budget has a GitHub GET budget ancestor",
+        match="network-backed exact-path reads require an exact API GET budget",
     ):
         if operation == "prefix_iterator":
             list(
@@ -4090,5 +4090,23 @@ def test_gitdata_blob_entry_reader_requires_api_budget_before_http(monkeypatch):
     ):
         port.read_blob_entry(entry)
 
+    assert fake.calls == []
+
+def test_gitdata_exact_path_reader_rejects_parentless_tree_budget_before_http(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    tree_budget = GitTreeRequestBudget(limit=8)
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed exact-path reads require an exact API GET budget",
+    ):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=tree_budget,
+        )
+
+    assert tree_budget.used == 0
     assert fake.calls == []
 
