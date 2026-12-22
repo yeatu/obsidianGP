@@ -2571,6 +2571,10 @@ def test_event_ledger_pair_from_root_descriptor_skips_unused_local_budget_reader
     class ExplicitLocalPortWithUnavailableBudgetReader:
         network_backed = False
 
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
         def __init__(self) -> None:
             self.read_paths: list[str] = []
             self.budgeted_reader_getter_reads = 0
@@ -2691,3 +2695,28 @@ def test_event_ledger_bootstrap_read_rejects_hostile_bytes_before_length_or_deco
     ):
         audit_event_ledger_stream(port, result.commit_sha, page_size=1)
 
+
+
+def test_public_event_ledger_audit_does_not_read_caller_controlled_instance_class() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class HostileLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    audit = audit_event_ledger_stream(
+        HostileLocalPort(),
+        result.commit_sha,
+        page_size=1,
+    )
+
+    assert audit.complete is True
+    assert audit.commit_sha == result.commit_sha
