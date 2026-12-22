@@ -189,6 +189,46 @@ class Worker:
         digest = hashlib.sha256(payload()["issue"]["body"].encode()).hexdigest()
         return Status(digest)
 
+def test_handler_accepts_only_digest_bound_live_title_rejection_from_core():
+    from sfra_web_adapter.handler import _bind_status_to_event, prepare_opened_event
+
+    event = payload()
+    comments = Comments()
+    prepared = prepare_opened_event(
+        event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+    )
+    request = prepared.request
+    worker_sha = "a" * 40
+    digest = "sha256:" + request.body_sha256
+    rejected = {
+        "status_schema_version": 2,
+        "issue_number": request.issue_number,
+        "request_id": None,
+        "operation": None,
+        "transport_status": "REJECTED",
+        "request_body_sha256": digest,
+        "worker_commit_sha": worker_sha,
+        "error_code": "wrong_title_prefix",
+        "result": None,
+    }
+
+    _bind_status_to_event(rejected, request, worker_sha)
+
+    changed_body = dict(rejected, request_body_sha256="sha256:" + "0" * 64)
+    with pytest.raises(ValueError, match="body digest differs"):
+        _bind_status_to_event(changed_body, request, worker_sha)
+
+    result_bearing = dict(
+        rejected,
+        result={"operation": "search_vault"},
+    )
+    with pytest.raises(ValueError):
+        _bind_status_to_event(result_bearing, request, worker_sha)
+
+
 def test_handler_runs_once_persists_allowlisted_result_and_skips_duplicate():
     comments, worker = Comments(), Worker()
     result = handle_opened_event(payload(), event_name="issues", action="opened",
