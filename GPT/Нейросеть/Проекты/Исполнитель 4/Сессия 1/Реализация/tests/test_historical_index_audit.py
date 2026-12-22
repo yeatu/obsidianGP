@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from types import SimpleNamespace
 from typing import Iterator
 
 import pytest
@@ -39,6 +38,7 @@ from sfra_memory.facet_assignment_lineage import (
 from sfra_memory.github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
 )
@@ -80,7 +80,7 @@ class BudgetedBlobEntryPort:
         self.tree_gets += 1
         for path, raw in sorted(self.files.items()):
             if path.startswith(prefix):
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=path,
                     blob_sha="a" * 40,
@@ -915,7 +915,7 @@ def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_r
         for path in sorted(port.files):
             if path.startswith(prefix):
                 raw = port.files[path]
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=path,
                     blob_sha="a" * 40,
@@ -1810,3 +1810,320 @@ def test_historical_audit_bounds_exact_current_anchor_reads_before_json_parse() 
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
     assert port.anchor_reads == [CATALOGUE_V2_PATH]
+
+@pytest.mark.parametrize(
+    "path_kind",
+    [
+        "overlong",
+        "surrogate",
+        "dot-segment",
+        "backslash",
+        "nul",
+        "empty-component",
+    ],
+)
+def test_historical_audit_rejects_unsafe_network_inventory_paths_before_blob_read(path_kind):
+    from sfra_memory.historical_index_audit import MAX_HISTORICAL_AUDIT_PATH_LENGTH
+
+    class InvalidPathNetworkPort(BudgetedBlobEntryPort):
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            self.tree_gets += 1
+            suffixes = {
+                "overlong": "x" * (MAX_HISTORICAL_AUDIT_PATH_LENGTH + 1),
+                "surrogate": "\ud800",
+                "dot-segment": "../" + ("0" * 64) + ".json",
+                "backslash": "bad\\name.json",
+                "nul": "bad\x00name.json",
+                "empty-component": "/orphan.json",
+            }
+            yield GitBlobEntry(
+                commit_sha=commit_sha,
+                path=prefix + suffixes[path_kind],
+                blob_sha="a" * 40,
+                size=1,
+            )
+
+    port = InvalidPathNetworkPort(populated_fixture())
+    with pytest.raises(HistoricalIndexAuditError):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+
+
+def test_historical_audit_rejects_hostile_path_subclass_before_blob_read():
+    class HostilePath(str):
+        def __len__(self):
+            raise AssertionError("path length override must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("path startswith override must not run")
+
+        def encode(self, *_args, **_kwargs):
+            raise AssertionError("path encode override must not run")
+
+    class HostilePathNetworkPort(BudgetedBlobEntryPort):
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            self.tree_gets += 1
+            yield GitBlobEntry(
+                commit_sha=commit_sha,
+                path=HostilePath(prefix + "0" * 64 + ".json"),
+                blob_sha="a" * 40,
+                size=1,
+            )
+
+    port = HostilePathNetworkPort(populated_fixture())
+    with pytest.raises(HistoricalIndexAuditError):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+
+def test_historical_audit_rejects_unsafe_local_inventory_path_before_file_read():
+    class InvalidLocalPathPort(FixturePort):
+        def iter_paths(self, commit_sha, prefix):
+            assert commit_sha == PINNED_COMMIT
+            yield prefix + "../orphan.json"
+
+    port = InvalidLocalPathPort(populated_fixture().files)
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="outside its fixed namespace or path bounds",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert not any(path.endswith("../orphan.json") for _commit, path in port.reads)
+
+
+def test_historical_audit_rejects_blob_entry_subclasses_before_attribute_access() -> None:
+    class HostileEntry(GitBlobEntry):
+        def __getattribute__(self, name):
+            if name in {"commit_sha", "path", "blob_sha", "size"}:
+                raise AssertionError("caller-defined descriptor access must not run")
+            return super().__getattribute__(name)
+
+    port = BudgetedBlobEntryPort(populated_fixture())
+    first_path = next(
+        path for path in port.files
+        if path.startswith(historical_index_audit.CATALOGUE_NODE_PREFIXES[0])
+    )
+
+    def hostile_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        tree_get_budget.consume()
+        yield HostileEntry(
+            commit_sha=commit_sha,
+            path=first_path,
+            blob_sha="a" * 40,
+            size=len(port.files[first_path]),
+        )
+
+    port.iter_file_entries = hostile_entries
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="non-canonical GitBlobEntry descriptor",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+
+
+@pytest.mark.parametrize("hostile_field", ["commit_sha", "path", "blob_sha"])
+def test_historical_audit_rejects_hostile_blob_entry_strings_before_methods(
+    hostile_field: str,
+) -> None:
+    class HostileString(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined string equality must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    port = BudgetedBlobEntryPort(populated_fixture())
+    first_path = next(
+        path for path in port.files
+        if path.startswith(historical_index_audit.CATALOGUE_NODE_PREFIXES[0])
+    )
+    values = {
+        "commit_sha": PINNED_COMMIT,
+        "path": first_path,
+        "blob_sha": "a" * 40,
+    }
+    values[hostile_field] = HostileString(values[hostile_field])
+
+    def hostile_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        tree_get_budget.consume()
+        yield GitBlobEntry(
+            commit_sha=values["commit_sha"],
+            path=values["path"],
+            blob_sha=values["blob_sha"],
+            size=len(port.files[first_path]),
+        )
+
+    port.iter_file_entries = hostile_entries
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="invalid or differently pinned entry",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+
+
+def test_historical_audit_rejects_bytes_subclasses_before_length_methods() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined byte length must not run")
+
+    class HostileBlobPort(BudgetedBlobEntryPort):
+        def read_blob_entry(self, entry, *, request_budget):
+            request_budget.consume()
+            self.api_gets += 1
+            self.blob_reads.append(entry.path)
+            return HostileBytes(self.files[entry.path])
+
+    port = HostileBlobPort(populated_fixture())
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="blob does not match its exact-commit tree entry",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert len(port.blob_reads) == 1
+
+def test_historical_audit_rejects_bytes_subclasses_from_local_inventory_reader():
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined byte length must not run")
+
+    class HostileLocalPort(FixturePort):
+        def read_file(self, commit_sha, path):
+            raw = super().read_file(commit_sha, path)
+            if path.startswith(historical_index_audit.CATALOGUE_NODE_PREFIXES[0]):
+                return HostileBytes(raw)
+            return raw
+
+    port = HostileLocalPort(populated_fixture().files)
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="file is missing, empty or oversized",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+@pytest.mark.parametrize(
+    "capability",
+    ("iter_file_entries", "read_blob_entry", "read_file_streaming_with_budget"),
+)
+def test_historical_audit_normalizes_unreadable_capability_properties_before_reads(
+    capability: str,
+) -> None:
+    class UnreadableCapabilityPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+            self.path_scans: list[str] = []
+
+        @property
+        def iter_file_entries(self):
+            if capability == "iter_file_entries":
+                raise RuntimeError("untrusted iterator capability getter")
+            return None
+
+        @property
+        def read_blob_entry(self):
+            if capability == "read_blob_entry":
+                raise RuntimeError("untrusted blob reader capability getter")
+            return None
+
+        @property
+        def read_file_streaming_with_budget(self):
+            if capability == "read_file_streaming_with_budget":
+                raise RuntimeError("untrusted budget reader capability getter")
+            return None
+
+        def iter_paths(self, commit_sha: str, prefix: str):
+            self.path_scans.append(prefix)
+            return iter(())
+
+        def read_file(self, commit_sha: str, path: str):
+            self.reads.append(path)
+            return None
+
+    port = UnreadableCapabilityPort()
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical index audit adapter capability lookup failed",
+    ) as exc:
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert "untrusted " not in str(exc.value)
+    assert port.path_scans == []
+    assert port.reads == []
+
+def test_historical_audit_rejects_zero_sized_node_descriptor_before_blob_read() -> None:
+    class ZeroSizedNodePort(BudgetedBlobEntryPort):
+        def iter_file_entries(
+            self,
+            commit_sha: str,
+            prefix: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            self.tree_gets += 1
+            if prefix.startswith(historical_index_audit.CATALOGUE_NODE_PREFIXES[0]):
+                path = next(
+                    path
+                    for path in self.files
+                    if path.startswith(prefix)
+                )
+                yield GitBlobEntry(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha="a" * 40,
+                    size=0,
+                )
+                return
+            yield from super().iter_file_entries(
+                commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+
+    port = ZeroSizedNodePort(populated_fixture())
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="invalid or differently pinned entry",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+

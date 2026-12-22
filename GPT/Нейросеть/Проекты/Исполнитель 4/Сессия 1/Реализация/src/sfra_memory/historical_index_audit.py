@@ -50,6 +50,7 @@ from .facet_assignment_lineage import (
 from .github_gitdata import (
     MAX_BLOB_BYTES,
     MAX_PENDING_TREE_NODES,
+    GitBlobEntry,
     MEMORY_BRANCH,
     MEMORY_ROOT,
     GitHubGetRequestBudget,
@@ -64,6 +65,11 @@ CATALOGUE_NODE_PREFIXES = tuple(dict.fromkeys((
 )))
 EVENT_NODE_PREFIXES = (EVENT_LEDGER_NODE_PATH_PREFIX,)
 LINEAGE_NODE_PREFIXES = (FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,)
+# Keep the auditor's path gate independent of adapter implementation.
+# This intentionally matches GitData's 4,096-character memory-path ceiling.
+# Keep aligned with GitData's 4,096-character memory-path contract while
+# validating adapter output independently at the Auditor boundary.
+MAX_HISTORICAL_AUDIT_PATH_LENGTH = 4_096
 MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS = 4_096
 MAX_HISTORICAL_INDEX_AUDIT_API_GETS = 4_096
 # Leave headroom below GitHub's 900 REST secondary-limit points per minute.
@@ -143,6 +149,22 @@ class HistoricalIndexAuditResult:
     api_get_attempts: int
 
 
+def _callable_capability(
+    port: object,
+    name: str,
+    *,
+    label: str,
+) -> Any | None:
+    """Resolve optional adapter methods without leaking hostile descriptor errors."""
+    try:
+        value = getattr(port, name, None)
+    except Exception:
+        raise HistoricalIndexAuditError(
+            f"{label} adapter capability lookup failed"
+        ) from None
+    return value if callable(value) else None
+
+
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         value: dict[str, Any] = {}
@@ -181,7 +203,7 @@ def _digest_from_path(
     allow_two_level_sharded: bool = False,
     label: str,
 ) -> str:
-    if not isinstance(path, str) or not path.startswith(prefix):
+    if type(path) is not str or not path.startswith(prefix):
         raise HistoricalIndexAuditError(f"{label} path is outside its fixed namespace")
     relative = path[len(prefix):]
     flat = re.fullmatch(r"([0-9a-f]{64})\.json", relative)
@@ -201,6 +223,22 @@ def _digest_from_path(
     )
 
 
+def _is_safe_exact_inventory_path(path: object, prefix: str) -> bool:
+    """Check untrusted adapter paths before preflight callbacks or blob reads."""
+    if type(path) is not str or len(path) > MAX_HISTORICAL_AUDIT_PATH_LENGTH:
+        return False
+    try:
+        path.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return False
+    return (
+        path.startswith(prefix)
+        and "\\" not in path
+        and "\x00" not in path
+        and not any(part in {"", ".", ".."} for part in path.split("/"))
+    )
+
+
 def _iter_exact_files(
     port: HistoricalIndexAuditPort,
     commit_sha: str,
@@ -212,10 +250,10 @@ def _iter_exact_files(
     network_backed: bool,
     before_read: Callable[[str, int | None], None] | None = None,
 ) -> Iterator[tuple[str, bytes]]:
-    entry_iterator = getattr(port, "iter_file_entries", None)
-    blob_reader = getattr(port, "read_blob_entry", None)
-    has_iterator = callable(entry_iterator)
-    has_reader = callable(blob_reader)
+    entry_iterator = _callable_capability(port, "iter_file_entries", label=label)
+    blob_reader = _callable_capability(port, "read_blob_entry", label=label)
+    has_iterator = entry_iterator is not None
+    has_reader = blob_reader is not None
     if has_iterator != has_reader:
         raise HistoricalIndexAuditError(
             f"{label} adapter exposes an incomplete exact Git blob-entry interface"
@@ -237,21 +275,28 @@ def _iter_exact_files(
                     tree_get_budget=tree_get_budget,
                 )
             for entry in entries:
-                path = getattr(entry, "path", None)
-                entry_commit = getattr(entry, "commit_sha", None)
-                blob_sha = getattr(entry, "blob_sha", None)
-                size = getattr(entry, "size", None)
+                # The adapter contract is exact: only canonical immutable
+                # GitBlobEntry descriptors may cross the blob-read boundary.
+                # Reject subclasses before attribute access.
+                if type(entry) is not GitBlobEntry:
+                    raise HistoricalIndexAuditError(
+                        f"{label} iterator returned a non-canonical GitBlobEntry descriptor"
+                    )
+                path = entry.path
+                entry_commit = entry.commit_sha
+                blob_sha = entry.blob_sha
+                size = entry.size
                 if (
-                    entry_commit != commit_sha
-                    or not isinstance(path, str)
-                    or not path.startswith(prefix)
-                    or not isinstance(blob_sha, str)
+                    type(entry_commit) is not str
+                    or entry_commit != commit_sha
+                    or not _is_safe_exact_inventory_path(path, prefix)
+                    or type(blob_sha) is not str
                     or not GIT_SHA_RE.fullmatch(blob_sha)
                     or (
                         size is not None
                         and (
                             type(size) is not int
-                            or size < 0
+                            or size < 1
                             or size > MAX_BLOB_BYTES
                         )
                     )
@@ -266,7 +311,7 @@ def _iter_exact_files(
                     if network_backed else blob_reader(entry)
                 )
                 if (
-                    not isinstance(raw, bytes)
+                    type(raw) is not bytes
                     or not raw
                     or len(raw) > MAX_BLOB_BYTES
                     or (size is not None and len(raw) != size)
@@ -288,13 +333,17 @@ def _iter_exact_files(
             f"{label} on a network-backed adapter requires iter_file_entries() "
             "and read_blob_entry() with the shared Tree GET budget"
         )
-    iterator = getattr(port, "iter_paths", None)
-    if not callable(iterator):
+    iterator = _callable_capability(port, "iter_paths", label=label)
+    if iterator is None:
         raise HistoricalIndexAuditError(
             f"{label} requires exact-commit iter_paths() or Git blob-entry streaming"
         )
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    if callable(budgeted_reader):
+    budgeted_reader = _callable_capability(
+        port,
+        "read_file_streaming_with_budget",
+        label=label,
+    )
+    if budgeted_reader is not None:
         if network_backed:
             reader = lambda commit, path: budgeted_reader(
                 commit,
@@ -309,20 +358,24 @@ def _iter_exact_files(
                 tree_get_budget=tree_get_budget,
             )
     else:
-        reader = getattr(port, "read_file_streaming", None)
-        if not callable(reader):
-            reader = port.read_file
+        reader = _callable_capability(port, "read_file_streaming", label=label)
+        if reader is None:
+            reader = _callable_capability(port, "read_file", label=label)
+        if reader is None:
+            raise HistoricalIndexAuditError(
+                f"{label} adapter does not expose a callable exact-file reader"
+            )
     try:
         for path in iterator(commit_sha, prefix):
-            if not isinstance(path, str) or not path.startswith(prefix):
+            if not _is_safe_exact_inventory_path(path, prefix):
                 raise HistoricalIndexAuditError(
-                    f"{label} iterator returned a path outside its fixed namespace"
+                    f"{label} iterator returned a path outside its fixed namespace or path bounds"
                 )
             if before_read is not None:
                 before_read(path, None)
             raw = reader(commit_sha, path)
             if (
-                not isinstance(raw, bytes)
+                type(raw) is not bytes
                 or not raw
                 or len(raw) > MAX_BLOB_BYTES
             ):
@@ -784,7 +837,11 @@ def _read_exact(
     request_budget: GitHubGetRequestBudget,
     network_backed: bool,
 ) -> bytes | None:
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+    budgeted_reader = _callable_capability(
+        port,
+        "read_file_streaming_with_budget",
+        label="historical exact-commit root-anchor read",
+    )
     try:
         if callable(budgeted_reader):
             if network_backed:
@@ -806,9 +863,21 @@ def _read_exact(
                     "network-backed historical root-anchor reads require "
                     "read_file_streaming_with_budget()"
                 )
-            reader = getattr(port, "read_file_streaming", None)
-            if not callable(reader):
-                reader = port.read_file
+            reader = _callable_capability(
+                port,
+                "read_file_streaming",
+                label="historical exact-commit root-anchor read",
+            )
+            if reader is None:
+                reader = _callable_capability(
+                    port,
+                    "read_file",
+                    label="historical exact-commit root-anchor read",
+                )
+            if reader is None:
+                raise HistoricalIndexAuditError(
+                    "historical exact-commit root-anchor adapter does not expose a callable reader"
+                )
             raw = reader(commit_sha, path)
 
         if raw is not None and (type(raw) is not bytes or len(raw) > MAX_BLOB_BYTES):
@@ -1154,7 +1223,7 @@ def audit_historical_index_nodes(
     and root prefix plus the current-root anchor reads, so individually bounded
     directory walks cannot accumulate into an unbounded invocation.
     """
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+    if type(commit_sha) is not str or not GIT_SHA_RE.fullmatch(commit_sha):
         raise HistoricalIndexAuditError("audit commit must be an exact 40-character Git SHA")
     if (
         type(max_tree_gets) is not int
@@ -1172,11 +1241,15 @@ def audit_historical_index_nodes(
         )
 
     network_backed = _is_network_backed_port(port)
-    has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
-    has_blob_reader = callable(getattr(port, "read_blob_entry", None))
-    has_budgeted_reader = callable(
-        getattr(port, "read_file_streaming_with_budget", None)
-    )
+    has_entry_iterator = _callable_capability(
+        port, "iter_file_entries", label="historical index audit"
+    ) is not None
+    has_blob_reader = _callable_capability(
+        port, "read_blob_entry", label="historical index audit"
+    ) is not None
+    has_budgeted_reader = _callable_capability(
+        port, "read_file_streaming_with_budget", label="historical index audit"
+    ) is not None
     if has_entry_iterator != has_blob_reader:
         raise HistoricalIndexAuditError(
             "historical index audit adapter exposes an incomplete exact Git blob-entry interface"
