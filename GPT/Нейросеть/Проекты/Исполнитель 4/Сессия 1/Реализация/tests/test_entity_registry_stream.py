@@ -770,3 +770,88 @@ def test_invalid_registry_record_does_not_enter_membership_index(monkeypatch):
 
     assert audit.entity_revision_count == 0
     assert not audit.contains_entity(expected_id)
+
+
+
+def test_entity_registry_stream_tracks_exact_prior_typed_revision_digests():
+    entity_a = entity_record("digest-entity-a", "Synthetic digest Entity A")
+    entity_b = entity_record("digest-entity-b", "Synthetic digest Entity B")
+    entity_a_id = entity_a["body"]["entity"]["entity_id"]
+    entity_b_id = entity_b["body"]["entity"]["entity_id"]
+    entity_a_sha = content_digest(canonical_json_bytes(entity_a))
+    entity_b_sha = content_digest(canonical_json_bytes(entity_b))
+    relation = relation_record(entity_a_id, entity_b_id)
+    relation_id = relation["body"]["relation"]["relation_id"]
+    relation_sha = content_digest(canonical_json_bytes(relation))
+
+    audit = EntityRegistryStreamAudit()
+    assert not audit.contains_entity_revision(entity_a_id, entity_a_sha)
+    with pytest.raises(
+        EntityRegistryStreamAuditError,
+        match="object digest is malformed",
+    ):
+        audit.add_knowledge_record(entity_a, object_sha256="sha256:not-a-digest")
+    assert audit.entity_revision_count == 0
+
+    audit.add_knowledge_record(entity_a, object_sha256=entity_a_sha)
+    assert audit.contains_entity(entity_a_id)
+    assert audit.contains_entity_revision(entity_a_id, entity_a_sha)
+    assert not audit.contains_entity_revision(entity_a_id, entity_b_sha)
+    assert not audit.contains_relation_revision(relation_id, relation_sha)
+
+    audit.add_knowledge_record(entity_b, object_sha256=entity_b_sha)
+    audit.add_knowledge_record(relation, object_sha256=relation_sha)
+    assert audit.contains_relation(relation_id)
+    assert audit.contains_relation_revision(relation_id, relation_sha)
+
+    _validate_facet_assignment_registry_target(
+        {
+            "target_type": "entity",
+            "target_id": entity_a_id,
+            "content_hash": entity_a_sha,
+        },
+        audit,
+    )
+    _validate_facet_assignment_registry_target(
+        {
+            "target_type": "relation",
+            "target_id": relation_id,
+            "content_hash": relation_sha,
+        },
+        audit,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="entity target content hash does not match a prior immutable Entity revision",
+    ):
+        _validate_facet_assignment_registry_target(
+            {
+                "target_type": "entity",
+                "target_id": entity_a_id,
+                "content_hash": entity_b_sha,
+            },
+            audit,
+        )
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="relation target content hash does not match a prior immutable Relation revision",
+    ):
+        _validate_facet_assignment_registry_target(
+            {
+                "target_type": "relation",
+                "target_id": relation_id,
+                "content_hash": entity_a_sha,
+            },
+            audit,
+        )
+
+    # Hashless legacy V1/V2 targets remain readable.
+    _validate_facet_assignment_registry_target(
+        {"target_type": "entity", "target_id": entity_a_id},
+        audit,
+    )
+    _validate_facet_assignment_registry_target(
+        {"target_type": "relation", "target_id": relation_id},
+        audit,
+    )
