@@ -4930,3 +4930,211 @@ def test_v3_lineage_bootstrap_scans_all_pages_before_returning_assignment_histor
     assert len(read_paths) == 129
     assert len(set(read_paths)) == 129
 
+
+
+
+def _v3_supersede_assignment(store, assignment, event_id, timestamp, *, actor_type="user", actor_id="owner"):
+    superseded = dict(assignment)
+    superseded.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": timestamp,
+        "supersedes": assignment["assignment_id"],
+        "review": {
+            "reviewer": actor_id,
+            "reviewed_at": timestamp,
+            "outcome": "rejected",
+        },
+    })
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+    return store.append_record_v3(
+        **_v3_assignment_args(
+            superseded,
+            event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+        )
+    )
+
+
+def test_v3_superseded_owner_review_releases_cardinality_slot_and_audits_lineage() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+    )
+    first = store.append_record_v3(
+        **_v3_assignment_args(proposal, "store-v3-superseded-proposal")
+    )
+
+    retired = _v3_supersede_assignment(
+        store,
+        proposal,
+        "store-v3-superseded-owner-review",
+        "2026-12-09T10:15:00Z",
+    )
+    assert retired.sequence == 2
+
+    before_duplicate = port.commits
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        _v3_supersede_assignment(
+            store,
+            proposal,
+            "store-v3-superseded-second-owner-review",
+            "2026-12-09T10:16:00Z",
+        )
+    assert port.head == retired.commit_sha
+    assert port.commits == before_duplicate
+
+    wrong_actor = dict(proposal)
+    wrong_actor.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": "2026-12-09T10:17:00Z",
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T10:17:00Z",
+            "outcome": "rejected",
+        },
+    })
+    wrong_actor["assignment_id"] = logical_record_id(wrong_actor, "assignment_id")
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                wrong_actor,
+                "store-v3-superseded-wrong-actor",
+                actor_type="assistant",
+                actor_id="model",
+            )
+        )
+    assert port.head == retired.commit_sha
+    assert port.commits == before_duplicate
+
+    replacement = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-09T10:20:00Z",
+    )
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            replacement,
+            "store-v3-superseded-replacement-proposal",
+        )
+    )
+    assert appended.sequence == 3
+
+    replay = store.append_record_v3(
+        **_v3_assignment_args(
+            replacement,
+            "store-v3-superseded-replacement-proposal",
+        )
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == appended.commit_sha
+    assert port.commits == 3
+
+    conflict = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-09T10:25:00Z",
+    )
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        store.append_record_v3(
+            **_v3_assignment_args(conflict, "store-v3-superseded-active-conflict")
+        )
+    assert port.head == appended.commit_sha
+    assert port.commits == 3
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.facet_assignment_events_verified == 3
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.facet_assignment_cardinality_groups_verified == 1
+
+
+def test_v3_superseded_review_can_retire_a_confirmed_assignment_and_release_its_slot() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+    )
+    store.append_record_v3(
+        **_v3_assignment_args(proposal, "store-v3-superseded-confirmed-proposal")
+    )
+
+    confirmed_time = "2026-12-09T10:10:00Z"
+    confirmed = dict(proposal)
+    confirmed.update({
+        "state": "confirmed",
+        "origin": "reviewer",
+        "created_at": confirmed_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": confirmed_time,
+            "outcome": "confirmed",
+        },
+    })
+    confirmed["assignment_id"] = logical_record_id(confirmed, "assignment_id")
+    confirmed_result = store.append_record_v3(
+        **_v3_assignment_args(
+            confirmed,
+            "store-v3-superseded-confirmed-review",
+            actor_type="user",
+            actor_id="owner",
+        )
+    )
+
+    retired = _v3_supersede_assignment(
+        store,
+        confirmed,
+        "store-v3-supersede-confirmed-assignment",
+        "2026-12-09T10:20:00Z",
+    )
+    assert confirmed_result.sequence == 2
+    assert retired.sequence == 3
+
+    replacement = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-09T10:25:00Z",
+    )
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            replacement,
+            "store-v3-supersede-confirmed-replacement",
+        )
+    )
+    assert appended.sequence == 4
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.facet_assignment_reviews_verified == 2
+    assert audited.facet_assignment_cardinality_groups_verified == 1
