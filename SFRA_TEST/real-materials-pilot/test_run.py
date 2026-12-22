@@ -1044,3 +1044,37 @@ def test_indented_html_block_content_remains_semantically_visible():
 
     assert "visible-html-content-token" in visible
     assert "hidden-indented-code-token" not in visible
+
+
+
+def test_multiline_markdown_code_spans_remain_semantically_visible_and_escape_literal_html():
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    raw_text = (
+        "Visible before.\n"
+        "\`literal code starts\n"
+        "<script>multiline-code-evidence-token</script>\n"
+        "[code link](https://example.test/multiline-code-destination)\n"
+        "and ends\` visible after."
+    )
+
+    visible = project(raw_text).casefold()
+    assert "multiline-code-evidence-token" in visible
+    assert "multiline-code-destination" in visible
+    assert "visible after" in visible
+
+
+def test_multiline_markdown_code_spans_cannot_supply_structural_heading_or_task_evidence():
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "Visible opening.\n"
+        "\`code span starts\n"
+        "## Hidden code heading\n"
+        "- [ ] hidden code task\n"
+        "and ends\`\n"
+        "## Visible heading\n"
+        "- [ ] visible task"
+    )
+
+    assert headings(raw_text) == {"Visible heading"}
+    assert bullets(raw_text) == ("- [ ] visible task",)
