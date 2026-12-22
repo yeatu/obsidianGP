@@ -2826,3 +2826,16 @@ def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
     assert api_budget.used == api_used_before
     assert tree_budget.used == tree_used_before
 
+
+
+def test_reachable_historical_catalogue_nodes_reject_duplicate_json_keys() -> None:
+    tree = PersistentBPlusTree("ordered")
+    raw = b'{"leaf":true,"leaf":false}'
+    digest = content_digest(raw)
+    tree.nodes[digest] = raw
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="historical catalogue index node is not valid unambiguous UTF-8 JSON",
+    ):
+        tree.reachable_node_hashes([digest])
