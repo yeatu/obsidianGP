@@ -40,6 +40,8 @@ class StreamingPublicAuditPort:
     they consume no synthetic Git Tree GET budget units.
     """
 
+    network_backed = False
+
     __slots__ = (
         "_commit_sha",
         "_files",
