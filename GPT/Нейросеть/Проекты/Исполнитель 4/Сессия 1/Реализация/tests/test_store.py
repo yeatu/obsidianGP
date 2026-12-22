@@ -5260,3 +5260,92 @@ def test_v1_store_rejects_hostile_adapter_bytes_before_any_byte_hook(
     else:
         assert port.head == HEAD_1
 
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("lookup", "capability lookup failed"),
+        ("read", "branch-head read failed"),
+    ],
+)
+def test_store_normalizes_branch_head_adapter_failures_before_any_file_io(
+    failure: str,
+    message: str,
+) -> None:
+    class FailingBranchHeadPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_calls: list[tuple[str, str]] = []
+            self.commit_calls = 0
+
+        @property
+        def branch_head(self):
+            if failure == "lookup":
+                raise RuntimeError("untrusted branch-head capability getter")
+            return self._read_branch_head
+
+        def _read_branch_head(self, branch: str) -> str:
+            raise RuntimeError("untrusted branch-head adapter failure")
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_calls.append((commit_sha, path))
+            return None
+
+        def commit_files(self, updates, **kwargs) -> str:
+            self.commit_calls += 1
+            raise AssertionError("no commit may occur after branch-head failure")
+
+    port = FailingBranchHeadPort()
+    with pytest.raises(MemoryStoreError, match=message) as exc:
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="branch-head-failure-" + failure,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert "untrusted " not in str(exc.value)
+    assert port.read_calls == []
+    assert port.commit_calls == 0
+
+
+def test_store_rejects_noncanonical_branch_head_before_file_io() -> None:
+    class InvalidBranchHeadPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_calls: list[tuple[str, str]] = []
+            self.commit_calls = 0
+
+        def branch_head(self, branch: str) -> str:
+            return "A" * 40
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_calls.append((commit_sha, path))
+            return None
+
+        def commit_files(self, updates, **kwargs) -> str:
+            self.commit_calls += 1
+            raise AssertionError("no commit may occur after an invalid branch SHA")
+
+    port = InvalidBranchHeadPort()
+    with pytest.raises(
+        MemoryStoreError,
+        match="branch-head read did not return an exact commit SHA",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="branch-head-invalid-sha",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.read_calls == []
+    assert port.commit_calls == 0
+
