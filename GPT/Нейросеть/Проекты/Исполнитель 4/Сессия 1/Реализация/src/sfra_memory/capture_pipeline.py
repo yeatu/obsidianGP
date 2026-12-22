@@ -40,6 +40,22 @@ _HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _MANIFEST_FORMAT = "sfra.memory.capture-preview-manifest.v1"
 
 
+def _read_bounded_capture_file(
+    path: str | Path,
+    root: str | Path,
+    *,
+    max_bytes: int,
+    label: str,
+) -> bytes:
+    """Read one regular capture file without materializing bytes beyond its bound."""
+    try:
+        return _read_regular_file(Path(path), Path(root), max_bytes=max_bytes)
+    except (MemoryWriteRequestError, OSError):
+        raise CaptureError(
+            f"{label} is not a stable regular file within the configured byte limit"
+        ) from None
+
+
 def _created_at(value: str | None) -> str:
     if value is None:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -129,9 +145,12 @@ def build_capture_from_producers(
             raise CaptureError("E2 one-shot search did not pass its integrity check")
         if not e2_snapshot_path.is_file():
             raise CaptureError("E2 did not produce its requested temporary index snapshot")
-        e2_snapshot_bytes = e2_snapshot_path.read_bytes()
-        if not e2_snapshot_bytes or len(e2_snapshot_bytes) > MAX_PAYLOAD_BYTES:
-            raise CaptureError("E2 snapshot size is outside the configured payload limit")
+        e2_snapshot_bytes = _read_bounded_capture_file(
+            e2_snapshot_path,
+            Path(temporary),
+            max_bytes=MAX_PAYLOAD_BYTES,
+            label="E2 snapshot",
+        )
 
         e2_version = package_version("sfra-search")
         b1_version = package_version("sfra-context-builder")
@@ -354,16 +373,37 @@ def submit_capture_bundle(
         payload_path = payloads_dir / f"{digest}.bin"
         expected_request = canonical_json_bytes(request) + b"\n"
         if request_path.exists() or request_path.is_symlink():
-            if request_path.is_symlink() or not request_path.is_file() or request_path.read_bytes() != expected_request:
+            existing_request = _read_bounded_capture_file(
+                request_path,
+                root,
+                max_bytes=MAX_REQUEST_BYTES,
+                label="local inbox request replay",
+            )
+            if existing_request != expected_request:
                 raise CaptureError("local inbox contains a conflicting request ID")
-            if not payload_path.is_file() or payload_path.is_symlink() or payload_path.read_bytes() != payload:
+            if not payload_path.exists() and not payload_path.is_symlink():
+                raise CaptureError("local inbox replay is missing its exact payload bytes")
+            existing_payload = _read_bounded_capture_file(
+                payload_path,
+                root,
+                max_bytes=MAX_PAYLOAD_BYTES,
+                label="local inbox payload replay",
+            )
+            if existing_payload != payload:
                 raise CaptureError("local inbox replay is missing its exact payload bytes")
             replays += 1
         else:
-            if payload_path.exists() and (
-                payload_path.is_symlink() or not payload_path.is_file() or payload_path.read_bytes() != payload
-            ):
-                raise CaptureError("local inbox contains a conflicting content-addressed payload")
+            if payload_path.exists() or payload_path.is_symlink():
+                existing_payload = _read_bounded_capture_file(
+                    payload_path,
+                    root,
+                    max_bytes=MAX_PAYLOAD_BYTES,
+                    label="local inbox content-addressed payload",
+                )
+                if existing_payload != payload:
+                    raise CaptureError(
+                        "local inbox contains a conflicting content-addressed payload"
+                    )
             pending.append((dict(request), payload))
 
     for request, payload in pending:
