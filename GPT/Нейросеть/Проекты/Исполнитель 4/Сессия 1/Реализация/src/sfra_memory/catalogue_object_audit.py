@@ -155,7 +155,7 @@ def _clear_pair_caches(pairs: Mapping[str, CatalogueIndexPair]) -> None:
 
 def _validate_object_directory_path(object_path: object) -> str:
     if (
-        not isinstance(object_path, str)
+        type(object_path) is not str
         or not object_path.startswith(OBJECT_DIRECTORY_PREFIX)
         or not re.fullmatch(
             r"[0-9a-f]{64}\.json",
@@ -221,8 +221,9 @@ def _iter_object_file_readers(
             size = getattr(entry, "size", None)
             _validate_object_directory_path(object_path)
             if (
-                entry_commit != commit_sha
-                or not isinstance(blob_sha, str)
+                type(entry_commit) is not str
+                or entry_commit != commit_sha
+                or type(blob_sha) is not str
                 or not GIT_SHA_RE.fullmatch(blob_sha)
                 or (
                     size is not None
@@ -294,7 +295,7 @@ def audit_catalogue_object_files(
     next-batch reservation is still required before returning a partial result.
     No repository writes or live-branch resolution occur.
     """
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+    if type(commit_sha) is not str or not GIT_SHA_RE.fullmatch(commit_sha):
         raise CatalogueObjectAuditError("catalogue object audit commit SHA is invalid")
     if type(page_size) is not int or not 1 <= page_size <= MAX_PAGE_ENTRIES:
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
@@ -565,7 +566,7 @@ def audit_catalogue_object_files(
                         if consume_inventory_item is not None:
                             consume_inventory_item("catalogue objects")
                         raw = read_object()
-                        if not isinstance(object_path, str) or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
+                        if type(object_path) is not str or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
                             raise CatalogueObjectAuditError(
                                 "object path iterator returned a path outside the candidate object directory"
                             )
