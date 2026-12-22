@@ -579,3 +579,23 @@ def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatc
         )
 
     assert requests == []
+
+
+def test_candidate_v3_cardinality_history_scan_fails_closed_above_limit() -> None:
+    class OverLimitIndex:
+        assignment_id_count = 5_001
+
+        def get_cardinality_representative(self, _group_key):
+            return object()
+
+        def iter_assignment_id_items(self):
+            raise AssertionError("an over-limit history must fail before iteration")
+
+    with pytest.raises(FacetAssignmentLineageError, match="configured scan limit"):
+        validate_cardinality_one_assignment(
+            OverLimitIndex(),  # type: ignore[arg-type]
+            assignment(assignment_id=sha(b"new-cardinality-assignment")),
+            cardinality_one=True,
+            load_assignment=lambda _digest: pytest.fail("no payload should be loaded"),
+            candidate_v3=True,
+        )
