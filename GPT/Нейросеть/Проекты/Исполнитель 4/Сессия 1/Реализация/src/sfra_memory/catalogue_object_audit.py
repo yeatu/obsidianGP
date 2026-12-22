@@ -126,7 +126,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
         if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
             raise ValueError("JSON object is not canonical")
         return value
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, TypeError, ValueError):
         raise CatalogueObjectAuditError(f"{label} is not a canonical UTF-8 JSON object") from None
 
 
@@ -140,7 +140,7 @@ def _load_catalogue_v2_validator() -> Draft202012Validator:
             raise ValueError("catalogue v2 schema must be an object")
         Draft202012Validator.check_schema(schema)
         return Draft202012Validator(schema, format_checker=FormatChecker())
-    except (OSError, SchemaError, TypeError, ValueError, CatalogueObjectAuditError):
+    except (OSError, SchemaError, RecursionError, TypeError, ValueError, CatalogueObjectAuditError):
         raise CatalogueObjectAuditError("packaged catalogue-v2 schema is unavailable or invalid") from None
 
 
