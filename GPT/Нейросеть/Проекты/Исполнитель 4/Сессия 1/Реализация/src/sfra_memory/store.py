@@ -1300,13 +1300,51 @@ class MemoryStore:
         self.max_retries = max_retries
 
     @staticmethod
-    def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+    def _json_object(
+        raw: bytes,
+        label: str,
+        *,
+        require_canonical: bool = True,
+        canonical_error: str | None = None,
+        canonical_error_type: type[MemoryStoreError] = MemoryStoreError,
+    ) -> dict[str, Any]:
+        def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("stored JSON contains duplicate object keys")
+                result[key] = value
+            return result
+
+        if type(raw) is not bytes:
+            raise MemoryStoreError(f"{label} is not valid UTF-8 JSON")
         try:
-            value = json.loads(raw.decode("utf-8", errors="strict"))
+            if require_canonical:
+                value = json.loads(
+                    raw.decode("utf-8", errors="strict"),
+                    object_pairs_hook=reject_duplicate_keys,
+                )
+            else:
+                value = json.loads(raw.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise MemoryStoreError(f"{label} is not valid UTF-8 JSON") from None
+        except ValueError:
+            raise canonical_error_type(
+                canonical_error or f"{label} is not canonical JSON"
+            ) from None
         if not isinstance(value, dict):
             raise MemoryStoreError(f"{label} must contain a JSON object")
+        if require_canonical:
+            try:
+                canonical = canonical_json_bytes(value)
+            except (TypeError, ValueError):
+                raise canonical_error_type(
+                    canonical_error or f"{label} is not canonical JSON"
+                ) from None
+            if canonical != raw:
+                raise canonical_error_type(
+                    canonical_error or f"{label} is not canonical JSON"
+                )
         return value
 
     def _schema_validate(
@@ -1328,9 +1366,12 @@ class MemoryStore:
         )
         if raw_schema is None:
             raise MemorySchemaError(f"required schema is missing: {schema_name}")
-        schema = self._json_object(raw_schema, schema_name)
-        if canonical_json_bytes(schema) != raw_schema:
-            raise MemorySchemaError(f"record schema is not canonical JSON: {schema_name}")
+        schema = self._json_object(
+            raw_schema,
+            schema_name,
+            canonical_error=f"record schema is not canonical JSON: {schema_name}",
+            canonical_error_type=MemorySchemaError,
+        )
         try:
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema, format_checker=FormatChecker()).validate(record)
@@ -1793,9 +1834,12 @@ class MemoryStore:
         )
         if raw_schema is None:
             raise MemorySchemaError("required facet taxonomy schema is missing")
-        schema = self._json_object(raw_schema, "facet taxonomy schema")
-        if canonical_json_bytes(schema) != raw_schema:
-            raise MemorySchemaError("facet taxonomy schema is not canonical JSON")
+        schema = self._json_object(
+            raw_schema,
+            "facet taxonomy schema",
+            canonical_error="facet taxonomy schema is not canonical JSON",
+            canonical_error_type=MemorySchemaError,
+        )
         try:
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema, format_checker=FormatChecker()).validate(taxonomy)
@@ -1852,9 +1896,7 @@ class MemoryStore:
         expected_digest = taxonomy_ref.get("sha256")
         if expected_digest is not None and content_digest(raw) != expected_digest:
             raise MemoryStoreError("current taxonomy snapshot digest does not match the catalogue")
-        taxonomy = self._json_object(raw, "current taxonomy")
-        if canonical_json_bytes(taxonomy) != raw:
-            raise MemoryStoreError("current taxonomy snapshot is not canonical JSON")
+        taxonomy = self._json_object(raw, "current taxonomy snapshot")
         if (
             taxonomy.get("taxonomy_id") != taxonomy_ref.get("taxonomy_id")
             or taxonomy.get("version") != taxonomy_ref.get("version")
@@ -3208,7 +3250,7 @@ class MemoryStore:
             catalogue_raw = read_exact(head, catalogue_path)
             if catalogue_raw is None:
                 raise MemoryStoreError("memory catalogue is missing")
-            catalogue = self._json_object(catalogue_raw, "catalogue")
+            catalogue = self._json_object(catalogue_raw, "candidate v2 catalogue", require_canonical=False)
             try:
                 canonical_catalogue_raw = canonical_json_bytes(catalogue)
             except (TypeError, ValueError):
@@ -3408,7 +3450,11 @@ class MemoryStore:
             # with the candidate index and later be mistaken for an empty base.
             legacy_head_raw = read_exact(head, ledger_path)
             legacy_head = (
-                self._json_object(legacy_head_raw, "legacy event head")
+                self._json_object(
+                    legacy_head_raw,
+                    "legacy event head",
+                    require_canonical=False,
+                )
                 if legacy_head_raw is not None
                 else None
             )
@@ -3450,7 +3496,7 @@ class MemoryStore:
                     request_budget=index_api_get_budget,
                 )
             else:
-                event_ledger_head = self._json_object(event_ledger_head_raw, "v2 event-ledger HEAD")
+                event_ledger_head = self._json_object(event_ledger_head_raw, "v2 event-ledger HEAD", require_canonical=False)
                 required_head_fields = {
                     "event_count",
                     "event_id_key",
