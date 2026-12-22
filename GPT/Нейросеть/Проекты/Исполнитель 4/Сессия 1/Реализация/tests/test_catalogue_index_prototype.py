@@ -2587,7 +2587,7 @@ def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() ->
     [
         (
             "unlinked",
-            "Tree GET budget must be parented to the same API GET budget",
+            "tree and GitHub GET budgets must share the same parent chain",
         ),
         (
             "tree_subclass",
@@ -2595,7 +2595,7 @@ def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() ->
         ),
         (
             "api_subclass",
-            "request_budget must be an exact GitHubGetRequestBudget",
+            "Git tree budget chain contains a non-canonical parent",
         ),
         (
             "missing_api",
