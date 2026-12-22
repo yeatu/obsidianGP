@@ -257,7 +257,6 @@ def _verify_empty_ledger_namespace_inventory(
             )
     else:
         if network_backed:
-        if network_backed:
             raise MemoryStoreError(
                 "network-backed empty EventLedger namespace inventory requires the shared Tree/API GET budget pair"
             )
