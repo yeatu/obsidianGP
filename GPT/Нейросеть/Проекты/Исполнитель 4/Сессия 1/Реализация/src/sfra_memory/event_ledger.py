@@ -2545,7 +2545,11 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 lineage_root_bytes,
-                tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
+                tree_get_budget=(
+                    bootstrap_tree_get_budget
+                    if network_backed or callable(budgeted_exact_read)
+                    else None
+                ),
                 request_budget=api_request_budget,
                 network_backed=network_backed,
             )
