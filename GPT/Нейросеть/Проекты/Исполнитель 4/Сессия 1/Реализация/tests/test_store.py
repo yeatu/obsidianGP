@@ -495,11 +495,136 @@ def test_legacy_v1_writers_stop_after_successor_event_ledger_bootstrap(writer: s
                 created_at=timestamp,
             )
 
-    # The successor HEAD is the only file read: no V1 event, catalogue,
-    # taxonomy, schema or payload reads may begin after the cutover marker.
-    assert port.read_paths == [EVENT_LEDGER_HEAD_PATH]
+    # Only the requested event identity and successor cutover marker are read.
+    # No catalogue, taxonomy, schema or payload reads may follow the marker.
+    expected_event_paths = {
+        "append_record": "memory/v1/events/legacy-after-successor-bootstrap.json",
+        "propose_taxonomy": "memory/v1/events/taxonomy-after-successor-bootstrap.json",
+        "activate_taxonomy": "memory/v1/events/activation-after-successor-bootstrap.json",
+    }
+    assert port.read_paths == [
+        expected_event_paths[writer],
+        EVENT_LEDGER_HEAD_PATH,
+    ]
     assert port.commits == 0
     assert port.head == HEAD_1
+
+
+def _install_empty_successor_event_ledger_head(snapshot: dict[str, bytes]) -> None:
+    successor_root_sha = "sha256:" + "a" * 64
+    snapshot[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": 0,
+        "event_id_key": None,
+        "event_sha256": None,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": None,
+        "root_path": event_ledger_root_path(successor_root_sha),
+        "root_sha256": successor_root_sha,
+        "schema_version": 2,
+        "sequence": 0,
+    })
+
+
+def test_legacy_v1_append_exact_idempotent_replay_is_allowed_after_successor_cutover() -> None:
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+    arguments = dict(
+        record=sample_interaction(),
+        record_kind="interaction_record",
+        event_id="legacy-exact-replay-after-successor",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    first = store.append_record(**arguments)
+    _install_empty_successor_event_ledger_head(port.snapshots[first.commit_sha])
+    commits_before_replay = port.commits
+    replay = store.append_record(**arguments)
+
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == first.commit_sha
+    assert port.commits == commits_before_replay
+    assert port.head == first.commit_sha
+
+
+def test_v1_taxonomy_proposal_exact_replay_is_allowed_after_successor_cutover() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    created_at = "2026-12-09T10:00:00Z"
+    candidate = candidate_assignment_taxonomy()
+    candidate.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+    })
+    arguments = {
+        "event_id": "taxonomy-exact-proposal-replay-after-successor",
+        "actor_type": "user",
+        "actor_id": "owner",
+        "created_at": created_at,
+    }
+    first = store.propose_taxonomy(candidate, **arguments)
+    _install_empty_successor_event_ledger_head(port.snapshots[first.commit_sha])
+    commits_before_replay = port.commits
+    replay = store.propose_taxonomy(candidate, **arguments)
+
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == first.commit_sha
+    assert port.commits == commits_before_replay
+    assert port.head == first.commit_sha
+
+
+def test_v1_taxonomy_activation_exact_replay_is_allowed_after_successor_cutover() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    created_at = "2026-12-09T10:00:00Z"
+    candidate = candidate_assignment_taxonomy()
+    candidate.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+    })
+    store.propose_taxonomy(
+        candidate,
+        event_id="taxonomy-proposal-before-successor-activation-replay",
+        actor_type="user",
+        actor_id="owner",
+        created_at=created_at,
+    )
+    arguments = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "reviewer": "owner",
+        "reviewed_at": "2026-12-09T10:15:00Z",
+        "event_id": "taxonomy-exact-activation-replay-after-successor",
+        "actor_type": "user",
+        "actor_id": "owner",
+        "created_at": "2026-12-09T10:15:00Z",
+    }
+    first = store.activate_taxonomy(**arguments)
+    _install_empty_successor_event_ledger_head(port.snapshots[first.commit_sha])
+    commits_before_replay = port.commits
+    replay = store.activate_taxonomy(**arguments)
+
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == first.commit_sha
+    assert port.commits == commits_before_replay
+    assert port.head == first.commit_sha
 
 
 def test_legacy_v1_writer_fails_closed_when_successor_head_cannot_be_read():
@@ -529,7 +654,7 @@ def test_legacy_v1_writer_fails_closed_when_successor_head_cannot_be_read():
         )
 
     assert "untrusted adapter exception detail" not in str(exc.value)
-    assert port.read_paths == []
+    assert port.read_paths == ["memory/v1/events/legacy-after-unreadable-successor-head.json"]
     assert port.commits == 0
     assert port.head == HEAD_1
 
