@@ -855,7 +855,7 @@ class MemoryReader:
                     next_cursor = page["next_cursor"]
             except (CatalogueIndexError, GitDataError):
                 raise MemoryReadError(
-                    "v2 catalogue page failed index integrity, cursor validation or bounded GET budget checks"
+                    "v2 catalogue page failed index integrity or cursor validation or bounded GET budget checks"
                 ) from None
             if any(not _safe_isinstance(item, tuple) or len(item) != 2 for item in items):
                 raise MemoryReadError("v2 catalogue page returned malformed sequence entries")
