@@ -390,6 +390,10 @@ def test_entity_record_validator_snapshots_hostile_nested_mappings() -> None:
     from sfra_memory.entity_registry import validate_entity_record
 
     class HostileKey(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled string key __class__ must not be read")
+
         def __hash__(self):
             raise AssertionError("caller key hash override must not run")
 
@@ -400,6 +404,10 @@ def test_entity_record_validator_snapshots_hostile_nested_mappings() -> None:
             raise AssertionError("caller key inequality override must not run")
 
     class HostileMapping(Mapping):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled mapping __class__ must not be read")
+
         def __init__(self, backing: dict) -> None:
             self.backing = backing
             self.lookups: list[str] = []
@@ -437,11 +445,35 @@ def test_entity_record_validator_snapshots_hostile_nested_mappings() -> None:
     assert all(type(key) is str for key in hostile_record.lookups)
 
 
+
+def test_entity_registry_normalizes_hostile_alias_string_without_instance_class_lookup() -> None:
+    from sfra_memory.entity_registry import normalize_alias
+
+    class HostileText(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled alias __class__ must not be read")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled alias __len__ must not be read")
+
+        def strip(self, *args, **kwargs):
+            raise AssertionError("caller-controlled alias strip must not be read")
+
+        def __iter__(self):
+            raise AssertionError("caller-controlled alias iterator must not be read")
+
+    assert normalize_alias(HostileText("Synthetic Alias")) == "synthetic alias"
+
 def test_relation_record_validator_snapshots_hostile_qualifier_mappings() -> None:
     from collections.abc import Mapping
     from sfra_memory.entity_registry import validate_relation_record
 
     class HostileKey(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled relation key __class__ must not be read")
+
         def __hash__(self):
             raise AssertionError("caller key hash override must not run")
 
@@ -452,6 +484,10 @@ def test_relation_record_validator_snapshots_hostile_qualifier_mappings() -> Non
             raise AssertionError("caller key inequality override must not run")
 
     class HostileMapping(Mapping):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled relation mapping __class__ must not be read")
+
         def __init__(self, backing: dict) -> None:
             self.backing = backing
             self.lookups: list[str] = []
@@ -549,6 +585,10 @@ def test_build_entity_registry_snapshots_list_subclasses_with_builtin_accessors(
     from sfra_memory.entity_registry import build_entity_registry
 
     class HostileRecordList(list):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled record-list __class__ must not be read")
+
         def __iter__(self):
             raise AssertionError("caller list iterator override must not run")
 
