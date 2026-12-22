@@ -4642,3 +4642,136 @@ def test_store_taxonomy_event_replay_rejects_duplicate_keys_in_event_record():
             expected_metadata=metadata,
             expected_event_created_at=created_at,
         )
+
+
+@pytest.mark.parametrize("state_file", ["catalogue", "legacy_event_head"])
+def test_v1_store_rejects_duplicate_keys_in_catalogue_or_event_head_before_write(
+    state_file: str,
+) -> None:
+    port = FakeGitDataPort()
+    original_head = port.head
+    path = CATALOGUE if state_file == "catalogue" else LEDGER
+    raw = port.snapshots[original_head][path]
+    key = b'"generation":0' if state_file == "catalogue" else b'"sequence":0'
+    replacement = (
+        b'"generation":1,"generation":0'
+        if state_file == "catalogue"
+        else b'"sequence":1,"sequence":0'
+    )
+    assert key in raw
+    port.snapshots[original_head][path] = raw.replace(key, replacement, 1)
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commit_count
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="catalogue is not canonical JSON|event head is not canonical JSON",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-duplicate-state-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commit_count == before_commit_count
+
+
+def test_v1_taxonomy_proposal_rejects_duplicate_keys_in_legacy_event_head() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    candidate = candidate_assignment_taxonomy()
+    created_at = "2026-12-09T10:00:00Z"
+    candidate.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+    })
+    original_head = port.head
+    raw = port.snapshots[original_head][LEDGER]
+    assert b'"sequence":0' in raw
+    port.snapshots[original_head][LEDGER] = raw.replace(
+        b'"sequence":0',
+        b'"sequence":1,"sequence":0',
+        1,
+    )
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commit_count
+
+    with pytest.raises(MemoryStoreError, match="event head is not canonical JSON"):
+        MemoryStore(port).propose_taxonomy(
+            candidate,
+            event_id="taxonomy-proposal-duplicate-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at=created_at,
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commit_count == before_commit_count
+
+
+def test_v1_taxonomy_activation_rejects_duplicate_keys_in_legacy_event_head() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    created_at = "2026-12-09T10:00:00Z"
+    candidate = candidate_assignment_taxonomy()
+    candidate.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+    })
+    proposed = store.propose_taxonomy(
+        candidate,
+        event_id="taxonomy-proposal-before-duplicate-head",
+        actor_type="user",
+        actor_id="owner",
+        created_at=created_at,
+    )
+    snapshot = port.snapshots[proposed.commit_sha]
+    raw = snapshot[LEDGER]
+    ledger = json.loads(raw)
+    assert ledger["sequence"] == 1
+    snapshot[LEDGER] = raw.replace(
+        b'"sequence":1',
+        b'"sequence":2,"sequence":1',
+        1,
+    )
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commit_count
+
+    with pytest.raises(MemoryStoreError, match="event head is not canonical JSON"):
+        store.activate_taxonomy(
+            taxonomy_id="sfra.core",
+            version=2,
+            reviewer="owner",
+            reviewed_at="2026-12-09T10:15:00Z",
+            event_id="taxonomy-activation-duplicate-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T10:15:00Z",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commit_count == before_commit_count
