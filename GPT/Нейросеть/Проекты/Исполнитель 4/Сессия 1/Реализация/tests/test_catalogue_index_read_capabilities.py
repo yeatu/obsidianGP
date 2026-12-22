@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import pytest
+
+from sfra_memory.catalogue_index import (
+    INDEX_NODE_PATH_PREFIX,
+    CatalogueIndexError,
+    PersistentBPlusTree,
+)
+from sfra_memory.github_gitdata import (
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+)
+
+
+def test_persisted_bplus_tree_snapshots_budgeted_reader_before_all_node_loads() -> None:
+    source = PersistentBPlusTree(
+        "ordered",
+        leaf_capacity=2,
+        fanout=3,
+    )
+    values = [f"sha256:{index:064x}" for index in range(1, 10)]
+    for value in values:
+        source.append(value)
+
+    files: dict[str, bytes] = {}
+    for object_sha, raw in source.created_nodes.items():
+        digest = object_sha.split(":", 1)[1]
+        path = (
+            INDEX_NODE_PATH_PREFIX
+            + digest[:2]
+            + "/"
+            + digest[2:]
+            + ".json"
+        )
+        files[path] = raw
+
+    class OneShotBudgetedReaderPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reader_getter_reads = 0
+            self.read_paths: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_getter_reads += 1
+            if self.reader_getter_reads > 1:
+                raise RuntimeError("budgeted reader descriptor was resolved twice")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            assert commit_sha == "a" * 40
+            tree_get_budget.consume()
+            self.read_paths.append(exact_path)
+            return files.get(exact_path)
+
+    port = OneShotBudgetedReaderPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=64,
+        purpose="persisted B+ tree reader snapshot regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=64,
+        purpose="persisted B+ tree reader snapshot regression",
+        parent=api_budget,
+    )
+
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        source.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+        read_path_streaming=True,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert persisted.get(0) == values[0]
+    assert port.reader_getter_reads == 1
+    assert len(port.read_paths) >= 2
+    assert tree_budget.used == len(port.read_paths)
+    assert api_budget.used == tree_budget.used
+
+
+@pytest.mark.parametrize("capability", ("iter_file_entries", "read_blob_entry"))
+def test_unmarked_network_blob_capabilities_cannot_use_local_btree_fallback(
+    capability: str,
+) -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+
+    class UnmarkedNetworkBlobPort:
+        def __init__(self) -> None:
+            self.local_reads = 0
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.local_reads += 1
+            return source.nodes.get(source.root.sha256)
+
+        def __getattr__(self, name: str):
+            if name == capability:
+                return self._network_capability
+            raise AttributeError(name)
+
+        def _network_capability(self, *args, **kwargs):
+            raise AssertionError("network-only capability must not be used as local fallback")
+
+    port = UnmarkedNetworkBlobPort()
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+        )
+
+    assert port.local_reads == 0
+
+
+def test_explicit_local_btree_marker_skips_unused_budgeted_reader_getter() -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+
+    class ExplicitLocalPortWithUnavailableBudgetReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+            self.budgeted_reader_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local adapter capability must not be resolved")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append(exact_path)
+            return source.nodes.get(source.root.sha256)
+
+    port = ExplicitLocalPortWithUnavailableBudgetReader()
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        source.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+    )
+
+    assert persisted.root == source.root
+    assert port.read_paths
+    assert port.budgeted_reader_getter_reads == 0
+
+
+def test_explicit_local_btree_marker_does_not_probe_network_only_capabilities() -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+
+    class ExplicitLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append(exact_path)
+            return source.nodes.get(source.root.sha256)
+
+        def __getattr__(self, name: str):
+            if name in {"iter_file_entries", "read_blob_entry", "branch_head_with_budget"}:
+                raise AssertionError("explicit local marker must avoid network capability probes")
+            raise AttributeError(name)
+
+    port = ExplicitLocalPort()
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        source.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+    )
+
+    assert persisted.root == source.root
+    assert port.read_paths
