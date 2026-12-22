@@ -2636,6 +2636,7 @@ def test_network_budgeted_path_read_requires_api_parent_before_http(monkeypatch)
     assert tree_budget.used == 0
     assert fake.calls == []
 
+
 def test_gitdata_prefix_iterator_requires_linked_api_tree_budget_before_http(monkeypatch):
     import sfra_memory.github_gitdata as module
 
