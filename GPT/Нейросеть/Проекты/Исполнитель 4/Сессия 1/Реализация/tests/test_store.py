@@ -5116,6 +5116,46 @@ def test_v2_writer_treats_unmarked_blob_capability_as_network_before_local_reads
     assert delegate.budgeted_reads == []
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v2_writer_malformed_network_markers_fail_closed_before_unbudgeted_io(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = make_v2_fake_port()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+    port.read_file_streaming_with_budget = None
+    port.branch_head_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-malformed-network-marker",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:30:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_branch_head_reads == []
+    assert port.budgeted_reads == []
+
+
 def test_v2_writer_classifies_from_one_captured_network_capability_snapshot() -> None:
     delegate = make_v2_fake_port()
 

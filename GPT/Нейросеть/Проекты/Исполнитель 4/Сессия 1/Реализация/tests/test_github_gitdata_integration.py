@@ -3882,6 +3882,39 @@ def test_network_backed_classification_does_not_read_caller_controlled_class_att
     assert is_network_backed_gitdata_port(HostileLocalPort()) is False
 
 
+def test_network_classifier_rejects_malformed_captured_snapshot_shapes() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class ExplicitLocalPort:
+        network_backed = False
+
+    port = ExplicitLocalPort()
+
+    assert is_network_backed_gitdata_port(
+        port,
+        marker_values=(False,),
+    ) is True
+    assert is_network_backed_gitdata_port(
+        port,
+        marker_values=[False, False],
+    ) is True
+    assert is_network_backed_gitdata_port(
+        port,
+        marker_values=(False, False),
+        marker_lookup_failed=1,
+    ) is True
+    assert is_network_backed_gitdata_port(
+        port,
+        marker_values=(None, None),
+        capability_values=[],
+    ) is True
+    assert is_network_backed_gitdata_port(
+        port,
+        marker_values=(None, None),
+        capability_values=(None,),
+    ) is True
+
+
 def test_effective_git_tree_cache_methods_snapshot_hostile_sha_before_lookup(monkeypatch):
     class HostileString(str):
         def __hash__(self):

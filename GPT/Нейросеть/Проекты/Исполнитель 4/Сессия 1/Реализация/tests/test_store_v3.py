@@ -3321,6 +3321,112 @@ def test_v3_store_rejects_network_candidate_without_budgeted_reader_before_branc
     assert port.budgeted_reads == []
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v3_store_malformed_network_markers_fail_closed_before_unbudgeted_io(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = _candidate_port()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+    port.read_file_streaming_with_budget = None
+    port.branch_head_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 writes require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-malformed-network-marker", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v3_exact_path_read_rejects_malformed_markers_before_local_fallback(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = _candidate_port()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+    port.read_file_streaming_with_budget = None
+    port.branch_head_with_budget = None
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 exact-path reads require the shared Tree/API GET budget pair",
+    ):
+        v3_store_module._read_exact(
+            MemoryStore(port),
+            HEAD_1,
+            "memory/v1/synthetic/exact-read.bin",
+        )
+
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v3_empty_ledger_inventory_rejects_malformed_markers_before_scan(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = _candidate_port()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+    inventory_calls = []
+    original_iter_entries = port.iter_file_entries
+
+    def tracked_iter_entries(*args, **kwargs):
+        inventory_calls.append((args, kwargs))
+        return original_iter_entries(*args, **kwargs)
+
+    port.iter_file_entries = tracked_iter_entries
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed empty EventLedger namespace inventory requires the shared Tree/API GET budget pair",
+    ):
+        v3_store_module._verify_empty_ledger_namespace_inventory(
+            MemoryStore(port),
+            HEAD_1,
+            None,
+            None,
+        )
+
+    assert inventory_calls == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
 def test_v3_store_rejects_budgeted_reader_without_budgeted_branch_head_before_io() -> None:
     port = _candidate_port()
     port.branch_head_with_budget = None
@@ -3581,3 +3687,56 @@ def test_v3_public_append_snapshots_hostile_mapping_and_string_subclasses_withou
     assert all(type(key) is str for key in hostile_additional_objects._lookups)
     assert port.commits == 1
 
+
+def test_v3_catalogue_schema_loader_normalizes_deep_json_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class DeepSchemaResource:
+        def joinpath(self, _path: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return "[" * 1_500 + "0" + "]" * 1_500
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "resource_files",
+        lambda _package: DeepSchemaResource(),
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        v3_store_module._validate_catalogue({})
+
+
+def test_v3_catalogue_schema_loader_normalizes_recursive_schema_walker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SchemaResource:
+        def joinpath(self, _path: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return '{"type":"object"}'
+
+    def fail_check_schema(_schema: object) -> None:
+        raise RecursionError("synthetic V3 catalogue schema recursion overflow")
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "resource_files",
+        lambda _package: SchemaResource(),
+    )
+    monkeypatch.setattr(
+        v3_store_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        v3_store_module._validate_catalogue({})
