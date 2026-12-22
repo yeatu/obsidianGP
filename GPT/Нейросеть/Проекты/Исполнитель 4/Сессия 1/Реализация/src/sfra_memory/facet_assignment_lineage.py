@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .canonical import canonical_json_bytes, content_digest
+from .facet_engine import assignment_validity_intervals_overlap
 from .catalogue_index import (
     CatalogueIndexReadPort,
     GIT_SHA_RE,
@@ -56,6 +57,7 @@ _CARDINALITY_GROUP_KEY_ALGORITHM = (
 _REFERENCE_PATH_ALGORITHM = "sha256-content-addressed-lineage-reference-v1"
 
 _ACTIVE_CARDINALITY_STATES = frozenset({"proposed", "confirmed", "disputed"})
+_MAX_CARDINALITY_ASSIGNMENT_SCAN = 5_000
 _REVIEWED_STATES = frozenset({"confirmed", "rejected", "disputed"})
 
 
@@ -974,11 +976,13 @@ def validate_cardinality_one_assignment(
     cardinality_one: bool,
     load_assignment: Callable[[str], Mapping[str, Any]],
 ) -> None:
-    """Preserve v1's target+facet grouping and Python value-equality semantics.
+    """Preserve target+facet cardinality across active, temporally-overlapping assignments.
 
-    The callback must read the representative assignment object from the same
-    exact pinned commit as the lineage roots. Rejected and superseded states are
-    intentionally excluded, matching the current v1 validator.
+    The lineage cardinality root is a compact group-presence index. Its first
+    reference is not sufficient to validate later transitions: a proposal may
+    have been rejected, and older active values may have non-overlapping
+    valid-time windows. Resolve the bounded assignment-ID index so every
+    still-active member of this group participates in the check.
     """
     group_key = cardinality_group_key_for_assignment(
         assignment,
@@ -986,15 +990,58 @@ def validate_cardinality_one_assignment(
     )
     if group_key is None:
         return
-    representative = index.get_cardinality_representative(group_key)
-    if representative is None:
+    if index.get_cardinality_representative(group_key) is None:
         return
-    prior = load_assignment(representative.assignment_sha256)
-    if not isinstance(prior, Mapping):
-        raise FacetAssignmentLineageError("cardinality representative object is invalid")
-    prior_id = prior.get("assignment_id")
+
+    assignment_count = index.assignment_id_count
+    if assignment_count > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
+        raise FacetAssignmentLineageError(
+            "cardinality assignment history exceeds the configured scan limit"
+        )
+
     current_id = assignment.get("assignment_id")
-    if prior_id != current_id and prior.get("value") != assignment.get("value"):
-        raise FacetAssignmentLineageConflict(
-            "single-cardinality facet already has a different active value"
+    observed = 0
+    for _assignment_key, reference_sha in index.iter_assignment_id_items():
+        observed += 1
+        if observed > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
+            raise FacetAssignmentLineageError(
+                "cardinality assignment history exceeds the configured scan limit"
+            )
+        reference = index.read_reference(reference_sha)
+        prior = load_assignment(reference.assignment_sha256)
+        if not isinstance(prior, Mapping):
+            raise FacetAssignmentLineageError(
+                "cardinality assignment history contains an invalid object"
+            )
+        prior_id = prior.get("assignment_id")
+        if (
+            cardinality_group_key_for_assignment(
+                prior,
+                cardinality_one=True,
+            ) != group_key
+            or prior_id == current_id
+            or prior.get("state") not in _ACTIVE_CARDINALITY_STATES
+        ):
+            continue
+
+        # A reviewed successor consumes its proposed predecessor. A rejected
+        # successor releases the slot; a confirmed/disputed successor remains
+        # active and is checked as its own assignment below.
+        if (
+            prior.get("state") == "proposed"
+            and index.get_reviewed_successor_reference(prior_id) is not None
+        ):
+            continue
+
+        if (
+            prior.get("value") != assignment.get("value")
+            and assignment_validity_intervals_overlap(prior, assignment)
+        ):
+            raise FacetAssignmentLineageConflict(
+                "single-cardinality facet already has a different active value"
+            )
+
+    if observed != assignment_count:
+        raise FacetAssignmentLineageError(
+            "cardinality assignment history does not match the lineage ID count"
         )
