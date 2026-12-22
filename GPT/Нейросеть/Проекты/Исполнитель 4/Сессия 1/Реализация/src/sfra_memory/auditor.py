@@ -331,7 +331,7 @@ class MemoryAuditor:
 
     def _load_schema(self, head: str, schema_name: str) -> Draft202012Validator:
         raw = self._read(head, f"{MEMORY_ROOT}schemas/{schema_name}", "memory schema")
-        schema = self._json_object(raw, f"{schema_name} schema")
+        schema = self._json_object(raw, f"{schema_name} schema", require_canonical=True)
         try:
             Draft202012Validator.check_schema(schema)
             return Draft202012Validator(schema, format_checker=FormatChecker())
@@ -370,7 +370,7 @@ class MemoryAuditor:
         digest = content_digest(raw)
         if expected_digest is not None and digest != expected_digest:
             raise MemoryAuditError("taxonomy snapshot digest differs from its reference")
-        taxonomy = self._json_object(raw, "taxonomy snapshot")
+        taxonomy = self._json_object(raw, "taxonomy snapshot", require_canonical=True)
         self._validate(taxonomy_validator, taxonomy, "taxonomy snapshot")
         try:
             validate_taxonomy(taxonomy)
@@ -531,8 +531,8 @@ class MemoryAuditor:
         ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
         catalogue_raw = self._read(head, catalogue_path, "memory catalogue")
         ledger_raw = self._read(head, ledger_path, "event ledger head")
-        catalogue = self._json_object(catalogue_raw, "memory catalogue")
-        ledger = self._json_object(ledger_raw, "event ledger head")
+        catalogue = self._json_object(catalogue_raw, "memory catalogue", require_canonical=True)
+        ledger = self._json_object(ledger_raw, "event ledger head", require_canonical=True)
 
         catalogue_validator = self._load_schema(head, "catalogue.schema.json")
         event_validator = self._load_schema(head, "event.schema.json")
