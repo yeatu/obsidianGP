@@ -2225,10 +2225,23 @@ def test_public_v3_audit_threads_one_api_budget_through_map_descriptors_and_blob
         appended.commit_sha,
         page_size=1,
         scan_orphan_payload_chunks=True,
+        include_historical_index_reachability=True,
         max_api_gets=256,
     )
 
+    # EventLedger has completed its own work, but the canonical report must
+    # keep the separate Historical Index Auditor phase explicitly incomplete.
     assert report.complete is True
+    assert report.audit_report["completion_status"] == "partial"
+    assert report.audit_report["phase_coverage"]["completed"] == [
+        "events",
+        "index_reconciliation",
+        "catalogue_taxonomy_reconciliation",
+        "orphan_payload_chunks",
+    ]
+    assert report.audit_report["phase_coverage"]["incomplete"] == [
+        "historical_node_reachability"
+    ]
     assert report.payload_location_inventory_summary is not None
     assert report.payload_location_inventory_summary["location_reference_count"] > 0
     assert port.request_budgets
