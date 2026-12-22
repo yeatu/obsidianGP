@@ -2250,9 +2250,9 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
-            self._reject_v1_write_after_successor_event_ledger(head)
             try:
-                self._validate_taxonomy_snapshot(head, candidate)
+                # Read-only exact replay is permitted after successor cutover.
+                # A missing event is rejected before schemas or other V1 state load.
                 candidate_bytes = canonical_json_bytes(candidate)
                 candidate_digest = content_digest(candidate_bytes)
                 replay = self._replay_taxonomy_event(
@@ -2268,6 +2268,8 @@ class MemoryStore:
                 )
                 if replay is not None:
                     return replay
+                self._reject_v1_write_after_successor_event_ledger(head)
+                self._validate_taxonomy_snapshot(head, candidate)
 
                 catalogue_raw = self.port.read_file(head, f"{MEMORY_ROOT}catalogue/current.json")
                 ledger_raw = self.port.read_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
@@ -2337,7 +2339,7 @@ class MemoryStore:
         expected_metadata = {"reviewer": reviewer, "reviewed_at": reviewed_at}
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
-            self._reject_v1_write_after_successor_event_ledger(head)
+            # Exact immutable activation replay remains read-only after cutover.
             replay = self._replay_taxonomy_event(
                 head,
                 event_id=event_id,
@@ -2351,6 +2353,7 @@ class MemoryStore:
             )
             if replay is not None:
                 return replay
+            self._reject_v1_write_after_successor_event_ledger(head)
             try:
                 catalogue_raw = self.port.read_file(head, f"{MEMORY_ROOT}catalogue/current.json")
                 ledger_raw = self.port.read_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
@@ -2862,7 +2865,8 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
-            self._reject_v1_write_after_successor_event_ledger(head)
+            # Look up only the requested event so an exact immutable replay can
+            # complete without reopening the legacy V1 write path.
             prior_event = self.port.read_file(head, event_path)
             if prior_event is not None:
                 event = self._json_object(prior_event, "existing event")
@@ -2902,6 +2906,8 @@ class MemoryStore:
                     sequence=int(event["sequence"]),
                     idempotent_replay=True,
                 )
+
+            self._reject_v1_write_after_successor_event_ledger(head)
 
             # New writes are fully schema- and taxonomy-validated. Exact replays
             # above are safe because the immutable event and stored bytes match
