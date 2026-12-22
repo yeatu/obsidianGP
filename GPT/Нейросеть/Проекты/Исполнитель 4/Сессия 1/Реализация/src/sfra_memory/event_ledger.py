@@ -79,6 +79,7 @@ from .github_gitdata import (
     GitHubGitDataPort,
     GitTreeRequestBudget,
     capture_network_backed_gitdata_reader,
+    is_network_backed_gitdata_port,
     _validate_tree_request_budget_chain,
 )
 from .payload_chunk_manifest import (
@@ -2154,10 +2155,6 @@ def audit_event_ledger_stream(
             "to bound exact-prefix EventLedger replay"
         )
 
-    read_exact_file_legacy = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file_legacy):
-        read_exact_file_legacy = getattr(port, "read_file", None)
-
     from .github_gitdata import (
         GitHubGetRequestBudget,
         GitHubGitDataPort,
@@ -2167,8 +2164,116 @@ def audit_event_ledger_stream(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
-    budgeted_exact_read, network_backed = (
-        capture_network_backed_gitdata_reader(port)
+    # Resolve each adapter descriptor once. Dynamic properties can return a
+    # callable on the first access and a different value (or raise) later.
+    # Inventory phases and nested auditors must use this exact capability
+    # snapshot rather than re-reading the caller-controlled port.
+    inventory_requested = any((
+        scan_orphan_event_records,
+        scan_orphan_taxonomy_snapshots,
+        scan_orphan_facet_assignment_references,
+        scan_orphan_payload_chunks,
+        scan_catalogue_objects,
+        include_historical_index_reachability,
+    ))
+    capability_snapshot: dict[str, Any] = {
+        "read_file_streaming": None,
+        "read_file": None,
+        "read_file_streaming_with_budget": None,
+        "branch_head_with_budget": None,
+        "iter_file_entries": None,
+        "read_blob_entry": None,
+        "iter_paths": None,
+    }
+    try:
+        marker_values = (
+            getattr(port, "network_backed", None),
+            getattr(port, "is_network_backed", None),
+        )
+        capability_snapshot["read_file_streaming_with_budget"] = getattr(
+            port, "read_file_streaming_with_budget", None
+        )
+        explicit_network_marker = any(
+            value is True or value is False for value in marker_values
+        )
+        if not explicit_network_marker or inventory_requested:
+            capability_snapshot["branch_head_with_budget"] = getattr(
+                port, "branch_head_with_budget", None
+            )
+            capability_snapshot["iter_file_entries"] = getattr(
+                port, "iter_file_entries", None
+            )
+            capability_snapshot["read_blob_entry"] = getattr(
+                port, "read_blob_entry", None
+            )
+    except Exception:
+        raise EventLedgerStreamAuditError(
+            "EventLedger audit adapter capability lookup failed"
+        ) from None
+
+    budgeted_exact_read = capability_snapshot["read_file_streaming_with_budget"]
+    read_exact_file_legacy = (
+        capability_snapshot["read_file_streaming"]
+        if callable(capability_snapshot["read_file_streaming"])
+        else capability_snapshot["read_file"]
+    )
+    network_backed = is_network_backed_gitdata_port(
+        port,
+        marker_values=marker_values,
+        capability_values=(
+            budgeted_exact_read,
+            capability_snapshot["branch_head_with_budget"],
+            capability_snapshot["iter_file_entries"],
+            capability_snapshot["read_blob_entry"],
+        ),
+    )
+    # Local exact readers are only used when there is no budget-aware reader.
+    # Do not resolve optional fallback properties for budgeted or network paths.
+    if not callable(budgeted_exact_read) and not network_backed:
+        try:
+            capability_snapshot["read_file_streaming"] = getattr(
+                port, "read_file_streaming", None
+            )
+            capability_snapshot["read_file"] = getattr(port, "read_file", None)
+        except Exception:
+            raise EventLedgerStreamAuditError(
+                "EventLedger audit adapter capability lookup failed"
+            ) from None
+    if (
+        inventory_requested
+        and not network_backed
+        and not callable(capability_snapshot["iter_file_entries"])
+    ):
+        try:
+            capability_snapshot["iter_paths"] = getattr(port, "iter_paths", None)
+        except Exception:
+            raise EventLedgerStreamAuditError(
+                "EventLedger audit adapter capability lookup failed"
+            ) from None
+
+    class _CapturedEventLedgerAuditPort:
+        __slots__ = (
+            "_delegate",
+            "_capabilities",
+            "network_backed",
+            "is_network_backed",
+        )
+
+        def __init__(self, delegate, capabilities, network_status: bool) -> None:
+            self._delegate = delegate
+            self._capabilities = capabilities
+            self.network_backed = network_status
+            self.is_network_backed = network_status
+
+        def __getattr__(self, name: str):
+            if name in self._capabilities:
+                return self._capabilities[name]
+            return getattr(self._delegate, name)
+
+    port = _CapturedEventLedgerAuditPort(
+        port,
+        capability_snapshot,
+        network_backed,
     )
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.

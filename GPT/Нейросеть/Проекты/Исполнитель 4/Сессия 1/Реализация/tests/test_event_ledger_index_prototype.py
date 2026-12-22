@@ -8222,3 +8222,168 @@ def test_event_ledger_network_classifier_does_not_read_untrusted_class_attribute
 
     assert is_network_backed_gitdata_port(HostilePort()) is True
 
+
+
+def test_event_ledger_audit_reuses_one_snapshot_of_inventory_capabilities() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+    capability_lookups = {
+        "read_file_streaming": 0,
+        "read_file": 0,
+        "read_file_streaming_with_budget": 0,
+        "branch_head_with_budget": 0,
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+        "iter_paths": 0,
+    }
+    iterator_calls: list[str] = []
+    fallback_path_calls: list[str] = []
+
+    def iter_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        assert commit_sha == delegate.head
+        iterator_calls.append(prefix)
+        # The empty EventLedger fixture has no event records or physical chunks.
+        if False:
+            yield None
+
+    def read_blob_entry(_entry, *, request_budget=None):
+        raise AssertionError("an empty inventory must not hydrate any blob")
+
+    def iter_paths(commit_sha: str, prefix: str):
+        fallback_path_calls.append(prefix)
+        yield from delegate.iter_paths(commit_sha, prefix)
+
+    class OneShotInventoryPort:
+        network_backed = False
+
+        @property
+        def read_file_streaming(self):
+            capability_lookups["read_file_streaming"] += 1
+            return None
+
+        @property
+        def read_file(self):
+            capability_lookups["read_file"] += 1
+            return delegate.read_file
+
+        @property
+        def read_file_streaming_with_budget(self):
+            capability_lookups["read_file_streaming_with_budget"] += 1
+            return delegate.read_file_streaming_with_budget
+
+        @property
+        def branch_head_with_budget(self):
+            capability_lookups["branch_head_with_budget"] += 1
+            return None
+
+        @property
+        def iter_file_entries(self):
+            capability_lookups["iter_file_entries"] += 1
+            if capability_lookups["iter_file_entries"] == 1:
+                return iter_entries
+            return None
+
+        @property
+        def read_blob_entry(self):
+            capability_lookups["read_blob_entry"] += 1
+            if capability_lookups["read_blob_entry"] == 1:
+                return read_blob_entry
+            return None
+
+        @property
+        def iter_paths(self):
+            capability_lookups["iter_paths"] += 1
+            if capability_lookups["iter_paths"] == 1:
+                return iter_paths
+            return None
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotInventoryPort()
+    report = audit_event_ledger_stream(
+        port,
+        delegate.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert report.event_count == 0
+    assert report.event_record_file_count == 0
+    assert report.payload_chunk_file_count == 0
+    assert iterator_calls == [
+        EVENT_RECORD_PATH_PREFIX,
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    ]
+    assert fallback_path_calls == []
+    assert capability_lookups == {
+        "read_file_streaming": 0,
+        "read_file": 0,
+        "read_file_streaming_with_budget": 1,
+        "branch_head_with_budget": 1,
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+        "iter_paths": 0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("capability", "inventory_scan"),
+    [
+        ("read_file_streaming", False),
+        ("iter_file_entries", True),
+    ],
+)
+def test_event_ledger_audit_normalizes_unreadable_capability_before_any_read(
+    capability: str,
+    inventory_scan: bool,
+) -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+
+    class UnreadableAuditPort:
+        network_backed = False
+
+        @property
+        def read_file_streaming_with_budget(self):
+            return None
+
+        @property
+        def read_file_streaming(self):
+            if capability == "read_file_streaming":
+                raise RuntimeError("untrusted streaming reader capability")
+            return None
+
+        @property
+        def iter_file_entries(self):
+            if capability == "iter_file_entries":
+                raise RuntimeError("untrusted inventory iterator capability")
+            return None
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    kwargs = (
+        {"scan_orphan_event_records": True}
+        if inventory_scan
+        else {}
+    )
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="EventLedger audit adapter capability lookup failed",
+    ):
+        audit_event_ledger_stream(
+            UnreadableAuditPort(),
+            delegate.head,
+            **kwargs,
+        )
+
+    assert delegate.read_calls == []
+    assert delegate.path_scan_calls == []
