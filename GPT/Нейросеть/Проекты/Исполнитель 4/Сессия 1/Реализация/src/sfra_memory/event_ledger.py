@@ -500,7 +500,6 @@ class EventLedgerIndexPair:
 
         # Capture every capability used by this reader and its nested B+ trees.
         # The proxy below makes these bound methods stable across all four roots.
-        budgeted_reader = read_port_capability("read_file_streaming_with_budget")
         marker_values: list[object] = []
         marker_lookup_failed = False
         for marker in ("network_backed", "is_network_backed"):
@@ -510,14 +509,33 @@ class EventLedgerIndexPair:
                 marker_lookup_failed = True
                 break
 
+        known_network_backed = (
+            isinstance(original_port, GitHubGitDataPort)
+            or marker_lookup_failed
+            or any(value is True for value in marker_values)
+        )
+        explicitly_local = (
+            not known_network_backed
+            and any(value is False for value in marker_values)
+        )
+
+        budgeted_reader = None
         entry_iterator_capability = None
         blob_reader_capability = None
         branch_head_capability = None
-        if isinstance(original_port, GitHubGitDataPort) or marker_lookup_failed:
+        if (
+            known_network_backed
+            or not explicitly_local
+            or tree_get_budget is not None
+        ):
+            budgeted_reader = read_port_capability("read_file_streaming_with_budget")
+
+        if known_network_backed:
             network_backed = True
-        elif any(value is True for value in marker_values):
-            network_backed = True
-        elif any(value is False for value in marker_values):
+            entry_iterator_capability = read_port_capability("iter_file_entries")
+            blob_reader_capability = read_port_capability("read_blob_entry")
+            branch_head_capability = read_port_capability("branch_head_with_budget")
+        elif explicitly_local:
             network_backed = False
         else:
             entry_iterator_capability = read_port_capability("iter_file_entries")
