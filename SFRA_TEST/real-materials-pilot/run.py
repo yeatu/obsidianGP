@@ -1086,7 +1086,6 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         "p", "section", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
     })
     _HIDDEN_TAGS = frozenset({
-        "code",
         "head",
         "iframe",
         "noframes",
@@ -1107,20 +1106,20 @@ class _VisibleSemanticHTMLParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs) -> None:
         if tag in self._HIDDEN_TAGS:
             if not self._hidden_tags:
-                self._visible_parts.append("\\n")
+                self._visible_parts.append("\n")
             self._hidden_tags.append(tag)
         elif not self._hidden_tags and tag in self._BLOCK_TAGS:
-            self._visible_parts.append("\\n")
+            self._visible_parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         for index in range(len(self._hidden_tags) - 1, -1, -1):
             if self._hidden_tags[index] == tag:
                 del self._hidden_tags[index:]
                 if not self._hidden_tags:
-                    self._visible_parts.append("\\n")
+                    self._visible_parts.append("\n")
                 return
         if not self._hidden_tags and tag in self._BLOCK_TAGS:
-            self._visible_parts.append("\\n")
+            self._visible_parts.append("\n")
 
     def handle_data(self, data: str) -> None:
         if not self._hidden_tags:
@@ -1261,18 +1260,33 @@ def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
     return parser.visible_text()
 
 
+def _visible_markdown_lines_for_structural_checks(raw_text):
+    """Return Markdown lines after fences, comments and hidden raw HTML are removed."""
+    markdown_lines = _markdown_lines_outside_fenced_blocks(raw_text)
+    projected_lines = []
+    for line in markdown_lines:
+        # Keep inline code visible but prevent literal HTML inside it from being
+        # interpreted as raw markup by the HTML parser.
+        protected = _protect_markdown_code_spans_from_html_parsing(line)
+        projected_lines.append(_strip_markdown_link_destinations(protected))
+    parser = _VisibleSemanticHTMLParser()
+    parser.feed("\\n".join(projected_lines))
+    parser.close()
+    return _markdown_lines_outside_fenced_blocks(parser.visible_text())
+
+
 def _markdown_bullet_inventory(raw_text):
-    """Return exact top-level Markdown task bullets outside fenced examples."""
+    """Return exact visible top-level Markdown task bullets."""
     return tuple(
-        line for line in _markdown_lines_outside_fenced_blocks(raw_text)
+        line for line in _visible_markdown_lines_for_structural_checks(raw_text)
         if line.startswith("- ")
     )
 
 
 def _markdown_heading_texts(raw_text):
-    """Return exact ATX Markdown heading titles, excluding prose and fenced examples."""
+    """Return exact visible ATX Markdown heading titles."""
     headings = set()
-    for line in _markdown_lines_outside_fenced_blocks(raw_text):
+    for line in _visible_markdown_lines_for_structural_checks(raw_text):
         stripped = line.lstrip(" ")
         if len(line) - len(stripped) > 3:
             continue
