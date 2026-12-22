@@ -8222,3 +8222,103 @@ def test_event_ledger_network_classifier_does_not_read_untrusted_class_attribute
 
     assert is_network_backed_gitdata_port(HostilePort()) is True
 
+
+
+def test_public_v2_local_audit_skips_unused_network_only_capability_getters() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+
+    class ExplicitLocalPortWithUnavailableNetworkCapabilities:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.getter_reads = {
+                "read_file_streaming_with_budget": 0,
+                "branch_head_with_budget": 0,
+                "iter_file_entries": 0,
+                "read_blob_entry": 0,
+                "iter_paths": 0,
+            }
+
+        def _unavailable(self, name: str):
+            self.getter_reads[name] += 1
+            raise AssertionError(
+                f"unused local V2 audit capability was resolved: {name}"
+            )
+
+        @property
+        def read_file_streaming_with_budget(self):
+            return self._unavailable("read_file_streaming_with_budget")
+
+        @property
+        def branch_head_with_budget(self):
+            return self._unavailable("branch_head_with_budget")
+
+        @property
+        def iter_file_entries(self):
+            return self._unavailable("iter_file_entries")
+
+        @property
+        def read_blob_entry(self):
+            return self._unavailable("read_blob_entry")
+
+        @property
+        def iter_paths(self):
+            return self._unavailable("iter_paths")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithUnavailableNetworkCapabilities()
+    result = audit_event_ledger_stream(port, delegate.head, page_size=1)
+
+    assert result.commit_sha == delegate.head
+    assert result.event_count == 0
+    assert result.page_count == 0
+    assert port.getter_reads == {
+        "read_file_streaming_with_budget": 0,
+        "branch_head_with_budget": 0,
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+        "iter_paths": 0,
+    }
+
+
+def test_public_v2_local_audit_keeps_plain_budget_reader_for_tree_accounting() -> None:
+    from sfra_memory.github_gitdata import GitTreeRequestBudget
+
+    delegate, _root = make_empty_atomic_ledger_port()
+
+    class ExplicitLocalPortWithBudgetedMethod:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reads = 0
+            self.tree_budgets = []
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            assert request_budget is None
+            self.budgeted_reads += 1
+            self.tree_budgets.append(tree_get_budget)
+            tree_get_budget.consume()
+            return delegate.read_file_streaming(commit_sha, path)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithBudgetedMethod()
+    result = audit_event_ledger_stream(port, delegate.head, page_size=1)
+
+    assert result.commit_sha == delegate.head
+    assert result.event_count == 0
+    assert port.budgeted_reads > 0
+    assert port.tree_budgets
+    assert all(type(budget) is GitTreeRequestBudget for budget in port.tree_budgets)
+    assert all(budget.used > 0 for budget in set(port.tree_budgets))
+
