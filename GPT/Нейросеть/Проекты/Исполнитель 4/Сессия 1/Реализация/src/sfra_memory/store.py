@@ -1382,7 +1382,7 @@ class MemoryStore:
                 target_type = event["target"]["target_type"]
                 if (
                     metadata_kind == "facet_assignment"
-                    or event_type in {"facet_assignment_proposed", "facet_assignment_reviewed"}
+                    or event_type.startswith("facet_assignment_")
                     or target_type == "facet_assignment"
                 ):
                     found = True
