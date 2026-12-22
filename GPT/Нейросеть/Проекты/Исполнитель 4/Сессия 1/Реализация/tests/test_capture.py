@@ -1209,6 +1209,9 @@ def test_artifact_batch_detaches_earlier_request_before_later_mapping_callbacks(
     )
 
     class MutatingRequest(Mapping):
+        def __init__(self) -> None:
+            self.mutated = False
+
         def __iter__(self):
             return iter(second_backing)
 
@@ -1216,7 +1219,9 @@ def test_artifact_batch_detaches_earlier_request_before_later_mapping_callbacks(
             raise AssertionError("caller Mapping.__len__ must not run")
 
         def __getitem__(self, key):
-            first["record"]["callback_snapshot"]["state"].append("after")
+            if not self.mutated:
+                self.mutated = True
+                first["record"]["callback_snapshot"]["state"].append("after")
             return second_backing[key]
 
     snapshot = _snapshot_artifact_batch([
