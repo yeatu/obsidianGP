@@ -5726,3 +5726,66 @@ def test_v2_writer_rejects_hostile_bytes_from_existing_payload_chunk_before_size
 
     assert port.commits == 1
     assert port.head == first.commit_sha
+
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_memory_store_json_object_normalizes_persisted_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="deep persisted object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryStore._json_object(raw, "deep persisted object")
+
+
+def test_v2_writer_normalizes_recursive_packaged_catalogue_schema_before_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    class DeepSchemaResource:
+        def joinpath(self, *_parts: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return '{"value":' + ("[" * 1500) + "0" + ("]" * 1500) + "}"
+
+    monkeypatch.setattr(
+        store_module,
+        "files",
+        lambda _package: DeepSchemaResource(),
+    )
+    port = make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-recursive-catalogue-schema",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T13:40:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
