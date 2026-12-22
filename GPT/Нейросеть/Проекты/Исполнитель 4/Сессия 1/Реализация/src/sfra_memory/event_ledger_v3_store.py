@@ -63,6 +63,14 @@ _FAMILY_NAMES = {
     "computation_artifacts",
 }
 _KIND_METADATA = {
+    "knowledge_record": (
+        "record_id",
+        "knowledge-record.schema.json",
+        "knowledge_records",
+        "knowledge_record_added",
+        None,
+        None,
+    ),
     "interaction_record": (
         "interaction_id",
         "interaction-record.schema.json",
@@ -86,7 +94,7 @@ _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
 
 @dataclass(frozen=True, slots=True)
 class _PreparedPayload:
-    namespace: str
+    namespace: str | None
     manifest: PayloadChunkManifest | None
     location_refs: tuple[PayloadChunkLocationRef, ...]
     updates: Mapping[str, bytes]
@@ -516,6 +524,19 @@ def _prepare_payload(
         if not isinstance(path, str) or not isinstance(chunk, bytes) or not chunk:
             raise MemoryStoreError("additional payload chunks must map canonical paths to non-empty bytes")
 
+    if record_kind == "knowledge_record":
+        if extras or "payload" in supplied or "transcript_payload" in supplied:
+            raise MemoryStoreError(
+                "candidate V3 Knowledge records cannot carry unreferenced payload manifests or chunks"
+            )
+        return _PreparedPayload(
+            namespace=None,
+            manifest=None,
+            location_refs=(),
+            updates={},
+            has_decisions=False,
+        )
+
     manifest_key = "transcript_payload" if record_kind == "interaction_record" else "payload"
     manifest_value = supplied.get(manifest_key)
     if manifest_value is None:
@@ -676,11 +697,14 @@ def append_record_v3(
     target_type: str,
     additional_objects: Mapping[str, bytes] | None = None,
 ):
-    """Append one interaction or artifact to a candidate v3 EventLedger atomically.
+    """Append a generic Knowledge, Interaction or Artifact record atomically.
 
-    A single expected-head commit contains the object, event, payload chunks,
-    immutable location descriptors, v3 four-root index, EventLedger HEAD and
-    updated catalogue. The current v1 path and v2 writer are not modified.
+    Entity/Relation Knowledge records remain disabled until the V3 writer uses
+    the exact-commit Registry revision validator; FacetAssignments remain
+    disabled until their lineage sidecar is updated in the same commit.
+    A single expected-head commit contains the object, event, applicable
+    payload chunks, immutable location descriptors, V3 four-root index,
+    EventLedger HEAD and updated catalogue.
     """
     from .store import (
         AppendResult,
@@ -700,8 +724,10 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if record_kind not in {"interaction_record", "computation_artifact"}:
-        raise ValueError("candidate v3 Store supports interaction_record and computation_artifact only")
+    if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact"}:
+        raise ValueError(
+            "candidate v3 Store supports generic knowledge_record, interaction_record and computation_artifact only"
+        )
     if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
         raise ValueError("event_id must be a stable 1-128 character idempotency key")
     if (
@@ -724,7 +750,21 @@ def append_record_v3(
             raise MemoryStoreError("record exceeds the single-object size limit") from None
         raise MemoryStoreError(str(exc)) from None
     expected_target = _KIND_METADATA[record_kind][4]
-    if target_type != expected_target:
+    if type(target_type) is not str or not target_type or len(target_type) > 64:
+        raise ValueError("target_type must be a non-empty bounded string")
+    if record_kind == "knowledge_record":
+        knowledge_kind = supplied.get("record_kind")
+        if type(knowledge_kind) is not str or not knowledge_kind or len(knowledge_kind) > 64:
+            raise MemoryStoreError("candidate V3 Knowledge record_kind is missing or malformed")
+        if knowledge_kind in {"entity", "relation"}:
+            raise MemoryStoreError(
+                "candidate V3 Entity/Relation writes require exact-commit Registry revision validation and are not enabled in the generic Knowledge writer"
+            )
+        if target_type != knowledge_kind:
+            raise ValueError(
+                f"knowledge_record events require target_type={knowledge_kind!r}"
+            )
+    elif target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
     if not isinstance(created_at, str):
         raise ValueError("created_at must be an ISO-8601 string")
