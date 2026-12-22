@@ -901,9 +901,6 @@ class PersistentBPlusTree:
                 ) from None
             return value if callable(value) else None
 
-        # Capture the exact reader before classifying the adapter. The generic
-        # classifier would resolve this dynamic descriptor a second time.
-        budgeted_reader = read_port_capability("read_file_streaming_with_budget")
         marker_values: list[object] = []
         marker_lookup_failed = False
         for marker in ("network_backed", "is_network_backed"):
@@ -913,14 +910,31 @@ class PersistentBPlusTree:
                 marker_lookup_failed = True
                 break
 
+        known_network_backed = (
+            isinstance(port, GitHubGitDataPort)
+            or marker_lookup_failed
+            or any(value is True for value in marker_values)
+        )
+        explicitly_local = (
+            not known_network_backed
+            and any(value is False for value in marker_values)
+        )
+
+        # A positive network classification or an unmarked adapter requires
+        # the budgeted reader to decide capability-based classification.
+        # An explicit local marker makes that network-only capability irrelevant
+        # unless the caller supplied a Tree budget that must be consumed.
+        if known_network_backed or not explicitly_local or tree_get_budget is not None:
+            budgeted_reader = read_port_capability("read_file_streaming_with_budget")
+        else:
+            budgeted_reader = None
+
         entry_iterator_capability = None
         blob_reader_capability = None
         branch_head_reader = None
-        if isinstance(port, GitHubGitDataPort) or marker_lookup_failed:
+        if known_network_backed:
             network_backed = True
-        elif any(value is True for value in marker_values):
-            network_backed = True
-        elif any(value is False for value in marker_values):
+        elif explicitly_local:
             # An explicit local marker is the trusted opt-out used by the
             # in-memory fixtures; do not inspect irrelevant network-only APIs.
             network_backed = False
