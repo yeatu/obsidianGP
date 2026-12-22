@@ -1378,3 +1378,28 @@ def test_lineage_root_bytes_are_rejected_before_any_adapter_capability_lookup() 
         )
 
 
+def test_lineage_network_classification_does_not_read_untrusted_class_attribute() -> None:
+    index = make_index()
+    fixture_port = MemoryPort()
+    root_bytes, _root_sha = persist(index, fixture_port)
+
+    class HostilePort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("budget reader must not be inspected before budget preflight")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="lineage reader requires its exact linked Tree/API GET budget pair",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            HostilePort(),
+            COMMIT,
+            root_bytes,
+        )
