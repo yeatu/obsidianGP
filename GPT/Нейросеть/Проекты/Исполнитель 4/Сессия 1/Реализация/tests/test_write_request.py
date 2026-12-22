@@ -739,3 +739,48 @@ def test_write_request_json_parser_rejects_hostile_bytes_before_bool_len_or_deco
     ):
         _parse_json_object(HostileBytes(b"{}"), "hostile write request")
 
+
+
+
+
+def test_write_request_payload_loader_rejects_hostile_bytes_before_scan_or_hash(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled payload __class__ must not be read")
+
+        def __bool__(self):
+            raise AssertionError("hostile payload __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile payload __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile payload decode executed")
+
+    hostile = HostileBytes(b"synthetic payload")
+    monkeypatch.setattr(
+        write_request_module,
+        "_read_regular_file",
+        lambda *_args, **_kwargs: hostile,
+    )
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="exact built-in bytes",
+    ):
+        write_request_module._load_payload(
+            {
+                "path": "payloads/" + "a" * 64 + ".bin",
+                "byte_size": len(b"synthetic payload"),
+                "sha256": "sha256:" + "b" * 64,
+            },
+            tmp_path,
+        )
+
+
