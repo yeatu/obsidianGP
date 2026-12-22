@@ -172,22 +172,20 @@ def _validate_tree_group_snapshot_binding(
             raise CatalogueIndexError(
                 f"{label} bounded reads require read_file_streaming_with_budget()"
             )
-        if request_budget is None:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and not isinstance(
-                ancestor, GitHubGetRequestBudget
-            ):
-                ancestor = ancestor.parent
-            if network_backed or ancestor is not None:
-                raise CatalogueIndexError(
-                    f"{label} network-backed reads require a linked API/Tree GET budget pair"
-                )
-        elif (
-            type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
-        ):
+        try:
+            from .github_gitdata import _validate_tree_request_budget_chain
+
+            _validate_tree_request_budget_chain(
+                tree_get_budget,
+                request_budget,
+            )
+        except ValueError as exc:
             raise CatalogueIndexError(
-                f"{label} budgets are not an exact matching API/Tree GET pair"
+                f"{label} budgets are not an exact matching API/Tree GET pair: {exc}"
+            ) from None
+        if network_backed and request_budget is None:
+            raise CatalogueIndexError(
+                f"{label} network-backed reads require a linked API/Tree GET budget pair"
             )
     for tree in trees:
         try:
