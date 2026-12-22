@@ -3942,7 +3942,9 @@ def test_streaming_audit_rejects_partial_exact_commit_blob_capability(
 
 def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() -> None:
     class BlobEntryAtomicEventLedgerPort(AtomicEventLedgerPort):
-        network_backed = True
+        # Seed the immutable snapshot locally; enable network budget enforcement
+        # only after the fixture is complete and the public Auditor is invoked.
+        network_backed = False
 
         def __init__(self, initial_head, initial_files):
             super().__init__(initial_head, initial_files)
