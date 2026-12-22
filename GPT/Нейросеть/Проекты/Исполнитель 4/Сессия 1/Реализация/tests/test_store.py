@@ -3968,6 +3968,16 @@ def test_v3_store_rejects_lineage_sidecar_mutation_after_attestation_before_node
 
 
 
+@pytest.mark.parametrize(
+    "attestation_mode",
+    [
+        "missing",
+        "raw_result",
+        "wrong_commit",
+        "unsealed_result",
+        "bootstrap_digest_mismatch",
+    ],
+)
 def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
     attestation_mode: str,
 ) -> None:
