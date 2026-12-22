@@ -66,6 +66,13 @@ _MAX_EVENTS = 20_000
 _MAX_OBJECTS = 50_000
 _MAX_CHUNKS = 50_000
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
+# A V1 snapshot may contain event records, objects, both payload-chunk
+# namespaces, one taxonomy snapshot per event, and a small fixed bootstrap set.
+# Bound the complete path inventory before retaining descriptors in memory.
+MAX_MEMORY_AUDIT_SNAPSHOT_FILES = (
+    (2 * _MAX_EVENTS) + _MAX_OBJECTS + (2 * _MAX_CHUNKS) + 16
+)
+MAX_MEMORY_AUDIT_SNAPSHOT_PATH_BYTES = 32 * 1024 * 1024
 DEFAULT_MEMORY_AUDIT_API_GETS = 800
 MAX_MEMORY_AUDIT_API_GETS = 4_096
 
@@ -122,8 +129,8 @@ class _BudgetedMemoryAuditPort:
             raise MemoryAuditError(
                 "network-backed memory audit requires exact-commit Git blob-entry streaming"
             )
-        paths: list[str] = []
         entries: dict[str, GitBlobEntry] = {}
+        total_path_bytes = 0
         try:
             for entry in iterator(
                 commit_sha,
@@ -141,7 +148,27 @@ class _BudgetedMemoryAuditPort:
                     raise MemoryAuditError(
                         "network-backed memory audit received an invalid exact-commit blob entry"
                     )
-                paths.append(entry.path)
+                if entry.path in entries:
+                    raise MemoryAuditError(
+                        "network-backed memory audit received duplicate exact-snapshot blob paths"
+                    )
+                try:
+                    path_size = len(entry.path.encode("utf-8", errors="strict"))
+                except UnicodeEncodeError:
+                    raise MemoryAuditError(
+                        "network-backed memory audit received a non-UTF-8 snapshot path"
+                    ) from None
+                if len(entries) >= MAX_MEMORY_AUDIT_SNAPSHOT_FILES:
+                    raise MemoryAuditError(
+                        "memory audit snapshot exceeds the configured file inventory limit"
+                    )
+                if path_size > (
+                    MAX_MEMORY_AUDIT_SNAPSHOT_PATH_BYTES - total_path_bytes
+                ):
+                    raise MemoryAuditError(
+                        "memory audit snapshot exceeds the configured path-byte inventory limit"
+                    )
+                total_path_bytes += path_size
                 entries[entry.path] = entry
         except MemoryAuditError:
             raise
@@ -151,7 +178,7 @@ class _BudgetedMemoryAuditPort:
             ) from None
         self._commit_sha = commit_sha
         self._entries = entries
-        return tuple(paths)
+        return tuple(entries)
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         if commit_sha != self._commit_sha or type(path) is not str:
