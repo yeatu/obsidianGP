@@ -8,7 +8,9 @@ import sfra_memory.event_ledger as event_ledger_module
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.github_gitdata import GitBlobEntry
 from sfra_memory.event_ledger import (
+    EventLedgerIndexError,
     EventLedgerStreamAuditError,
     _open_event_ledger_audit_indexes,
     _validate_payload_inventory_mode,
@@ -62,6 +64,7 @@ class ExactCommitPort:
         path: str,
         *,
         tree_get_budget,
+        request_budget=None,
     ) -> bytes | None:
         tree_get_budget.consume()
         return self.read_file_streaming(commit_sha, path)
@@ -578,6 +581,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             observed.append((id(tree_get_budget), path))
             budget_paths.append((tree_get_budget, path))
@@ -588,6 +592,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
         def iter_file_entries(
@@ -596,6 +601,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             prefix: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ):
             # Model GitHubGitDataPort's per-directory child beneath the
             # persistent descriptor or namespace budget supplied by the Auditor.
@@ -616,6 +622,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
                 commit_sha,
                 prefix,
                 tree_get_budget=local_budget,
+                request_budget=request_budget,
             )
 
     report = audit_event_ledger_stream(
@@ -803,6 +810,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             if path == EVENT_LEDGER_HEAD_PATH:
                 parent_budgets.append(tree_get_budget)
@@ -816,6 +824,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
         def iter_file_entries(
@@ -824,6 +833,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             prefix: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ):
             attempted_inventory_prefixes.append(prefix)
             if prefix == "memory/v1/ledger/v3/payload-chunk-locations/sha256/":
@@ -837,6 +847,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                     commit_sha,
                     prefix,
                     tree_get_budget=walk_budget,
+                    request_budget=request_budget,
                 )
                 return
 
@@ -857,6 +868,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                 commit_sha,
                 prefix,
                 tree_get_budget=walk_budget,
+                request_budget=request_budget,
             )
 
     with pytest.raises(EventLedgerStreamAuditError):
@@ -970,6 +982,7 @@ def test_public_v3_audit_normalizes_budget_exhaustion_during_persisted_reads(
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             if blocked_path_fragment in path:
                 raise GitDataError("synthetic shared Tree GET budget exhausted")
@@ -977,6 +990,7 @@ def test_public_v3_audit_normalizes_budget_exhaustion_during_persisted_reads(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
     with pytest.raises(EventLedgerStreamAuditError):
@@ -1041,8 +1055,6 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
 def _enable_synthetic_blob_entry_capability(port) -> None:
     """Expose exact snapshot blobs without simulating network Tree GETs."""
     port.blob_reads = []
-    # These snapshot fixtures enumerate in-memory blobs, not network Trees.
-    port.network_backed = False
 
     def iter_file_entries(
         commit_sha: str,
@@ -1051,25 +1063,25 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
         tree_get_budget=None,
         request_budget=None,
     ):
-        if tree_get_budget is not None or request_budget is not None:
-            raise AssertionError("synthetic blob inventory must not consume network GET budgets")
         if commit_sha not in port.snapshots:
             raise AssertionError("synthetic blob listing escaped its immutable commit")
         for path, raw in sorted(port.snapshots[commit_sha].items()):
             if path.startswith(prefix):
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=path,
                     size=len(raw),
                     blob_sha=content_digest(raw),
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
+        if request_budget is not None:
+            request_budget.consume()
         snapshot = port.snapshots.get(entry.commit_sha)
         if snapshot is None:
             raise AssertionError("synthetic blob read escaped its immutable commit")
         raw = snapshot.get(entry.path)
-        if not isinstance(raw, bytes) or len(raw) != entry.size:
+        if type(raw) is not bytes or len(raw) != entry.size:
             raise ValueError("synthetic blob entry is missing or changed")
         port.blob_reads.append(entry.path)
         return raw
@@ -1438,12 +1450,13 @@ def test_public_v3_manifest_part_reference_ceiling_fails_before_terminal_walk(mo
     directory_walks: list[str] = []
     original_iterator = port.iter_file_entries
 
-    def track_directory_walk(commit_sha, prefix, *, tree_get_budget):
+    def track_directory_walk(commit_sha, prefix, *, tree_get_budget, request_budget=None):
         directory_walks.append(prefix)
         yield from original_iterator(
             commit_sha,
             prefix,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     port.iter_file_entries = track_directory_walk
@@ -1630,12 +1643,13 @@ def test_public_v3_payload_inventory_preflights_minimum_completion_capacity() ->
     directory_walks: list[str] = []
     original_iterator = port.iter_file_entries
 
-    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget):
+    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget, request_budget=None):
         directory_walks.append(prefix)
         yield from original_iterator(
             commit_sha,
             prefix,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     port.iter_file_entries = tracked_iter_file_entries
@@ -1734,12 +1748,13 @@ def test_public_v3_payload_inventory_preflights_reused_manifest_parts_against_un
     directory_walks: list[str] = []
     original_iterator = port.iter_file_entries
 
-    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget):
+    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget, request_budget=None):
         directory_walks.append(prefix)
         yield from original_iterator(
             commit_sha,
             prefix,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     port.iter_file_entries = tracked_iter_file_entries
@@ -2034,7 +2049,12 @@ def test_public_v2_payload_inventory_charges_blob_get_to_shared_api_budget() -> 
     raw_chunk = b"synthetic orphan payload"
     digest = content_digest(raw_chunk)
     path = payload_chunk_path("interactions", digest, FLAT_SHA256_V1)
-    entry = SimpleNamespace(commit_sha=exact_head, path=path, size=len(raw_chunk))
+    entry = GitBlobEntry(
+        commit_sha=exact_head,
+        path=path,
+        size=len(raw_chunk),
+        blob_sha=content_digest(raw_chunk),
+    )
 
     class BudgetedNetworkPort:
         network_backed = True
@@ -2212,10 +2232,23 @@ def test_public_v3_audit_threads_one_api_budget_through_map_descriptors_and_blob
         appended.commit_sha,
         page_size=1,
         scan_orphan_payload_chunks=True,
+        include_historical_index_reachability=True,
         max_api_gets=256,
     )
 
+    # EventLedger has completed its own work, but the canonical report must
+    # keep the separate Historical Index Auditor phase explicitly incomplete.
     assert report.complete is True
+    assert report.audit_report["completion_status"] == "partial"
+    assert report.audit_report["phase_coverage"]["completed"] == [
+        "events",
+        "index_reconciliation",
+        "catalogue_taxonomy_reconciliation",
+        "orphan_payload_chunks",
+    ]
+    assert report.audit_report["phase_coverage"]["incomplete"] == [
+        "historical_node_reachability"
+    ]
     assert report.payload_location_inventory_summary is not None
     assert report.payload_location_inventory_summary["location_reference_count"] > 0
     assert port.request_budgets
@@ -2239,3 +2272,128 @@ def _has_ancestor_budget(tree_budget, api_budget):
     while parent is not None and parent is not api_budget:
         parent = parent.parent
     return parent is api_budget
+
+
+
+def test_event_ledger_stream_preserves_historical_reachability_profile_option(
+    monkeypatch,
+) -> None:
+    from sfra_memory.audit_contract import AuditProfile
+
+    observed = {}
+
+    class ProfileRequestObserved(RuntimeError):
+        pass
+
+    def capture_profile_call(cls, **kwargs):
+        observed.update(kwargs)
+        raise ProfileRequestObserved
+
+    monkeypatch.setattr(
+        AuditProfile,
+        "for_event_ledger_stream",
+        classmethod(capture_profile_call),
+    )
+
+    with pytest.raises(ProfileRequestObserved):
+        event_ledger_module.audit_event_ledger_stream(
+            ExactCommitPort(),
+            COMMIT,
+            include_historical_index_reachability=True,
+        )
+
+    assert observed["include_historical_index_reachability"] is True
+
+
+def test_event_ledger_stream_rejects_non_boolean_historical_reachability_option() -> None:
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="historical reachability scan flag must be a boolean",
+    ):
+        event_ledger_module.audit_event_ledger_stream(
+            ExactCommitPort(),
+            COMMIT,
+            include_historical_index_reachability=1,
+        )
+
+
+
+def test_event_ledger_json_parsers_reject_bytes_subclasses_before_methods() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="hostile event JSON is not valid unambiguous UTF-8 JSON",
+    ):
+        event_ledger_module._strict_json_object(
+            HostileBytes(b"{}"),
+            "hostile event JSON",
+        )
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event JSON must be non-empty and within the Git blob size limit",
+    ):
+        event_ledger_module._validated_event_record(HostileBytes(b"{}"))
+
+
+
+def test_event_ledger_inventory_rejects_blob_entry_subclasses_before_attribute_access() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class HostileBlobEntry(GitBlobEntry):
+        def __getattribute__(self, _name):
+            raise AssertionError("caller-defined __getattribute__ must not run")
+
+    def hostile_entries(commit_sha, prefix, **_kwargs):
+        yield HostileBlobEntry(
+            commit_sha=commit_sha,
+            path=f"{prefix}{'a' * 64}.json",
+            blob_sha="b" * 40,
+            size=1,
+        )
+
+    port.iter_file_entries = hostile_entries
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="inventory returned a non-canonical blob entry descriptor",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
+
+
+
+def test_event_ledger_exact_read_rejects_bytes_subclasses_before_parser_methods() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    original_reader = port.read_file_streaming
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    def hostile_reader(commit_sha, path):
+        raw = original_reader(commit_sha, path)
+        return HostileBytes(raw) if raw is not None else None
+
+    port.read_file_streaming = hostile_reader
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="exact-commit EventLedger read did not return exact bytes",
+    ):
+        audit_event_ledger_stream(port, result.commit_sha, page_size=1)

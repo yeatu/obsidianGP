@@ -73,6 +73,7 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import (
+    GitBlobEntry,
     MEMORY_ROOT,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
@@ -175,6 +176,9 @@ class DuplicateEventDigest(EventLedgerIndexError):
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes:
+        raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON")
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -197,7 +201,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
 
 def _validated_event_record(raw: bytes) -> dict[str, Any]:
     """Validate the strict canonical v1 event envelope shared by planner and auditor."""
-    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
         raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
     event = _strict_json_object(raw, "event record")
     required_fields = {
@@ -264,7 +268,7 @@ def _validated_event_record(raw: bytes) -> dict[str, Any]:
 
 def event_id_key(event_id: str) -> str:
     """Return an opaque, domain-separated SHA-256 key for a stable event ID."""
-    if not isinstance(event_id, str) or not EVENT_ID_RE.fullmatch(event_id):
+    if type(event_id) is not str or not EVENT_ID_RE.fullmatch(event_id):
         raise EventLedgerIndexError("event ID must be a stable 1-128 character identifier")
     return content_digest(EVENT_ID_DOMAIN + event_id.encode("ascii"))
 
@@ -279,9 +283,9 @@ def event_sequence_key(sequence: int) -> str:
 
 def payload_chunk_key(namespace: str, digest: str) -> str:
     """Return a domain-separated key for one chunk digest in one payload namespace."""
-    if not isinstance(namespace, str) or namespace not in {"interactions", "artifacts"}:
+    if type(namespace) is not str or namespace not in {"interactions", "artifacts"}:
         raise EventLedgerIndexError("payload chunk namespace is invalid")
-    if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+    if type(digest) is not str or not SHA256_REF_RE.fullmatch(digest):
         raise EventLedgerIndexError("payload chunk digest is invalid")
     return content_digest(
         EVENT_CHUNK_REF_DOMAIN
@@ -407,7 +411,8 @@ class EventLedgerIndexPair:
             )
         except CatalogueIndexError as exc:
             raise EventLedgerIndexError(
-                f"event-ledger indexes are not pinned to one exact shared memory snapshot: {exc}"
+                "event-ledger indexes are not pinned to one exact shared memory snapshot: "
+                f"{exc}"
             ) from None
         if root_sha is not None and (
             not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha)
@@ -437,7 +442,8 @@ class EventLedgerIndexPair:
             )
         except CatalogueIndexError as exc:
             raise EventLedgerIndexError(
-                f"event-ledger indexes are not pinned to one exact shared memory snapshot: {exc}"
+                "event-ledger indexes are not pinned to one exact shared memory snapshot: "
+                f"{exc}"
             ) from None
 
     @classmethod
@@ -447,54 +453,54 @@ class EventLedgerIndexPair:
         commit_sha: str,
         root_bytes: bytes,
         *,
+        read_path_streaming: bool | None = None,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
-        read_path_streaming: bool | None = None,
     ) -> "EventLedgerIndexPair":
-        """Open four roots at one immutable commit without scanning the trees.
-
-        read_path_streaming is a compatibility switch for trusted local adapters.
-        Network-backed ports still require the exact linked Tree/API GET budget
-        pair; the flag never substitutes for those budgets.
-        """
+        """Open all four roots at one immutable commit without scanning the trees."""
         try:
             commit_sha = _normalize_commit_sha(commit_sha)
         except CatalogueIndexError:
             raise EventLedgerIndexError(
                 "event-ledger memory commit SHA is invalid"
             ) from None
-        from .github_gitdata import (
-            GitHubGetRequestBudget,
-            GitTreeRequestBudget,
-            is_network_backed_gitdata_port,
-        )
+        from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 
-        if read_path_streaming is not None and type(read_path_streaming) is not bool:
-            raise EventLedgerIndexError("event-ledger streaming-read compatibility flag must be boolean")
-        if read_path_streaming is True and is_network_backed_gitdata_port(port) and tree_get_budget is None:
+        if read_path_streaming is None:
+            read_path_streaming = tree_get_budget is not None
+        elif type(read_path_streaming) is not bool:
+            raise EventLedgerIndexError("event-ledger streaming-read flag must be boolean")
+        if tree_get_budget is not None and not read_path_streaming:
             raise EventLedgerIndexError(
-                "network-backed event-ledger reads require linked Tree/API GET budgets"
+                "event-ledger linked Tree/API budgets require streaming persisted reads"
             )
-        if tree_get_budget is not None and read_path_streaming is False:
-            raise EventLedgerIndexError(
-                "linked Tree/API GET budgets require streaming persisted reads"
-            )
-        streaming_reads = read_path_streaming is True or tree_get_budget is not None
-
+        network_backed = is_network_backed_gitdata_port(port)
+        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
-                    "event-ledger request budget requires its exact linked Tree GET budget"
+                    "event-ledger request requires its exact linked Tree/API GET budget pair"
                 )
-        elif (
-            type(tree_get_budget) is not GitTreeRequestBudget
-            or type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
-        ):
-            raise EventLedgerIndexError(
-                "event-ledger reader requires an exact linked Tree/API GET budget pair"
-            )
-        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+        else:
+            if type(tree_get_budget) is not GitTreeRequestBudget:
+                raise EventLedgerIndexError("event-ledger Tree GET budget has an invalid type")
+            if not callable(budgeted_reader):
+                raise EventLedgerIndexError(
+                    "budgeted EventLedger reads require read_file_streaming_with_budget()"
+                )
+            try:
+                from .github_gitdata import _validate_tree_request_budget_chain
+
+                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+            except ValueError:
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires an exact linked Tree/API GET budget pair"
+                ) from None
+            if network_backed and request_budget is None:
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires an exact linked Tree/API GET budget pair"
+                )
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
         required = {
@@ -560,7 +566,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=streaming_reads,
+                read_path_streaming=read_path_streaming,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -573,7 +579,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=streaming_reads,
+                read_path_streaming=read_path_streaming,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -586,7 +592,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=streaming_reads,
+                read_path_streaming=read_path_streaming,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -599,7 +605,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=streaming_reads,
+                read_path_streaming=read_path_streaming,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -1007,15 +1013,63 @@ def _prepare_payload_chunk_refs(
             "atomic chunk update set must contain exactly the newly referenced payload chunks"
         )
 
-    if pair.payload_chunks._read_port is None or pair.commit_sha != expected_head_sha:
+    read_port = getattr(pair, "_sidecar_read_port", None)
+    if read_port is None:
+        read_port = pair.payload_chunks._read_port
+    if read_port is None or pair.commit_sha != expected_head_sha:
         if parts:
             raise EventLedgerIndexError("payload chunk reuse requires a persisted exact-commit reader")
 
-    read_port = pair.payload_chunks._read_port
-    streaming_reader = getattr(read_port, "read_file_streaming", None) if read_port is not None else None
-    read_exact = streaming_reader if callable(streaming_reader) else (
-        read_port.read_file if read_port is not None else None
+    tree_get_budget = getattr(pair, "_sidecar_read_tree_get_budget", None)
+    if tree_get_budget is None:
+        tree_get_budget = getattr(pair.payload_chunks, "_read_tree_get_budget", None)
+    request_budget = getattr(pair, "_sidecar_read_request_budget", None)
+    if request_budget is None:
+        request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
+    budgeted_reader = (
+        getattr(read_port, "read_file_streaming_with_budget", None)
+        if read_port is not None
+        else None
     )
+    if tree_get_budget is not None:
+        network_backed = is_network_backed_gitdata_port(read_port)
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or not callable(budgeted_reader)
+        ):
+            raise EventLedgerIndexError(
+                "payload chunk reuse requires a bounded Tree GET reader"
+            )
+        try:
+            from .github_gitdata import _validate_tree_request_budget_chain
+
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError:
+            raise EventLedgerIndexError(
+                "payload chunk reuse requires the exact linked Tree/API GET budget pair"
+            ) from None
+        if network_backed and request_budget is None:
+            raise EventLedgerIndexError(
+                "payload chunk reuse requires the exact linked Tree/API GET budget pair"
+            )
+        def read_exact(exact_commit_sha: str, exact_path: str) -> bytes | None:
+            if exact_commit_sha != expected_head_sha:
+                raise EventLedgerIndexError(
+                    "payload chunk reuse attempted to leave the exact EventLedger commit"
+                )
+            kwargs = {"tree_get_budget": tree_get_budget}
+            if request_budget is not None:
+                kwargs["request_budget"] = request_budget
+            return budgeted_reader(exact_commit_sha, exact_path, **kwargs)
+    else:
+        streaming_reader = (
+            getattr(read_port, "read_file_streaming", None)
+            if read_port is not None
+            else None
+        )
+        read_exact = streaming_reader if callable(streaming_reader) else (
+            read_port.read_file if read_port is not None else None
+        )
     running_hash = hashlib.sha256()
     transcript_bytes = bytearray() if namespace == "interactions" else None
     observed_total = 0
@@ -1103,9 +1157,10 @@ def prepare_event_ledger_commit(
                 pair.ordered._read_tree_get_budget is not None,
             ),
         )
-    except CatalogueIndexError:
+    except CatalogueIndexError as exc:
         raise EventLedgerIndexError(
-            "event-ledger indexes are not pinned to one exact shared memory snapshot"
+            "event-ledger indexes are not pinned to one exact shared memory snapshot: "
+            f"{exc}"
         ) from None
     # These public draft objects are mutable. A caller may replace a field
     # after construction, so detach the pinned identity again at the prepare
@@ -1126,20 +1181,36 @@ def prepare_event_ledger_commit(
                 None,
             )
             if sidecar_tree_budget is not None:
+                network_backed = is_network_backed_gitdata_port(exact_port)
                 if (
                     type(sidecar_tree_budget) is not GitTreeRequestBudget
-                    or type(sidecar_api_budget) is not GitHubGetRequestBudget
-                    or sidecar_tree_budget.parent is not sidecar_api_budget
                     or not callable(budgeted_sidecar_reader)
                 ):
                     raise EventLedgerIndexError(
+                        "facet-assignment sidecar read requires a bounded Tree GET reader"
+                    )
+                try:
+                    from .github_gitdata import _validate_tree_request_budget_chain
+
+                    _validate_tree_request_budget_chain(
+                        sidecar_tree_budget,
+                        sidecar_api_budget,
+                    )
+                except ValueError:
+                    raise EventLedgerIndexError(
+                        "facet-assignment sidecar read requires the exact linked Tree/API GET budget pair"
+                    ) from None
+                if network_backed and sidecar_api_budget is None:
+                    raise EventLedgerIndexError(
                         "facet-assignment sidecar read requires the exact linked Tree/API GET budget pair"
                     )
+                sidecar_kwargs = {"tree_get_budget": sidecar_tree_budget}
+                if sidecar_api_budget is not None:
+                    sidecar_kwargs["request_budget"] = sidecar_api_budget
                 existing_sidecar_head = budgeted_sidecar_reader(
                     expected_head_sha,
                     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-                    tree_get_budget=sidecar_tree_budget,
-                    request_budget=sidecar_api_budget,
+                    **sidecar_kwargs,
                 )
             else:
                 network_backed = is_network_backed_gitdata_port(exact_port)
@@ -1225,7 +1296,7 @@ def prepare_event_ledger_commit(
     id_key = event_id_key(event_id)
     event_sha = content_digest(event_bytes)
     payload_sha = event["payload_sha256"]
-    if not isinstance(payload_object_bytes, bytes) or not payload_object_bytes:
+    if type(payload_object_bytes) is not bytes or not payload_object_bytes:
         raise EventLedgerIndexError("event payload object must be non-empty canonical JSON")
     payload_record = _strict_json_object(payload_object_bytes, "event payload object")
     if content_digest(payload_object_bytes) != payload_sha:
@@ -1281,9 +1352,9 @@ def prepare_event_ledger_commit(
     extras = dict(additional_blobs or {})
     validated_extras: dict[str, bytes] = {}
     for extra_path, extra_bytes in extras.items():
-        if not isinstance(extra_path, str) or not _EVENT_CHUNK_PATH_RE.fullmatch(extra_path):
+        if type(extra_path) is not str or not _EVENT_CHUNK_PATH_RE.fullmatch(extra_path):
             raise EventLedgerIndexError("additional event blobs are restricted to content-addressed memory chunks")
-        if not isinstance(extra_bytes, bytes) or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
+        if type(extra_bytes) is not bytes or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("additional event chunks must be non-empty bounded byte strings")
         expected = content_digest(extra_bytes).split(":", 1)[1]
         if not extra_path.endswith("/" + expected + ".bin"):
@@ -1385,7 +1456,7 @@ def prepare_event_ledger_commit(
             ) from exc
 
     for update_path, update_bytes in updates.items():
-        if not isinstance(update_path, str) or not isinstance(update_bytes, bytes) or not update_bytes:
+        if type(update_path) is not str or type(update_bytes) is not bytes or not update_bytes:
             raise EventLedgerIndexError("event-ledger commit plan contains an invalid path or blob")
         if len(update_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger commit plan contains an oversized blob")
@@ -1554,7 +1625,7 @@ class _CanonicalJsonObjectArrayStream:
         )
 
     def feed(self, chunk: bytes) -> None:
-        if self._finished or not isinstance(chunk, bytes):
+        if self._finished or type(chunk) is not bytes:
             raise self._invalid()
         try:
             self._consume(chunk)
@@ -1764,7 +1835,7 @@ def _verify_event_payload_chunks(
             )
         chunk = read_file(commit_sha, location.path)
         if (
-            not isinstance(chunk, bytes)
+            type(chunk) is not bytes
             or len(chunk) != part.byte_size
             or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
         ):
@@ -1969,12 +2040,11 @@ def audit_event_ledger_stream(
     assignment set. If scan_catalogue_objects is true, the audit also reconciles
     all four exact-commit catalogue membership roots with the object directory.
     Its content-free result fields remain None when this optional pass is not
-    requested. This is not the production v1 MemoryAuditor.
-
-    When include_historical_index_reachability is enabled, the canonical profile
-    additionally requires historical_node_reachability. This EventLedger scan
-    intentionally leaves that phase incomplete; a separate Historical Index
-    Auditor must complete it against the same immutable commit snapshot.
+    requested. When include_historical_index_reachability is enabled, the
+    canonical profile additionally requires historical_node_reachability.
+    This EventLedger scan intentionally leaves that phase incomplete; a
+    separate Historical Index Auditor must complete it against the same
+    immutable commit snapshot. This is not the production v1 MemoryAuditor.
     """
     if type(scan_catalogue_objects) is not bool:
         raise EventLedgerStreamAuditError(
@@ -2095,7 +2165,7 @@ def audit_event_ledger_stream(
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     api_request_budget = (
         GitHubGetRequestBudget(max_api_gets, purpose="EventLedger audit")
-        if network_backed
+        if network_backed or callable(budgeted_exact_read)
         else None
     )
     bootstrap_tree_get_budget = GitTreeRequestBudget(
@@ -2282,7 +2352,11 @@ def audit_event_ledger_stream(
     # namespace child; local synthetic v2 adapters retain their legacy path reads.
     payload_tree_get_budget = (
         bootstrap_tree_get_budget
-        if payload_root_contract.schema_version == 3 or network_backed
+        if (
+            payload_root_contract.schema_version == 3
+            or network_backed
+            or callable(budgeted_exact_read)
+        )
         else None
     )
     # Exact-path descriptor resolution and manifest-part reads are separate
@@ -2311,6 +2385,8 @@ def audit_event_ledger_stream(
         else None
     )
     def read_exact_file(pinned_commit: str, path: str) -> bytes | None:
+        if type(pinned_commit) is not str or type(path) is not str:
+            raise EventLedgerStreamAuditError("exact-commit audit read identity is invalid")
         if callable(budgeted_exact_read):
             active_budget = bootstrap_tree_get_budget
             for namespace in ("interactions", "artifacts"):
@@ -2324,16 +2400,22 @@ def audit_event_ledger_stream(
                 read_kwargs = {"tree_get_budget": active_budget}
                 if api_request_budget is not None:
                     read_kwargs["request_budget"] = api_request_budget
-                return budgeted_exact_read(pinned_commit, path, **read_kwargs)
+                raw = budgeted_exact_read(pinned_commit, path, **read_kwargs)
             except Exception as exc:
                 raise EventLedgerStreamAuditError(
                     f"bounded exact-commit audit read failed: {exc}"
                 ) from exc
-        if network_backed:
+        else:
+            if network_backed:
+                raise EventLedgerStreamAuditError(
+                    "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+                )
+            raw = read_exact_file_legacy(pinned_commit, path)
+        if raw is not None and type(raw) is not bytes:
             raise EventLedgerStreamAuditError(
-                "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+                "exact-commit EventLedger read did not return exact bytes"
             )
-        return read_exact_file_legacy(pinned_commit, path)
+        return raw
 
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
@@ -2369,6 +2451,8 @@ def audit_event_ledger_stream(
     clear_audit_index_caches()
 
     def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
+        if type(pinned_commit) is not str or type(path) is not str:
+            raise EventLedgerStreamAuditError("exact-commit payload read identity is invalid")
         if payload_tree_get_budget is None:
             return read_exact_file(pinned_commit, path)
         bounded_reader = getattr(port, "read_file_streaming_with_budget", None)
@@ -2385,11 +2469,16 @@ def audit_event_ledger_stream(
             read_kwargs = {"tree_get_budget": active_budget}
             if api_request_budget is not None:
                 read_kwargs["request_budget"] = api_request_budget
-            return bounded_reader(pinned_commit, path, **read_kwargs)
+            raw = bounded_reader(pinned_commit, path, **read_kwargs)
         except Exception as exc:
             raise EventLedgerStreamAuditError(
                 f"bounded exact-commit payload read failed: {exc}"
             ) from exc
+        if raw is not None and type(raw) is not bytes:
+            raise EventLedgerStreamAuditError(
+                "exact-commit EventLedger payload read did not return exact bytes"
+            )
+        return raw
 
     inventory_items_scanned = 0
     v3_manifest_parts_scanned = 0
@@ -2441,13 +2530,17 @@ def audit_event_ledger_stream(
                         entry_kwargs["request_budget"] = api_request_budget
                     entries = entry_iterator(commit_sha, prefix, **entry_kwargs)
                     for entry in entries:
-                        entry_commit = getattr(entry, "commit_sha", None)
-                        entry_path = getattr(entry, "path", None)
-                        if entry_commit != commit_sha:
+                        if type(entry) is not GitBlobEntry:
+                            raise EventLedgerStreamAuditError(
+                                f"{phase} inventory returned a non-canonical blob entry descriptor"
+                            )
+                        entry_commit = entry.commit_sha
+                        entry_path = entry.path
+                        if type(entry_commit) is not str or entry_commit != commit_sha:
                             raise EventLedgerStreamAuditError(
                                 f"{phase} blob entry is not pinned to the audited commit"
                             )
-                        if not isinstance(entry_path, str) or not entry_path.startswith(prefix):
+                        if type(entry_path) is not str or not entry_path.startswith(prefix):
                             raise EventLedgerStreamAuditError(
                                 f"{phase} blob entry returned a path outside its exact prefix"
                             )
@@ -2560,7 +2653,11 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 lineage_root_bytes,
-                tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
+                tree_get_budget=(
+                    bootstrap_tree_get_budget
+                    if network_backed or callable(budgeted_exact_read)
+                    else None
+                ),
                 request_budget=api_request_budget,
                 network_backed=network_backed,
             )
@@ -3771,7 +3868,7 @@ def audit_event_ledger_stream(
                     path = next(phase_iterator)
                 except StopIteration:
                     break
-                if not isinstance(path, str) or not path.startswith(prefix):
+                if type(path) is not str or not path.startswith(prefix):
                     raise EventLedgerStreamAuditError(
                         "taxonomy path iterator returned a path outside its prefix"
                     )
@@ -3964,16 +4061,17 @@ def audit_event_ledger_stream(
                 except StopIteration:
                     break
                 entry = inventory_item if use_blob_entries else None
-                reference_path = (
-                    getattr(entry, "path", None)
-                    if use_blob_entries
-                    else inventory_item
-                )
                 if use_blob_entries:
-                    declared_size = getattr(entry, "size", None)
+                    if type(entry) is not GitBlobEntry:
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment inventory returned a non-canonical blob entry descriptor"
+                        )
+                    reference_path = entry.path
+                    declared_size = entry.size
                     if (
-                        getattr(entry, "commit_sha", None) != commit_sha
-                        or not isinstance(reference_path, str)
+                        type(entry.commit_sha) is not str
+                        or entry.commit_sha != commit_sha
+                        or type(reference_path) is not str
                         or (
                             declared_size is not None
                             and (
@@ -3986,7 +4084,7 @@ def audit_event_ledger_stream(
                             "facet-assignment blob entry is invalid or not pinned to the audited commit"
                         )
                 if (
-                    not isinstance(reference_path, str)
+                    type(reference_path) is not str
                     or not reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
                 ):
                     raise EventLedgerStreamAuditError(
@@ -4012,7 +4110,7 @@ def audit_event_ledger_stream(
                             "facet-assignment reference blob entry could not be read"
                         ) from exc
                     if (
-                        not isinstance(raw_reference, bytes)
+                        type(raw_reference) is not bytes
                         or not raw_reference
                         or len(raw_reference) > MAX_BLOB_BYTES
                         or (
@@ -4182,7 +4280,7 @@ def audit_event_ledger_stream(
                     path = next(phase_iterator)
                 except StopIteration:
                     break
-                if not isinstance(path, str) or not path.startswith(EVENT_RECORD_PATH_PREFIX):
+                if type(path) is not str or not path.startswith(EVENT_RECORD_PATH_PREFIX):
                     raise EventLedgerStreamAuditError(
                         "event-record path iterator returned a path outside its prefix"
                     )
@@ -4536,15 +4634,20 @@ def audit_event_ledger_stream(
                 for item in inventory:
                     if use_blob_entries:
                         entry = item
-                        path = getattr(entry, "path", None)
+                        if type(entry) is not GitBlobEntry:
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk inventory returned a non-canonical blob entry descriptor"
+                            )
+                        path = entry.path
                         if (
-                            getattr(entry, "commit_sha", None) != commit_sha
-                            or not isinstance(path, str)
+                            type(entry.commit_sha) is not str
+                            or entry.commit_sha != commit_sha
+                            or type(path) is not str
                         ):
                             raise EventLedgerStreamAuditError(
                                 "payload chunk blob-entry descriptor is not pinned to the audited commit"
                             )
-                        declared_size = getattr(entry, "size", None)
+                        declared_size = entry.size
                         if declared_size is not None and (
                             type(declared_size) is not int
                             or not 1 <= declared_size <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
@@ -4556,6 +4659,10 @@ def audit_event_ledger_stream(
                         entry = None
                         path = item
                         declared_size = None
+                        if type(path) is not str:
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk inventory returned a non-builtin path"
+                            )
                     try:
                         digest, _path_scheme, shard_index = parse_payload_chunk_inventory_path(
                             path,
@@ -4615,7 +4722,7 @@ def audit_event_ledger_stream(
                         )
                     )
                     if (
-                        not isinstance(chunk, bytes)
+                        type(chunk) is not bytes
                         or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
                         or (
                             use_blob_entries
@@ -5017,23 +5124,30 @@ def empty_event_ledger_pair_for_commit(
     budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     network_backed = is_network_backed_gitdata_port(port)
     if tree_get_budget is None:
-        if request_budget is not None:
+        if request_budget is not None or network_backed:
             raise EventLedgerIndexError(
-                "event-ledger bootstrap API request budget requires its exact linked Tree GET budget"
+                "event-ledger bootstrap requires its exact linked Tree/API GET budget pair"
             )
-        if network_backed:
+    else:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or not callable(budgeted_reader)
+        ):
             raise EventLedgerIndexError(
-                "network-backed event-ledger bootstrap requires linked Tree/API GET budgets"
+                "event-ledger bootstrap requires a bounded Tree GET reader"
             )
-    elif (
-        type(tree_get_budget) is not GitTreeRequestBudget
-        or type(request_budget) is not GitHubGetRequestBudget
-        or tree_get_budget.parent is not request_budget
-        or not callable(budgeted_reader)
-    ):
-        raise EventLedgerIndexError(
-            "event-ledger bootstrap requires an exact linked Tree/API GET budget pair"
-        )
+        try:
+            from .github_gitdata import _validate_tree_request_budget_chain
+
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap requires an exact linked Tree/API GET budget pair"
+            ) from None
+        if network_backed and request_budget is None:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap requires an exact linked Tree/API GET budget pair"
+            )
     pair, _root_bytes = build_event_ledger_indexes(
         [],
         leaf_capacity=leaf_capacity,
@@ -5044,4 +5158,7 @@ def empty_event_ledger_pair_for_commit(
     pair._sidecar_read_port = port
     pair._sidecar_read_tree_get_budget = tree_get_budget
     pair._sidecar_read_request_budget = request_budget
+    # Keep an empty bootstrap pair purely in-memory until publication. The
+    # exact read port belongs only to the sidecar reuse path, not to the four
+    # unpublished B+ trees.
     return pair

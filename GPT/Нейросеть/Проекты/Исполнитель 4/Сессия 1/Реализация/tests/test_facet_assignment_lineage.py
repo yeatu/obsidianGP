@@ -14,6 +14,8 @@ from sfra_memory.facet_assignment_lineage import (
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
     FacetAssignmentLineageReference,
+    _require_sha256,
+    _strict_json_object,
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
     facet_assignment_cardinality_group_key,
@@ -842,6 +844,38 @@ def test_lineage_object_budgets_must_match_tree_bindings_and_stay_pinned(
         opened.root_descriptor()
 
 
+def test_lineage_root_loader_rejects_mutated_tree_budget_cycle_before_node_reads() -> None:
+    class CountingMemoryPort(MemoryPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.read_calls: list[str] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_calls.append(path)
+            return super().read_file(commit_sha, path)
+
+    index = make_index()
+    port = CountingMemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    port.read_calls.clear()
+    tree_budget = GitTreeRequestBudget(50)
+    object.__setattr__(tree_budget, "_parent", tree_budget)
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="exact linked Tree/API GET budget pair",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+            tree_get_budget=tree_budget,
+            request_budget=None,
+        )
+
+    assert port.read_calls == []
+
+
 @pytest.mark.parametrize("budget_pair", ["missing_api", "missing_tree", "different_parent"])
 def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
     budget_pair: str,
@@ -917,3 +951,34 @@ def test_lineage_public_read_rejects_cleared_persisted_ports() -> None:
         match="one exact shared memory snapshot",
     ):
         opened.root_descriptor()
+
+
+
+def test_lineage_json_parser_rejects_bytes_subclasses_before_methods() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="hostile lineage JSON is not valid unambiguous UTF-8 JSON",
+    ):
+        _strict_json_object(HostileBytes(b"{}"), "hostile lineage JSON")
+
+
+def test_lineage_sha_validator_rejects_str_subclasses_before_regex() -> None:
+    class HostileString(str):
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="lineage identity must be a full sha256",
+    ):
+        _require_sha256(
+            HostileString(f"sha256:{'a' * 64}"),
+            "lineage identity",
+        )

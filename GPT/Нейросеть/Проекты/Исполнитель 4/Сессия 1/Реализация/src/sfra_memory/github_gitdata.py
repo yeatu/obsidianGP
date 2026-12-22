@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import time
@@ -182,13 +183,7 @@ class GitHubGetRequestBudget:
         return self._parent
 
     def consume(self) -> None:
-        if self._used >= self._limit:
-            raise GitDataError(
-                f"{self._purpose} exceeded its {self._limit}-request GitHub GET budget"
-            )
-        if self._parent is not None:
-            self._parent.consume()
-        object.__setattr__(self, "_used", self._used + 1)
+        _consume_api_request_budget_chain(self)
 
 
 class GitTreeRequestBudget:
@@ -263,16 +258,166 @@ class GitTreeRequestBudget:
         )
 
     def consume(self) -> None:
-        # Check this scope first so an exhausted local ceiling does not consume
-        # an invocation-level slot for a request that must not be sent.
-        if self._used >= self._limit:
-            raise GitDataError(
-                f"{self._purpose} exceeded its "
-                f"{self._limit}-request non-recursive Git tree GET budget"
+        _consume_tree_request_budget_chain(self)
+
+
+def _validate_api_request_budget_chain(
+    request_budget: GitHubGetRequestBudget,
+) -> None:
+    """Validate an immutable API budget chain before traversal or charging."""
+    current: GitHubGetRequestBudget | None = request_budget
+    seen: set[int] = set()
+    while current is not None:
+        if type(current) is not GitHubGetRequestBudget:
+            raise ValueError(
+                "GitHub GET budget chain must contain exact built-in API budgets"
             )
-        if self._parent is not None:
-            self._parent.consume()
-        object.__setattr__(self, "_used", self._used + 1)
+        if (
+            type(current.limit) is not int
+            or current.limit < 1
+            or type(current.used) is not int
+            or not 0 <= current.used <= current.limit
+            or type(current.purpose) is not str
+            or not current.purpose.strip()
+        ):
+            raise ValueError("GitHub GET request budget state is invalid")
+        identity = id(current)
+        if identity in seen:
+            raise ValueError("GitHub GET budget chain contains a cycle")
+        seen.add(identity)
+        current = current.parent
+
+
+def _validate_tree_request_budget_chain(
+    tree_get_budget: GitTreeRequestBudget,
+    request_budget: GitHubGetRequestBudget | None,
+    *,
+    require_api_budget: bool = True,
+) -> None:
+    """Validate exact Tree/API ancestors and the caller's invocation binding."""
+    current: GitTreeRequestBudget = tree_get_budget
+    api_parent: GitHubGetRequestBudget | None = None
+    seen: set[int] = set()
+    while True:
+        if type(current) is not GitTreeRequestBudget:
+            raise ValueError(
+                "Git tree budget chain must contain exact built-in Tree budgets"
+            )
+        if (
+            type(current.limit) is not int
+            or current.limit < 1
+            or type(current.used) is not int
+            or not 0 <= current.used <= current.limit
+            or type(current.purpose) is not str
+            or not current.purpose.strip()
+        ):
+            raise ValueError("Git tree request budget state is invalid")
+        identity = id(current)
+        if identity in seen:
+            raise ValueError("Git tree budget chain contains a cycle")
+        seen.add(identity)
+        parent = current.parent
+        if parent is None:
+            break
+        if type(parent) is GitTreeRequestBudget:
+            current = parent
+            continue
+        if type(parent) is GitHubGetRequestBudget:
+            api_parent = parent
+            _validate_api_request_budget_chain(parent)
+            break
+        raise ValueError(
+            "Git tree budget chain contains a non-canonical parent"
+        )
+
+    if request_budget is None:
+        if api_parent is not None and require_api_budget:
+            raise ValueError(
+                "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+            )
+        return
+
+    if type(request_budget) is not GitHubGetRequestBudget:
+        raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+    _validate_api_request_budget_chain(request_budget)
+    current_api = api_parent
+    while current_api is not None and current_api is not request_budget:
+        current_api = current_api.parent
+    if current_api is None:
+        raise ValueError(
+            "tree and GitHub GET budgets must share the same parent chain"
+        )
+
+
+def _consume_api_request_budget_chain(
+    request_budget: GitHubGetRequestBudget,
+) -> None:
+    """Charge an API chain iteratively and atomically, never recursively."""
+    try:
+        _validate_api_request_budget_chain(request_budget)
+    except ValueError as exc:
+        raise GitDataError(str(exc)) from None
+
+    chain: list[GitHubGetRequestBudget] = []
+    current: GitHubGetRequestBudget | None = request_budget
+    while current is not None:
+        chain.append(current)
+        current = current.parent
+
+    for budget in chain:
+        if budget.used >= budget.limit:
+            raise GitDataError(
+                f"{budget.purpose} exceeded its {budget.limit}-request GitHub GET budget"
+            )
+    for budget in reversed(chain):
+        object.__setattr__(budget, "_used", budget.used + 1)
+
+
+def _consume_tree_request_budget_chain(
+    tree_get_budget: GitTreeRequestBudget,
+) -> None:
+    """Charge validated Tree/API ancestors iteratively and atomically."""
+    try:
+        _validate_tree_request_budget_chain(
+            tree_get_budget,
+            None,
+            require_api_budget=False,
+        )
+    except ValueError as exc:
+        raise GitDataError(str(exc)) from None
+
+    tree_chain: list[GitTreeRequestBudget] = []
+    api_chain: list[GitHubGetRequestBudget] = []
+    current: GitTreeRequestBudget = tree_get_budget
+    while True:
+        tree_chain.append(current)
+        parent = current.parent
+        if parent is None:
+            break
+        if type(parent) is GitTreeRequestBudget:
+            current = parent
+            continue
+        api_parent = parent
+        while api_parent is not None:
+            api_chain.append(api_parent)
+            api_parent = api_parent.parent
+        break
+
+    for budget in tree_chain:
+        if budget.used >= budget.limit:
+            raise GitDataError(
+                f"{budget.purpose} exceeded its "
+                f"{budget.limit}-request non-recursive Git tree GET budget"
+            )
+    for budget in api_chain:
+        if budget.used >= budget.limit:
+            raise GitDataError(
+                f"{budget.purpose} exceeded its {budget.limit}-request GitHub GET budget"
+            )
+    for budget in reversed(api_chain):
+        object.__setattr__(budget, "_used", budget.used + 1)
+    for budget in reversed(tree_chain):
+        object.__setattr__(budget, "_used", budget.used + 1)
 
 
 # Preserve the older private name for the existing v2 namespace scanner/tests.
@@ -322,10 +467,18 @@ class GitHubGitDataPort:
             raise ValueError("a GitHub token is required")
         if not api_url.startswith("https://"):
             raise ValueError("api_url must use HTTPS")
+        if type(timeout) not in (int, float):
+            raise ValueError("GitHub request timeout must be a finite positive number")
+        try:
+            timeout_value = float(timeout)
+        except OverflowError:
+            raise ValueError("GitHub request timeout must be a finite positive number") from None
+        if not math.isfinite(timeout_value) or timeout_value <= 0:
+            raise ValueError("GitHub request timeout must be a finite positive number")
         self.repository = repository
         self._token = token
         self.api_url = api_url.rstrip("/")
-        self.timeout = timeout
+        self.timeout = timeout_value
         if catalogue_trust_policy is None:
             if catalogue_attestation_verifier is not None:
                 raise ValueError(
@@ -379,17 +532,14 @@ class GitHubGitDataPort:
             raise GitDataError("request budget must be an exact GitHubGetRequestBudget")
         if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise GitDataError("tree request budget must be an exact GitTreeRequestBudget")
-        if tree_get_budget is not None and request_budget is not None:
-            # A Tree request consumes its parent chain. If the separately
-            # supplied invocation budget is not in that chain, silently
-            # accepting both arguments would leave the API ceiling unused.
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
-                raise GitDataError(
-                    "tree and GitHub GET budgets must share the same parent chain"
+        if tree_get_budget is not None:
+            try:
+                _validate_tree_request_budget_chain(
+                    tree_get_budget,
+                    request_budget,
                 )
+            except ValueError as exc:
+                raise GitDataError(str(exc)) from None
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
         attempts = _MAX_GET_ATTEMPTS if method == "GET" else 1
         raw: bytes | None = None
@@ -873,26 +1023,15 @@ class GitHubGitDataPort:
             raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
-        if request_budget is not None:
-            if tree_get_budget is None:
-                raise ValueError(
-                    "request_budget requires tree_get_budget for exact prefix traversal"
-                )
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
-                raise ValueError(
-                    "tree and GitHub GET budgets must share the same parent chain"
-                )
-        elif tree_get_budget is not None:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
-                ancestor = ancestor.parent
-            if ancestor is not None:
-                raise ValueError(
-                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
-                )
+        if request_budget is not None and tree_get_budget is None:
+            raise ValueError(
+                "request_budget requires tree_get_budget for exact prefix traversal"
+            )
+        if tree_get_budget is not None:
+            try:
+                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from None
         if is_payload_chunk_namespace:
             local_budget_limit = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
             local_budget_purpose = f"{prefix_parts[2]} payload chunk namespace inventory"
@@ -1141,22 +1280,10 @@ class GitHubGitDataPort:
             raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
-        if request_budget is not None:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
-                raise ValueError(
-                    "tree and GitHub GET budgets must share the same parent chain"
-                )
-        else:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
-                ancestor = ancestor.parent
-            if ancestor is not None:
-                raise ValueError(
-                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
-                )
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
         if request_budget is None:
             return self._read_file_streaming(
                 commit_sha,
@@ -1584,20 +1711,21 @@ class GitHubGitDataPort:
             raise GitDataError(
                 "online Catalogue attestation verification requires a shared GET request budget"
             )
-        if not _safe_isinstance(request_budget, GitHubGetRequestBudget):
+        if type(request_budget) is not GitHubGetRequestBudget:
             raise GitDataError("Catalogue attestation request budget is invalid")
-        from .catalogue_trust import MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
-
-        for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
-            request_budget.consume()
         from .catalogue_trust import (
+            MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
             CatalogueTrustError,
             ExactCatalogueSubject,
             verify_catalogue_root_attestation,
         )
 
+        # Reject malformed subjects before charging the full worst-case lookup
+        # budget. The immutable descriptor is the only supported verifier input.
         if type(subject) is not ExactCatalogueSubject:
             raise GitDataError("Catalogue trust subject is not an exact captured descriptor")
+        for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+            request_budget.consume()
         try:
             return verify_catalogue_root_attestation(
                 None,
@@ -1616,10 +1744,15 @@ class GitHubGitDataPort:
         *,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> str:
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
-            raise ValueError("request_budget must be a GitHubGetRequestBudget")
-        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        try:
+            commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        except ValueError:
+            raise ValueError("commit_sha must be a full Git SHA") from None
+        if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
+        # Normalize before cache lookup: str subclasses may override __hash__.
         cached = self._commit_tree_cache.get(commit_sha)
         if cached is not None:
             self._commit_tree_cache.move_to_end(commit_sha)
@@ -1634,7 +1767,11 @@ class GitHubGitDataPort:
             )
         )
         tree_sha = value.get("tree", {}).get("sha")
-        if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+        try:
+            tree_sha = _builtin_text(tree_sha, "GitHub commit tree SHA", maximum_length=40)
+        except ValueError:
+            raise GitDataError("GitHub commit has no valid tree identity") from None
+        if not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("GitHub commit has no valid tree identity")
         self._commit_tree_cache[commit_sha] = tree_sha
         while len(self._commit_tree_cache) > self._commit_tree_cache_limit:
@@ -1643,6 +1780,12 @@ class GitHubGitDataPort:
 
     def _tree_index_from_subtrees(self, root_tree_sha: str) -> dict[str, dict[str, Any]]:
         """Build the exact path index using bounded non-recursive tree reads."""
+        try:
+            root_tree_sha = _builtin_text(root_tree_sha, "root tree SHA", maximum_length=40)
+        except ValueError:
+            raise GitDataError("GitHub returned an invalid memory subtree identity") from None
+        if not _SHA_RE.fullmatch(root_tree_sha):
+            raise GitDataError("GitHub returned an invalid memory subtree identity")
         pending: list[tuple[str, str]] = [("", root_tree_sha)]
         index: dict[str, dict[str, Any]] = {}
 
@@ -1681,13 +1824,28 @@ class GitHubGitDataPort:
 
                 if item.get("type") == "tree" and item.get("mode") == "040000":
                     child_sha = item.get("sha")
-                    if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                    try:
+                        child_sha = _builtin_text(
+                            child_sha,
+                            "GitHub child subtree SHA",
+                            maximum_length=40,
+                        )
+                    except ValueError:
+                        raise GitDataError("GitHub returned an invalid memory subtree identity") from None
+                    if not _SHA_RE.fullmatch(child_sha):
                         raise GitDataError("GitHub returned an invalid memory subtree identity")
                     pending.append((full_path, child_sha))
 
         return index
 
     def _tree_index(self, commit_sha: str) -> dict[str, dict[str, Any]]:
+        try:
+            commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        except ValueError:
+            raise ValueError("commit_sha must be a full Git SHA") from None
+        if not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
+        # Snapshot before cache lookup: a hostile str subclass must not control hashing.
         cached = self._tree_cache.get(commit_sha)
         if cached is not None:
             self._tree_cache.move_to_end(commit_sha)
@@ -1730,8 +1888,13 @@ class GitHubGitDataPort:
         tree_get_budget: _TreeGetBudget | None = None,
     ) -> list[dict[str, Any]]:
         """Read and validate one complete non-recursive tree response."""
-        if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+        try:
+            tree_sha = _builtin_text(tree_sha, "tree SHA", maximum_length=40)
+        except ValueError:
+            raise GitDataError("Git tree identity is invalid") from None
+        if not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("Git tree identity is invalid")
+        # Snapshot before cache lookup and route formatting.
         cached = self._tree_entry_cache.get(tree_sha)
         if cached is not None:
             self._tree_entry_cache.move_to_end(tree_sha)
@@ -1844,26 +2007,15 @@ class GitHubGitDataPort:
             raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
-        if request_budget is not None:
-            if tree_get_budget is None:
-                raise ValueError(
-                    "request_budget requires tree_get_budget for commit tree diff traversal"
-                )
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
-                raise ValueError(
-                    "tree and GitHub GET budgets must share the same parent chain"
-                )
-        elif tree_get_budget is not None:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
-                ancestor = ancestor.parent
-            if ancestor is not None:
-                raise ValueError(
-                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
-                )
+        if request_budget is not None and tree_get_budget is None:
+            raise ValueError(
+                "request_budget requires tree_get_budget for commit tree diff traversal"
+            )
+        if tree_get_budget is not None:
+            try:
+                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from None
 
         network_backed = (
             isinstance(self, GitHubGitDataPort)

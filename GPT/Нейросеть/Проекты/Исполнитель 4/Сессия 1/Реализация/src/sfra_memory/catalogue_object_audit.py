@@ -25,6 +25,7 @@ from .catalogue_index import (
     SHA256_REF_RE,
 )
 from .github_gitdata import (
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
@@ -32,6 +33,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     is_network_backed_gitdata_port,
+    _validate_tree_request_budget_chain,
 )
 
 
@@ -94,23 +96,30 @@ def _read_exact(
             )
         try:
             if request_budget is None:
-                return reader(commit_sha, path, tree_get_budget=tree_get_budget)
-            return reader(
-                commit_sha,
-                path,
-                tree_get_budget=tree_get_budget,
-                request_budget=request_budget,
-            )
+                raw = reader(commit_sha, path, tree_get_budget=tree_get_budget)
+            else:
+                raw = reader(
+                    commit_sha,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
         except CatalogueObjectAuditError:
             raise
         except Exception as exc:
             raise CatalogueObjectAuditError(
                 "bounded exact-commit catalogue object read failed"
             ) from exc
-    reader = getattr(port, "read_file_streaming", None)
-    if not callable(reader):
-        reader = port.read_file
-    return reader(commit_sha, path)
+    else:
+        reader = getattr(port, "read_file_streaming", None)
+        if not callable(reader):
+            reader = port.read_file
+        raw = reader(commit_sha, path)
+    if raw is not None and type(raw) is not bytes:
+        raise CatalogueObjectAuditError(
+            "exact-commit catalogue object read did not return exact bytes"
+        )
+    return raw
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -154,7 +163,7 @@ def _clear_pair_caches(pairs: Mapping[str, CatalogueIndexPair]) -> None:
 
 def _validate_object_directory_path(object_path: object) -> str:
     if (
-        not isinstance(object_path, str)
+        type(object_path) is not str
         or not object_path.startswith(OBJECT_DIRECTORY_PREFIX)
         or not re.fullmatch(
             r"[0-9a-f]{64}\.json",
@@ -217,14 +226,19 @@ def _iter_object_file_readers(
         else:
             entries = entry_iterator(commit_sha, OBJECT_DIRECTORY_PREFIX)
         for entry in entries:
-            entry_commit = getattr(entry, "commit_sha", None)
-            object_path = getattr(entry, "path", None)
-            blob_sha = getattr(entry, "blob_sha", None)
-            size = getattr(entry, "size", None)
+            if type(entry) is not GitBlobEntry:
+                raise CatalogueObjectAuditError(
+                    "object file iterator returned a non-canonical blob entry descriptor"
+                )
+            entry_commit = entry.commit_sha
+            object_path = entry.path
+            blob_sha = entry.blob_sha
+            size = entry.size
             _validate_object_directory_path(object_path)
             if (
-                entry_commit != commit_sha
-                or not isinstance(blob_sha, str)
+                type(entry_commit) is not str
+                or entry_commit != commit_sha
+                or type(blob_sha) is not str
                 or not GIT_SHA_RE.fullmatch(blob_sha)
                 or (
                     size is not None
@@ -243,7 +257,7 @@ def _iter_object_file_readers(
                     raw = blob_reader(current_entry)
                 else:
                     raw = blob_reader(current_entry, request_budget=request_budget)
-                if not isinstance(raw, bytes) or (
+                if type(raw) is not bytes or (
                     expected_size is not None and len(raw) != expected_size
                 ):
                     raise CatalogueObjectAuditError(
@@ -296,37 +310,35 @@ def audit_catalogue_object_files(
     next-batch reservation is still required before returning a partial result.
     No repository writes or live-branch resolution occur.
     """
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+    if type(commit_sha) is not str or not GIT_SHA_RE.fullmatch(commit_sha):
         raise CatalogueObjectAuditError("catalogue object audit commit SHA is invalid")
     if type(page_size) is not int or not 1 <= page_size <= MAX_PAGE_ENTRIES:
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
     if type(network_backed) is not bool:
         raise CatalogueObjectAuditError("catalogue object audit network-backed flag must be boolean")
     network_backed = network_backed or is_network_backed_gitdata_port(port)
-    if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+    if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
         raise CatalogueObjectAuditError("catalogue object audit Tree GET budget is invalid")
-    if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+    if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
         raise CatalogueObjectAuditError("catalogue object audit GitHub GET budget is invalid")
-    if request_budget is not None:
-        if not network_backed or tree_get_budget is None:
-            raise CatalogueObjectAuditError(
-                "GitHub GET request budget requires a network-backed audit and Tree GET budget"
-            )
-        ancestor = tree_get_budget.parent
-        while ancestor is not None and ancestor is not request_budget:
-            ancestor = ancestor.parent
-        if ancestor is None:
-            raise CatalogueObjectAuditError(
-                "Tree GET and GitHub GET budgets must share the same parent chain"
-            )
-    elif tree_get_budget is not None:
-        ancestor = tree_get_budget.parent
-        while ancestor is not None and not isinstance(ancestor, GitHubGetRequestBudget):
-            ancestor = ancestor.parent
-        if ancestor is not None:
-            raise CatalogueObjectAuditError(
-                "request_budget is required when the Tree GET budget has a GitHub GET budget ancestor"
-            )
+    if request_budget is not None and (
+        not network_backed or tree_get_budget is None
+    ):
+        raise CatalogueObjectAuditError(
+            "GitHub GET request budget requires a network-backed audit and Tree GET budget"
+        )
+    if tree_get_budget is not None:
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            message = str(exc)
+            if message == "request_budget is required when tree_get_budget has a GitHub GET budget ancestor":
+                message = (
+                    "request_budget is required when the Tree GET budget has a GitHub GET budget ancestor"
+                )
+            elif message == "tree and GitHub GET budgets must share the same parent chain":
+                message = "Tree GET and GitHub GET budgets must share the same parent chain"
+            raise CatalogueObjectAuditError(message) from None
     if type(phase_position) is not int or not 0 <= phase_position < (1 << 63):
         raise CatalogueObjectAuditError("catalogue object audit phase position is outside the bounded range")
     if max_phase_items_per_invocation is not None and (
@@ -412,7 +424,7 @@ def audit_catalogue_object_files(
         expected_root_path = (
             f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
             f"{root_sha.split(':', 1)[1]}.json"
-            if isinstance(root_sha, str) and SHA256_REF_RE.fullmatch(root_sha)
+            if type(root_sha) is str and SHA256_REF_RE.fullmatch(root_sha)
             else None
         )
         if (
@@ -572,7 +584,7 @@ def audit_catalogue_object_files(
                         if consume_inventory_item is not None:
                             consume_inventory_item("catalogue objects")
                         raw = read_object()
-                        if not isinstance(object_path, str) or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
+                        if type(object_path) is not str or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
                             raise CatalogueObjectAuditError(
                                 "object path iterator returned a path outside the candidate object directory"
                             )
@@ -583,7 +595,7 @@ def audit_catalogue_object_files(
                             )
                         digest = "sha256:" + filename[:-5]
                         if (
-                            not isinstance(raw, bytes)
+                            type(raw) is not bytes
                             or not 0 < len(raw) <= MAX_BLOB_BYTES
                             or content_digest(raw) != digest
                         ):

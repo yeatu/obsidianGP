@@ -3574,6 +3574,46 @@ def test_gitdata_compare_commit_tree_paths_bounds_commit_and_prefix_strings_befo
     assert tree_reads == []
 
 
+def test_budget_consumption_rejects_mutated_api_and_tree_cycles_atomically() -> None:
+    from sfra_memory.github_gitdata import GitDataError, GitHubGetRequestBudget, GitTreeRequestBudget
+
+    api_budget = GitHubGetRequestBudget(limit=3)
+    object.__setattr__(api_budget, "_parent", api_budget)
+    with pytest.raises(GitDataError, match="GitHub GET budget chain contains a cycle"):
+        api_budget.consume()
+    assert api_budget.used == 0
+
+    tree_api_budget = GitHubGetRequestBudget(limit=3)
+    tree_budget = GitTreeRequestBudget(limit=4, parent=tree_api_budget)
+    object.__setattr__(tree_budget, "_parent", tree_budget)
+    with pytest.raises(GitDataError, match="Git tree budget chain contains a cycle"):
+        tree_budget.consume()
+    assert tree_budget.used == 0
+    assert tree_api_budget.used == 0
+
+
+def test_gitdata_request_rejects_mutated_tree_budget_cycle_before_http(monkeypatch) -> None:
+    from sfra_memory.github_gitdata import GitDataError, GitHubGetRequestBudget, GitTreeRequestBudget
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    api_budget = GitHubGetRequestBudget(limit=4)
+    tree_budget = GitTreeRequestBudget(limit=4, parent=api_budget)
+    object.__setattr__(tree_budget, "_parent", tree_budget)
+
+    with pytest.raises(GitDataError, match="Git tree budget chain contains a cycle"):
+        port._request(
+            "GET",
+            f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert fake.calls == []
+    assert tree_budget.used == 0
+    assert api_budget.used == 0
+
+
 def test_network_backed_classification_requires_explicit_opt_out_for_local_budgeted_ports() -> None:
     from sfra_memory.github_gitdata import is_network_backed_gitdata_port
 
@@ -3604,3 +3644,167 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
     assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
     assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
     assert is_network_backed_gitdata_port(ContradictoryPort()) is True
+
+
+
+def test_effective_git_tree_cache_methods_snapshot_hostile_sha_before_lookup(monkeypatch):
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    builtin_commit_sha = fake.branch_head
+    builtin_tree_sha = fake.initial_tree
+
+    commit_routes = []
+
+    def commit_request(method, route, *args, **kwargs):
+        commit_routes.append(route)
+        return {"tree": {"sha": HostileString(builtin_tree_sha)}}
+
+    monkeypatch.setattr(port, "_request", commit_request)
+    returned_tree_sha = port._commit_tree_sha(HostileString(builtin_commit_sha))
+    assert type(returned_tree_sha) is str
+    assert returned_tree_sha == builtin_tree_sha
+    assert type(next(iter(port._commit_tree_cache))) is str
+    assert port._commit_tree_cache[builtin_commit_sha] == builtin_tree_sha
+    assert commit_routes == [f"/repos/yeatu/obsidianGP/git/commits/{builtin_commit_sha}"]
+
+    tree_routes = []
+
+    def tree_request(method, route, *args, **kwargs):
+        tree_routes.append(route)
+        return {"truncated": False, "tree": []}
+
+    monkeypatch.setattr(port, "_request", tree_request)
+    assert port._tree_index_from_subtrees(HostileString(builtin_tree_sha)) == {}
+    assert tree_routes == [f"/repos/yeatu/obsidianGP/git/trees/{builtin_tree_sha}"]
+
+    assert port._tree_entries(HostileString(builtin_tree_sha)) == []
+    assert tree_routes[-1] == f"/repos/yeatu/obsidianGP/git/trees/{builtin_tree_sha}"
+    assert type(next(iter(port._tree_entry_cache))) is str
+
+
+def test_effective_tree_index_normalizes_hostile_commit_before_cache_lookup(monkeypatch):
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    seen = []
+
+    def commit_tree(commit_sha):
+        assert type(commit_sha) is str
+        seen.append(commit_sha)
+        return fake.initial_tree
+
+    monkeypatch.setattr(port, "_commit_tree_sha", commit_tree)
+    monkeypatch.setattr(
+        port,
+        "_request",
+        lambda method, route, *args, **kwargs: {"truncated": False, "tree": []},
+    )
+
+    assert port._tree_index(HostileString(fake.branch_head)) == {}
+    assert seen == [fake.branch_head]
+    assert type(next(iter(port._tree_cache))) is str
+
+
+
+def test_catalogue_attestation_rejects_budget_subclass_before_consume(monkeypatch):
+    class UnlimitedApiBudget(GitHubGetRequestBudget):
+        def consume(self):
+            raise AssertionError("caller-defined budget consume must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    monkeypatch.setattr(port, "_catalogue_trust_policy", object())
+    monkeypatch.setattr(port, "_catalogue_attestation_verifier", object())
+    budget = UnlimitedApiBudget(limit=100)
+
+    with pytest.raises(
+        GitDataError,
+        match="Catalogue attestation request budget is invalid",
+    ):
+        port.verify_catalogue_root_attestation(
+            object(),
+            request_budget=budget,
+        )
+
+    assert budget.used == 0
+    assert fake.calls == []
+
+
+def test_catalogue_attestation_rejects_subject_before_consuming_budget(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    monkeypatch.setattr(port, "_catalogue_trust_policy", object())
+    monkeypatch.setattr(port, "_catalogue_attestation_verifier", object())
+    budget = GitHubGetRequestBudget(limit=100)
+
+    with pytest.raises(
+        GitDataError,
+        match="Catalogue trust subject is not an exact captured descriptor",
+    ):
+        port.verify_catalogue_root_attestation(
+            object(),
+            request_budget=budget,
+        )
+
+    assert budget.used == 0
+    assert fake.calls == []
+
+
+
+@pytest.mark.parametrize(
+    "timeout",
+    [True, 0, -1, float("nan"), float("inf"), "1.0"],
+)
+def test_gitdata_constructor_rejects_nonfinite_or_nonbuiltin_timeout(timeout):
+    with pytest.raises(
+        ValueError,
+        match="GitHub request timeout must be a finite positive number",
+    ):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "test-token",
+            timeout=timeout,
+        )
+
+
+def test_gitdata_constructor_rejects_hostile_float_subclass_before_conversion():
+    class HostileFloat(float):
+        def __float__(self):
+            raise AssertionError("caller-defined __float__ must not run")
+
+    with pytest.raises(
+        ValueError,
+        match="GitHub request timeout must be a finite positive number",
+    ):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "test-token",
+            timeout=HostileFloat(1.0),
+        )
+
+
+def test_gitdata_constructor_normalizes_builtin_integer_timeout():
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        timeout=1,
+    )
+
+    assert type(port.timeout) is float
+    assert port.timeout == 1.0
