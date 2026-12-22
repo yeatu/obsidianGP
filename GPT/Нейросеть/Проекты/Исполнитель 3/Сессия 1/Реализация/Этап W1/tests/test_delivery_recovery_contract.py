@@ -585,3 +585,67 @@ def test_linked_new_issue_has_an_independent_ledger_for_manual_recovery():
     assert decision.marker is not None
     assert "issue=37" in decision.marker
     assert decision.body_sha256 == hashlib.sha256(new_body).hexdigest()
+
+
+def test_issue_number_changed_at_core_issue_read_is_rejected(monkeypatch):
+    client = _Client(45)
+    # Early preflight and outer execution-edge guard see the correct Issue.
+    # The third GET is performed by IssueWorkerCore's own IssueReaderPort.
+    client.number_sequence = [45, 45, 46]
+    snapshot_ref = SnapshotRef(
+        vault_commit_sha=SOURCE_SHA,
+        sidecar_commit_sha="c" * 40,
+        manifest_sha256="sha256:" + "d" * 64,
+    )
+    snapshot = SimpleNamespace(ref=snapshot_ref, verify_current=lambda: None)
+
+    class ForbiddenApplication:
+        calls = 0
+
+        def search(self, request):
+            self.calls += 1
+            raise AssertionError("mismatched core Issue identity must not reach SearchVault")
+
+        def read(self, request):
+            self.calls += 1
+            raise AssertionError("mismatched core Issue identity must not reach ReadSource")
+
+    application = ForbiddenApplication()
+    status_store = None
+
+    def build(**kwargs):
+        nonlocal status_store
+        status_store = InMemoryTransportStatusStore()
+        worker = IssueWorkerCore(
+            issue_reader=kwargs["issue_reader"],
+            status_store=status_store,
+            search_application=application,
+            read_source_application=application,
+        )
+        return SimpleNamespace(
+            snapshot=snapshot,
+            worker=worker,
+            project_response=lambda operation: None,
+        )
+
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", build)
+
+    result = _run(
+        client,
+        45,
+        workspace="/synthetic/runner-temp/45-core-reader-number-change",
+    )
+
+    assert result.outcome == "REJECTED"
+    assert result.snapshot_id == snapshot_ref.snapshot_id
+    assert client.issue_reads == 3
+    assert status_store is not None
+    status = status_store.get_status(45)
+    assert status is not None
+    assert status.transport_status == "REJECTED"
+    assert status.error_code == "wrong_title_prefix"
+    assert application.calls == 0
+    markers = authenticated_markers(45, client.comments)
+    assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
+    assert client.comment_writes == 2
+    assert '"error_code":"wrong_title_prefix"' in client.comments[-1]["body"]
