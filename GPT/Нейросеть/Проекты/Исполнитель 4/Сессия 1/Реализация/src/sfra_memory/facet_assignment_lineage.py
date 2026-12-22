@@ -381,6 +381,7 @@ class FacetAssignmentLineageIndex:
             GitHubGitDataPort,
             GitTreeRequestBudget,
             is_network_backed_gitdata_port,
+            _validate_tree_request_budget_chain,
         )
 
         if type(network_backed) is not bool:
@@ -397,12 +398,11 @@ class FacetAssignmentLineageIndex:
                     "lineage reader Tree GET budget has an invalid type"
                 )
             if request_budget is None:
-                ancestor = tree_get_budget.parent
-                while ancestor is not None and not isinstance(
-                    ancestor, GitHubGetRequestBudget
-                ):
-                    ancestor = ancestor.parent
-                if network_backed or ancestor is not None:
+                try:
+                    _validate_tree_request_budget_chain(tree_get_budget, None)
+                except ValueError as exc:
+                    raise FacetAssignmentLineageError(str(exc)) from None
+                if network_backed:
                     raise FacetAssignmentLineageError(
                         "lineage reader requires an exact linked Tree/API GET budget pair"
                     )
