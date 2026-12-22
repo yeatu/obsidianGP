@@ -1252,3 +1252,33 @@ def test_reader_rejects_malformed_network_markers_before_local_io(
     assert reader._network_backed is True
     assert port.local_branch_head_reads == 0
     assert port.local_file_reads == 0
+
+
+
+
+def test_reader_normalizes_deep_packaged_catalogue_schema_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import reader as reader_module
+
+    class DeepSchemaResource:
+        def joinpath(self, *_parts: str):
+            return self
+
+        def read_bytes(self) -> bytes:
+            return b"[" * 2_000 + b"0" + b"]" * 2_000
+
+    monkeypatch.setattr(
+        reader_module,
+        "files",
+        lambda _package: DeepSchemaResource(),
+    )
+    reader_module._catalogue_v2_validator.cache_clear()
+    try:
+        with pytest.raises(
+            MemoryReadError,
+            match="packaged v2 catalogue schema is missing or invalid",
+        ):
+            reader_module._catalogue_v2_validator()
+    finally:
+        reader_module._catalogue_v2_validator.cache_clear()
