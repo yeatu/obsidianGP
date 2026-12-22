@@ -3976,3 +3976,96 @@ def test_gitdata_constructor_normalizes_builtin_integer_timeout():
 
     assert type(port.timeout) is float
     assert port.timeout == 1.0
+
+def test_gitdata_tree_helper_methods_have_one_effective_class_definition():
+    import ast
+    from pathlib import Path
+
+    source_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "sfra_memory"
+        / "github_gitdata.py"
+    )
+    module = ast.parse(source_path.read_text(encoding="utf-8"))
+    port = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.ClassDef) and node.name == "GitHubGitDataPort"
+    )
+    method_names = [
+        node.name
+        for node in port.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+    for name in (
+        "_commit_tree_sha",
+        "_tree_index_from_subtrees",
+        "_tree_index",
+        "_tree_entries",
+    ):
+        assert method_names.count(name) == 1, (
+            f"GitHubGitDataPort.{name} must have one effective definition"
+        )
+
+
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("tree_cycle", "Git tree budget chain contains a cycle"),
+        ("api_cycle", "GitHub GET budget chain contains a cycle"),
+        (
+            "hostile_parent",
+            "Git tree budget chain contains a non-canonical parent",
+        ),
+    ],
+)
+def test_gitdata_compare_commit_tree_paths_rejects_mutated_budget_ancestry_before_io(
+    monkeypatch,
+    mutation,
+    message,
+):
+    port, parent_commit, child_commit, tree_reads, _shared = make_tree_diff_port(monkeypatch)
+    commit_reads = []
+    original_commit_tree = port._commit_tree_sha
+
+    def counted_commit_tree(commit_sha, *, request_budget=None):
+        commit_reads.append((commit_sha, request_budget))
+        return original_commit_tree(commit_sha, request_budget=request_budget)
+
+    monkeypatch.setattr(port, "_commit_tree_sha", counted_commit_tree)
+
+    class HostileParent:
+        @property
+        def parent(self):
+            raise AssertionError("hostile parent must not be inspected")
+
+    api_budget = GitHubGetRequestBudget(limit=100)
+    tree_budget = GitTreeRequestBudget(limit=100, parent=api_budget)
+    api_used_before = api_budget.used
+    tree_used_before = tree_budget.used
+    if mutation == "tree_cycle":
+        object.__setattr__(tree_budget, "_parent", tree_budget)
+    elif mutation == "api_cycle":
+        object.__setattr__(api_budget, "_parent", api_budget)
+    else:
+        object.__setattr__(tree_budget, "_parent", HostileParent())
+
+    with pytest.raises(ValueError, match=message):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert commit_reads == []
+    assert tree_reads == []
+    assert api_budget.used == api_used_before
+    assert tree_budget.used == tree_used_before
+
+
