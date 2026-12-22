@@ -2231,7 +2231,7 @@ def test_prior_task_marker_filter_rejects_unproven_prior_content(field: str, val
     prior[field] = value
     observations = {"prior": prior}
 
-    with pytest.raises(PilotFailure, match="not proven|not included"):
+    with pytest.raises(PilotFailure, match="not proven|not included|not a retrieval candidate"):
         require("filtered", "same query", (), "prior", observations, [], [], [])
 
 
@@ -2251,6 +2251,7 @@ def test_prior_task_marker_filter_rejects_node_also_removed_by_path_exclusion() 
 
     with pytest.raises(PilotFailure, match="also excluded by source path"):
         require("filtered", "same query", (target,), "prior", observations, [], [], [])
+
 
 def test_verified_content_identity_requires_raw_text_to_match_digest() -> None:
     verified = _RUNNER_NAMESPACE["_verified_content_identities"]
