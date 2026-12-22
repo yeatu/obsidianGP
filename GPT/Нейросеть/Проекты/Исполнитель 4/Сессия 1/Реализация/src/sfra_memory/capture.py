@@ -700,6 +700,8 @@ def _stat_regular_file_at(parent_descriptor: int, name: str) -> os.stat_result |
         raise CaptureError("inbox file metadata could not be read safely") from None
     if stat.S_ISLNK(named.st_mode) or not stat.S_ISREG(named.st_mode):
         raise CaptureError("inbox file path is not a regular non-symlink file")
+    if named.st_nlink != 1:
+        raise CaptureError("inbox file path must be a single-link regular file")
     return named
 
 
@@ -725,6 +727,8 @@ def _read_regular_file_at(
             not stat.S_ISREG(before.st_mode)
             or not stat.S_ISREG(named_before.st_mode)
             or stat.S_ISLNK(named_before.st_mode)
+            or before.st_nlink != 1
+            or named_before.st_nlink != 1
             or (before.st_dev, before.st_ino) != (named_before.st_dev, named_before.st_ino)
             or before.st_size <= 0
             or before.st_size > max_bytes
@@ -745,6 +749,8 @@ def _read_regular_file_at(
         if (
             total <= 0
             or total != after.st_size
+            or after.st_nlink != 1
+            or named_after.st_nlink != 1
             or (
                 before.st_dev,
                 before.st_ino,
