@@ -122,12 +122,25 @@ class GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget limit must be a positive integer")
         if type(self.used) is not int or not 0 <= self.used <= self.limit:
             raise ValueError("GitHub GET request budget usage is invalid")
-        if not isinstance(self.purpose, str) or not self.purpose.strip():
+        if type(self.purpose) is not str or not self.purpose.strip():
             raise ValueError("GitHub GET request budget purpose must be non-empty")
         if self.parent is not None and type(self.parent) is not GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget parent must be an exact built-in API budget")
 
     def consume(self) -> None:
+        # Budget fields are mutable after construction; revalidate before a
+        # comparison or an error f-string can dispatch to hostile subclasses.
+        if (
+            type(self.limit) is not int
+            or self.limit < 1
+            or type(self.used) is not int
+            or not 0 <= self.used <= self.limit
+            or type(self.purpose) is not str
+            or not self.purpose.strip()
+        ):
+            raise GitDataError("GitHub GET request budget state is invalid")
+        if self.parent is not None and type(self.parent) is not GitHubGetRequestBudget:
+            raise GitDataError("GitHub GET request budget parent is invalid")
         if self.used >= self.limit:
             raise GitDataError(
                 f"{self.purpose} exceeded its {self.limit}-request GitHub GET budget"
@@ -156,7 +169,7 @@ class GitTreeRequestBudget:
             raise ValueError("Git tree request budget limit must be a positive integer")
         if type(self.used) is not int or not 0 <= self.used <= self.limit:
             raise ValueError("Git tree request budget usage is invalid")
-        if not isinstance(self.purpose, str) or not self.purpose.strip():
+        if type(self.purpose) is not str or not self.purpose.strip():
             raise ValueError("Git tree request budget purpose must be non-empty")
         if self.parent is not None and type(self.parent) not in {
             GitTreeRequestBudget,
@@ -175,6 +188,21 @@ class GitTreeRequestBudget:
         )
 
     def consume(self) -> None:
+        # Revalidate mutable state before comparisons and error formatting.
+        if (
+            type(self.limit) is not int
+            or self.limit < 1
+            or type(self.used) is not int
+            or not 0 <= self.used <= self.limit
+            or type(self.purpose) is not str
+            or not self.purpose.strip()
+        ):
+            raise GitDataError("Git tree request budget state is invalid")
+        if self.parent is not None and type(self.parent) not in {
+            GitTreeRequestBudget,
+            GitHubGetRequestBudget,
+        }:
+            raise GitDataError("Git tree request budget parent is invalid")
         # Check this scope first so an exhausted local ceiling does not consume
         # an invocation-level slot for a request that must not be sent.
         if self.used >= self.limit:
