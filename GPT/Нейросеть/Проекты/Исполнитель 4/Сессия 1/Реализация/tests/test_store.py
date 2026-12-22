@@ -4808,3 +4808,47 @@ def test_v1_store_rejects_duplicate_keys_in_record_schema_before_commit() -> Non
     assert port.head == original_head
     assert len(port.snapshots) == before_snapshot_count
     assert port.commits == before_commit_count
+
+
+def test_v1_facet_assignment_append_rejects_duplicate_keys_in_pinned_taxonomy_before_commit() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    original_head = port.head
+    snapshot = port.snapshots[original_head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    raw = snapshot[taxonomy_path]
+    assert b'"version":1' in raw
+    ambiguous = raw.replace(
+        b'"version":1',
+        b'"version":2,"version":1',
+        1,
+    )
+    new_digest = content_digest(ambiguous)
+    snapshot[taxonomy_path] = ambiguous
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"]["sha256"] = new_digest
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    record = make_candidate_assignment()
+    record["taxonomy"]["taxonomy_sha256"] = new_digest
+    record["assignment_id"] = logical_record_id(record, "assignment_id")
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet assignment taxonomy is not canonical JSON",
+    ):
+        MemoryStore(port).append_record(
+            record,
+            record_kind="facet_assignment",
+            event_id="facet-assignment-duplicate-taxonomy-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T10:00:00Z",
+            target_type="facet_assignment",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
