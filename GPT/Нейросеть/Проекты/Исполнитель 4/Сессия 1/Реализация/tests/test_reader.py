@@ -1588,3 +1588,128 @@ def test_typed_relation_assignments_resolve_exact_and_legacy_revision_targets():
         legacy_latest_object_sha256="sha256:" + "2" * 64,
     )
 
+
+
+def test_memory_reader_catalogue_schema_loader_rejects_duplicate_schema_keys(
+    monkeypatch,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class PackagedResource:
+        def read_bytes(self):
+            return b'{"type":"object","type":"array"}'
+
+    class PackagedFiles:
+        def joinpath(self, *_parts):
+            return PackagedResource()
+
+    monkeypatch.setattr(reader_module, "files", lambda _package: PackagedFiles())
+    reader_module._catalogue_v2_validator.cache_clear()
+    try:
+        with pytest.raises(
+            MemoryReadError,
+            match="packaged v2 catalogue schema is missing or invalid",
+        ):
+            reader_module._catalogue_v2_validator()
+    finally:
+        reader_module._catalogue_v2_validator.cache_clear()
+
+
+
+def test_memory_reader_catalogue_validator_normalizes_recursive_validation(
+    monkeypatch,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class RecursiveValidator:
+        @staticmethod
+        def validate(_catalogue):
+            raise RecursionError("synthetic catalogue validation recursion overflow")
+
+    monkeypatch.setattr(
+        reader_module,
+        "_catalogue_v2_validator",
+        lambda: RecursiveValidator(),
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="v2 catalogue failed strict schema validation",
+    ):
+        reader_module._validate_catalogue_v2({})
+
+
+
+
+def test_assignment_targets_entity_record_require_matching_type_and_stable_id() -> None:
+    entity_id = "ent:synthetic"
+    record = {
+        "record_kind": "entity",
+        "record_id": "sha256:" + "1" * 64,
+        "body": {"entity": {"entity_id": entity_id}},
+    }
+
+    assert MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": record["record_id"]}},
+        record,
+    )
+
+
+
+def test_assignment_targets_relation_record_require_matching_type_and_stable_id() -> None:
+    relation_id = "rel:synthetic"
+    record = {
+        "record_kind": "relation",
+        "record_id": "sha256:" + "2" * 64,
+        "body": {"relation": {"relation_id": relation_id}},
+    }
+
+    assert MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": record["record_id"]}},
+        record,
+    )
+
+
+
+def test_generic_knowledge_record_cannot_match_typed_registry_targets() -> None:
+    entity_id = "ent:embedded-but-not-typed"
+    relation_id = "rel:embedded-but-not-typed"
+    record = {
+        "record_kind": "knowledge_note",
+        "record_id": "sha256:" + "3" * 64,
+        "body": {
+            "entity": {"entity_id": entity_id},
+            "relation": {"relation_id": relation_id},
+        },
+    }
+
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": record["record_id"]}},
+        record,
+    )
+
+
+
