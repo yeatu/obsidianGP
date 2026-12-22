@@ -211,3 +211,12 @@ Required order:
 5. Treat production activation as a separate, explicitly authorized change after review of the read-only pilot output.
 
 The individual green E2/B1 workflows validate their isolated PR heads. They do not prove that the divergent W1 pilot branch is tested against those runtime revisions. No Gateway implementation or live Vault write is in this plan.
+
+
+### Hidden-HTML structural acceptance follow-up — 22 December 2026
+
+- Parent pilot PR #1648 remains at exact HEAD `3c01098c0ac172d11db406f73f8faecc803ce147`; the hidden-HTML heading/task-bullet issue is recorded in its discussion.
+- Stacked follow-up [PR #1675](https://github.com/yeatu/obsidianGP/pull/1675) is based on that exact parent commit and changes only `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
+- Its helper applies the same hidden-raw-HTML projection to structural Markdown inventories as is already used for semantic terms. Regressions cover all ten hidden tags, visible text around hidden content, hidden expected subheadings, hidden expected task bullets and hidden content inflating the expected bullet count.
+- Exact follow-up HEAD: `a60a4edb2d27abfda632f43b57be42bf5e7ca9b5`. PR is Draft; no exact-head CI is available because it is stacked on the feature branch. Rebase/restack if #1648 changes before integration.
+- The follow-up is not acceptance evidence. It must pass exact-head harness tests after integration into the parent/current runtime line. The real-materials job remains a separate manual read-only gate.
