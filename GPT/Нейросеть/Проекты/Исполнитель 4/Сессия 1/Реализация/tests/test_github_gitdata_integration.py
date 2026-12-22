@@ -2791,6 +2791,28 @@ def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monk
     )
 
 
+def test_gitdata_blob_entry_reader_requires_api_budget_before_http(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    path = "memory/v1/catalogue/current.json"
+    blob_sha = "b" * 40
+    entry = GitBlobEntry(
+        commit_sha=fake.branch_head,
+        path=path,
+        blob_sha=blob_sha,
+        size=1,
+        _signature=port._blob_entry_signature(fake.branch_head, path, blob_sha, 1),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort blob reads require an exact API GET budget",
+    ):
+        port.read_blob_entry(entry)
+
+    assert fake.calls == []
+
+
 def test_gitdata_blob_reader_rejects_hostile_entry_subclasses_before_http(monkeypatch):
     class HostileEntry(GitBlobEntry):
         __slots__ = ()
