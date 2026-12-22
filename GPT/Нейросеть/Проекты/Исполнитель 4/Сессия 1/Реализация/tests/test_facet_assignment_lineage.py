@@ -842,6 +842,38 @@ def test_lineage_object_budgets_must_match_tree_bindings_and_stay_pinned(
         opened.root_descriptor()
 
 
+def test_lineage_root_loader_rejects_mutated_tree_budget_cycle_before_node_reads() -> None:
+    class CountingMemoryPort(MemoryPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.read_calls: list[str] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_calls.append(path)
+            return super().read_file(commit_sha, path)
+
+    index = make_index()
+    port = CountingMemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    port.read_calls.clear()
+    tree_budget = GitTreeRequestBudget(50)
+    object.__setattr__(tree_budget, "_parent", tree_budget)
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="exact linked Tree/API GET budget pair",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+            tree_get_budget=tree_budget,
+            request_budget=None,
+        )
+
+    assert port.read_calls == []
+
+
 @pytest.mark.parametrize("budget_pair", ["missing_api", "missing_tree", "different_parent"])
 def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
     budget_pair: str,

@@ -182,13 +182,7 @@ class GitHubGetRequestBudget:
         return self._parent
 
     def consume(self) -> None:
-        if self._used >= self._limit:
-            raise GitDataError(
-                f"{self._purpose} exceeded its {self._limit}-request GitHub GET budget"
-            )
-        if self._parent is not None:
-            self._parent.consume()
-        object.__setattr__(self, "_used", self._used + 1)
+        _consume_api_request_budget_chain(self)
 
 
 class GitTreeRequestBudget:
@@ -263,16 +257,166 @@ class GitTreeRequestBudget:
         )
 
     def consume(self) -> None:
-        # Check this scope first so an exhausted local ceiling does not consume
-        # an invocation-level slot for a request that must not be sent.
-        if self._used >= self._limit:
-            raise GitDataError(
-                f"{self._purpose} exceeded its "
-                f"{self._limit}-request non-recursive Git tree GET budget"
+        _consume_tree_request_budget_chain(self)
+
+
+def _validate_api_request_budget_chain(
+    request_budget: GitHubGetRequestBudget,
+) -> None:
+    """Validate an immutable API budget chain before traversal or charging."""
+    current: GitHubGetRequestBudget | None = request_budget
+    seen: set[int] = set()
+    while current is not None:
+        if type(current) is not GitHubGetRequestBudget:
+            raise ValueError(
+                "GitHub GET budget chain must contain exact built-in API budgets"
             )
-        if self._parent is not None:
-            self._parent.consume()
-        object.__setattr__(self, "_used", self._used + 1)
+        if (
+            type(current.limit) is not int
+            or current.limit < 1
+            or type(current.used) is not int
+            or not 0 <= current.used <= current.limit
+            or type(current.purpose) is not str
+            or not current.purpose.strip()
+        ):
+            raise ValueError("GitHub GET request budget state is invalid")
+        identity = id(current)
+        if identity in seen:
+            raise ValueError("GitHub GET budget chain contains a cycle")
+        seen.add(identity)
+        current = current.parent
+
+
+def _validate_tree_request_budget_chain(
+    tree_get_budget: GitTreeRequestBudget,
+    request_budget: GitHubGetRequestBudget | None,
+    *,
+    require_api_budget: bool = True,
+) -> None:
+    """Validate exact Tree/API ancestors and the caller's invocation binding."""
+    current: GitTreeRequestBudget = tree_get_budget
+    api_parent: GitHubGetRequestBudget | None = None
+    seen: set[int] = set()
+    while True:
+        if type(current) is not GitTreeRequestBudget:
+            raise ValueError(
+                "Git tree budget chain must contain exact built-in Tree budgets"
+            )
+        if (
+            type(current.limit) is not int
+            or current.limit < 1
+            or type(current.used) is not int
+            or not 0 <= current.used <= current.limit
+            or type(current.purpose) is not str
+            or not current.purpose.strip()
+        ):
+            raise ValueError("Git tree request budget state is invalid")
+        identity = id(current)
+        if identity in seen:
+            raise ValueError("Git tree budget chain contains a cycle")
+        seen.add(identity)
+        parent = current.parent
+        if parent is None:
+            break
+        if type(parent) is GitTreeRequestBudget:
+            current = parent
+            continue
+        if type(parent) is GitHubGetRequestBudget:
+            api_parent = parent
+            _validate_api_request_budget_chain(parent)
+            break
+        raise ValueError(
+            "Git tree budget chain contains a non-canonical parent"
+        )
+
+    if request_budget is None:
+        if api_parent is not None and require_api_budget:
+            raise ValueError(
+                "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+            )
+        return
+
+    if type(request_budget) is not GitHubGetRequestBudget:
+        raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+    _validate_api_request_budget_chain(request_budget)
+    current_api = api_parent
+    while current_api is not None and current_api is not request_budget:
+        current_api = current_api.parent
+    if current_api is None:
+        raise ValueError(
+            "tree and GitHub GET budgets must share the same parent chain"
+        )
+
+
+def _consume_api_request_budget_chain(
+    request_budget: GitHubGetRequestBudget,
+) -> None:
+    """Charge an API chain iteratively and atomically, never recursively."""
+    try:
+        _validate_api_request_budget_chain(request_budget)
+    except ValueError as exc:
+        raise GitDataError(str(exc)) from None
+
+    chain: list[GitHubGetRequestBudget] = []
+    current: GitHubGetRequestBudget | None = request_budget
+    while current is not None:
+        chain.append(current)
+        current = current.parent
+
+    for budget in chain:
+        if budget.used >= budget.limit:
+            raise GitDataError(
+                f"{budget.purpose} exceeded its {budget.limit}-request GitHub GET budget"
+            )
+    for budget in reversed(chain):
+        object.__setattr__(budget, "_used", budget.used + 1)
+
+
+def _consume_tree_request_budget_chain(
+    tree_get_budget: GitTreeRequestBudget,
+) -> None:
+    """Charge validated Tree/API ancestors iteratively and atomically."""
+    try:
+        _validate_tree_request_budget_chain(
+            tree_get_budget,
+            None,
+            require_api_budget=False,
+        )
+    except ValueError as exc:
+        raise GitDataError(str(exc)) from None
+
+    tree_chain: list[GitTreeRequestBudget] = []
+    api_chain: list[GitHubGetRequestBudget] = []
+    current: GitTreeRequestBudget = tree_get_budget
+    while True:
+        tree_chain.append(current)
+        parent = current.parent
+        if parent is None:
+            break
+        if type(parent) is GitTreeRequestBudget:
+            current = parent
+            continue
+        api_parent = parent
+        while api_parent is not None:
+            api_chain.append(api_parent)
+            api_parent = api_parent.parent
+        break
+
+    for budget in tree_chain:
+        if budget.used >= budget.limit:
+            raise GitDataError(
+                f"{budget.purpose} exceeded its "
+                f"{budget.limit}-request non-recursive Git tree GET budget"
+            )
+    for budget in api_chain:
+        if budget.used >= budget.limit:
+            raise GitDataError(
+                f"{budget.purpose} exceeded its {budget.limit}-request GitHub GET budget"
+            )
+    for budget in reversed(api_chain):
+        object.__setattr__(budget, "_used", budget.used + 1)
+    for budget in reversed(tree_chain):
+        object.__setattr__(budget, "_used", budget.used + 1)
 
 
 # Preserve the older private name for the existing v2 namespace scanner/tests.

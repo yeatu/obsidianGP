@@ -3574,6 +3574,24 @@ def test_gitdata_compare_commit_tree_paths_bounds_commit_and_prefix_strings_befo
     assert tree_reads == []
 
 
+def test_budget_consumption_rejects_mutated_api_and_tree_cycles_atomically() -> None:
+    from sfra_memory.github_gitdata import GitDataError, GitHubGetRequestBudget, GitTreeRequestBudget
+
+    api_budget = GitHubGetRequestBudget(limit=3)
+    object.__setattr__(api_budget, "_parent", api_budget)
+    with pytest.raises(GitDataError, match="GitHub GET budget chain contains a cycle"):
+        api_budget.consume()
+    assert api_budget.used == 0
+
+    tree_api_budget = GitHubGetRequestBudget(limit=3)
+    tree_budget = GitTreeRequestBudget(limit=4, parent=tree_api_budget)
+    object.__setattr__(tree_budget, "_parent", tree_budget)
+    with pytest.raises(GitDataError, match="Git tree budget chain contains a cycle"):
+        tree_budget.consume()
+    assert tree_budget.used == 0
+    assert tree_api_budget.used == 0
+
+
 def test_network_backed_classification_requires_explicit_opt_out_for_local_budgeted_ports() -> None:
     from sfra_memory.github_gitdata import is_network_backed_gitdata_port
 

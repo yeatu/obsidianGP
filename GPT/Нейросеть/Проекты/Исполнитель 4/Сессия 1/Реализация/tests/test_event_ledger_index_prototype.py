@@ -7782,6 +7782,27 @@ def test_event_ledger_root_loader_accepts_nested_tree_budget_with_exact_api_ance
     assert api_budget.used == 0
 
 
+def test_event_ledger_root_loader_rejects_mutated_tree_budget_cycle_before_node_reads() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    port = LedgerPort(persist_all_nodes(source_pair))
+    tree_budget = GitTreeRequestBudget(50)
+    object.__setattr__(tree_budget, "_parent", tree_budget)
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="exact linked Tree/API GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+            tree_get_budget=tree_budget,
+            request_budget=None,
+        )
+
+    assert port.calls == []
+
+
 def test_event_ledger_root_loader_rejects_unlinked_budgets_before_node_reads() -> None:
     source_pair, descriptor = build_event_ledger_indexes([])
     port = LedgerPort(persist_all_nodes(source_pair))
