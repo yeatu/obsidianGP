@@ -4142,3 +4142,16 @@ def test_gitdata_exact_path_reader_requires_api_budget_for_commit_tree_and_blob_
     # GETs. Reject the incomplete budget pair before any request is made.
     assert tree_budget.used == 0
     assert fake.calls == []
+
+
+def test_network_classifier_does_not_read_caller_controlled_instance_class() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class HostileLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+    assert is_network_backed_gitdata_port(HostileLocalPort()) is False
