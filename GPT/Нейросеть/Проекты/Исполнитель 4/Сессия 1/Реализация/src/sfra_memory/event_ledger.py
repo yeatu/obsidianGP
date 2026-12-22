@@ -2210,9 +2210,32 @@ def audit_event_ledger_stream(
         if explicitly_local
         else read_port_capability("branch_head_with_budget")
     )
-    entry_iterator_capability = read_port_capability("iter_file_entries")
-    blob_reader_capability = read_port_capability("read_blob_entry")
-    iter_paths_capability = read_port_capability("iter_paths")
+    needs_path_inventory = any(
+        (
+            scan_orphan_event_records,
+            scan_orphan_payload_chunks,
+            scan_orphan_taxonomy_snapshots,
+            scan_orphan_facet_assignment_references,
+            scan_catalogue_objects,
+            include_historical_index_reachability,
+        )
+    )
+    capture_inventory_capabilities = not explicitly_local or needs_path_inventory
+    entry_iterator_capability = (
+        read_port_capability("iter_file_entries")
+        if capture_inventory_capabilities
+        else None
+    )
+    blob_reader_capability = (
+        read_port_capability("read_blob_entry")
+        if capture_inventory_capabilities
+        else None
+    )
+    iter_paths_capability = (
+        read_port_capability("iter_paths")
+        if capture_inventory_capabilities
+        else None
+    )
     read_exact_file_legacy = (
         streaming_reader_capability
         if streaming_reader_capability is not None
