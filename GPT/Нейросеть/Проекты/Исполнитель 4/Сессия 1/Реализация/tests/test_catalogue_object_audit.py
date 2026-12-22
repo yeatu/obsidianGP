@@ -1158,3 +1158,19 @@ def test_local_catalogue_object_audit_falls_back_when_blob_entry_pair_is_partial
     assert port.reads
     assert {commit_sha for commit_sha, _path in port.reads} == {PINNED_COMMIT}
 
+
+
+def test_catalogue_object_audit_json_parser_rejects_hostile_bytes_before_bool_len_or_decode():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile Catalogue Object bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile Catalogue Object bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile Catalogue Object bytes decode executed")
+
+    with pytest.raises(CatalogueObjectAuditError, match="exact built-in bytes"):
+        _strict_json_object(HostileBytes(b"{}"), "hostile catalogue object")
+
