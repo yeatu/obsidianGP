@@ -31,6 +31,7 @@ from sfra_memory.facet_assignment_lineage import (
 from sfra_memory.github_gitdata import (
     BranchConflict,
     GitDataError,
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
     GitHubGitDataPort,
@@ -2648,3 +2649,297 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
     assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
     assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
     assert is_network_backed_gitdata_port(ContradictoryPort()) is True
+
+def test_network_budgeted_path_read_requires_api_parent_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    tree_budget = module.GitTreeRequestBudget(limit=5)
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort reads require an exact linked API/Tree GET budget pair",
+    ):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=tree_budget,
+        )
+
+    assert tree_budget.used == 0
+    assert fake.calls == []
+
+
+def test_gitdata_prefix_iterator_requires_linked_api_tree_budget_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    tree_budget = module.GitTreeRequestBudget(limit=5)
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort prefix traversal requires an exact linked API/Tree GET budget pair",
+    ):
+        list(
+            port.iter_file_entries(
+                fake.branch_head,
+                "memory/v1/",
+                tree_get_budget=tree_budget,
+            )
+        )
+
+    assert tree_budget.used == 0
+    assert fake.calls == []
+
+
+def test_gitdata_blob_entry_reader_requires_api_budget_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    path = "memory/v1/catalogue/current.json"
+    blob_sha = "b" * 40
+    entry = module.GitBlobEntry(
+        commit_sha=fake.branch_head,
+        path=path,
+        blob_sha=blob_sha,
+        size=1,
+        _signature=port._blob_entry_signature(fake.branch_head, path, blob_sha, 1),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort blob reads require an exact API GET budget",
+    ):
+        port.read_blob_entry(entry)
+
+    assert fake.calls == []
+
+def test_gitdata_cache_keys_reject_hostile_sha_string_subclasses_before_hashing(monkeypatch):
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    hostile_commit_sha = HostileString(fake.branch_head)
+    hostile_tree_sha = HostileString(fake.initial_tree)
+
+    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+        port._tree_index(hostile_commit_sha)
+    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+        port._commit_tree_sha(hostile_commit_sha)
+    with pytest.raises(GitDataError, match="Git tree identity is invalid"):
+        port._tree_entries(hostile_tree_sha)
+    with pytest.raises(GitDataError, match="invalid memory subtree identity"):
+        port._tree_index_from_subtrees(hostile_tree_sha)
+
+    # Rejection happens before any GitHub request or cache dictionary lookup.
+    assert fake.calls == []
+    assert port._tree_cache == {}
+    assert port._commit_tree_cache == {}
+    assert port._tree_entry_cache == {}
+
+
+def test_read_blob_entry_rejects_hostile_descriptor_strings_before_http(monkeypatch):
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def __format__(self, _spec):
+            raise AssertionError("caller-defined __format__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    commit_sha = fake.branch_head
+    path = "memory/v1/ledger/HEAD.json"
+    blob_sha = fake.initial_tree
+    size = 0
+    signature = port._blob_entry_signature(commit_sha, path, blob_sha, size)
+
+    hostile_descriptors = (
+        GitBlobEntry(HostileString(commit_sha), path, blob_sha, size, signature),
+        GitBlobEntry(commit_sha, HostileString(path), blob_sha, size, signature),
+        GitBlobEntry(commit_sha, path, HostileString(blob_sha), size, signature),
+        GitBlobEntry(commit_sha, path, blob_sha, size, HostileString(signature)),
+    )
+    expected_errors = (
+        "entry commit SHA is invalid",
+        "writes are restricted to memory/v1",
+        "entry blob SHA is invalid",
+        "blob entry descriptor",
+    )
+    for descriptor, expected_error in zip(hostile_descriptors, expected_errors):
+        with pytest.raises((ValueError, TypeError), match=expected_error):
+            port.read_blob_entry(descriptor)
+
+    class HostileEntry(GitBlobEntry):
+        def __getattribute__(self, name):
+            if name in {"commit_sha", "path", "blob_sha", "_signature"}:
+                raise AssertionError("subclass attribute access must not run")
+            return super().__getattribute__(name)
+
+    hostile_entry = HostileEntry(commit_sha, path, blob_sha, size, signature)
+    with pytest.raises(TypeError, match="GitBlobEntry"):
+        port.read_blob_entry(hostile_entry)
+
+    assert fake.calls == []
+
+
+def test_memory_path_validator_rejects_str_subclasses_before_string_methods():
+    class HostilePath(str):
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    with pytest.raises(ValueError, match="writes are restricted to memory/v1"):
+        GitHubGitDataPort._validate_memory_path(
+            HostilePath("memory/v1/ledger/HEAD.json")
+        )
+
+
+def test_gitdata_route_and_trusted_commit_inputs_reject_hostile_strings_before_http(monkeypatch):
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def __format__(self, _spec):
+            raise AssertionError("caller-defined __format__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def splitlines(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined splitlines must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    hostile_sha = HostileString(fake.branch_head)
+    hostile_branch = HostileString(MEMORY_BRANCH)
+    hostile_prefix = HostileString(MEMORY_ROOT)
+
+    with pytest.raises(ValueError, match="only the sfra-memory branch"):
+        port.branch_head(hostile_branch)
+    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+        port.verify_trusted_memory_commit(hostile_sha)
+    with pytest.raises(ValueError, match="expected_parent_sha must be a full Git SHA"):
+        port.verify_trusted_memory_commit(
+            fake.branch_head,
+            expected_parent_sha=hostile_sha,
+        )
+    with pytest.raises(ValueError, match="safe memory/v1 prefix"):
+        next(port.iter_file_entries(fake.branch_head, prefix=hostile_prefix))
+    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+        next(port.iter_file_entries(hostile_sha))
+    with pytest.raises(ValueError, match="safe memory/v1 prefix"):
+        port.list_paths(fake.branch_head, prefix=hostile_prefix)
+    with pytest.raises(ValueError, match="expected_head must be a full Git SHA"):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b"{}"},
+            expected_head=hostile_sha,
+            message="hostile input must not reach GitHub",
+        )
+    with pytest.raises(ValueError, match="memory commit message must be a string"):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b"{}"},
+            expected_head=fake.branch_head,
+            message=HostileString("hostile message must not reach GitHub"),
+        )
+
+    assert fake.calls == []
+
+
+def test_gitdata_constructor_rejects_hostile_string_subclasses_before_string_methods():
+    class HostileString(str):
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def strip(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined strip must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def rstrip(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined rstrip must not run")
+
+    with pytest.raises(ValueError, match="repository must use owner/name syntax"):
+        GitHubGitDataPort(HostileString("yeatu/obsidianGP"), "test-token")
+
+    with pytest.raises(ValueError, match="a GitHub token is required"):
+        GitHubGitDataPort("yeatu/obsidianGP", HostileString("test-token"))
+
+    with pytest.raises(ValueError, match="api_url must use HTTPS"):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "test-token",
+            api_url=HostileString("https://api.github.com"),
+        )
+
+
+
+def test_get_budget_purposes_reject_hostile_strings_before_strip() -> None:
+    class HostilePurpose(str):
+        def strip(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined strip must not run")
+
+    with pytest.raises(ValueError, match="GitHub GET request budget purpose must be non-empty"):
+        GitHubGetRequestBudget(limit=1, purpose=HostilePurpose("api label"))
+
+    with pytest.raises(ValueError, match="Git tree request budget purpose must be non-empty"):
+        GitTreeRequestBudget(limit=1, purpose=HostilePurpose("tree label"))
+
+
+def test_get_budget_consume_revalidates_mutable_fields_before_formatting() -> None:
+    class HostilePurpose(str):
+        def strip(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined strip must not run")
+
+        def __format__(self, _spec):
+            raise AssertionError("caller-defined __format__ must not run")
+
+    api_budget = GitHubGetRequestBudget(limit=1)
+    api_budget.used = 1
+    api_budget.purpose = HostilePurpose("mutated API label")
+    with pytest.raises(GitDataError, match="GitHub GET request budget state is invalid"):
+        api_budget.consume()
+
+    tree_budget = GitTreeRequestBudget(limit=1)
+    tree_budget.used = 1
+    tree_budget.purpose = HostilePurpose("mutated Tree label")
+    with pytest.raises(GitDataError, match="Git tree request budget state is invalid"):
+        tree_budget.consume()
