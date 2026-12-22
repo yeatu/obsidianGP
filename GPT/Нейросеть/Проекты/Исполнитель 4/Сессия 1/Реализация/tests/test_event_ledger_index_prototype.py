@@ -8095,3 +8095,14 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     assert unbudgeted_calls == []
     assert api_budget.used == 2
     assert tree_budget.used >= 1
+
+
+def test_event_ledger_strict_json_parser_normalizes_non_finite_numbers() -> None:
+    from sfra_memory.event_ledger import _strict_json_object
+
+    for raw in (b'{"value":NaN}', b'{"value":1e10000}'):
+        with pytest.raises(
+            EventLedgerIndexError,
+            match="is not a canonical JSON object",
+        ):
+            _strict_json_object(raw, "synthetic EventLedger object")
