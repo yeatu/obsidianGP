@@ -18,6 +18,8 @@ from sfra_memory.event_ledger import (
     _validate_payload_inventory_mode,
     _verify_event_payload_chunks,
     empty_event_ledger_pair_for_commit,
+    build_event_ledger_indexes,
+    event_ledger_node_path,
     event_ledger_root_path,
 )
 from sfra_memory.event_ledger_v3_writer_index import (
@@ -2553,6 +2555,46 @@ def test_event_ledger_stream_treats_unmarked_blob_capabilities_as_network_before
         )
 
     assert port.io_calls == []
+
+
+def test_event_ledger_pair_from_root_descriptor_skips_unused_local_budget_reader() -> None:
+    pair, root_bytes = build_event_ledger_indexes(
+        [],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    files = {
+        event_ledger_node_path(digest): raw
+        for digest, raw in pair.created_nodes.items()
+    }
+
+    class ExplicitLocalPortWithUnavailableBudgetReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+            self.budgeted_reader_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local EventLedger capability must not be resolved")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            assert commit_sha == COMMIT
+            self.read_paths.append(exact_path)
+            return files.get(exact_path)
+
+    port = ExplicitLocalPortWithUnavailableBudgetReader()
+    opened = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+
+    assert opened.event_count == 0
+    assert port.read_paths
+    assert port.budgeted_reader_getter_reads == 0
 
 
 def test_event_ledger_pair_from_root_descriptor_snapshots_dynamic_reader_once() -> None:
