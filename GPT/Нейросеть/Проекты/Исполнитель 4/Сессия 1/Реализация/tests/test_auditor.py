@@ -1194,3 +1194,68 @@ def test_memory_audit_rejects_malformed_paths_inside_dynamic_v1_namespaces(unexp
     with pytest.raises(MemoryAuditError):
         MemoryAuditor(port).audit()
 
+class _HostileAuditBytes(bytes):
+    def __bool__(self):
+        raise AssertionError("hostile bytes __bool__ executed")
+
+    def __len__(self):
+        raise AssertionError("hostile bytes __len__ executed")
+
+    def decode(self, *args, **kwargs):
+        raise AssertionError("hostile bytes decode executed")
+
+
+def test_memory_auditor_rejects_hostile_bytes_before_bool_len_or_decode():
+    class HostilePort:
+        network_backed = False
+
+        def read_file(self, commit_sha, path):
+            return _HostileAuditBytes(b"{}")
+
+    auditor = MemoryAuditor(HostilePort())
+    with pytest.raises(MemoryAuditError, match="exact built-in bytes"):
+        auditor._read(INITIAL_HEAD, CATALOGUE_PATH, "catalogue")
+    with pytest.raises(MemoryAuditError, match="exact built-in bytes"):
+        MemoryAuditor._json_object(_HostileAuditBytes(b"{}"), "hostile document")
+
+
+def test_memory_auditor_rejects_hostile_payload_chunk_bytes_before_size_or_hash():
+    port = AuditPort()
+    store = MemoryStore(port)
+    record = _sample_interaction("large transcript content")
+    record["entries"] = [
+        {
+            "entry_id": "turn-hostile-chunk",
+            "entry_type": "message",
+            "created_at": "2026-12-09T12:00:00Z",
+            "speaker_id": "owner",
+            "content": "x" * 260_000,
+            "content_format": "plain_text",
+        }
+    ]
+    store.append_interaction_record(
+        record,
+        event_id="audit-hostile-payload-chunk",
+        actor_type="user",
+        actor_id="yeatu",
+        created_at="2026-12-09T12:00:00Z",
+    )
+
+    class HostileChunkPort:
+        network_backed = False
+
+        def branch_head(self, branch=BRANCH):
+            return port.branch_head(branch)
+
+        def list_paths(self, commit_sha, prefix="memory/v1/"):
+            return port.list_paths(commit_sha, prefix)
+
+        def read_file(self, commit_sha, path):
+            raw = port.read_file(commit_sha, path)
+            if path.startswith("memory/v1/interactions/chunks/") and raw is not None:
+                return _HostileAuditBytes(raw)
+            return raw
+
+    with pytest.raises(MemoryAuditError, match="payload chunk is not exact built-in bytes"):
+        MemoryAuditor(HostileChunkPort()).audit()
+
