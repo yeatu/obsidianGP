@@ -1086,3 +1086,43 @@ def test_multiline_markdown_code_spans_cannot_supply_structural_heading_or_task_
 
     assert headings(raw_text) == {"Visible heading"}
     assert bullets(raw_text) == ("- [ ] visible task",)
+
+
+
+def test_multiline_code_span_literal_html_comments_remain_semantically_visible():
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    raw_text = (
+        "Visible before.\n"
+        "\`code span opens\n"
+        "<!-- literal-html-comment-token -->\n"
+        "<div>literal-html-element-token</div>\n"
+        "and closes\` Visible after."
+    )
+    visible = project(raw_text).casefold()
+
+    assert "literal-html-comment-token" in visible
+    assert "literal-html-element-token" in visible
+    assert "visible after" in visible
+
+
+def test_multiline_code_span_html_comment_content_is_not_structural_evidence():
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "Visible before.\n"
+        "\`code span opens\n"
+        "<!--\n"
+        "## Hidden comment heading\n"
+        "- [ ] hidden comment task\n"
+        "-->\n"
+        "<div>\n"
+        "## Hidden HTML heading\n"
+        "- [ ] hidden HTML task\n"
+        "</div>\n"
+        "and closes\`\n"
+        "## Visible heading\n"
+        "- [ ] visible task"
+    )
+
+    assert headings(raw_text) == {"Visible heading"}
+    assert bullets(raw_text) == ("- [ ] visible task",)
