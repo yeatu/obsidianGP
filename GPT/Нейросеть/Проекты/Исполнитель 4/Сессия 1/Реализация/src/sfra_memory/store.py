@@ -1396,7 +1396,7 @@ class MemoryStore:
             return getattr(self.port, name, None)
         except Exception:
             raise MemoryStoreError(
-                "GitData adapter capability lookup failed"
+                "GitData adapter exact-path reader capability lookup failed"
             ) from None
 
     def _read_port_file(self, head: str, path: str) -> bytes | None:
@@ -1477,8 +1477,9 @@ class MemoryStore:
             try:
                 return getattr(self.port, name, None)
             except Exception:
-                capability_lookup_failed = True
-                return None
+                raise MemoryStoreError(
+                    "GitData adapter exact-path reader capability lookup failed"
+                ) from None
 
         # Do not resolve optional network-only capabilities for an explicitly
         # local adapter unless a caller supplied a budget that must be charged.
@@ -1505,6 +1506,10 @@ class MemoryStore:
             marker_lookup_failed=marker_lookup_failed,
             capability_lookup_failed=capability_lookup_failed,
         )
+        if network_backed and tree_get_budget is None and request_budget is None:
+            raise MemoryStoreError(
+                "network-backed candidate exact-path reads require the exact linked Tree/API budget pair"
+            )
         if tree_get_budget is not None or request_budget is not None:
             if (
                 type(tree_get_budget) is not GitTreeRequestBudget
