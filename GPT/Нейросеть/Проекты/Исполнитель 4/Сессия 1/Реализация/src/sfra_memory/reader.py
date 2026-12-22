@@ -91,10 +91,6 @@ _ARTIFACT_KINDS = frozenset({
     "snapshot_manifest",
 })
 
-
-
-
-
 class _CapturedLocalMemoryReaderPort:
     """Expose the Reader's captured local exact reader to nested B+ indexes."""
 
