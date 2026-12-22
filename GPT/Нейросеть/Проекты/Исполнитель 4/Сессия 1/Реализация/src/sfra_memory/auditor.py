@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -449,24 +450,28 @@ class MemoryAuditor:
         if declared_size != total_size:
             raise MemoryAuditError("payload manifest chunk sizes do not equal its declared total size")
 
-        chunks: list[bytes] = []
+        retain_chunks = namespace == "interactions"
+        chunks: list[bytes] | None = [] if retain_chunks else None
+        payload_hasher = hashlib.sha256()
         paths: set[str] = set()
         combined_size = 0
         for expected_path, digest, byte_size in descriptors:
             chunk = port.read_file(head, expected_path)
             if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
                 raise MemoryAuditError("payload chunk integrity verification failed")
-            chunks.append(chunk)
+            payload_hasher.update(chunk)
+            if chunks is not None:
+                chunks.append(chunk)
             paths.add(expected_path)
             combined_size += len(chunk)
-        combined = b"".join(chunks)
-        if (
-            combined_size != total_size
-            or len(combined) != total_size
-            or content_digest(combined) != expected_total_digest
-        ):
+        observed_total_digest = "sha256:" + payload_hasher.hexdigest()
+        if combined_size != total_size or observed_total_digest != expected_total_digest:
             raise MemoryAuditError("complete payload digest or size verification failed")
         if namespace == "interactions":
+            assert chunks is not None
+            combined = b"".join(chunks)
+            if len(combined) != total_size:
+                raise MemoryAuditError("complete payload digest or size verification failed")
             try:
                 entries = json.loads(
                     combined.decode("utf-8", errors="strict"),
