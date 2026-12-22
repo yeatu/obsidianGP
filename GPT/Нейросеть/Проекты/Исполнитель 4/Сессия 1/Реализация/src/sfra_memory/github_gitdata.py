@@ -1283,28 +1283,23 @@ class GitHubGitDataPort:
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
-        request_budget: GitHubGetRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget,
     ) -> bytes | None:
-        """Read an exact path while charging each uncached Tree GET attempt.
+        """Read an exact path with a linked Tree and invocation-wide API budget.
 
-        This is the required capability for bounded v3 payload-map and
-        descriptor inventory reads. A caller reuses one budget across B+ node
-        loads, descriptor paths and physical prefix walks.
+        The parent API budget covers the commit metadata GET, every uncached
+        Tree GET and the final blob GET. A standalone Tree-only ceiling would
+        leave the commit/blob requests unmetered, so it is not sufficient for
+        this network-backed adapter.
         """
         if type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
-        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
-            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget is required for exact path traversal")
         try:
             _validate_tree_request_budget_chain(tree_get_budget, request_budget)
         except ValueError as exc:
             raise ValueError(str(exc)) from None
-        if request_budget is None:
-            return self._read_file_streaming(
-                commit_sha,
-                path,
-                tree_get_budget=tree_get_budget,
-            )
         return self._read_file_streaming(
             commit_sha,
             path,
