@@ -1252,3 +1252,19 @@ def test_network_audit_rejects_unexpected_path_before_blob_hydration():
 
     assert port.blob_reads == []
 
+@pytest.mark.parametrize(
+    "unexpected_path",
+    [
+        "memory/v1/events/nested/orphan.json",
+        "memory/v1/objects/sha256/nested/orphan.json",
+        "memory/v1/taxonomy/orphan.json",
+        "memory/v1/interactions/chunks/nested/orphan.json",
+        "memory/v1/artifacts/chunks/nested/orphan.json",
+    ],
+)
+def test_memory_audit_rejects_malformed_paths_inside_dynamic_v1_namespaces(unexpected_path):
+    port = AuditPort()
+    port.snapshots[port.head][unexpected_path] = b"{}"
+
+    with pytest.raises(MemoryAuditError):
+        MemoryAuditor(port).audit()
