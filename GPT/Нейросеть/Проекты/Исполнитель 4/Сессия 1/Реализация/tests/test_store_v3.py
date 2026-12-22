@@ -3878,3 +3878,135 @@ def test_v3_writer_rejects_hostile_event_metadata_strings_before_adapter_io() ->
         kwargs[field] = HostileMetadataString("invalid")
         with pytest.raises(ValueError):
             MemoryStore(port).append_record_v3(**kwargs)
+
+
+def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_registry() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = sorted(set(facet["applies_to"]) | {"relation"})
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(snapshot[catalogue_path])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[catalogue_path] = canonical_json_bytes(catalogue)
+
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(snapshot[assignment_schema_path])
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "relation"],
+    }
+    snapshot[assignment_schema_path] = canonical_json_bytes(assignment_schema)
+
+    store = MemoryStore(port)
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3/relation-assignment/entity-a",
+        "Synthetic relation assignment endpoint A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3/relation-assignment/entity-b",
+        "Synthetic relation assignment endpoint B",
+    )
+
+    first = store.append_record_v3(
+        entity_a,
+        record_kind="knowledge_record",
+        event_id="v3-relation-assignment-entity-a",
+        actor_type="system",
+        actor_id="synthetic-relation-assignment-test",
+        created_at=entity_a["created_at"],
+        target_type="entity",
+    )
+    second = store.append_record_v3(
+        entity_b,
+        record_kind="knowledge_record",
+        event_id="v3-relation-assignment-entity-b",
+        actor_type="system",
+        actor_id="synthetic-relation-assignment-test",
+        created_at=entity_b["created_at"],
+        target_type="entity",
+    )
+
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-relation-assignment"},
+    )
+    relation["created_at"] = "2026-12-09T12:01:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    relation_result = store.append_record_v3(
+        relation,
+        record_kind="knowledge_record",
+        event_id="v3-relation-assignment-relation",
+        actor_type="system",
+        actor_id="synthetic-relation-assignment-test",
+        created_at=relation["created_at"],
+        target_type="relation",
+    )
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-09T12:02:00Z",
+    )
+    relation_id = relation["body"]["relation"]["relation_id"]
+    assignment["target"].update({
+        "target_type": "relation",
+        "target_id": relation_id,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assignment_args = _v3_assignment_args(
+        assignment,
+        "v3-relation-assignment-valid-target",
+    )
+    appended = store.append_record_v3(**assignment_args)
+    assert (first.sequence, second.sequence, relation_result.sequence, appended.sequence) == (1, 2, 3, 4)
+
+    final_snapshot = port.snapshots[appended.commit_sha]
+    event = json.loads(final_snapshot[event_record_path(appended.event_sha256)])
+    sidecar = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    assert event["target"] == {
+        "target_type": "facet_assignment",
+        "target_id": assignment["assignment_id"],
+    }
+    assert sidecar["event_count"] == 4
+    assert sidecar["assignment_event_count"] == 1
+
+    missing_relation_assignment = dict(assignment)
+    missing_relation_assignment["target"] = dict(assignment["target"])
+    missing_relation_assignment["target"]["target_id"] = "rel:" + ("f" * 64)
+    missing_relation_assignment["created_at"] = "2026-12-09T12:03:00Z"
+    missing_relation_assignment["assignment_id"] = logical_record_id(
+        missing_relation_assignment,
+        "assignment_id",
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment relation target is missing from the exact knowledge registry",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                missing_relation_assignment,
+                "v3-relation-assignment-missing-target",
+            )
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
