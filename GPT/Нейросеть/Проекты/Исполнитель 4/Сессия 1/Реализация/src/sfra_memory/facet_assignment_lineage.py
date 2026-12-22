@@ -1082,6 +1082,14 @@ def validate_cardinality_one_assignment(
         # entry is checked separately during this same bounded scan.
         if prior.get("state") == "proposed":
             successor_reference = index.get_reviewed_successor_reference(prior_id)
+            if (
+                successor_reference is not None
+                and current_sequence is not None
+                and successor_reference.sequence > current_sequence
+            ):
+                # A later review cannot retroactively release this proposal
+                # while auditing an earlier EventLedger position.
+                successor_reference = None
             if successor_reference is not None:
                 successor = load_assignment(successor_reference.assignment_sha256)
                 if (
