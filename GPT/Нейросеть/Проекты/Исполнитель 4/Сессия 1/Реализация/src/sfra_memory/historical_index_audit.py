@@ -168,9 +168,16 @@ def _snapshot_historical_index_audit_capabilities(
             value = None
         resolved[name] = value if callable(value) else None
 
-    if issubclass(type(port), GitHubGitDataPort) or marker_lookup_failed:
-        network_backed = True
-    elif any(value is True for value in marker_values):
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
+    if (
+        issubclass(type(port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or marker_values_invalid
+        or any(value is True for value in marker_values)
+    ):
         network_backed = True
     elif any(value is False for value in marker_values):
         network_backed = False
