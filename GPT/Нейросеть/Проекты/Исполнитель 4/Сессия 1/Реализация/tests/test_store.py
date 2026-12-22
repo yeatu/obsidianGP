@@ -4436,3 +4436,132 @@ def test_store_v2_rejects_branch_budget_only_adapter_before_any_reads() -> None:
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+
+def test_store_rejects_duplicate_keys_in_current_taxonomy_snapshot():
+    port = FakeGitDataPort()
+    seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    raw = snapshot[taxonomy_path]
+    assert b'"version":1' in raw
+    ambiguous = raw.replace(
+        b'"version":1',
+        b'"version":2,"version":1',
+        1,
+    )
+    snapshot[taxonomy_path] = ambiguous
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"]["sha256"] = content_digest(ambiguous)
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    taxonomy_ref = store._taxonomy_ref(catalogue)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="current taxonomy snapshot is not canonical JSON",
+    ):
+        store._read_current_taxonomy(port.head, taxonomy_ref)
+
+
+def test_store_rejects_duplicate_keys_in_facet_taxonomy_schema():
+    port = FakeGitDataPort()
+    seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    raw = snapshot[schema_path]
+    assert b'"type":"object"' in raw
+    snapshot[schema_path] = raw.replace(
+        b'"type":"object"',
+        b'"type":"array","type":"object"',
+        1,
+    )
+
+    store = MemoryStore(port)
+    catalogue = json.loads(snapshot[CATALOGUE])
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet taxonomy schema is not canonical JSON",
+    ):
+        store._read_current_taxonomy(
+            port.head,
+            store._taxonomy_ref(catalogue),
+        )
+
+
+def test_store_taxonomy_event_replay_rejects_duplicate_keys_in_historical_snapshot():
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    initial = json.loads(snapshot["memory/v1/taxonomy/core-v1.json"])
+    initial_raw = snapshot["memory/v1/taxonomy/core-v1.json"]
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+        "description": "Synthetic historical taxonomy snapshot.",
+    })
+    raw = canonical_json_bytes(proposed)
+    assert b'"version":2' in raw
+    ambiguous = raw.replace(
+        b'"version":2',
+        b'"version":3,"version":2',
+        1,
+    )
+    digest = content_digest(ambiguous)
+    taxonomy_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{digest.split(':', 1)[1]}.json"
+    )
+    event_id = "taxonomy-replay-duplicate-key"
+    metadata = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "review",
+        "taxonomy_path": taxonomy_path,
+    }
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": 1,
+        "event_type": "facet_taxonomy_proposed",
+        "created_at": created_at,
+        "actor": {"actor_type": "user", "actor_id": "owner"},
+        "target": {
+            "target_type": "facet_taxonomy",
+            "target_id": "sfra.core@v2",
+        },
+        "payload_sha256": digest,
+        "previous_event_sha256": None,
+        "metadata": metadata,
+    }
+    snapshot[taxonomy_path] = ambiguous
+    snapshot[f"memory/v1/events/{event_id}.json"] = canonical_json_bytes(event)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="existing taxonomy snapshot is not canonical JSON",
+    ):
+        MemoryStore(port)._replay_taxonomy_event(
+            port.head,
+            event_id=event_id,
+            event_type="facet_taxonomy_proposed",
+            taxonomy_id="sfra.core",
+            version=2,
+            actor_type="user",
+            actor_id="owner",
+            expected_digest=digest,
+            expected_metadata=metadata,
+            expected_event_created_at=created_at,
+        )
