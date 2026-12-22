@@ -33,7 +33,11 @@ from types import SimpleNamespace
 from test_store import (
     BRANCH,
     HEAD_1,
+    ENTITY_CREATED_AT,
     FakeGitDataPort,
+    _candidate_entity_record,
+    _candidate_relation_record,
+    _install_candidate_knowledge_schema,
     make_v2_fake_port,
     sample_interaction,
 )
@@ -2411,3 +2415,191 @@ def test_v3_direct_record_append_rejects_deep_mutation_of_revisited_json_contain
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def _append_v3_knowledge(store, record, event_id, target_type):
+    return store.append_record_v3(
+        record,
+        record_kind="knowledge_record",
+        event_id=event_id,
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=ENTITY_CREATED_AT,
+        target_type=target_type,
+    )
+
+
+def test_v3_store_appends_typed_knowledge_entity_and_relation_records_atomically():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = make_v2_fake_port()
+    _install_candidate_knowledge_schema(port)
+    port = _candidate_port(port)
+    store = MemoryStore(port)
+
+    ada_v1 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3/person/ada",
+        "Synthetic Ada",
+        [{"value": "A. Example", "kind": "short", "language": "en"}],
+    )
+    bob_v1 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3/person/bob",
+        "Synthetic Bob",
+    )
+    ada_id = ada_v1["body"]["entity"]["entity_id"]
+    bob_id = bob_v1["body"]["entity"]["entity_id"]
+
+    first = _append_v3_knowledge(store, ada_v1, "v3-knowledge-ada-v1", "entity")
+    replay = _append_v3_knowledge(store, ada_v1, "v3-knowledge-ada-v1", "entity")
+    second = _append_v3_knowledge(store, bob_v1, "v3-knowledge-bob-v1", "entity")
+
+    ada_v2 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3/person/ada",
+        "Synthetic Ada Lovelace",
+        [
+            {"value": "Synthetic Ada", "kind": "former", "language": "en"},
+            {"value": "A. Example", "kind": "short", "language": "en"},
+        ],
+        supersedes=ada_v1["record_id"],
+    )
+    revised = _append_v3_knowledge(store, ada_v2, "v3-knowledge-ada-v2", "entity")
+
+    relation_record = _candidate_relation_record(
+        "member_of",
+        ada_id,
+        bob_id,
+        {"role": "synthetic"},
+    )
+    relation = _append_v3_knowledge(
+        store,
+        relation_record,
+        "v3-knowledge-relation-ada-bob",
+        "relation",
+    )
+
+    assert [first.sequence, second.sequence, revised.sequence, relation.sequence] == [1, 2, 3, 4]
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == first.commit_sha
+    assert len(port.snapshots) == 5
+
+    snapshot = port.snapshots[relation.commit_sha]
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    assert catalogue["generation"] == 4
+    assert catalogue["catalogue_indexes"]["knowledge_records"]["count"] == 4
+
+    event = json.loads(snapshot[event_record_path(relation.event_sha256)])
+    assert event["event_type"] == "knowledge_record_added"
+    assert event["target"] == {
+        "target_type": "relation",
+        "target_id": relation_record["record_id"],
+    }
+    assert event["metadata"] == {"record_kind": "knowledge_record"}
+
+    reader = MemoryReader(port)
+    registry = reader.list_entity_registry(commit_sha=relation.commit_sha)
+    assert registry["memory_commit_sha"] == relation.commit_sha
+    assert registry["entity_count"] == 2
+    assert registry["relation_count"] == 1
+    current_ada = next(item for item in registry["entities"] if item["entity_id"] == ada_id)
+    assert current_ada["record_id"] == ada_v2["record_id"]
+    assert current_ada["entity"]["preferred_label"] == "Synthetic Ada Lovelace"
+    assert registry["relations"][0]["relation_id"] == relation_record["body"]["relation"]["relation_id"]
+
+    audited = audit_event_ledger_stream(
+        port,
+        relation.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.event_record_file_count == 4
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 4
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 4,
+        "interaction_records": 0,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+    assert audited.entity_revisions_verified == 3
+    assert audited.entities_verified == 2
+    assert audited.relation_revisions_verified == 1
+    assert audited.relations_verified == 1
+
+
+def test_v3_store_rejects_typed_knowledge_target_mismatch_before_commit():
+    from sfra_memory.store import MemorySchemaError
+
+    port = make_v2_fake_port()
+    _install_candidate_knowledge_schema(port)
+    port = _candidate_port(port)
+    store = MemoryStore(port)
+    entity = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3/person/wrong-target",
+        "Synthetic Target",
+    )
+    before_head = port.head
+    before_commits = port.commits
+
+    with pytest.raises(ValueError, match="entity/relation knowledge events require"):
+        _append_v3_knowledge(
+            store,
+            entity,
+            "v3-knowledge-wrong-target",
+            "relation",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+
+
+def test_v3_store_rejects_relation_with_missing_entity_endpoint_without_commit():
+    from sfra_memory.store import MemorySchemaError
+
+    port = make_v2_fake_port()
+    _install_candidate_knowledge_schema(port)
+    port = _candidate_port(port)
+    store = MemoryStore(port)
+    entity = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3/person/known-endpoint",
+        "Synthetic Known Endpoint",
+    )
+    _append_v3_knowledge(store, entity, "v3-knowledge-known-endpoint", "entity")
+
+    missing_entity_id = "sha256:" + "f" * 64
+    relation = _candidate_relation_record(
+        "member_of",
+        entity["body"]["entity"]["entity_id"],
+        missing_entity_id,
+        {"role": "synthetic"},
+    )
+    before_head = port.head
+    before_commits = port.commits
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate entity identity or relation link failed validation",
+    ):
+        _append_v3_knowledge(
+            store,
+            relation,
+            "v3-knowledge-missing-endpoint",
+            "relation",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
