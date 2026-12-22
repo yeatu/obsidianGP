@@ -11,6 +11,7 @@ from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexPair,
     EventLedgerStreamAuditError,
+    _validate_facet_assignment_registry_target,
     audit_event_ledger_stream,
     build_event_ledger_indexes,
     event_ledger_root_path,
@@ -663,3 +664,146 @@ def test_stream_auditor_does_not_skip_duplicate_normalized_record_kind_keys() ->
 
     assert audit.entity_revision_count == 0
     assert audit.relation_revision_count == 0
+
+class _NoIterationList(list):
+    def __iter__(self):
+        raise AssertionError("typed target membership must not scan retained revisions")
+
+
+def test_entity_and_relation_membership_probes_use_bounded_indexes() -> None:
+    audit = EntityRegistryStreamAudit()
+    alice = entity_record("membership-alice", "Synthetic Alice")
+    bob = entity_record("membership-bob", "Synthetic Bob")
+    edge = relation_record(
+        alice["body"]["entity"]["entity_id"],
+        bob["body"]["entity"]["entity_id"],
+    )
+    alice_id = alice["body"]["entity"]["entity_id"]
+    edge_id = edge["body"]["relation"]["relation_id"]
+
+    audit.add_knowledge_record(alice)
+    audit.add_knowledge_record(bob)
+    audit.add_knowledge_record(edge)
+
+    audit._entities = _NoIterationList(audit._entities)
+    audit._relations = _NoIterationList(audit._relations)
+
+    assert audit.contains_entity(alice_id)
+    assert not audit.contains_entity("sha256:" + "f" * 64)
+    assert audit.contains_relation(edge_id)
+    assert not audit.contains_relation("sha256:" + "e" * 64)
+
+
+def test_facet_assignment_target_guard_rejects_unsupported_and_hostile_values() -> None:
+    audit = EntityRegistryStreamAudit()
+
+    class HostileString(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled target string __class__ must not be read")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled target string __hash__ must not be read")
+
+    class HostileMapping(dict):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled target mapping __class__ must not be read")
+
+    for target in (
+        None,
+        [],
+        "entity",
+        {"target_type": ""},
+        {"target_type": "entity"},
+        {"target_type": "entity", "target_id": HostileString("id")},
+        HostileMapping({"target_type": "entity", "target_id": "id"}),
+    ):
+        with pytest.raises(EventLedgerStreamAuditError):
+            _validate_facet_assignment_registry_target(target, audit)
+
+    # Non-Registry target classes are validated by the event-time taxonomy and
+    # must not be rejected by the typed Entity/Relation membership guard.
+    _validate_facet_assignment_registry_target(
+        {"target_type": "artifact", "target_id": "synthetic-artifact"},
+        audit,
+    )
+
+
+def test_entity_registry_membership_probes_reject_hostile_string_subclasses() -> None:
+    audit = EntityRegistryStreamAudit()
+
+    class HostileString(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled membership ID __class__ must not be read")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled membership ID __hash__ must not be read")
+
+    value = HostileString("sha256:" + "a" * 64)
+    assert audit.contains_entity(value) is False
+    assert audit.contains_relation(value) is False
+
+
+def test_typed_facet_assignment_targets_require_prior_registry_events() -> None:
+    audit = EntityRegistryStreamAudit()
+    alice = entity_record("assignment-target-alice", "Synthetic Alice")
+    bob = entity_record("assignment-target-bob", "Synthetic Bob")
+    alice_id = alice["body"]["entity"]["entity_id"]
+    bob_id = bob["body"]["entity"]["entity_id"]
+    edge = relation_record(alice_id, bob_id)
+    relation_id = edge["body"]["relation"]["relation_id"]
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="entity target is missing from prior Entity Registry events",
+    ):
+        _validate_facet_assignment_registry_target(
+            {"target_type": "entity", "target_id": alice_id},
+            audit,
+        )
+
+    audit.add_knowledge_record(alice)
+    _validate_facet_assignment_registry_target(
+        {"target_type": "entity", "target_id": alice_id},
+        audit,
+    )
+
+    audit.add_knowledge_record(bob)
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="relation target is missing from prior Entity Registry events",
+    ):
+        _validate_facet_assignment_registry_target(
+            {"target_type": "relation", "target_id": relation_id},
+            audit,
+        )
+
+    audit.add_knowledge_record(edge)
+    _validate_facet_assignment_registry_target(
+        {"target_type": "relation", "target_id": relation_id},
+        audit,
+    )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [None, [], "entity", {"target_type": "entity"}, {"target_type": "relation"}],
+)
+def test_typed_facet_assignment_target_guard_rejects_malformed_or_missing_identity(target) -> None:
+    audit = EntityRegistryStreamAudit()
+    with pytest.raises(EventLedgerStreamAuditError):
+        _validate_facet_assignment_registry_target(target, audit)
+
+
+def test_invalid_registry_record_does_not_enter_membership_index(monkeypatch) -> None:
+    def reject(_record):
+        raise stream_audit.EntityRegistryValidationError("synthetic invalid record")
+
+    monkeypatch.setattr(stream_audit, "validate_entity_record", reject)
+    audit = EntityRegistryStreamAudit()
+    with pytest.raises(EntityRegistryStreamAuditError, match="identity record is invalid"):
+        audit.add_knowledge_record(entity_record("membership-invalid", "Invalid"))
+    assert audit.entity_revision_count == 0
+    assert not audit.contains_entity(entity_id_for("sfra", "person", "membership-invalid"))

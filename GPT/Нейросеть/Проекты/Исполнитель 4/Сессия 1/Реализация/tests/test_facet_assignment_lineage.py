@@ -579,3 +579,171 @@ def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatc
         )
 
     assert requests == []
+
+
+
+
+def test_lineage_strict_json_rejects_hostile_bytes_before_any_subclass_hook() -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    callbacks: list[str] = []
+
+    class HostileBytes(bytes):
+        def __bool__(self):
+            callbacks.append("__bool__")
+            raise AssertionError("bytes truthiness hook must not run")
+
+        def __len__(self):
+            callbacks.append("__len__")
+            raise AssertionError("bytes length hook must not run")
+
+        def decode(self, *args, **kwargs):
+            callbacks.append("decode")
+            raise AssertionError("bytes decode hook must not run")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not exact, non-empty, bounded built-in bytes",
+    ):
+        lineage_module._strict_json_object(
+            HostileBytes(b'{"value":1}'),
+            "synthetic lineage object",
+        )
+
+    assert callbacks == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1_500 + b"0" + b"]" * 1_500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5_000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_lineage_strict_json_normalizes_parser_bounds_and_non_finite_numbers(
+    raw: bytes,
+) -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        lineage_module._strict_json_object(raw, "synthetic lineage object")
+
+
+def test_lineage_strict_json_normalizes_canonical_serializer_recursion(
+    monkeypatch,
+) -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic lineage canonical serialization overflow")
+
+    monkeypatch.setattr(lineage_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="cannot be represented as bounded canonical JSON",
+    ):
+        lineage_module._strict_json_object(
+            b'{"value":1}',
+            "synthetic lineage object",
+        )
+
+
+def test_lineage_root_rejects_malformed_network_markers_before_root_node_reads() -> None:
+    root_port = MemoryPort()
+    root_bytes, _root_sha = persist(make_index(), root_port)
+
+    class MalformedMarkerPort(MemoryPort):
+        network_backed = False
+        is_network_backed = 1
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.read_attempts: list[str] = []
+            self.budget_reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budget_reader_lookups += 1
+            return None
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_attempts.append(path)
+            return self.files.get(path)
+
+    port = MalformedMarkerPort()
+    port.files = dict(root_port.files)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="network-backed facet-assignment lineage requires an invocation",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+        )
+
+    assert port.budget_reader_lookups == 1
+    assert port.read_attempts == []
+
+
+def test_lineage_persisted_reference_rejects_hostile_bytes_before_length_or_hash() -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    callbacks: list[str] = []
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            callbacks.append("__len__")
+            raise AssertionError("persisted reference length hook must not run")
+
+        def __bool__(self):
+            callbacks.append("__bool__")
+            raise AssertionError("persisted reference truthiness hook must not run")
+
+    port = MemoryPort()
+    draft = make_index()
+    assignment_id = sha(b"hostile-reference-assignment-id")
+    assignment_sha = sha(b"hostile-reference-assignment-object")
+    event_sha = sha(b"hostile-reference-event")
+    assert draft.append_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(draft, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    reference_digest = reopened.assignment_ids.get(
+        lineage_module.facet_assignment_id_key(assignment_id)
+    )
+    assert reference_digest is not None
+    reference_path = lineage_module.facet_assignment_lineage_reference_path(
+        reference_digest
+    )
+    original = port.files[reference_path]
+    port.files[reference_path] = HostileBytes(original)
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="missing, non-exact or corrupt",
+    ):
+        reopened.get_assignment_reference(assignment_id)
+
+    assert callbacks == []

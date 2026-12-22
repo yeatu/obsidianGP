@@ -11,6 +11,7 @@ The live v1 Store/Auditor contract remains authoritative. No migration is perfor
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -122,6 +123,11 @@ class FacetAssignmentLineageReference:
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise FacetAssignmentLineageError(
+            f"{label} is not exact, non-empty, bounded built-in bytes"
+        )
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -130,16 +136,35 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             result[key] = value
         return result
 
+    def reject_non_finite_constant(token: str) -> None:
+        raise ValueError(f"{token} is not a JSON number")
+
+    def parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("JSON number is outside the finite float range")
+        return value
+
     try:
         value = json.loads(
             raw.decode("utf-8", errors="strict"),
             object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_finite_constant,
+            parse_float=parse_finite_float,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, TypeError, ValueError):
         raise FacetAssignmentLineageError(
-            f"{label} is not valid unambiguous UTF-8 JSON"
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
         ) from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+    if type(value) is not dict:
+        raise FacetAssignmentLineageError(f"{label} is not a canonical JSON object")
+    try:
+        canonical = canonical_json_bytes(value)
+    except (RecursionError, TypeError, UnicodeError, ValueError):
+        raise FacetAssignmentLineageError(
+            f"{label} cannot be represented as bounded canonical JSON"
+        ) from None
+    if canonical != raw:
         raise FacetAssignmentLineageError(f"{label} is not a canonical JSON object")
     return value
 
