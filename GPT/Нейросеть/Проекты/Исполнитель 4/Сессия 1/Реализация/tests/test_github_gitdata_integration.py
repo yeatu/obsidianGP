@@ -3935,6 +3935,35 @@ def test_network_backed_classification_requires_explicit_opt_out_for_network_cap
 
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_non_boolean_network_markers_fail_closed_even_with_local_opt_out(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        capture_network_backed_gitdata_reader,
+        is_network_backed_gitdata_port,
+    )
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+    port = InvalidMarkerPort()
+
+    assert is_network_backed_gitdata_port(port) is True
+    captured_reader, network_backed = capture_network_backed_gitdata_reader(port)
+    assert captured_reader is None
+    assert network_backed is True
+
+
 def test_effective_git_tree_cache_methods_snapshot_hostile_sha_before_lookup(monkeypatch):
     class HostileString(str):
         def __hash__(self):
