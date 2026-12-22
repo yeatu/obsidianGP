@@ -797,7 +797,13 @@ def test_historical_audit_rejects_overridable_shared_budget_subclasses_before_re
     port = populated_fixture()
 
     api_subclass = UnlimitedApiBudget(limit=800)
-    exact_tree_child = GitTreeRequestBudget(limit=4096, parent=api_subclass)
+    # Construct with a valid built-in parent, then simulate hostile post-init
+    # mutation so the Auditor rejects it before any read.
+    exact_tree_child = GitTreeRequestBudget(
+        limit=4096,
+        parent=GitHubGetRequestBudget(limit=800),
+    )
+    object.__setattr__(exact_tree_child, "_parent", api_subclass)
     with pytest.raises(
         HistoricalIndexAuditError,
         match="shared historical audit budgets are not an exact matching API/Tree pair",
