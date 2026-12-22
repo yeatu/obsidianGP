@@ -1393,7 +1393,7 @@ class _CandidateMemoryStorePort:
     def __init__(self, port: Any) -> None:
         self._port = port
         self._capabilities: dict[str, Any] = {}
-        self._is_github = isinstance(port, GitHubGitDataPort)
+        self._is_github = issubclass(type(port), GitHubGitDataPort)
 
     def __getattr__(self, name: str) -> Any:
         if name not in _CANDIDATE_MEMORY_STORE_CAPABILITIES:
@@ -3315,7 +3315,7 @@ class MemoryStore:
             None,
         )
         network_backed = (
-            isinstance(self.port, GitHubGitDataPort)
+            issubclass(type(self.port), GitHubGitDataPort)
             or any(
                 getattr(self.port, marker, False) is True
                 for marker in ("network_backed", "is_network_backed")
