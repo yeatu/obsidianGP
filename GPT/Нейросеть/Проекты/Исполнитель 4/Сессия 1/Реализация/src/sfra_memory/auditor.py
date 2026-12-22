@@ -597,13 +597,6 @@ class MemoryAuditor:
                 raise MemoryAuditError(
                     "chunked interaction transcript is not a canonical array of entry objects"
                 )
-            try:
-                entry_validator.validate(entry)
-            except (ValidationError, TypeError, ValueError, RecursionError):
-                raise MemoryAuditError(
-                    "chunked interaction transcript entry failed its exact-commit schema"
-                ) from None
-
             entry_count += 1
             if item_count >= _MAX_INTERACTION_JSON_ITEMS:
                 raise MemoryAuditError(
@@ -629,6 +622,12 @@ class MemoryAuditor:
                         )
                     item_count += child_count
                     pending_items.extend(list.__getitem__(current, index) for index in range(child_count))
+            try:
+                entry_validator.validate(entry)
+            except (ValidationError, TypeError, ValueError, RecursionError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript entry failed its exact-commit schema"
+                ) from None
             position = entry_end
             if position >= text_length:
                 raise MemoryAuditError(
