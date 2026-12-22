@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -188,6 +189,67 @@ def validate_facet_assignment(
             ):
                 raise FacetValidationError("single-cardinality facet already has a different active value")
 
+
+
+def _assignment_validity_interval(
+    assignment: Mapping[str, Any],
+    *,
+    label: str,
+) -> tuple[datetime, datetime]:
+    """Parse a half-open, timezone-aware assignment validity interval."""
+    start_raw = assignment.get("valid_from")
+    end_raw = assignment.get("valid_until")
+    minimum = datetime.min.replace(tzinfo=timezone.utc)
+    maximum = datetime.max.replace(tzinfo=timezone.utc)
+
+    def parse_boundary(value: Any, boundary: str, default: datetime) -> datetime:
+        if value is None:
+            return default
+        if type(value) is not str:
+            raise FacetValidationError(
+                f"{label} {boundary} must be a timezone-aware ISO 8601 timestamp or null"
+            )
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            raise FacetValidationError(
+                f"{label} {boundary} must be a timezone-aware ISO 8601 timestamp or null"
+            ) from None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise FacetValidationError(
+                f"{label} {boundary} must include a timezone"
+            )
+        return parsed.astimezone(timezone.utc)
+
+    start = parse_boundary(start_raw, "valid_from", minimum)
+    end = parse_boundary(end_raw, "valid_until", maximum)
+    if start >= end:
+        raise FacetValidationError(
+            f"{label} validity interval must end after it starts"
+        )
+    return start, end
+
+
+def assignment_validity_intervals_overlap(
+    left: Mapping[str, Any],
+    right: Mapping[str, Any],
+) -> bool:
+    """Return whether two half-open assignment validity intervals overlap.
+
+    Missing/null starts and ends are treated as unbounded. Adjacent intervals
+    do not overlap: [start, end) ending exactly when another begins is valid.
+    """
+    left = _mapping(left, "left facet assignment")
+    right = _mapping(right, "right facet assignment")
+    left_start, left_end = _assignment_validity_interval(
+        left,
+        label="left facet assignment",
+    )
+    right_start, right_end = _assignment_validity_interval(
+        right,
+        label="right facet assignment",
+    )
+    return left_start < right_end and right_start < left_end
 
 def validate_assignment_review_transition(
     assignment: Mapping[str, Any],
