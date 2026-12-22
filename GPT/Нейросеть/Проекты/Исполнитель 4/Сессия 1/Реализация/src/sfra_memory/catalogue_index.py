@@ -25,10 +25,9 @@ from .canonical import canonical_json_bytes, content_digest
 from .github_gitdata import (
     GitDataError,
     GitHubGetRequestBudget,
-    GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
-    is_network_backed_gitdata_port,
+    capture_network_backed_gitdata_reader,
     _validate_tree_request_budget_chain,
 )
 
@@ -161,8 +160,13 @@ def _validate_tree_group_snapshot_binding(
         raise CatalogueIndexError(f"{label} persisted path configuration is not canonical")
 
     tree_get_budget = first._read_tree_get_budget
-    request_budget = getattr(first, "_read_api_request_budget", None)
-    network_backed = is_network_backed_gitdata_port(first._read_port)
+    request_budget = first._read_api_request_budget
+    budgeted_reader = first._read_budgeted_reader
+    network_backed = first._read_network_backed
+    if any(tree._read_network_backed is not network_backed for tree in trees):
+        raise CatalogueIndexError(
+            f"{label} trees have inconsistent captured network capability snapshots"
+        )
     if tree_get_budget is None:
         if request_budget is not None:
             raise CatalogueIndexError(
@@ -179,9 +183,7 @@ def _validate_tree_group_snapshot_binding(
             raise CatalogueIndexError(
                 f"{label} bounded Tree GET budgets require streaming persisted reads"
             )
-        if not callable(
-            getattr(first._read_port, "read_file_streaming_with_budget", None)
-        ):
+        if not callable(budgeted_reader):
             raise CatalogueIndexError(
                 f"{label} bounded reads require read_file_streaming_with_budget()"
             )
@@ -312,6 +314,11 @@ class PersistentBPlusTree:
         self._read_node_path_sharded = True
         self._read_path_streaming = False
         self._read_tree_get_budget: Any | None = None
+        self._read_api_request_budget: Any | None = None
+        self._read_budgeted_reader: Any | None = None
+        self._read_streaming_reader: Any | None = None
+        self._read_file_reader: Any | None = None
+        self._read_network_backed = False
         # Height metadata is opt-in because EventLedger and Lineage have
         # separate versioned root contracts. Catalogue v3 enables it explicitly;
         # generic B+ trees remain byte-compatible with their existing consumers.
@@ -555,14 +562,10 @@ class PersistentBPlusTree:
         is_root: bool | None = None,
     ) -> dict[str, Any]:
         if self._read_port is not None:
-            tree_get_budget = getattr(self, "_read_tree_get_budget", None)
-            request_budget = getattr(self, "_read_api_request_budget", None)
-            budgeted_reader = getattr(
-                self._read_port,
-                "read_file_streaming_with_budget",
-                None,
-            )
-            network_backed = is_network_backed_gitdata_port(self._read_port)
+            tree_get_budget = self._read_tree_get_budget
+            request_budget = self._read_api_request_budget
+            budgeted_reader = self._read_budgeted_reader
+            network_backed = self._read_network_backed
             if tree_get_budget is None:
                 if request_budget is not None or network_backed:
                     raise CatalogueIndexError(
@@ -601,11 +604,7 @@ class PersistentBPlusTree:
                 requested_path = self._read_node_path_prefix + digest_hex + ".json"
             tree_get_budget = getattr(self, "_read_tree_get_budget", None)
             if tree_get_budget is not None:
-                bounded_reader = getattr(
-                    self._read_port,
-                    "read_file_streaming_with_budget",
-                    None,
-                )
+                bounded_reader = self._read_budgeted_reader
                 if not callable(bounded_reader):
                     raise CatalogueIndexError(
                         "bounded persisted index reads require read_file_streaming_with_budget()"
@@ -635,15 +634,25 @@ class PersistentBPlusTree:
                     )
             else:
                 streaming_reader = (
-                    getattr(self._read_port, "read_file_streaming", None)
+                    self._read_streaming_reader
                     if self._read_path_streaming
                     else None
                 )
-                read_exact = (
-                    (lambda path: streaming_reader(self._read_commit_sha, path))
-                    if callable(streaming_reader)
-                    else (lambda path: self._read_port.read_file(self._read_commit_sha, path))
-                )
+                if callable(streaming_reader):
+                    read_exact = lambda path: streaming_reader(
+                        self._read_commit_sha,
+                        path,
+                    )
+                else:
+                    file_reader = self._read_file_reader
+                    if not callable(file_reader):
+                        raise CatalogueIndexError(
+                            "persisted B+ tree does not expose a callable exact-file reader"
+                        )
+                    read_exact = lambda path: file_reader(
+                        self._read_commit_sha,
+                        path,
+                    )
             try:
                 raw = read_exact(requested_path)
                 if (
@@ -884,8 +893,46 @@ class PersistentBPlusTree:
         tree._read_node_path_prefix = node_path_prefix
         tree._read_node_path_sharded = node_path_sharded
         tree._read_path_streaming = read_path_streaming
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-        network_backed = is_network_backed_gitdata_port(port)
+
+        def read_port_capability(name: str) -> Any | None:
+            try:
+                value = getattr(port, name, None)
+            except Exception:
+                raise CatalogueIndexError(
+                    "persisted B+ tree adapter capability lookup failed"
+                ) from None
+            return value if callable(value) else None
+
+        try:
+            budgeted_reader, network_backed = capture_network_backed_gitdata_reader(
+                port,
+                require_budgeted_reader=tree_get_budget is not None,
+            )
+        except Exception:
+            raise CatalogueIndexError(
+                "persisted B+ tree adapter capability lookup failed"
+            ) from None
+
+        streaming_reader = None
+        file_reader = None
+        if tree_get_budget is None and not network_backed:
+            if read_path_streaming:
+                # The local streaming method is optional even when the caller
+                # requests streaming-compatible reads. If its descriptor is
+                # unavailable, retain the exact-file fallback for every node.
+                try:
+                    streaming_reader = read_port_capability("read_file_streaming")
+                except CatalogueIndexError:
+                    streaming_reader = None
+            if not callable(streaming_reader):
+                file_reader = read_port_capability("read_file")
+
+        tree._read_tree_get_budget = tree_get_budget
+        tree._read_api_request_budget = request_budget
+        tree._read_budgeted_reader = budgeted_reader
+        tree._read_streaming_reader = streaming_reader
+        tree._read_file_reader = file_reader
+        tree._read_network_backed = network_backed
         if tree_get_budget is not None and not read_path_streaming:
             raise CatalogueIndexError(
                 "linked Tree/API GET budgets require streaming persisted reads"
@@ -1478,7 +1525,10 @@ class PersistentBPlusTree:
             if _digest(raw) != sha:
                 raise CatalogueIndexError("historical root references a missing or corrupt node")
             reachable.add(sha)
-            node = json.loads(raw.decode("utf-8"))
+            node = _strict_json_object(
+                raw,
+                "historical catalogue index node",
+            )
             if node.get("leaf") is False:
                 pending.extend(
                     (item["sha256"], depth + 1)

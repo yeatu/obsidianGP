@@ -373,6 +373,54 @@ def _node_ref(value: Any, label: str, *, kind: str, total: int) -> NodeRef:
     return ref
 
 
+class _EventLedgerIndexReadPortSnapshot:
+    """Share one adapter capability snapshot across all four persisted roots."""
+
+    __slots__ = (
+        "_port",
+        "_budgeted_reader",
+        "_streaming_reader",
+        "_file_reader",
+        "network_backed",
+    )
+
+    def __init__(
+        self,
+        port: object,
+        *,
+        budgeted_reader: Callable[..., bytes | None] | None,
+        streaming_reader: Callable[..., bytes | None] | None,
+        file_reader: Callable[..., bytes | None] | None,
+        network_backed: bool,
+    ) -> None:
+        self._port = port
+        self._budgeted_reader = budgeted_reader
+        self._streaming_reader = streaming_reader
+        self._file_reader = file_reader
+        self.network_backed = network_backed
+
+    @property
+    def is_network_backed(self) -> bool:
+        return self.network_backed
+
+    @property
+    def read_file_streaming_with_budget(
+        self,
+    ) -> Callable[..., bytes | None] | None:
+        return self._budgeted_reader
+
+    @property
+    def read_file_streaming(self) -> Callable[..., bytes | None] | None:
+        return self._streaming_reader
+
+    @property
+    def read_file(self) -> Callable[..., bytes | None] | None:
+        return self._file_reader
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._port, name)
+
+
 class EventLedgerIndexPair:
     """Atomic draft append over ordered, event-ID and event-digest indexes."""
 
@@ -488,7 +536,10 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger linked Tree/API budgets require streaming persisted reads"
             )
-        budgeted_reader, network_backed = capture_network_backed_gitdata_reader(port)
+        budgeted_reader, network_backed = capture_network_backed_gitdata_reader(
+            port,
+            require_budgeted_reader=tree_get_budget is not None,
+        )
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
@@ -510,6 +561,33 @@ class EventLedgerIndexPair:
                 raise EventLedgerIndexError(
                     "event-ledger reader requires an exact linked Tree/API GET budget pair"
                 )
+        streaming_reader = None
+        file_reader = None
+        if tree_get_budget is None and not network_backed:
+            if read_path_streaming:
+                try:
+                    candidate = getattr(port, "read_file_streaming", None)
+                except Exception:
+                    raise EventLedgerIndexError(
+                        "event-ledger exact-path reader capability lookup failed"
+                    ) from None
+                streaming_reader = candidate if callable(candidate) else None
+            if streaming_reader is None:
+                try:
+                    candidate = getattr(port, "read_file", None)
+                except Exception:
+                    raise EventLedgerIndexError(
+                        "event-ledger exact-path reader capability lookup failed"
+                    ) from None
+                file_reader = candidate if callable(candidate) else None
+
+        snapshot_port = _EventLedgerIndexReadPortSnapshot(
+            port,
+            budgeted_reader=budgeted_reader,
+            streaming_reader=streaming_reader,
+            file_reader=file_reader,
+            network_backed=network_backed,
+        )
         if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
@@ -572,7 +650,7 @@ class EventLedgerIndexPair:
                 ordered_ref,
                 leaf_capacity=leaf_capacity,
                 fanout=fanout,
-                port=port,
+                port=snapshot_port,
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
@@ -585,7 +663,7 @@ class EventLedgerIndexPair:
                 id_ref,
                 leaf_capacity=leaf_capacity,
                 fanout=fanout,
-                port=port,
+                port=snapshot_port,
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
@@ -598,7 +676,7 @@ class EventLedgerIndexPair:
                 digest_ref,
                 leaf_capacity=leaf_capacity,
                 fanout=fanout,
-                port=port,
+                port=snapshot_port,
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
@@ -611,7 +689,7 @@ class EventLedgerIndexPair:
                 chunk_ref,
                 leaf_capacity=leaf_capacity,
                 fanout=fanout,
-                port=port,
+                port=snapshot_port,
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
@@ -1037,7 +1115,10 @@ def _prepare_payload_chunk_refs(
     if request_budget is None:
         request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
     if read_port is not None:
-        budgeted_reader, network_backed = capture_network_backed_gitdata_reader(read_port)
+        budgeted_reader, network_backed = capture_network_backed_gitdata_reader(
+            read_port,
+            require_budgeted_reader=tree_get_budget is not None,
+        )
     else:
         budgeted_reader, network_backed = None, False
     if tree_get_budget is not None:
@@ -1181,7 +1262,10 @@ def prepare_event_ledger_commit(
             sidecar_api_budget = getattr(pair.ordered, "_read_api_request_budget", None)
         if exact_port is not None:
             budgeted_sidecar_reader, network_backed = (
-                capture_network_backed_gitdata_reader(exact_port)
+                capture_network_backed_gitdata_reader(
+                    exact_port,
+                    require_budgeted_reader=sidecar_tree_budget is not None,
+                )
             )
             if sidecar_tree_budget is not None:
                 if (
@@ -5218,7 +5302,10 @@ def empty_event_ledger_pair_for_commit(
         ) from None
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
-    budgeted_reader, network_backed = capture_network_backed_gitdata_reader(port)
+    budgeted_reader, network_backed = capture_network_backed_gitdata_reader(
+        port,
+        require_budgeted_reader=tree_get_budget is not None,
+    )
     if tree_get_budget is None:
         if request_budget is not None or network_backed:
             raise EventLedgerIndexError(

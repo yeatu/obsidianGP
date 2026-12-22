@@ -2240,11 +2240,14 @@ def is_network_backed_gitdata_port(
 ) -> bool:
     """Fail closed for network-capable ports, optionally from one captured snapshot.
 
-    Callers that already resolved capabilities for execution should pass those
-    exact values here. Re-reading descriptors can observe a different adapter
-    surface and classify the port as local even though the captured callable
-    will still be used by the operation.
+    Callers that already resolved capabilities for execution pass those exact
+    values here so classification cannot invoke a second dynamic getter.
     """
+    if (
+        type(marker_lookup_failed) is not bool
+        or type(capability_lookup_failed) is not bool
+    ):
+        return True
     if issubclass(type(port), GitHubGitDataPort):
         return True
     if marker_lookup_failed:
@@ -2261,18 +2264,16 @@ def is_network_backed_gitdata_port(
     elif type(marker_values) is not tuple or len(marker_values) != 2:
         return True
 
+    if any(value is not None and type(value) is not bool for value in marker_values):
+        return True
     if any(value is True for value in marker_values):
         return True
     if any(value is False for value in marker_values):
-        # An explicit local adapter declaration is authoritative.
         return False
     if capability_lookup_failed:
         return True
 
     if capability_values is None:
-        # Keep the original short-circuit behavior for ordinary callers: once
-        # one network-capable method is found, later descriptors are irrelevant
-        # and must not be evaluated unnecessarily.
         for capability in (
             "read_file_streaming_with_budget",
             "branch_head_with_budget",
@@ -2283,32 +2284,24 @@ def is_network_backed_gitdata_port(
                 if callable(getattr(port, capability, None)):
                     return True
             except Exception:
-                # An unreadable capability is ambiguous; retain the fail-closed rule.
                 return True
         return False
     if type(capability_values) is not tuple or len(capability_values) != 4:
         return True
-
     return any(callable(value) for value in capability_values)
 
 
 def capture_network_backed_gitdata_reader(
     port: object,
+    *,
+    require_budgeted_reader: bool = False,
 ) -> tuple[Callable[..., bytes | None] | None, bool]:
-    """Capture the budgeted reader once and classify from the same port snapshot.
+    """Capture a budgeted reader once and classify from the same exact snapshot."""
+    if type(require_budgeted_reader) is not bool:
+        # Never invoke caller-controlled truthiness for a capability requirement.
+        return None, True
 
-    Dynamic adapter descriptors may return different values on repeated
-    lookups. Callers must use the exact captured reader for execution and use
-    this helper's classification rather than asking the classifier to inspect
-    those descriptors again.
-    """
-    budget_lookup_failed = False
-    try:
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    except Exception:
-        budgeted_reader = None
-        budget_lookup_failed = True
-
+    github_port = issubclass(type(port), GitHubGitDataPort)
     marker_lookup_failed = False
     try:
         marker_values = (
@@ -2319,10 +2312,41 @@ def capture_network_backed_gitdata_reader(
         marker_values = (None, None)
         marker_lookup_failed = True
 
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
+    explicitly_local = (
+        not marker_lookup_failed
+        and not marker_values_invalid
+        and not any(value is True for value in marker_values)
+        and any(value is False for value in marker_values)
+    )
+    capture_budgeted = (
+        require_budgeted_reader
+        or github_port
+        or marker_lookup_failed
+        or marker_values_invalid
+        or not explicitly_local
+    )
+
+    budget_lookup_failed = False
+    if capture_budgeted:
+        try:
+            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        except Exception:
+            budgeted_reader = None
+            budget_lookup_failed = True
+    else:
+        budgeted_reader = None
+
     capability_lookup_failed = budget_lookup_failed
-    capability_values: tuple[object, ...] | None = None
-    if not marker_lookup_failed and not any(
-        value is True or value is False for value in marker_values
+    capability_values: tuple[object, ...] = (budgeted_reader, None, None, None)
+    if (
+        not github_port
+        and not marker_lookup_failed
+        and not marker_values_invalid
+        and not any(value is True or value is False for value in marker_values)
     ):
         try:
             capability_values = (
@@ -2343,16 +2367,3 @@ def capture_network_backed_gitdata_reader(
     )
     return budgeted_reader, network_backed
 
-    for capability in (
-        "read_file_streaming_with_budget",
-        "branch_head_with_budget",
-        "iter_file_entries",
-        "read_blob_entry",
-    ):
-        try:
-            if callable(getattr(port, capability, None)):
-                return True
-        except Exception:
-            # An unreadable capability is ambiguous; retain the fail-closed rule.
-            return True
-    return False
