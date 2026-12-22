@@ -1117,3 +1117,24 @@ def test_catalogue_object_audit_rejects_duplicate_keys_in_packaged_schema(
         match="packaged catalogue-v2 schema is unavailable or invalid",
     ):
         audit_module._load_catalogue_v2_validator()
+
+
+def test_catalogue_object_audit_strict_json_parser_rejects_hostile_bytes_before_hooks() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile catalogue bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile catalogue bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile catalogue bytes decode executed")
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="exact built-in bytes",
+    ):
+        catalogue_object_audit._strict_json_object(
+            HostileBytes(b"{}"),
+            "hostile catalogue object",
+        )
