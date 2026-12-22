@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import pytest
+
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
+    CatalogueIndexError,
     PersistentBPlusTree,
 )
 from sfra_memory.github_gitdata import (
