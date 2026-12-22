@@ -2239,7 +2239,7 @@ def is_network_backed_gitdata_port(port: object) -> bool:
     as network-backed so callers cannot bypass shared request budgets merely
     by omitting a marker.
     """
-    if isinstance(port, GitHubGitDataPort):
+    if issubclass(type(port), GitHubGitDataPort):
         return True
 
     marker_values: list[object] = []
