@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 from dataclasses import dataclass
@@ -78,6 +79,7 @@ from .github_gitdata import (
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
+    capture_network_backed_gitdata_reader,
     is_network_backed_gitdata_port,
     _validate_tree_request_budget_chain,
 )
@@ -189,6 +191,44 @@ class DuplicateEventDigest(EventLedgerIndexError):
     """An immutable event digest is already assigned to another sequence."""
 
 
+def _parse_unambiguous_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    """Parse persisted schemas/snapshots without canonical whitespace requirements."""
+    if type(raw) is not bytes:
+        raise EventLedgerIndexError(f"{label} is not exact built-in bytes")
+
+    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_non_finite_constant(token: str) -> None:
+        raise ValueError(f"{token} is not a JSON number")
+
+    def parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("JSON number is outside the finite float range")
+        return value
+
+    try:
+        value = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_finite_constant,
+            parse_float=parse_finite_float,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise EventLedgerIndexError(
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
+        ) from None
+    if type(value) is not dict:
+        raise EventLedgerIndexError(f"{label} is not a JSON object")
+    return value
+
+
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     if type(raw) is not bytes:
         raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON")
@@ -202,10 +242,23 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
         return result
 
     try:
-        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON") from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+        value = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=reject_duplicate_keys,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise EventLedgerIndexError(
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
+        ) from None
+    if type(value) is not dict:
+        raise EventLedgerIndexError(f"{label} is not a canonical JSON object")
+    try:
+        canonical = canonical_json_bytes(value)
+    except (RecursionError, TypeError, ValueError):
+        raise EventLedgerIndexError(
+            f"{label} exceeds canonical JSON serialization bounds"
+        ) from None
+    if canonical != raw:
         raise EventLedgerIndexError(f"{label} is not a canonical JSON object")
     return value
 
@@ -278,6 +331,31 @@ def _validated_event_record(raw: bytes) -> dict[str, Any]:
     ):
         raise EventLedgerIndexError("event previous-event digest is invalid")
     return event
+
+
+def _validate_facet_assignment_registry_target(
+    target: Any,
+    entity_registry: EntityRegistryStreamAudit,
+) -> None:
+    """Require prior Knowledge history for typed Entity/Relation assignment targets."""
+    # The strict EventLedger parser produces builtin dict/string values. Keep
+    # exact checks here so public helper calls cannot trigger caller hooks.
+    if type(target) is not dict:
+        raise EventLedgerStreamAuditError("facet assignment target is malformed")
+    target_type = target.get("target_type")
+    target_id = target.get("target_id")
+    if type(target_type) is not str:
+        raise EventLedgerStreamAuditError("facet assignment target type is malformed")
+    if type(target_id) is not str:
+        raise EventLedgerStreamAuditError("facet assignment target identity is malformed")
+    if target_type == "entity" and not entity_registry.contains_entity(target_id):
+        raise EventLedgerStreamAuditError(
+            "facet assignment entity target is missing from prior Entity Registry events"
+        )
+    if target_type == "relation" and not entity_registry.contains_relation(target_id):
+        raise EventLedgerStreamAuditError(
+            "facet assignment relation target is missing from prior Entity Registry events"
+        )
 
 
 def event_id_key(event_id: str) -> str:
@@ -478,6 +556,16 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger memory commit SHA is invalid"
             ) from None
+        # Reject caller-controlled bytes subclasses before any adapter
+        # capability descriptor can execute during snapshot classification.
+        if (
+            type(root_bytes) is not bytes
+            or not root_bytes
+            or len(root_bytes) > MAX_BLOB_BYTES
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger root is empty or exceeds the Git blob size limit"
+            )
         from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 
         if read_path_streaming is None:
@@ -488,12 +576,112 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger linked Tree/API budgets require streaming persisted reads"
             )
-        network_backed = is_network_backed_gitdata_port(port)
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        original_port = port
+
+        def read_port_capability(name: str) -> Any | None:
+            try:
+                value = getattr(original_port, name, None)
+            except Exception:
+                raise EventLedgerIndexError(
+                    "event-ledger adapter capability lookup failed"
+                ) from None
+            return value if callable(value) else None
+
+        marker_values: list[object] = []
+        marker_lookup_failed = False
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                marker_values.append(getattr(original_port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+
+        marker_values_invalid = any(
+            value is not None and type(value) is not bool
+            for value in marker_values
+        )
+        known_network_backed = (
+            issubclass(type(original_port), GitHubGitDataPort)
+            or marker_lookup_failed
+            or marker_values_invalid
+            or any(value is True for value in marker_values)
+        )
+        explicitly_local = (
+            not known_network_backed
+            and any(value is False for value in marker_values)
+        )
+        # An explicitly local adapter does not need a network-only reader
+        # capability unless the caller supplied a Tree budget to charge.
+        if known_network_backed or not explicitly_local or tree_get_budget is not None:
+            budgeted_reader = read_port_capability(
+                "read_file_streaming_with_budget"
+            )
+        else:
+            budgeted_reader = None
+
+        entry_iterator_capability = None
+        blob_reader_capability = None
+        branch_head_capability = None
+        if known_network_backed:
+            network_backed = True
+        elif explicitly_local:
+            network_backed = False
+        else:
+            entry_iterator_capability = read_port_capability("iter_file_entries")
+            blob_reader_capability = read_port_capability("read_blob_entry")
+            branch_head_capability = read_port_capability("branch_head_with_budget")
+            network_backed = any(
+                callable(capability)
+                for capability in (
+                    budgeted_reader,
+                    branch_head_capability,
+                    entry_iterator_capability,
+                    blob_reader_capability,
+                )
+            )
+
+        streaming_reader = None
+        file_reader = None
+        if tree_get_budget is None and not network_backed:
+            if read_path_streaming:
+                # The local streaming method is optional even when the caller
+                # requests streaming-compatible reads. Fall back to the exact
+                # commit reader if its dynamic descriptor is unavailable.
+                try:
+                    streaming_reader = read_port_capability("read_file_streaming")
+                except EventLedgerIndexError:
+                    streaming_reader = None
+            if not callable(streaming_reader):
+                file_reader = read_port_capability("read_file")
+
+        captured_capabilities = {
+            "read_file_streaming_with_budget": budgeted_reader,
+            "iter_file_entries": entry_iterator_capability,
+            "read_blob_entry": blob_reader_capability,
+            "branch_head_with_budget": branch_head_capability,
+            "read_file_streaming": streaming_reader,
+            "read_file": file_reader,
+        }
+
+        class CapturedEventLedgerIndexPort:
+            def __init__(self) -> None:
+                self.network_backed = network_backed
+                self.is_network_backed = network_backed
+
+            def __getattr__(self, name: str):
+                if name in captured_capabilities:
+                    return captured_capabilities[name]
+                return getattr(original_port, name)
+
+        port = CapturedEventLedgerIndexPort()
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
                     "event-ledger request requires its exact linked Tree/API GET budget pair"
+                )
+            if network_backed:
+                raise EventLedgerIndexError(
+                    "event-ledger network-backed reads require a linked API/Tree GET budget pair"
                 )
         else:
             if type(tree_get_budget) is not GitTreeRequestBudget:
@@ -511,8 +699,6 @@ class EventLedgerIndexPair:
                 raise EventLedgerIndexError(
                     "event-ledger reader requires an exact linked Tree/API GET budget pair"
                 )
-        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
-            raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
         required = {
             "event_digest_key",
@@ -1037,13 +1223,15 @@ def _prepare_payload_chunk_refs(
     request_budget = getattr(pair, "_sidecar_read_request_budget", None)
     if request_budget is None:
         request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
-    budgeted_reader = (
-        getattr(read_port, "read_file_streaming_with_budget", None)
+    budgeted_reader, network_backed = (
+        capture_network_backed_gitdata_reader(
+            read_port,
+            require_budgeted_reader=tree_get_budget is not None,
+        )
         if read_port is not None
-        else None
+        else (None, False)
     )
     if tree_get_budget is not None:
-        network_backed = is_network_backed_gitdata_port(read_port)
         if (
             type(tree_get_budget) is not GitTreeRequestBudget
             or not callable(budgeted_reader)
@@ -1070,14 +1258,47 @@ def _prepare_payload_chunk_refs(
                 kwargs["request_budget"] = request_budget
             return budgeted_reader(exact_commit_sha, exact_path, **kwargs)
     else:
-        streaming_reader = (
-            getattr(read_port, "read_file_streaming", None)
-            if read_port is not None
-            else None
-        )
-        read_exact = streaming_reader if callable(streaming_reader) else (
-            read_port.read_file if read_port is not None else None
-        )
+        if request_budget is not None or network_backed:
+            raise EventLedgerIndexError(
+                "payload chunk reuse requires the exact linked Tree/API GET budget pair"
+            )
+        # Local adapters may omit the optional streaming capability or
+        # expose a descriptor that raises. Resolve it once, then fall back to
+        # the required exact-path reader without re-entering that descriptor.
+        try:
+            streaming_reader = (
+                getattr(read_port, "read_file_streaming", None)
+                if read_port is not None
+                else None
+            )
+        except Exception:
+            streaming_reader = None
+        if callable(streaming_reader):
+            local_exact_reader = streaming_reader
+        else:
+            try:
+                local_exact_reader = (
+                    getattr(read_port, "read_file", None)
+                    if read_port is not None
+                    else None
+                )
+            except Exception:
+                local_exact_reader = None
+
+        if callable(local_exact_reader):
+            def read_exact(exact_commit_sha: str, exact_path: str) -> bytes | None:
+                if exact_commit_sha != expected_head_sha:
+                    raise EventLedgerIndexError(
+                        "payload chunk reuse attempted to leave the exact EventLedger commit"
+                    )
+                try:
+                    return local_exact_reader(exact_commit_sha, exact_path)
+                except Exception:
+                    raise EventLedgerIndexError(
+                        "payload chunk reuse exact-path read failed"
+                    ) from None
+        else:
+            read_exact = None
     running_hash = hashlib.sha256()
     transcript_bytes = bytearray() if namespace == "interactions" else None
     observed_total = 0
@@ -1091,6 +1312,7 @@ def _prepare_payload_chunk_refs(
             chunk = read_exact(expected_head_sha, path)
         if (
             chunk is None
+            or type(chunk) is not bytes
             or len(chunk) != part["byte_size"]
             or len(chunk) > MAX_EVENT_PAYLOAD_CHUNK_BYTES
             or content_digest(chunk) != digest
@@ -1107,15 +1329,24 @@ def _prepare_payload_chunk_refs(
         raise EventLedgerIndexError("payload chunks do not match the aggregate manifest digest/size")
 
     if transcript_bytes is not None:
+        transcript_raw = bytes(transcript_bytes)
         try:
-            entries = json.loads(bytes(transcript_bytes).decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise EventLedgerIndexError("chunked interaction transcript is not valid UTF-8 JSON") from None
-        if (
-            not isinstance(entries, list)
-            or any(not isinstance(item, dict) for item in entries)
-            or canonical_json_bytes(entries) != bytes(transcript_bytes)
+            entries = json.loads(transcript_raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise EventLedgerIndexError(
+                "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+            ) from None
+        if not isinstance(entries, list) or any(
+            not isinstance(item, dict) for item in entries
         ):
+            raise EventLedgerIndexError("chunked interaction transcript is not canonical JSON entries")
+        try:
+            canonical_entries = canonical_json_bytes(entries)
+        except (TypeError, ValueError, RecursionError):
+            raise EventLedgerIndexError(
+                "chunked interaction transcript is not canonical JSON entries"
+            ) from None
+        if canonical_entries != transcript_raw:
             raise EventLedgerIndexError("chunked interaction transcript is not canonical JSON entries")
 
     return sorted(refs.values())
@@ -1183,13 +1414,13 @@ def prepare_event_ledger_commit(
             sidecar_tree_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
             sidecar_api_budget = getattr(pair.ordered, "_read_api_request_budget", None)
         if exact_port is not None:
-            budgeted_sidecar_reader = getattr(
-                exact_port,
-                "read_file_streaming_with_budget",
-                None,
+            budgeted_sidecar_reader, network_backed_sidecar = (
+                capture_network_backed_gitdata_reader(
+                    exact_port,
+                    require_budgeted_reader=sidecar_tree_budget is not None,
+                )
             )
             if sidecar_tree_budget is not None:
-                network_backed = is_network_backed_gitdata_port(exact_port)
                 if (
                     type(sidecar_tree_budget) is not GitTreeRequestBudget
                     or not callable(budgeted_sidecar_reader)
@@ -1215,22 +1446,31 @@ def prepare_event_ledger_commit(
                     **sidecar_kwargs,
                 )
             else:
-                network_backed = is_network_backed_gitdata_port(exact_port)
-                if sidecar_api_budget is not None or network_backed:
+                if sidecar_api_budget is not None or network_backed_sidecar:
                     raise EventLedgerIndexError(
                         "network-backed facet-assignment sidecar reads require linked Tree/API GET budgets"
                     )
-                sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+                try:
+                    sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+                except Exception:
+                    sidecar_reader = None
                 if not callable(sidecar_reader):
-                    sidecar_reader = getattr(exact_port, "read_file", None)
-                existing_sidecar_head = (
-                    sidecar_reader(
-                        expected_head_sha,
-                        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-                    )
-                    if callable(sidecar_reader)
-                    else None
-                )
+                    try:
+                        sidecar_reader = getattr(exact_port, "read_file", None)
+                    except Exception:
+                        sidecar_reader = None
+                if callable(sidecar_reader):
+                    try:
+                        existing_sidecar_head = sidecar_reader(
+                            expected_head_sha,
+                            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                        )
+                    except Exception:
+                        raise EventLedgerIndexError(
+                            "local facet-assignment sidecar exact read failed"
+                        ) from None
+                else:
+                    existing_sidecar_head = None
             if existing_sidecar_head is not None:
                 raise EventLedgerIndexError(
                     "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
@@ -2182,9 +2422,14 @@ def audit_event_ledger_stream(
         network_marker_values = (None, None)
         marker_lookup_failed = True
 
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in network_marker_values
+    )
     known_network_backed = (
         issubclass(type(original_port), GitHubGitDataPort)
         or marker_lookup_failed
+        or marker_values_invalid
         or any(value is True for value in network_marker_values)
     )
     explicitly_local = (
@@ -2269,13 +2514,18 @@ def audit_event_ledger_stream(
         if capture_inventory_capabilities and callable(entry_iterator_capability)
         else None
     )
-    iter_paths_capability = (
-        read_port_capability("iter_paths")
-        if explicitly_local
-        and capture_inventory_capabilities
-        and not callable(entry_iterator_capability)
-        else None
-    )
+    iter_paths_capability = None
+    if explicitly_local and capture_inventory_capabilities:
+        # GitBlobEntry inventory is an optional pair for local ports. A partial
+        # pair must be disabled as a unit so the supported exact path fallback
+        # remains available.
+        if not (
+            callable(entry_iterator_capability)
+            and callable(blob_reader_capability)
+        ):
+            entry_iterator_capability = None
+            blob_reader_capability = None
+            iter_paths_capability = read_port_capability("iter_paths")
     if known_network_backed:
         network_backed = True
     elif explicitly_local:
@@ -3132,23 +3382,13 @@ def audit_event_ledger_stream(
                 f"required {record_kind} schema is missing or oversized"
             )
         try:
-            def reject_duplicate_schema_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                result: dict[str, Any] = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError("duplicate JSON key")
-                    result[key] = value
-                return result
-
-            schema = json.loads(
-                schema_bytes.decode("utf-8", errors="strict"),
-                object_pairs_hook=reject_duplicate_schema_keys,
+            schema = _parse_unambiguous_json_object(
+                schema_bytes,
+                f"{record_kind} schema",
             )
-            if not isinstance(schema, dict):
-                raise ValueError("schema must be a JSON object")
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema, format_checker=FormatChecker())
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+        except (EventLedgerIndexError, SchemaError, TypeError, ValueError, RecursionError):
             raise EventLedgerStreamAuditError(
                 f"required {record_kind} schema is invalid"
             ) from None
@@ -3195,17 +3435,16 @@ def audit_event_ledger_stream(
                     "facet-assignment schema is missing or oversized"
                 )
             try:
-                assignment_schema = json.loads(
-                    schema_bytes.decode("utf-8", errors="strict")
+                assignment_schema = _parse_unambiguous_json_object(
+                    schema_bytes,
+                    "facet-assignment schema",
                 )
-                if not isinstance(assignment_schema, dict):
-                    raise ValueError("facet-assignment schema must be an object")
                 Draft202012Validator.check_schema(assignment_schema)
                 facet_assignment_schema_validator = Draft202012Validator(
                     assignment_schema,
                     format_checker=FormatChecker(),
                 )
-            except (EventLedgerIndexError, SchemaError, TypeError, ValueError) as exc:
+            except (EventLedgerIndexError, SchemaError, TypeError, ValueError, RecursionError) as exc:
                 raise EventLedgerStreamAuditError(
                     f"facet-assignment schema is invalid: {type(exc).__name__}"
                 ) from exc
@@ -3228,25 +3467,29 @@ def audit_event_ledger_stream(
         if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
         try:
-            schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+            schema = _parse_unambiguous_json_object(
+                schema_bytes,
+                "facet taxonomy schema",
+            )
             Draft202012Validator.check_schema(schema)
             taxonomy_schema_validator = Draft202012Validator(
                 schema,
                 format_checker=FormatChecker(),
             )
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError, RecursionError):
             raise EventLedgerStreamAuditError("facet taxonomy schema is invalid") from None
 
         initial_bytes = read_exact_file(commit_sha, TAXONOMY_INITIAL_PATH)
         if initial_bytes is None or len(initial_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("initial facet taxonomy snapshot is missing or oversized")
         try:
-            initial = json.loads(initial_bytes.decode("utf-8", errors="strict"))
-            if not isinstance(initial, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            initial = _strict_json_object(
+                initial_bytes,
+                "initial facet taxonomy snapshot",
+            )
             taxonomy_schema_validator.validate(initial)
             validate_taxonomy(initial)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError, RecursionError):
             raise EventLedgerStreamAuditError(
                 "initial facet taxonomy snapshot failed schema or hierarchy validation"
             ) from None
@@ -3292,13 +3535,14 @@ def audit_event_ledger_stream(
                 "taxonomy event payload snapshot is missing, oversized or corrupt"
             )
         try:
-            snapshot = json.loads(raw.decode("utf-8", errors="strict"))
-            if not isinstance(snapshot, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            snapshot = _strict_json_object(
+                raw,
+                "taxonomy event snapshot",
+            )
             assert taxonomy_schema_validator is not None
             taxonomy_schema_validator.validate(snapshot)
             validate_taxonomy(snapshot)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError, RecursionError):
             raise EventLedgerStreamAuditError(
                 "taxonomy event snapshot failed schema or hierarchy validation"
             ) from None
@@ -3535,7 +3779,7 @@ def audit_event_ledger_stream(
                     validator = load_record_schema(record_kind)
                     try:
                         validator.validate(payload_record)
-                    except (ValidationError, TypeError):
+                    except (ValidationError, TypeError, RecursionError):
                         raise EventLedgerStreamAuditError(
                             f"event payload {record_kind} failed its exact-commit versioned schema"
                         ) from None
@@ -3606,7 +3850,7 @@ def audit_event_ledger_stream(
                         )
                     except EventLedgerStreamAuditError:
                         raise
-                    except (EventLedgerIndexError, SchemaError, ValidationError, FacetValidationError, TypeError, ValueError) as exc:
+                    except (EventLedgerIndexError, SchemaError, ValidationError, FacetValidationError, TypeError, ValueError, RecursionError) as exc:
                         raise EventLedgerStreamAuditError(
                             f"facet-assignment event {sequence} failed schema/taxonomy validation: {type(exc).__name__}"
                         ) from exc
@@ -3692,6 +3936,11 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
                         ) from exc
+
+                    _validate_facet_assignment_registry_target(
+                        payload_record.get("target"),
+                        entity_registry_audit,
+                    )
 
                     assignment_state = payload_record.get("state")
                     if assignment_state in {"confirmed", "rejected", "disputed"}:
@@ -5326,8 +5575,12 @@ def empty_event_ledger_pair_for_commit(
         ) from None
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = is_network_backed_gitdata_port(port)
+    budgeted_reader, network_backed = (
+        capture_network_backed_gitdata_reader(
+            port,
+            require_budgeted_reader=tree_get_budget is not None,
+        )
+    )
     if tree_get_budget is None:
         if request_budget is not None or network_backed:
             raise EventLedgerIndexError(

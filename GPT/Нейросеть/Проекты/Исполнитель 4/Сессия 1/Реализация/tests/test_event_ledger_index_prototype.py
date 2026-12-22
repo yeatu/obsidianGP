@@ -1705,11 +1705,16 @@ def append_candidate_taxonomy_event(
     reviewer: str | None = None,
     reviewed_at: str | None = None,
     actor_id: str = "yeatu",
+    snapshot_raw: bytes | None = None,
 ) -> str:
     from sfra_memory.event_ledger import prepare_event_ledger_commit
 
     pair = load_pair_from_atomic_port(port)
-    snapshot_bytes = canonical_json_bytes(snapshot)
+    snapshot_bytes = (
+        canonical_json_bytes(snapshot)
+        if snapshot_raw is None
+        else snapshot_raw
+    )
     snapshot_digest = content_digest(snapshot_bytes)
     taxonomy_id = snapshot["taxonomy_id"]
     version = snapshot["version"]
@@ -2173,6 +2178,66 @@ def load_lineage_from_port(port: AtomicEventLedgerPort) -> FacetAssignmentLineag
     root_bytes = port.read_file(port.head, sidecar_head["lineage_root_path"])
     assert root_bytes is not None
     return FacetAssignmentLineageIndex.from_root_descriptor(port, port.head, root_bytes)
+
+
+def test_event_ledger_sidecar_check_falls_back_when_local_streaming_reader_raises() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local sidecar check without Tree budget must skip budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+
+            def tracked(commit_sha: str, exact_path: str) -> bytes | None:
+                self.read_calls.append((commit_sha, exact_path))
+                return port.read_file(commit_sha, exact_path)
+            return tracked
+
+    local_port = ExplicitLocalPortWithUnavailableStreamingReader()
+    pair._sidecar_read_port = local_port
+    pair._sidecar_read_tree_get_budget = None
+    pair._sidecar_read_request_budget = None
+
+    payload = event_payload(1)
+    event = event_record(
+        synthetic_id(1),
+        1,
+        content_digest(payload),
+        None,
+    )
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event,
+        payload_object_bytes=payload,
+    )
+
+    assert plan is not None
+    assert local_port.budgeted_getter_reads == 0
+    assert local_port.streaming_getter_reads == 1
+    assert local_port.exact_getter_reads == 1
+    assert local_port.read_calls == [
+        (port.head, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    ]
 
 
 def test_event_ledger_and_lineage_sidecar_publish_atomically_and_refresh_anchor() -> None:
@@ -7755,6 +7820,94 @@ def test_event_ledger_network_reader_requires_budgets_even_when_all_trees_agree(
         )
 
 
+def test_event_ledger_root_bytes_are_rejected_before_any_adapter_capability_lookup() -> None:
+    class HostileRootBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile root __bool__ must not run")
+
+        def __len__(self):
+            raise AssertionError("hostile root __len__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile root decode must not run")
+
+    class CapabilityProbePort:
+        def __init__(self) -> None:
+            self.lookups: list[str] = []
+
+        @property
+        def network_backed(self):
+            self.lookups.append("network_backed")
+            raise AssertionError("root envelope must be checked before adapter classification")
+
+        @property
+        def is_network_backed(self):
+            self.lookups.append("is_network_backed")
+            raise AssertionError("root envelope must be checked before adapter classification")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.lookups.append("read_file_streaming_with_budget")
+            raise AssertionError("root envelope must be checked before adapter classification")
+
+        @property
+        def read_file(self):
+            self.lookups.append("read_file")
+            raise AssertionError("root envelope must be checked before adapter classification")
+
+    port = CapabilityProbePort()
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event-ledger root is empty or exceeds the Git blob size limit",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            HostileRootBytes(b"{}"),
+        )
+
+    assert port.lookups == []
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_event_ledger_root_open_rejects_malformed_network_markers_before_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    _pair, root_bytes = build_event_ledger_indexes([])
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append(exact_path)
+            return None
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event-ledger bootstrap requires its exact linked Tree/API GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            root_bytes,
+        )
+
+    assert port.read_paths == []
+
+
 def test_event_ledger_root_loader_preserves_local_streaming_compatibility() -> None:
     source_pair, descriptor = build_event_ledger_indexes([])
     port = LedgerPort(persist_all_nodes(source_pair))
@@ -7774,6 +7927,47 @@ def test_event_ledger_root_loader_preserves_local_streaming_compatibility() -> N
     # explicitly local in-memory adapter; root loading still reads exact nodes.
     assert port.calls
     assert all(commit_sha == "a" * 40 for commit_sha, _path in port.calls)
+
+
+def test_event_ledger_root_loader_falls_back_when_optional_local_streaming_reader_raises() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    delegate = LedgerPort(persist_all_nodes(source_pair))
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+
+            def tracked(commit_sha: str, exact_path: str) -> bytes | None:
+                self.read_calls.append((commit_sha, exact_path))
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked
+
+    port = ExplicitLocalPortWithUnavailableStreamingReader()
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+        read_path_streaming=True,
+    )
+
+    assert loaded.ordered._read_path_streaming is True
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.read_calls
+    assert all(commit_sha == "a" * 40 for commit_sha, _path in port.read_calls)
 
 
 def test_event_ledger_root_loader_does_not_let_local_streaming_flag_bypass_network_budgets() -> None:
@@ -8222,9 +8416,17 @@ def test_public_v2_local_inventory_uses_path_only_fallback_without_blob_reader()
             return getattr(delegate, name)
 
         @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("path-only local inventory must not require a budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("path-only local inventory may use direct read_file fallback")
+
+        @property
         def iter_file_entries(self):
             lookups["iter_file_entries"] += 1
-            return None
+            raise AssertionError("optional local GitBlobEntry iterator is unavailable")
 
         @property
         def read_blob_entry(self):
@@ -8263,3 +8465,766 @@ def test_public_v2_local_inventory_uses_path_only_fallback_without_blob_reader()
         "memory/v1/artifacts/chunks/",
     ]
 
+
+def test_payload_chunk_reuse_normalizes_local_exact_reader_failures() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+    transcript = canonical_json_bytes(
+        [{
+            "entry_id": "failing-local-chunk",
+            "entry_type": "message",
+            "created_at": "2026-12-10T00:00:00Z",
+            "speaker_id": "owner",
+            "content": "local payload reader failure regression",
+            "content_format": "plain_text",
+        }]
+    )
+    digest = content_digest(transcript)
+    chunk_path = (
+        "memory/v1/interactions/chunks/"
+        + digest.split(":", 1)[1]
+        + ".bin"
+    )
+    record = json.loads(event_payload(1))
+    record["transcript_payload"] = {
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+        "sha256": digest,
+        "byte_size": len(transcript),
+        "parts": [{
+            "path": chunk_path,
+            "sha256": digest,
+            "byte_size": len(transcript),
+        }],
+    }
+    payload = canonical_json_bytes(record)
+    payload_sha = content_digest(payload)
+    event_bytes = event_record(synthetic_id(1), 1, payload_sha, None)
+
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+        additional_blobs={chunk_path: transcript},
+    )
+    assert plan is not None
+    commit_sha = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    persisted_pair = load_pair_from_atomic_port(port)
+
+    class ExplicitLocalPortWithFailingStreamingRead:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_lookups = 0
+            self.streaming_reads: list[tuple[str, str]] = []
+            self.fallback_reads: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_lookups += 1
+            if self.streaming_lookups > 1:
+                raise AssertionError("local streaming reader descriptor was resolved twice")
+            return self._read_file_streaming
+
+        def _read_file_streaming(self, exact_commit_sha: str, exact_path: str):
+            self.streaming_reads.append((exact_commit_sha, exact_path))
+            raise RuntimeError("untrusted adapter failure detail")
+
+        def read_file(self, exact_commit_sha: str, exact_path: str):
+            self.fallback_reads.append((exact_commit_sha, exact_path))
+            return port.read_file(exact_commit_sha, exact_path)
+
+    local_port = ExplicitLocalPortWithFailingStreamingRead()
+    persisted_pair.payload_chunks._read_port = local_port
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk reuse exact-path read failed",
+    ) as exc:
+        event_ledger_module._prepare_payload_chunk_refs(
+            record,
+            record_kind="interaction_record",
+            pair=persisted_pair,
+            expected_head_sha=commit_sha,
+            additional_blobs={},
+        )
+
+    assert "untrusted adapter failure detail" not in str(exc.value)
+    assert local_port.streaming_lookups == 1
+    assert local_port.streaming_reads == [(commit_sha, chunk_path)]
+    assert local_port.fallback_reads == []
+
+
+def test_payload_chunk_reuse_falls_back_when_local_streaming_reader_is_unavailable() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    record, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=record,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    pair = load_pair_from_atomic_port(port)
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local payload reuse without Tree budget must skip budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_calls.append((commit_sha, exact_path))
+            return port.read_file(commit_sha, exact_path)
+
+    local_port = ExplicitLocalPortWithUnavailableStreamingReader()
+    pair._sidecar_read_port = local_port
+    pair._sidecar_read_tree_get_budget = None
+    pair._sidecar_read_request_budget = None
+
+    refs = event_ledger_module._prepare_payload_chunk_refs(
+        record,
+        record_kind="interaction_record",
+        pair=pair,
+        expected_head_sha=port.head,
+        additional_blobs={},
+    )
+
+    assert refs == [("interactions", record["transcript_payload"]["parts"][0]["sha256"])]
+    assert local_port.budgeted_getter_reads == 0
+    assert local_port.streaming_getter_reads == 1
+    assert local_port.read_calls == [(port.head, chunk_path)]
+
+
+def test_payload_chunk_reuse_rejects_hostile_bytes_before_len_or_hash() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port, _root = make_empty_atomic_ledger_port()
+    first_record, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=first_record,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    original_read = port.read_file
+
+    def hostile_read(commit_sha: str, path: str):
+        raw = original_read(commit_sha, path)
+        if path == chunk_path and raw is not None:
+            return HostileBytes(raw)
+        return raw
+
+    port.read_file = hostile_read
+    second_record = dict(first_record)
+    second_record["interaction_id"] = "interaction-2"
+    second_record["record_key"] = "payload-0002"
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk bytes do not match the manifest",
+    ):
+        append_synthetic_payload_event(
+            port,
+            number=2,
+            record_kind="interaction_record",
+            payload_record=second_record,
+        )
+
+    assert port.commit_count == 1
+    assert port.head != "a" * 40
+
+
+def test_payload_chunk_reuse_classifies_from_the_captured_budgeted_reader() -> None:
+    from sfra_memory.event_ledger import _prepare_payload_chunk_refs
+
+    delegate, _root = make_empty_atomic_ledger_port()
+    pair = load_pair_from_atomic_port(delegate)
+    record, chunk_path, _chunk_bytes = interaction_chunk_record(1)
+    digest = record["transcript_payload"]["parts"][0]["sha256"]
+    pair.payload_chunks.insert(payload_chunk_key("interactions", digest), digest)
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.read_calls = 0
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_reader_lookups += 1
+                if self.budgeted_reader_lookups == 1:
+                    def captured_reader(
+                        commit_sha,
+                        path,
+                        *,
+                        tree_get_budget,
+                        request_budget=None,
+                    ):
+                        self.read_calls += 1
+                        raise AssertionError(
+                            "network-backed payload reuse must not read without an API GET budget"
+                        )
+                    return captured_reader
+                return None
+            if name in {"branch_head_with_budget", "iter_file_entries", "read_blob_entry"}:
+                return None
+            return getattr(delegate, name)
+
+    port = OneShotBudgetedReaderPort()
+    pair._sidecar_read_port = port
+    pair._sidecar_read_tree_get_budget = GitTreeRequestBudget(
+        10,
+        purpose="one-shot EventLedger payload reuse",
+    )
+    pair._sidecar_read_request_budget = None
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk reuse requires the exact linked Tree/API GET budget pair",
+    ):
+        _prepare_payload_chunk_refs(
+            record,
+            record_kind="interaction_record",
+            pair=pair,
+            expected_head_sha=pair.commit_sha,
+            additional_blobs={},
+        )
+
+    assert port.budgeted_reader_lookups == 1
+    assert port.read_calls == 0
+
+
+def test_payload_chunk_reuse_rejects_network_reader_without_tree_budget() -> None:
+    from sfra_memory.event_ledger import _prepare_payload_chunk_refs
+
+    record, _chunk_path, _chunk_bytes = interaction_chunk_record(1)
+
+    class NetworkReadPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.read_calls = []
+
+        def read_file(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return b"already-persisted"
+
+        def read_file_streaming(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return b"already-persisted"
+
+    network_port = NetworkReadPort()
+
+    class ExistingPayloadTree:
+        _read_port = network_port
+        _read_tree_get_budget = None
+        _read_request_budget = None
+
+        def get(self, *_args, **_kwargs):
+            return record["transcript_payload"]["parts"][0]["sha256"]
+
+        def search(self, *_args, **_kwargs):
+            return record["transcript_payload"]["parts"][0]["sha256"]
+
+    class Pair:
+        commit_sha = "a" * 40
+        _sidecar_read_port = network_port
+        _sidecar_tree_get_budget = None
+        _sidecar_api_get_budget = None
+        payload_chunks = ExistingPayloadTree()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk reuse requires the exact linked Tree/API GET budget pair",
+    ):
+        _prepare_payload_chunk_refs(
+            record,
+            record_kind="interaction_record",
+            pair=Pair(),
+            expected_head_sha="a" * 40,
+            additional_blobs={},
+        )
+
+    assert network_port.read_calls == []
+
+
+def test_event_ledger_root_open_rejects_one_shot_network_reader_without_budgets() -> None:
+    _empty_port, root_bytes = make_empty_atomic_ledger_port()
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.read_calls = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_reader_lookups += 1
+                if self.budgeted_reader_lookups == 1:
+                    return lambda *_args, **_kwargs: None
+                return None
+            if name in {"branch_head_with_budget", "iter_file_entries", "read_blob_entry"}:
+                return None
+            if name in {"read_file", "read_file_streaming"}:
+                def read(*args, **kwargs):
+                    self.read_calls.append((name, args, kwargs))
+                    return None
+                return read
+            raise AttributeError(name)
+
+    port = OneShotBudgetedReaderPort()
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event-ledger network-backed reads require a linked API/Tree GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            root_bytes,
+        )
+
+    assert port.budgeted_reader_lookups == 1
+    assert port.read_calls == []
+
+def test_public_v2_local_inventory_falls_back_when_blob_entry_pair_is_partial() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+    prefixes = []
+
+    def iter_entries(commit_sha, prefix, **_kwargs):
+        assert commit_sha == delegate.head
+        prefixes.append(prefix)
+        return ()
+
+    class ExplicitLocalPartialBlobPair:
+        network_backed = False
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+        @property
+        def iter_file_entries(self):
+            return iter_entries
+
+        @property
+        def read_blob_entry(self):
+            raise AssertionError("local partial blob-entry pair must fall back")
+
+        @property
+        def iter_paths(self):
+            def paths(commit_sha, prefix):
+                assert commit_sha == delegate.head
+                prefixes.append(prefix)
+                return ()
+            return paths
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("local inventory may fall back without budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("local inventory may use read_file instead")
+
+    report = audit_event_ledger_stream(
+        ExplicitLocalPartialBlobPair(),
+        delegate.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert report.event_count == 0
+    assert prefixes == [
+        EVENT_RECORD_PATH_PREFIX,
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    ]
+
+
+def test_event_ledger_network_classifier_does_not_read_untrusted_class_attribute() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class HostilePort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+    assert is_network_backed_gitdata_port(HostilePort()) is True
+
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_event_ledger_strict_json_normalizes_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="synthetic event is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        event_ledger_module._strict_json_object(raw, "synthetic event")
+
+
+def test_event_ledger_strict_json_normalizes_canonical_serialization_recursion(
+    monkeypatch,
+) -> None:
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic canonical serialization depth overflow")
+
+    monkeypatch.setattr(event_ledger_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="synthetic event exceeds canonical JSON serialization bounds",
+    ):
+        event_ledger_module._strict_json_object(
+            b'{"value":1}',
+            "synthetic event",
+        )
+
+
+
+
+def test_prepare_payload_chunk_refs_normalizes_deep_transcript_recursion() -> None:
+    commit_sha = "a" * 40
+
+    class LocalPort:
+        network_backed = False
+
+        def read_file(self, _commit_sha: str, _path: str) -> bytes | None:
+            return None
+
+    raw = (
+        b'[{"value":'
+        + b"[" * 2_000
+        + b"0"
+        + b"]" * 2_000
+        + b"}]"
+    )
+    digest = content_digest(raw)
+    path = (
+        f"{MEMORY_ROOT}interactions/chunks/"
+        f"{digest.split(':', 1)[1]}.bin"
+    )
+    pair = event_ledger_module.empty_event_ledger_pair_for_commit(
+        LocalPort(),
+        commit_sha,
+        leaf_capacity=4,
+        fanout=4,
+    )
+    record = {
+        "entries": [],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": digest,
+            "byte_size": len(raw),
+            "parts": [{
+                "path": path,
+                "sha256": digest,
+                "byte_size": len(raw),
+            }],
+        },
+    }
+
+    with pytest.raises(
+        event_ledger_module.EventLedgerIndexError,
+        match="chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        event_ledger_module._prepare_payload_chunk_refs(
+            record,
+            record_kind="interaction_record",
+            pair=pair,
+            expected_head_sha=commit_sha,
+            additional_blobs={path: raw},
+        )
+
+
+
+
+def test_streaming_event_audit_accepts_formatted_persisted_taxonomy_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_taxonomy_catalogue(port)
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    port.snapshots[port.head][schema_path] = json.dumps(
+        candidate_taxonomy_schema(),
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+
+    report = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_taxonomy_snapshots=True,
+    )
+
+    assert report.complete is True
+    assert report.taxonomy_snapshots_verified == 1
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_persisted_taxonomy_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_taxonomy_catalogue(port)
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    schema_bytes = canonical_json_bytes(candidate_taxonomy_schema())
+    schema_text = schema_bytes.decode("utf-8")
+    duplicate_schema = schema_text.replace(
+        '"type": "object"',
+        '"type": "object", "type": "object"',
+        1,
+    ).encode("utf-8")
+    assert duplicate_schema != schema_bytes
+    port.snapshots[port.head][schema_path] = duplicate_schema
+
+    with pytest.raises(EventLedgerStreamAuditError, match="facet taxonomy schema is invalid"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_initial_taxonomy_snapshot() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, _initial_digest = seed_candidate_taxonomy_catalogue(port)
+    snapshot_path = "memory/v1/taxonomy/core-v1.json"
+    snapshot_bytes = canonical_json_bytes(initial)
+    snapshot_text = snapshot_bytes.decode("utf-8")
+    duplicate_snapshot = snapshot_text.replace(
+        '"taxonomy_id": "sfra.core"',
+        '"taxonomy_id": "sfra.core", "taxonomy_id": "sfra.core"',
+        1,
+    ).encode("utf-8")
+    assert duplicate_snapshot != snapshot_bytes
+
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[port.head][catalogue_path])
+    catalogue["taxonomy"]["sha256"] = content_digest(duplicate_snapshot)
+    port.snapshots[port.head][snapshot_path] = duplicate_snapshot
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="initial facet taxonomy snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"value":NaN}',
+        b'{"value":Infinity}',
+        b'{"value":-Infinity}',
+        b'{"value":1e10000}',
+    ],
+)
+def test_event_ledger_taxonomy_parser_rejects_non_finite_numbers(raw: bytes) -> None:
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="taxonomy schema is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        event_ledger_module._parse_unambiguous_json_object(raw, "taxonomy schema")
+
+
+def test_prepare_payload_chunk_refs_falls_back_to_local_exact_reader_when_streaming_getter_fails() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+    transcript = canonical_json_bytes(
+        [{
+            "entry_id": "reused-local-chunk",
+            "entry_type": "message",
+            "created_at": "2026-12-10T00:00:00Z",
+            "speaker_id": "owner",
+            "content": "local payload reuse regression",
+            "content_format": "plain_text",
+        }]
+    )
+    digest = content_digest(transcript)
+    chunk_path = (
+        "memory/v1/interactions/chunks/"
+        + digest.split(":", 1)[1]
+        + ".bin"
+    )
+    record = json.loads(event_payload(1))
+    record["transcript_payload"] = {
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+        "sha256": digest,
+        "byte_size": len(transcript),
+        "parts": [{
+            "path": chunk_path,
+            "sha256": digest,
+            "byte_size": len(transcript),
+        }],
+    }
+    payload = canonical_json_bytes(record)
+    payload_sha = content_digest(payload)
+    event_bytes = event_record(synthetic_id(1), 1, payload_sha, None)
+
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+        additional_blobs={chunk_path: transcript},
+    )
+    assert plan is not None
+    commit_sha = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    persisted_pair = load_pair_from_atomic_port(port)
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_lookups = 0
+            self.reads: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_lookups += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        def read_file(self, exact_commit_sha: str, exact_path: str):
+            self.reads.append((exact_commit_sha, exact_path))
+            return port.read_file(exact_commit_sha, exact_path)
+
+    local_port = ExplicitLocalPortWithUnavailableStreamingReader()
+    persisted_pair.payload_chunks._read_port = local_port
+
+    refs = event_ledger_module._prepare_payload_chunk_refs(
+        record,
+        record_kind="interaction_record",
+        pair=persisted_pair,
+        expected_head_sha=commit_sha,
+        additional_blobs={},
+    )
+
+    assert refs == [("interactions", digest)]
+    assert local_port.streaming_lookups == 1
+    assert local_port.reads == [(commit_sha, chunk_path)]
+
+
+
+
+
+def test_streaming_event_audit_rejects_noncanonical_initial_taxonomy_snapshot() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, _initial_digest = seed_candidate_taxonomy_catalogue(port)
+    snapshot_path = "memory/v1/taxonomy/core-v1.json"
+    pretty_snapshot = json.dumps(
+        initial,
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[port.head][catalogue_path])
+    catalogue["taxonomy"]["sha256"] = content_digest(pretty_snapshot)
+    port.snapshots[port.head][snapshot_path] = pretty_snapshot
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="initial facet taxonomy snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )
+
+
+def test_streaming_event_audit_rejects_noncanonical_event_linked_taxonomy_snapshot() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Synthetic non-canonical snapshot.",
+    })
+    pretty_snapshot = json.dumps(
+        proposed,
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+    append_candidate_taxonomy_event(
+        port,
+        proposed,
+        event_id="taxonomy-proposal-noncanonical-snapshot",
+        event_type="facet_taxonomy_proposed",
+        created_at=created_at,
+        snapshot_raw=pretty_snapshot,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="taxonomy event snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )

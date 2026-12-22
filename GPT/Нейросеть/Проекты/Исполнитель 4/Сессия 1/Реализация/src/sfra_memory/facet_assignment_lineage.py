@@ -139,11 +139,19 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             raw.decode("utf-8", errors="strict"),
             object_pairs_hook=reject_duplicate_keys,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
         raise FacetAssignmentLineageError(
-            f"{label} is not valid unambiguous UTF-8 JSON"
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
         ) from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+    if type(value) is not dict:
+        raise FacetAssignmentLineageError(f"{label} is not a canonical JSON object")
+    try:
+        canonical = canonical_json_bytes(value)
+    except (RecursionError, TypeError, ValueError):
+        raise FacetAssignmentLineageError(
+            f"{label} exceeds canonical JSON serialization bounds"
+        ) from None
+    if canonical != raw:
         raise FacetAssignmentLineageError(f"{label} is not a canonical JSON object")
     return value
 
@@ -255,6 +263,64 @@ def _mapping_node_ref(value: Any, label: str, total: int) -> NodeRef:
     elif (ref.minimum, ref.maximum) != ("", ""):
         raise FacetAssignmentLineageError(f"{label} empty root range is invalid")
     return ref
+
+
+class _FacetAssignmentLineageReadPortSnapshot:
+    """Keep exact-commit readers bound across all lineage roots and references."""
+
+    __slots__ = (
+        "_port",
+        "_budgeted_reader",
+        "_streaming_reader",
+        "_exact_reader",
+        "network_backed",
+    )
+
+    def __init__(
+        self,
+        port: object,
+        budgeted_reader: Callable[..., bytes | None] | None,
+        *,
+        streaming_reader: Callable[..., bytes | None] | None,
+        exact_reader: Callable[..., bytes | None] | None,
+        network_backed: bool,
+    ) -> None:
+        self._port = port
+        self._budgeted_reader = budgeted_reader
+        self._streaming_reader = streaming_reader
+        self._exact_reader = exact_reader
+        self.network_backed = network_backed
+
+    @property
+    def is_network_backed(self) -> bool:
+        return self.network_backed
+
+    @property
+    def read_file_streaming_with_budget(
+        self,
+    ) -> Callable[..., bytes | None] | None:
+        return self._budgeted_reader
+
+    @property
+    def read_file_streaming(self) -> Callable[..., bytes | None] | None:
+        return self._streaming_reader
+
+    @property
+    def read_file(self) -> Callable[..., bytes | None] | None:
+        return self._exact_reader
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._port, name)
+
+
+def _capture_local_lineage_reader(port: object, name: str) -> Callable[..., bytes | None] | None:
+    try:
+        reader = getattr(port, name, None)
+    except Exception:
+        return None
+    return reader if callable(reader) else None
+
+
 
 
 class FacetAssignmentLineageIndex:
@@ -384,12 +450,20 @@ class FacetAssignmentLineageIndex:
             GitHubGitDataPort,
             GitTreeRequestBudget,
             _validate_tree_request_budget_chain,
-            is_network_backed_gitdata_port,
+            capture_network_backed_gitdata_reader,
         )
 
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
-        network_backed = network_backed or is_network_backed_gitdata_port(port)
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+            raise FacetAssignmentLineageError("lineage root is empty or oversized")
+        budgeted_reader, detected_network_backed = (
+            capture_network_backed_gitdata_reader(
+                port,
+                require_budgeted_reader=tree_get_budget is not None,
+            )
+        )
+        network_backed = network_backed or detected_network_backed
         if tree_get_budget is None:
             if request_budget is not None or network_backed:
                 raise FacetAssignmentLineageError(
@@ -410,15 +484,33 @@ class FacetAssignmentLineageIndex:
                 raise FacetAssignmentLineageError(
                     "lineage reader requires an exact linked Tree/API GET budget pair"
                 )
-        if network_backed and not callable(
-            getattr(port, "read_file_streaming_with_budget", None)
-        ):
+        if network_backed and not callable(budgeted_reader):
             raise FacetAssignmentLineageError(
                 "network-backed facet-assignment lineage requires "
                 "read_file_streaming_with_budget()"
             )
-        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
-            raise FacetAssignmentLineageError("lineage root is empty or oversized")
+        streaming_reader = None
+        exact_reader = None
+        if tree_get_budget is None and not network_backed:
+            # Local reference blobs are read after the four B+ roots open.
+            # Capture those exact readers now so repeated reference lookups
+            # cannot re-resolve dynamic adapter descriptors.
+            streaming_reader = _capture_local_lineage_reader(
+                port,
+                "read_file_streaming",
+            )
+            exact_reader = _capture_local_lineage_reader(port, "read_file")
+            if not callable(exact_reader):
+                raise FacetAssignmentLineageError(
+                    "local lineage B+ root reader does not expose read_file()"
+                )
+        snapshot_port = _FacetAssignmentLineageReadPortSnapshot(
+            port,
+            budgeted_reader,
+            streaming_reader=streaming_reader,
+            exact_reader=exact_reader,
+            network_backed=network_backed,
+        )
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
         required = {
             "assignment_event_count",
@@ -492,7 +584,7 @@ class FacetAssignmentLineageIndex:
                     node_ref,
                     leaf_capacity=leaf_capacity,
                     fanout=fanout,
-                    port=port,
+                    port=snapshot_port,
                     commit_sha=commit_sha,
                     node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                     node_path_sharded=True,
@@ -512,7 +604,7 @@ class FacetAssignmentLineageIndex:
                 network_backed=network_backed,
             )
 
-        except CatalogueIndexError:
+        except CatalogueIndexError as exc:
             raise FacetAssignmentLineageError(
                 f"persisted lineage root initialization failed: {exc}"
             ) from None
@@ -649,16 +741,27 @@ class FacetAssignmentLineageIndex:
                 )
             else:
                 streaming_reader = getattr(port, "read_file_streaming", None)
-                raw = (
-                    streaming_reader(self.commit_sha, path)
+                exact_reader = getattr(port, "read_file", None)
+                reader = (
+                    streaming_reader
                     if callable(streaming_reader)
-                    else port.read_file(self.commit_sha, path)
+                    else exact_reader
                 )
-        if raw is not None and type(raw) is not bytes:
+                if not callable(reader):
+                    raise FacetAssignmentLineageError(
+                        "local lineage reference reader is unavailable"
+                    )
+                try:
+                    raw = reader(self.commit_sha, path)
+                except Exception:
+                    raise FacetAssignmentLineageError(
+                        "local lineage reference read failed"
+                    ) from None
+        if raw is None or type(raw) is not bytes:
             raise FacetAssignmentLineageError(
                 "lineage reference object is not exact built-in bytes"
             )
-        if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
+        if len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
             raise FacetAssignmentLineageError("lineage reference object is missing or corrupt")
         return FacetAssignmentLineageReference.from_bytes(raw)
 

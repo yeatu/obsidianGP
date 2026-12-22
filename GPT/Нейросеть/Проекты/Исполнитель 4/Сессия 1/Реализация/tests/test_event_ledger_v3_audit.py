@@ -8,9 +8,16 @@ import sfra_memory.event_ledger as event_ledger_module
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.github_gitdata import GitBlobEntry
+from sfra_memory.github_gitdata import (
+    GitBlobEntry,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+)
 from sfra_memory.event_ledger import (
     EventLedgerIndexError,
+    EventLedgerIndexPair,
+    build_event_ledger_indexes,
+    event_ledger_node_path,
     EventLedgerStreamAuditError,
     _open_event_ledger_audit_indexes,
     _validate_payload_inventory_mode,
@@ -2724,3 +2731,160 @@ def test_network_event_ledger_audit_skips_unused_legacy_and_inventory_capabiliti
         "read_blob_entry": 0,
         "iter_paths": 0,
     }
+
+
+def test_event_ledger_pair_from_root_descriptor_skips_unused_local_budget_reader() -> None:
+    pair, root_bytes = build_event_ledger_indexes(
+        [],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    files = {
+        event_ledger_node_path(digest): raw
+        for digest, raw in pair.created_nodes.items()
+    }
+
+    class ExplicitLocalPortWithUnavailableBudgetReader:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+            self.budgeted_reader_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local EventLedger capability must not be resolved")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            assert commit_sha == COMMIT
+            self.read_paths.append(exact_path)
+            return files.get(exact_path)
+
+    port = ExplicitLocalPortWithUnavailableBudgetReader()
+    opened = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+
+    assert opened.event_count == 0
+    assert port.read_paths
+    assert port.budgeted_reader_getter_reads == 0
+
+
+def test_empty_event_ledger_bootstrap_skips_unused_local_budget_reader() -> None:
+    class ExplicitLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            assert commit_sha == COMMIT
+            return None
+
+    port = ExplicitLocalPort()
+    pair = empty_event_ledger_pair_for_commit(port, COMMIT)
+
+    assert pair.commit_sha == COMMIT
+    assert pair.event_count == 0
+    assert port.budgeted_reader_getter_reads == 0
+
+
+def test_empty_event_ledger_bootstrap_captures_local_budget_reader_when_tree_budget_is_supplied() -> None:
+    class ExplicitLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget | None = None,
+        ) -> bytes | None:
+            return None
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            return None
+
+    port = ExplicitLocalPort()
+    api_budget = GitHubGetRequestBudget(
+        8,
+        purpose="local bootstrap budget regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        8,
+        purpose="local bootstrap budget regression",
+        parent=api_budget,
+    )
+
+    pair = empty_event_ledger_pair_for_commit(
+        port,
+        COMMIT,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert pair.commit_sha == COMMIT
+    assert pair.event_count == 0
+    assert port.budgeted_reader_getter_reads == 1
+    assert tree_budget.used == 0
+    assert api_budget.used == 0
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_event_ledger_audit_rejects_malformed_network_markers_before_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append(exact_path)
+            return None
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed EventLedger auditing requires read_file_streaming_with_budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            COMMIT,
+            page_size=1,
+        )
+
+    assert port.read_paths == []
