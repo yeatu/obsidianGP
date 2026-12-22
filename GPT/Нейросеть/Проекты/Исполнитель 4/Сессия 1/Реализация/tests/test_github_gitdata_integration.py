@@ -2943,3 +2943,77 @@ def test_get_budget_consume_revalidates_mutable_fields_before_formatting() -> No
     tree_budget.purpose = HostilePurpose("mutated Tree label")
     with pytest.raises(GitDataError, match="Git tree request budget state is invalid"):
         tree_budget.consume()
+
+
+
+def test_gitdata_rejects_hostile_tree_sha_returned_by_commit_lookup(monkeypatch):
+    class HostileResponseString(str):
+        pass
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    def fake_request(method, route, payload=None, **kwargs):
+        assert method == "GET"
+        assert route.endswith(f"/git/commits/{fake.branch_head}")
+        return {"tree": {"sha": HostileResponseString("b" * 40)}}
+
+    monkeypatch.setattr(port, "_request", fake_request)
+    with pytest.raises(GitDataError, match="GitHub commit has no valid tree identity"):
+        port._commit_tree_sha(fake.branch_head)
+
+    assert port._commit_tree_cache == {}
+
+
+@pytest.mark.parametrize(
+    ("hostile_response", "expected_error"),
+    [
+        ("tree", "GitHub did not acknowledge the new memory tree"),
+        ("commit", "GitHub did not acknowledge the new memory commit"),
+    ],
+)
+def test_gitdata_rejects_hostile_tree_and_commit_shas_returned_by_writer(
+    monkeypatch,
+    hostile_response,
+    expected_error,
+):
+    class HostileResponseString(str):
+        pass
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    expected_head = fake.branch_head
+    base_tree_sha = fake.initial_tree
+    calls = []
+
+    monkeypatch.setattr(
+        port,
+        "_commit_tree_sha",
+        lambda commit_sha: base_tree_sha,
+    )
+
+    def fake_request(method, route, payload=None, **kwargs):
+        calls.append((method, route))
+        if method == "GET" and route.endswith("/git/ref/heads/sfra-memory"):
+            return {"object": {"sha": expected_head}}
+        if method == "POST" and route.endswith("/git/blobs"):
+            return {"sha": "c" * 40}
+        if method == "POST" and route.endswith("/git/trees"):
+            value = "d" * 40
+            return {"sha": HostileResponseString(value) if hostile_response == "tree" else value}
+        if method == "POST" and route.endswith("/git/commits"):
+            value = "e" * 40
+            return {"sha": HostileResponseString(value) if hostile_response == "commit" else value}
+        raise AssertionError(f"unexpected GitHub request: {method} {route}")
+
+    monkeypatch.setattr(port, "_request", fake_request)
+    with pytest.raises(GitDataError, match=expected_error):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b"{}"},
+            expected_head=expected_head,
+            message="exercise returned identity validation",
+        )
+
+    assert not any(method == "PATCH" for method, _route in calls)
+    if hostile_response == "tree":
+        assert not any(route.endswith("/git/commits") for _method, route in calls)
