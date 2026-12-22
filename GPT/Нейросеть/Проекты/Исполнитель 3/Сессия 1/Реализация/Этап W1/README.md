@@ -364,3 +364,8 @@ Current PR #1640 HEAD is `ba37d5ae9c22178b0065b895e12a98d5176ba9f9`:
 ### Latest W1 exact-head validation status — 22 December 2026
 
 PR #1640 advanced to exact HEAD `bf932e7a888b0027c486cc6fcb216b0168380246` after adding a ledger-access sentinel to the production rejection regression. The test now fails if a reserved synthetic title reaches either `list_comments()` or `create_comment()`. Exact-head run #50988011148 (synthetic round-trip) and #50988011249 (fixture suite) are **PENDING**; #50988011304 (read-only pilot harness) is **QUEUED** and skips its real-materials job for a pull-request event. No exact-head success or live-source acceptance is claimed.
+
+
+### Synthetic title drift guard — 22 December 2026
+
+PR #1640 is now at exact HEAD `89875c5c1b0f545a9712f6bc581763d0e7dd1629`. Its static contract test ties the reserved synthetic title prefix across the production workflow condition, the W1 parser constant and the synthetic probe constant. It also checks that the production worker uses only the default parser/preparer. Exact-head fixture #50988152714 and synthetic round-trip #50988152654 are **PENDING**; harness #50988152730 is **QUEUED** with its live-materials job skipped for the PR event. No pass or live-source acceptance is claimed.
