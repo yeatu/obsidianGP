@@ -649,6 +649,44 @@ def test_rejection_reader_rechecks_link_count_after_inventory_before_read(
     assert outside.samefile(rejection)
     assert read_sizes == []
 
+
+
+
+def test_rejection_reader_rechecks_link_count_after_bounded_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    rejection = _write_rejection(root, "bad", "good")
+    outside = tmp_path / "outside-rejection-link-after-read.json"
+    original_read = os.read
+    linked = False
+    read_sizes: list[int] = []
+
+    def add_link_after_read(descriptor: int, size: int) -> bytes:
+        nonlocal linked
+        read_sizes.append(size)
+        chunk = original_read(descriptor, size)
+        if chunk and not linked:
+            os.link(rejection, outside)
+            linked = True
+        return chunk
+
+    monkeypatch.setattr(inbox_module.os, "read", add_link_after_read)
+    with pytest.raises(
+        InboxPlanError,
+        match="rejection record changed during bounded read",
+    ):
+        build_inbox_plan(root)
+
+    assert linked is True
+    assert outside.samefile(rejection)
+    assert read_sizes
+    assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
+
 def test_rejection_file_replacement_after_inventory_is_rejected(
     tmp_path,
     monkeypatch,
