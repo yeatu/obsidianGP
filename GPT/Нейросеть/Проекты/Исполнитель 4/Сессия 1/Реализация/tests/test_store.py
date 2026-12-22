@@ -3102,10 +3102,16 @@ def test_v2_writer_rejects_duplicate_keys_in_empty_legacy_event_head_before_writ
     assert b'"sequence":0' in legacy_raw
     # json.loads() would keep the final zero and make this look like an empty
     # ledger. The V2 writer must reject the non-canonical duplicate-key bytes.
-    port.snapshots[original_head][LEDGER] = legacy_raw.replace(
-        b'"sequence":0',
-        b'"sequence":1,"sequence":0',
-        1,
+    mutated_legacy_head = port.commit_files(
+        {
+            LEDGER: legacy_raw.replace(
+                b'"sequence":0',
+                b'"sequence":1,"sequence":0',
+                1,
+            )
+        },
+        expected_head=original_head,
+        message="synthetic concurrent legacy-head mutation",
     )
     before_snapshot_count = len(port.snapshots)
     before_commit_count = port.commits
@@ -3124,7 +3130,7 @@ def test_v2_writer_rejects_duplicate_keys_in_empty_legacy_event_head_before_writ
             target_type="interaction",
         )
 
-    assert port.head == original_head
+    assert port.head == mutated_legacy_head
     assert len(port.snapshots) == before_snapshot_count
     assert port.commits == before_commit_count
 
@@ -3134,10 +3140,16 @@ def test_v2_writer_rejects_duplicate_keys_in_candidate_catalogue_before_write():
     original_head = port.head
     raw = port.snapshots[original_head][CATALOGUE]
     assert b'"generation":0' in raw
-    port.snapshots[original_head][CATALOGUE] = raw.replace(
-        b'"generation":0',
-        b'"generation":1,"generation":0',
-        1,
+    mutated_catalogue_head = port.commit_files(
+        {
+            CATALOGUE: raw.replace(
+                b'"generation":0',
+                b'"generation":1,"generation":0',
+                1,
+            )
+        },
+        expected_head=original_head,
+        message="synthetic concurrent catalogue mutation",
     )
     before_snapshot_count = len(port.snapshots)
     before_commit_count = port.commits
@@ -3153,7 +3165,7 @@ def test_v2_writer_rejects_duplicate_keys_in_candidate_catalogue_before_write():
             target_type="interaction",
         )
 
-    assert port.head == original_head
+    assert port.head == mutated_catalogue_head
     assert len(port.snapshots) == before_snapshot_count
     assert port.commits == before_commit_count
 
@@ -3174,13 +3186,20 @@ def test_v2_writer_rejects_duplicate_keys_in_existing_event_ledger_head_before_w
     snapshot = port.snapshots[first.commit_sha]
     raw = snapshot[EVENT_LEDGER_HEAD_PATH]
     assert b'"sequence":1' in raw
-    snapshot[EVENT_LEDGER_HEAD_PATH] = raw.replace(
-        b'"sequence":1',
-        b'"sequence":2,"sequence":1',
-        1,
+    mutated_head = port.commit_files(
+        {
+            EVENT_LEDGER_HEAD_PATH: raw.replace(
+                b'"sequence":1',
+                b'"sequence":2,"sequence":1',
+                1,
+            )
+        },
+        expected_head=first.commit_sha,
+        message="synthetic concurrent EventLedger HEAD mutation",
     )
 
     before_head = port.head
+    assert before_head == mutated_head
     before_snapshot_count = len(port.snapshots)
     before_commit_count = port.commits
     with pytest.raises(
