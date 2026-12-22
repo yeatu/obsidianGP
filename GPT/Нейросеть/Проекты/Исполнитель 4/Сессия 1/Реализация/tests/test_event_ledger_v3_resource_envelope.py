@@ -26,6 +26,8 @@ from test_event_ledger_v3_payload_index import COMMIT_SHA, make_v3_snapshot
 class StreamingInventoryPort:
     """Pre-indexed exact-commit fixture with scalar-only runtime instrumentation.
 
+    network_backed = False
+
     The snapshot and sorted path tuple are prepared before tracemalloc starts.
     This adapter resolves reads from memory, so it deliberately consumes no
     synthetic Git Tree GET budget slots. Its iterator yields one blob entry at
@@ -67,6 +69,7 @@ class StreamingInventoryPort:
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         self._check_commit(commit_sha)
         if self._invocation_budget is None:
@@ -81,6 +84,7 @@ class StreamingInventoryPort:
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         self._check_commit(commit_sha)
         if self._invocation_budget is None:
@@ -111,7 +115,7 @@ class StreamingInventoryPort:
                     blob_sha="a" * 40,
                 )
 
-    def read_blob_entry(self, entry) -> bytes:
+    def read_blob_entry(self, entry, *, request_budget=None) -> bytes:
         self._check_commit(entry.commit_sha)
         raw = self._files.get(entry.path)
         if raw is None or len(raw) != entry.size:
