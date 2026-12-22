@@ -2192,8 +2192,8 @@ def audit_event_ledger_stream(
         and any(value is False for value in network_marker_values)
     )
 
-    streaming_reader_capability = read_port_capability("read_file_streaming")
-    exact_reader_capability = read_port_capability("read_file")
+    streaming_reader_capability = None
+    exact_reader_capability = None
     # Network and unmarked adapters must expose the budgeted exact reader
     # before any I/O. Explicit local V2 adapters can use their ordinary pinned
     # reader; defer this optional descriptor until a V3 root proves it is needed.
@@ -2248,11 +2248,17 @@ def audit_event_ledger_stream(
     # to the caller-supplied commit and never reads the current branch head.
     # Do not evaluate a local adapter's unused descriptor.
     branch_head_with_budget_capability = (
-        None
-        if explicitly_local
-        else read_port_capability("branch_head_with_budget")
+        read_port_capability("branch_head_with_budget")
+        if not known_network_backed and not explicitly_local
+        else None
     )
-    capture_inventory_capabilities = not explicitly_local or needs_path_inventory
+    # A known network-backed adapter is already classified. Its branch-head
+    # reader is not used by an audit pinned to an exact commit. Inventory
+    # readers are likewise optional unless a terminal inventory phase is run.
+    capture_inventory_capabilities = (
+        needs_path_inventory
+        or (not known_network_backed and not explicitly_local)
+    )
     entry_iterator_capability = (
         read_port_capability("iter_file_entries")
         if capture_inventory_capabilities
@@ -2270,12 +2276,6 @@ def audit_event_ledger_stream(
         and not callable(entry_iterator_capability)
         else None
     )
-    read_exact_file_legacy = (
-        streaming_reader_capability
-        if streaming_reader_capability is not None
-        else exact_reader_capability
-    )
-
     if known_network_backed:
         network_backed = True
     elif explicitly_local:
@@ -2295,6 +2295,18 @@ def audit_event_ledger_stream(
                 blob_reader_capability,
             )
         )
+
+    # Only local adapters without a budgeted exact reader use these legacy
+    # exact-path methods. Network adapters always use the budgeted reader, so
+    # do not execute unused legacy descriptors during network audit preflight.
+    if not network_backed and not callable(budgeted_exact_read):
+        streaming_reader_capability = read_port_capability("read_file_streaming")
+        exact_reader_capability = read_port_capability("read_file")
+    read_exact_file_legacy = (
+        streaming_reader_capability
+        if callable(streaming_reader_capability)
+        else exact_reader_capability
+    )
 
     captured_capabilities = {
         "read_file_streaming": streaming_reader_capability,

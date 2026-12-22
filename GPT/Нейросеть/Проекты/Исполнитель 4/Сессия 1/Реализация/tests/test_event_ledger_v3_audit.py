@@ -2639,3 +2639,88 @@ def test_public_v3_local_audit_lazily_captures_budgeted_reader_after_bootstrap()
     assert port.budget_reader_getter_reads == 1
     assert port.budgeted_reads
 
+
+
+def test_network_event_ledger_audit_skips_unused_legacy_and_inventory_capabilities() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class BudgetedOnlyNetworkAuditPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.unused_lookups = {
+                "read_file_streaming": 0,
+                "read_file": 0,
+                "branch_head_with_budget": 0,
+                "iter_file_entries": 0,
+                "read_blob_entry": 0,
+                "iter_paths": 0,
+            }
+            self.budgeted_reads: list[str] = []
+
+        def _reject_unused(self, name: str):
+            self.unused_lookups[name] += 1
+            raise AssertionError(f"unused network capability {name} was resolved")
+
+        @property
+        def read_file_streaming(self):
+            return self._reject_unused("read_file_streaming")
+
+        @property
+        def read_file(self):
+            return self._reject_unused("read_file")
+
+        @property
+        def branch_head_with_budget(self):
+            return self._reject_unused("branch_head_with_budget")
+
+        @property
+        def iter_file_entries(self):
+            return self._reject_unused("iter_file_entries")
+
+        @property
+        def read_blob_entry(self):
+            return self._reject_unused("read_blob_entry")
+
+        @property
+        def iter_paths(self):
+            return self._reject_unused("iter_paths")
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ) -> bytes | None:
+            assert commit_sha == result.commit_sha
+            tree_get_budget.consume()
+            assert request_budget is not None
+            request_budget.consume()
+            self.budgeted_reads.append(exact_path)
+            return delegate.read_file_streaming(commit_sha, exact_path)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = BudgetedOnlyNetworkAuditPort()
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+    )
+
+    assert report.complete is True
+    assert report.event_count == 1
+    assert port.budgeted_reads
+    assert port.unused_lookups == {
+        "read_file_streaming": 0,
+        "read_file": 0,
+        "branch_head_with_budget": 0,
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+        "iter_paths": 0,
+    }
