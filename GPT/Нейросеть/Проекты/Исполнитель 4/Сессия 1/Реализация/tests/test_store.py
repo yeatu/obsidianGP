@@ -4989,3 +4989,309 @@ def test_store_json_object_rejects_non_finite_json_numbers() -> None:
         store._json_object(b'{"value":NaN}', "synthetic object")
     with pytest.raises(MemoryStoreError, match="is not valid UTF-8 JSON"):
         store._json_object(b'{"value":1e10000}', "synthetic object")
+
+
+class _BudgetedNetworkFakeGitDataPort(FakeGitDataPort):
+    def __init__(self):
+        super().__init__()
+        self.network_backed = True
+        self.api_budgets = []
+        self.tree_budgets = []
+        self.commit_budgets = []
+
+    def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+        self.api_budgets.append(request_budget)
+        request_budget.consume()
+        return self.branch_head(branch)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        self.api_budgets.append(request_budget)
+        self.tree_budgets.append(tree_get_budget)
+        self.budgeted_reads.append(
+            (commit_sha, path, tree_get_budget, request_budget)
+        )
+        # Simulate one path-resolution Tree GET and one immutable blob GET.
+        tree_get_budget.consume()
+        request_budget.consume()
+        return self.read_file_streaming(commit_sha, path)
+
+    def commit_files(
+        self,
+        updates,
+        *,
+        expected_head,
+        message,
+        branch=BRANCH,
+        require_trusted_memory_commit=False,
+        request_budget=None,
+    ):
+        self.commit_budgets.append(request_budget)
+        assert request_budget is not None
+        self.branch_head_with_budget(branch, request_budget=request_budget)
+        request_budget.consume()  # Simulated base commit-tree GET.
+        commit_sha = super().commit_files(
+            updates,
+            expected_head=expected_head,
+            message=message,
+            branch=branch,
+            require_trusted_memory_commit=require_trusted_memory_commit,
+            request_budget=request_budget,
+        )
+        readback_tree_budget = store_module.GitTreeRequestBudget(
+            limit=request_budget.limit,
+            purpose="synthetic commit read-back",
+            parent=request_budget,
+        )
+        for path, expected in updates.items():
+            observed = self.read_file_streaming_with_budget(
+                commit_sha,
+                path,
+                tree_get_budget=readback_tree_budget,
+                request_budget=request_budget,
+            )
+            assert observed == expected
+        return commit_sha
+
+
+    class ContradictoryPort:
+        network_backed = False
+        is_network_backed = True
+
+        def read_file_streaming_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class InvalidMarkerPort:
+        network_backed = False
+        is_network_backed = "false"
+
+    class UnmarkedTreeIteratorPort:
+        def iter_file_entries(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class UnmarkedBlobReaderPort:
+        def read_blob_entry(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class HostileClassLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-defined __class__ must not run")
+
+    assert is_network_backed_gitdata_port(ExplicitLocalBudgetPort()) is False
+    assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
+    assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
+    assert is_network_backed_gitdata_port(ContradictoryPort()) is True
+    assert is_network_backed_gitdata_port(InvalidMarkerPort()) is True
+    assert is_network_backed_gitdata_port(UnmarkedTreeIteratorPort()) is True
+    assert is_network_backed_gitdata_port(UnmarkedBlobReaderPort()) is True
+    assert is_network_backed_gitdata_port(HostileClassLocalPort()) is False
+
+def test_authoritative_v1_writer_shares_one_get_budget_per_nested_write_and_retry_scope():
+    port = _BudgetedNetworkFakeGitDataPort()
+    store = MemoryStore(port, max_api_gets=64)
+
+    first = store.append_interaction_record(
+        sample_interaction(),
+        event_id="session-budgeted-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    first_budget = port.commit_budgets[-1]
+    first_api_budgets = tuple(port.api_budgets)
+    first_tree_budgets = tuple(port.tree_budgets)
+
+    second = store.append_interaction_record(
+        sample_interaction("A second synthetic interaction."),
+        event_id="session-budgeted-turn-2",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    second_budget = port.commit_budgets[-1]
+    second_api_budgets = tuple(port.api_budgets[len(first_api_budgets):])
+    second_tree_budgets = tuple(port.tree_budgets[len(first_tree_budgets):])
+
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert port.commits == 2
+    assert port.commit_budgets == [first_budget, second_budget]
+    assert first_budget is not second_budget
+    assert first_api_budgets and all(budget is first_budget for budget in first_api_budgets)
+    assert second_api_budgets and all(budget is second_budget for budget in second_api_budgets)
+    assert first_tree_budgets and all(
+        tree_budget.parent is first_budget for tree_budget in first_tree_budgets
+    )
+    assert second_tree_budgets and all(
+        tree_budget.parent is second_budget for tree_budget in second_tree_budgets
+    )
+    assert first_budget.used > 1
+    assert second_budget.used > 1
+    assert first_budget.used <= first_budget.limit
+    assert second_budget.used <= second_budget.limit
+    assert store.port is port
+
+
+def test_authoritative_v1_writer_keeps_one_get_budget_across_branch_conflict_retry():
+    class ConflictOnceNetworkPort(_BudgetedNetworkFakeGitDataPort):
+        def commit_files(
+            self,
+            updates,
+            *,
+            expected_head,
+            message,
+            branch=BRANCH,
+            require_trusted_memory_commit=False,
+            request_budget=None,
+        ):
+            if not self.force_used:
+                self.commit_budgets.append(request_budget)
+                self.force_used = True
+                raise BranchConflict("synthetic first-attempt conflict")
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+                require_trusted_memory_commit=require_trusted_memory_commit,
+                request_budget=request_budget,
+            )
+
+    port = ConflictOnceNetworkPort()
+    store = MemoryStore(port, max_api_gets=64)
+    result = store.append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-budgeted-retry",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.force_used is True
+    assert port.commits == 1
+    assert len(port.commit_budgets) == 2
+    budget = port.commit_budgets[0]
+    assert budget is not None
+    assert all(item is budget for item in port.commit_budgets)
+    assert port.api_budgets
+    assert all(item is budget for item in port.api_budgets)
+    assert port.tree_budgets
+    assert all(item.parent is budget for item in port.tree_budgets)
+    assert budget.used <= budget.limit
+    assert store.port is port
+
+
+def test_authoritative_v1_writer_fails_closed_before_commit_when_shared_get_budget_exhausts():
+    port = _BudgetedNetworkFakeGitDataPort()
+    store = MemoryStore(port, max_api_gets=4)
+
+    with pytest.raises(MemoryStoreError, match="exact-path read failed or exceeded its shared GET budget"):
+        store.append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-budget-exhausted",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.commits == 0
+    assert port.commit_budgets == []
+    assert port.api_budgets
+    assert all(budget is port.api_budgets[0] for budget in port.api_budgets)
+    assert port.api_budgets[0].used == 4
+    assert port.tree_budgets
+    assert all(tree.parent is port.api_budgets[0] for tree in port.tree_budgets)
+    assert store.port is port
+
+
+@pytest.mark.parametrize("invalid_limit", [True, 0, -1, 4097, 1.5, "10"])
+def test_memory_store_rejects_invalid_shared_get_budget_before_any_operation(invalid_limit):
+    port = _BudgetedNetworkFakeGitDataPort()
+    with pytest.raises(ValueError, match="maximum MemoryStore API GETs"):
+        MemoryStore(port, max_api_gets=invalid_limit)
+
+    assert port.api_budgets == []
+    assert port.tree_budgets == []
+    assert port.commits == 0
+
+
+def test_consume_cli_exposes_authoritative_v1_writer_get_budget():
+    from sfra_memory.cli import _parser
+
+    parser = _parser()
+    common = [
+        "consume",
+        "--request-file", "requests/example.json",
+        "--inbox-root", "/tmp/inbox",
+        "--repository", "yeatu/obsidianGP",
+        "--authenticated-actor", "yeatu",
+    ]
+    defaults = parser.parse_args(common)
+    explicit = parser.parse_args([*common, "--max-api-gets", "37"])
+
+    assert defaults.max_api_gets == 800
+    assert explicit.max_api_gets == 37
+
+def test_v1_store_entrypoints_are_budgeted_without_wrapping_candidate_writers():
+    import ast
+    import inspect
+
+    source = inspect.getsource(store_module.MemoryStore)
+    parsed = ast.parse(source)
+    store_class = next(
+        node for node in parsed.body
+        if isinstance(node, ast.ClassDef) and node.name == "MemoryStore"
+    )
+    methods = {
+        node.name: node
+        for node in store_class.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    def decorator_names(method):
+        return {
+            decorator.id
+            for decorator in method.decorator_list
+            if isinstance(decorator, ast.Name)
+        }
+
+    v1_entrypoints = {
+        "append_record",
+        "append_interaction_record",
+        "append_artifact_payload",
+        "propose_taxonomy",
+        "activate_taxonomy",
+    }
+    candidate_entrypoints = {
+        "append_record_v2",
+        "append_interaction_record_v2",
+        "append_artifact_payload_v2",
+        "append_record_v3",
+        "append_interaction_record_v3",
+        "append_artifact_payload_v3",
+    }
+
+    assert v1_entrypoints <= methods.keys()
+    assert candidate_entrypoints <= methods.keys()
+    assert all(
+        "_budget_v1_memory_store_operation" in decorator_names(methods[name])
+        for name in v1_entrypoints
+    )
+    assert all(
+        "_budget_v1_memory_store_operation" not in decorator_names(methods[name])
+        for name in candidate_entrypoints
+    )
