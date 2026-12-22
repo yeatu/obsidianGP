@@ -5027,6 +5027,64 @@ def test_store_exact_read_skips_unused_network_capabilities_for_explicit_local_p
     assert port.read_paths == [(HEAD_1, CATALOGUE)]
 
 
+def test_v2_writer_classifies_from_one_captured_network_capability_snapshot() -> None:
+    delegate = make_v2_fake_port()
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+            self.read_calls: list[tuple[str, str]] = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                return None
+            if name in {
+                "read_file_streaming_with_budget",
+                "branch_head_with_budget",
+                "iter_file_entries",
+                "read_blob_entry",
+            }:
+                count = self.lookups.get(name, 0) + 1
+                self.lookups[name] = count
+                if count > 1:
+                    raise RuntimeError(f"{name} descriptor was resolved twice")
+                if name == "read_file_streaming_with_budget":
+                    return lambda *_args, **_kwargs: None
+                return None
+            if name == "read_file":
+                def tracked_read(commit_sha, exact_path):
+                    self.read_calls.append((commit_sha, exact_path))
+                    return delegate.read_file(commit_sha, exact_path)
+                return tracked_read
+            return getattr(delegate, name)
+
+    port = OneShotBudgetedReaderPort()
+    original_head = delegate.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate index reads require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-one-shot-network-capability-snapshot",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.lookups == {
+        "read_file_streaming_with_budget": 1,
+        "branch_head_with_budget": 1,
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+    }
+    assert port.read_calls == []
+    assert delegate.head == original_head
+    assert delegate.commits == 0
+
+
 def test_store_rejects_hostile_bytes_subclass_from_direct_adapter_read() -> None:
     class HostileBytes(bytes):
         def __len__(self):
