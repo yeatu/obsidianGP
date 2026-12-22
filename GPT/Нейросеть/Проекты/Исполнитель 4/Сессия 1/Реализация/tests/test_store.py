@@ -4550,3 +4550,53 @@ def test_consume_cli_exposes_authoritative_v1_writer_get_budget():
     assert defaults.max_api_gets == 800
     assert explicit.max_api_gets == 37
 
+def test_v1_store_entrypoints_are_budgeted_without_wrapping_candidate_writers():
+    import ast
+    import inspect
+
+    source = inspect.getsource(store_module.MemoryStore)
+    parsed = ast.parse(source)
+    store_class = next(
+        node for node in parsed.body
+        if isinstance(node, ast.ClassDef) and node.name == "MemoryStore"
+    )
+    methods = {
+        node.name: node
+        for node in store_class.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    def decorator_names(method):
+        return {
+            decorator.id
+            for decorator in method.decorator_list
+            if isinstance(decorator, ast.Name)
+        }
+
+    v1_entrypoints = {
+        "append_record",
+        "append_interaction_record",
+        "append_artifact_payload",
+        "propose_taxonomy",
+        "activate_taxonomy",
+    }
+    candidate_entrypoints = {
+        "append_record_v2",
+        "append_interaction_record_v2",
+        "append_artifact_payload_v2",
+        "append_record_v3",
+        "append_interaction_record_v3",
+        "append_artifact_payload_v3",
+    }
+
+    assert v1_entrypoints <= methods.keys()
+    assert candidate_entrypoints <= methods.keys()
+    assert all(
+        "_budget_v1_memory_store_operation" in decorator_names(methods[name])
+        for name in v1_entrypoints
+    )
+    assert all(
+        "_budget_v1_memory_store_operation" not in decorator_names(methods[name])
+        for name in candidate_entrypoints
+    )
+
