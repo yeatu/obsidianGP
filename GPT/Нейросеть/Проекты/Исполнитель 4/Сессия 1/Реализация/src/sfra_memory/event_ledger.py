@@ -1115,15 +1115,20 @@ def _prepare_payload_chunk_refs(
         raise EventLedgerIndexError("payload chunks do not match the aggregate manifest digest/size")
 
     if transcript_bytes is not None:
+        transcript_raw = bytes(transcript_bytes)
         try:
-            entries = json.loads(bytes(transcript_bytes).decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            entries = json.loads(transcript_raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             raise EventLedgerIndexError("chunked interaction transcript is not valid UTF-8 JSON") from None
-        if (
-            not isinstance(entries, list)
-            or any(not isinstance(item, dict) for item in entries)
-            or canonical_json_bytes(entries) != bytes(transcript_bytes)
+        if not isinstance(entries, list) or any(
+            not isinstance(item, dict) for item in entries
         ):
+            raise EventLedgerIndexError("chunked interaction transcript is not canonical JSON entries")
+        try:
+            canonical_entries = canonical_json_bytes(entries)
+        except (TypeError, ValueError, RecursionError):
+            raise EventLedgerIndexError("chunked interaction transcript is not canonical JSON entries") from None
+        if canonical_entries != transcript_raw:
             raise EventLedgerIndexError("chunked interaction transcript is not canonical JSON entries")
 
     return sorted(refs.values())
@@ -2964,7 +2969,7 @@ def audit_event_ledger_stream(
                 raise ValueError("record schema bytes are not canonical JSON")
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema, format_checker=FormatChecker())
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError, RecursionError):
             raise EventLedgerStreamAuditError(
                 f"required {record_kind} schema is invalid"
             ) from None
@@ -3023,7 +3028,7 @@ def audit_event_ledger_stream(
                     assignment_schema,
                     format_checker=FormatChecker(),
                 )
-            except (EventLedgerIndexError, SchemaError, TypeError, ValueError) as exc:
+            except (EventLedgerIndexError, SchemaError, TypeError, ValueError, RecursionError) as exc:
                 raise EventLedgerStreamAuditError(
                     f"facet-assignment schema is invalid: {type(exc).__name__}"
                 ) from exc
@@ -3054,7 +3059,7 @@ def audit_event_ledger_stream(
                 schema,
                 format_checker=FormatChecker(),
             )
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError, RecursionError):
             raise EventLedgerStreamAuditError("facet taxonomy schema is invalid") from None
 
         initial_bytes = read_exact_file(commit_sha, TAXONOMY_INITIAL_PATH)
@@ -3068,7 +3073,7 @@ def audit_event_ledger_stream(
                 raise ValueError("taxonomy snapshot bytes are not canonical JSON")
             taxonomy_schema_validator.validate(initial)
             validate_taxonomy(initial)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError, RecursionError):
             raise EventLedgerStreamAuditError(
                 "initial facet taxonomy snapshot failed schema or hierarchy validation"
             ) from None
@@ -3122,7 +3127,7 @@ def audit_event_ledger_stream(
             assert taxonomy_schema_validator is not None
             taxonomy_schema_validator.validate(snapshot)
             validate_taxonomy(snapshot)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError, RecursionError):
             raise EventLedgerStreamAuditError(
                 "taxonomy event snapshot failed schema or hierarchy validation"
             ) from None
@@ -3430,7 +3435,7 @@ def audit_event_ledger_stream(
                         )
                     except EventLedgerStreamAuditError:
                         raise
-                    except (EventLedgerIndexError, SchemaError, ValidationError, FacetValidationError, TypeError, ValueError) as exc:
+                    except (EventLedgerIndexError, SchemaError, ValidationError, FacetValidationError, TypeError, ValueError, RecursionError) as exc:
                         raise EventLedgerStreamAuditError(
                             f"facet-assignment event {sequence} failed schema/taxonomy validation: {type(exc).__name__}"
                         ) from exc
