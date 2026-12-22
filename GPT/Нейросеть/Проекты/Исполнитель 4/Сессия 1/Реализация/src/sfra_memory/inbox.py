@@ -223,7 +223,11 @@ def _read_bounded_rejection_text(
         if (
             not stat.S_ISREG(opened.st_mode)
             or opened.st_nlink != 1
-            or metadata_signature(opened) != expected_file_signature
+            or (
+                opened.st_dev,
+                opened.st_ino,
+                opened.st_mode,
+            ) != expected_file_signature[:3]
         ):
             raise InboxPlanError("rejection record must be a single-link regular file")
 
@@ -453,7 +457,7 @@ def _build_inbox_plan_from_root(
     rejection_paths: dict[str, str] = {}
     allowed_directories = {"requests", "payloads", "rejections"}
     directory_identities: dict[str, tuple[int, int]] = {}
-    file_identities: dict[str, tuple[int, int, int, int, int, int]] = {}
+    file_identities: dict[str, tuple[int, int, int, int, int, int, int]] = {}
     tree_entries: list[tuple[str, os.stat_result]] = []
     try:
         tree_iterator = iter(_iter_inbox_tree_entries(root_descriptor))
