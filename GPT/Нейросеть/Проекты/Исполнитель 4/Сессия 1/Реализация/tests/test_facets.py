@@ -1710,6 +1710,68 @@ def test_reopen_transition_allows_new_value_only_after_prior_validity_window_end
         )
 
 
+@pytest.mark.parametrize(
+    ("transition", "state", "origin", "review_outcome"),
+    [
+        ("review", "confirmed", "reviewer", "confirmed"),
+        ("supersession", "superseded", "reviewer", "rejected"),
+        ("reopen", "proposed", "user", None),
+    ],
+)
+def test_assignment_transition_validators_bound_prior_iterables(
+    transition: str,
+    state: str,
+    origin: str,
+    review_outcome: str | None,
+) -> None:
+    event_created_at = "2026-12-09T10:05:00Z"
+    predecessor = assignment(state="proposed")
+    candidate = assignment(state=state)
+    candidate.update({
+        "assignment_id": "sha256:" + "f" * 64,
+        "origin": origin,
+        "created_at": event_created_at,
+        "supersedes": predecessor["assignment_id"],
+        "review": (
+            {
+                "reviewer": "owner",
+                "reviewed_at": event_created_at,
+                "outcome": review_outcome,
+            }
+            if review_outcome is not None
+            else None
+        ),
+    })
+
+    yielded = 0
+
+    def unbounded_prior_history():
+        nonlocal yielded
+        while True:
+            yielded += 1
+            yield predecessor
+
+    validator = {
+        "review": validate_assignment_review_transition,
+        "supersession": validate_assignment_supersession_transition,
+        "reopen": validate_assignment_reopen_transition,
+    }[transition]
+
+    with pytest.raises(
+        FacetValidationError,
+        match="existing facet assignments exceed the configured item-count limit",
+    ):
+        validator(
+            candidate,
+            unbounded_prior_history(),
+            actor_type="user",
+            actor_id="owner",
+            event_created_at=event_created_at,
+        )
+
+    assert yielded == 5_001
+
+
 def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions() -> None:
     confirmed_parent = assignment(state="confirmed")
     confirmed_parent["assignment_id"] = "sha256:" + "a" * 64
