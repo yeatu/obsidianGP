@@ -2343,3 +2343,48 @@ def test_historical_audit_shares_path_byte_budget_between_nodes_and_roots(
     assert second_root_path not in port.blob_reads
     assert all(path in port.blob_reads for path in node_paths)
 
+
+
+def test_historical_audit_snapshots_only_required_local_path_fallback_capabilities() -> None:
+    delegate = populated_fixture()
+    capability_names = {
+        "iter_file_entries",
+        "read_blob_entry",
+        "read_file_streaming_with_budget",
+        "iter_paths",
+        "read_file_streaming",
+        "read_file",
+    }
+
+    class OneShotLocalFallbackPort:
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+
+        def __getattr__(self, name: str):
+            if name not in capability_names:
+                raise AttributeError(name)
+            count = self.lookups.get(name, 0) + 1
+            self.lookups[name] = count
+            if count > 1:
+                raise RuntimeError("local fallback capability was resolved more than once")
+            value = getattr(delegate, name, None)
+            return value if callable(value) else None
+
+    port = OneShotLocalFallbackPort()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert port.lookups == {
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+        "read_file_streaming_with_budget": 1,
+        "iter_paths": 1,
+        "read_file_streaming": 1,
+        "read_file": 1,
+    }
+    assert delegate.reads
