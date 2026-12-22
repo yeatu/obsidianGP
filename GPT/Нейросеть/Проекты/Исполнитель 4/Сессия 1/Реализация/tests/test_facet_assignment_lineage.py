@@ -16,6 +16,7 @@ from sfra_memory.facet_assignment_lineage import (
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
     facet_assignment_cardinality_group_key,
+    facet_assignment_id_key,
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_reference_path,
     facet_assignment_lineage_root_path,
@@ -611,7 +612,7 @@ def test_candidate_v3_cardinality_scan_rejects_missing_group_representative() ->
             return None
 
         def iter_assignment_id_items(self):
-            yield ("assignment-key", "reference-digest")
+            yield (facet_assignment_id_key(existing["assignment_id"]), "reference-digest")
 
         def read_reference(self, _reference_digest):
             return type("Reference", (), {
@@ -814,3 +815,39 @@ def test_lineage_persisted_reference_rejects_hostile_bytes_before_length_or_hash
         reopened.get_assignment_reference(assignment_id)
 
     assert callbacks == []
+
+
+def test_candidate_v3_cardinality_scan_rejects_mismatched_assignment_id_key() -> None:
+    existing = assignment(assignment_id=sha(b"actual-cardinality-assignment"))
+
+    class InconsistentIndex:
+        assignment_id_count = 1
+
+        def get_cardinality_representative(self, _group_key):
+            return None
+
+        def iter_assignment_id_items(self):
+            yield (
+                facet_assignment_id_key(sha(b"different-indexed-assignment")),
+                "reference-digest",
+            )
+
+        def read_reference(self, _reference_digest):
+            return type("Reference", (), {
+                "assignment_sha256": sha(b"actual-cardinality-object"),
+            })()
+
+        def get_reviewed_successor_reference(self, _assignment_id):
+            return None
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="assignment-ID index key does not match",
+    ):
+        validate_cardinality_one_assignment(
+            InconsistentIndex(),  # type: ignore[arg-type]
+            assignment(assignment_id=sha(b"new-cardinality-assignment")),
+            cardinality_one=True,
+            load_assignment=lambda _digest: existing,
+            candidate_v3=True,
+        )
