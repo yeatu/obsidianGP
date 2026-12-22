@@ -89,3 +89,44 @@ def test_persisted_bplus_tree_snapshots_budgeted_reader_before_all_node_loads() 
     assert len(port.read_paths) >= 2
     assert tree_budget.used == len(port.read_paths)
     assert api_budget.used == tree_budget.used
+
+
+@pytest.mark.parametrize("capability", ("iter_file_entries", "read_blob_entry"))
+def test_unmarked_network_blob_capabilities_cannot_use_local_btree_fallback(
+    capability: str,
+) -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+
+    class UnmarkedNetworkBlobPort:
+        def __init__(self) -> None:
+            self.local_reads = 0
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.local_reads += 1
+            return source.nodes.get(source.root.sha256)
+
+        def __getattr__(self, name: str):
+            if name == capability:
+                return self._network_capability
+            raise AttributeError(name)
+
+        def _network_capability(self, *args, **kwargs):
+            raise AssertionError("network-only capability must not be used as local fallback")
+
+    port = UnmarkedNetworkBlobPort()
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+        )
+
+    assert port.local_reads == 0
