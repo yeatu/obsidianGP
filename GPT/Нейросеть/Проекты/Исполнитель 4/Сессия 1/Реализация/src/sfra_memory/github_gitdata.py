@@ -198,6 +198,7 @@ def _validate_api_request_budget_chain(
     current: GitHubGetRequestBudget | None = request_budget
     seen: set[int] = set()
     while current is not None:
+        # The budget is mutable; reject corrupted counters/config before any GET.
         if type(current) is not GitHubGetRequestBudget:
             raise ValueError(
                 "GitHub GET budget chain must contain exact built-in API budgets"
@@ -227,6 +228,7 @@ def _validate_tree_request_budget_chain(
     api_parent: GitHubGetRequestBudget | None = None
     seen: set[int] = set()
     while True:
+        # Validate each mutable scope before it can consume its parent allowance.
         if type(current) is not GitTreeRequestBudget:
             raise ValueError(
                 "Git tree budget chain must contain exact built-in Tree budgets"
