@@ -46,6 +46,7 @@ from .audit_resume_cursor import (
 )
 from .facet_engine import (
     FacetValidationError,
+    assignment_validity_intervals_overlap,
     validate_assignment_review_transition,
     validate_facet_assignment,
     validate_taxonomy,
@@ -70,6 +71,7 @@ from .facet_assignment_lineage import (
     facet_assignment_sequence_key,
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
+    _MAX_CARDINALITY_ASSIGNMENT_SCAN,
 )
 from .github_gitdata import MEMORY_ROOT
 from .payload_chunk_manifest import (
@@ -2397,6 +2399,10 @@ def audit_event_ledger_stream(
                 request_budget=api_request_budget,
                 network_backed=network_backed,
             )
+            if lineage.assignment_id_count > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
+                raise FacetAssignmentLineageError(
+                    "facet-assignment history exceeds the bounded audit replay limit"
+                )
             if (
                 lineage.assignment_event_count != lineage_head["assignment_event_count"]
                 or lineage.assignment_event_count > event_count
@@ -2639,6 +2645,8 @@ def audit_event_ledger_stream(
     facet_assignment_reviews_verified = 0
     facet_assignment_id_entries_verified = 0
     facet_assignment_cardinality_groups_verified = 0
+    # Compact replay state is bounded by the lineage assignment-ID limit.
+    cardinality_active_assignments_by_group: dict[str, dict[str, dict[str, Any]]] = {}
     last_facet_assignment_sequence: int | None = None
     facet_assignment_schema_validator: Any | None = None
     taxonomy_schema_validator: Any | None = None
@@ -3208,35 +3216,22 @@ def audit_event_ledger_stream(
                             "facet-assignment event references a facet absent from its event-time taxonomy"
                         )
                     cardinality_one = facet.get("cardinality") == "one"
-                    try:
-                        group_key = cardinality_group_key_for_assignment(
-                            payload_record,
-                            cardinality_one=cardinality_one,
-                        )
-                        if group_key is not None:
-                            representative = lineage.get_cardinality_representative(group_key)
-                            if representative is None:
-                                raise FacetAssignmentLineageError(
-                                    "cardinality-one assignment has no indexed representative"
-                                )
-                            if representative.sequence == sequence:
-                                if representative.assignment_sha256 != payload_sha:
-                                    raise FacetAssignmentLineageError(
-                                        "cardinality representative does not match its indexed event"
-                                    )
-                                facet_assignment_cardinality_groups_verified += 1
-                            validate_cardinality_one_assignment(
-                                lineage,
-                                payload_record,
-                                cardinality_one=True,
-                                load_assignment=lambda digest: read_assignment_object(digest),
-                                candidate_v3=True,
-                                current_sequence=sequence,
+                    group_key = cardinality_group_key_for_assignment(
+                        payload_record,
+                        cardinality_one=cardinality_one,
+                    )
+                    if group_key is not None:
+                        representative = lineage.get_cardinality_representative(group_key)
+                        if representative is None:
+                            raise EventLedgerStreamAuditError(
+                                "cardinality-one assignment has no indexed representative"
                             )
-                    except FacetAssignmentLineageError as exc:
-                        raise EventLedgerStreamAuditError(
-                            f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
-                        ) from exc
+                        if representative.sequence == sequence:
+                            if representative.assignment_sha256 != payload_sha:
+                                raise EventLedgerStreamAuditError(
+                                    "cardinality representative does not match its indexed event"
+                                )
+                            facet_assignment_cardinality_groups_verified += 1
 
                     assignment_state = payload_record.get("state")
                     if assignment_state in {"confirmed", "rejected", "disputed"}:
@@ -3275,6 +3270,45 @@ def audit_event_ledger_stream(
                                 "reviewed assignment is not the exact unique successor indexed for its predecessor"
                             )
                         facet_assignment_reviews_verified += 1
+
+                        predecessor_group_key = cardinality_group_key_for_assignment(
+                            predecessor,
+                            cardinality_one=cardinality_one,
+                        )
+                        if predecessor_group_key is not None:
+                            active_group = cardinality_active_assignments_by_group.get(
+                                predecessor_group_key
+                            )
+                            if active_group is None or predecessor_id not in active_group:
+                                raise EventLedgerStreamAuditError(
+                                    "facet review predecessor is missing from active cardinality replay"
+                                )
+                            del active_group[predecessor_id]
+
+                    if group_key is not None:
+                        active_group = cardinality_active_assignments_by_group.setdefault(
+                            group_key,
+                            {},
+                        )
+                        value_digest = content_digest(
+                            canonical_json_bytes(payload_record.get("value"))
+                        )
+                        for previous in active_group.values():
+                            if (
+                                previous["value_sha256"] != value_digest
+                                and assignment_validity_intervals_overlap(
+                                    previous,
+                                    payload_record,
+                                )
+                            ):
+                                raise EventLedgerStreamAuditError(
+                                    "single-cardinality facet has overlapping active values"
+                                )
+                        active_group[assignment_id] = {
+                            "value_sha256": value_digest,
+                            "valid_from": payload_record.get("valid_from"),
+                            "valid_until": payload_record.get("valid_until"),
+                        }
 
                     facet_assignment_events_verified += 1
                     last_facet_assignment_sequence = sequence
