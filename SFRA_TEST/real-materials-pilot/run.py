@@ -63,6 +63,17 @@ _MAX_MARKDOWN_LINES_PER_DOCUMENT = 100_000
 _MAX_NODES_PER_DOCUMENT = 100_000
 _MAX_SOURCE_PATH_BYTES = 4096
 _MAX_COLLIDING_DOCUMENT_SAMPLES = 512
+_PILOT_TASK_MARKERS = (
+    "- [ ] ",
+    "- [x] ",
+    "- [X] ",
+    "* [ ] ",
+    "* [x] ",
+    "TODO:",
+    "FIXME:",
+    "TODO —",
+    "FIXME —",
+)
 
 
 
@@ -826,6 +837,50 @@ def require_prior_unfiltered_hit(case_label, query, excluded_paths, prior_case, 
     return matched[0]
 
 
+
+
+def require_prior_unfiltered_non_task_hit(
+    case_label,
+    query,
+    excluded_paths,
+    prior_case,
+    observations,
+    filtered_candidate_items,
+):
+    """Prove the exact prior non-task node disappears when task markers are required."""
+    prior = observations.get(prior_case)
+    if prior is None:
+        raise PilotFailure(case_label + ": prior unfiltered case was not executed")
+    if prior.get("query") != query:
+        raise PilotFailure(case_label + ": prior unfiltered query does not match the filtered query")
+    identity = prior.get("selected_content_identity")
+    if (
+        type(identity) is not tuple
+        or len(identity) != 3
+        or type(identity[0]) is not str
+        or type(identity[1]) is not str
+        or re.fullmatch(r"node_[0-9a-f]{64}", identity[1]) is None
+        or type(identity[2]) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", identity[2]) is None
+    ):
+        raise PilotFailure(case_label + ": prior unfiltered result has no exact selected node identity")
+    try:
+        validate_canonical_source_path(identity[0])
+    except PilotFailure:
+        raise PilotFailure(case_label + ": prior unfiltered selected node path is not canonical") from None
+    if identity[0] in excluded_paths:
+        raise PilotFailure(case_label + ": prior non-task node is also excluded by source path")
+    if prior.get("w1_content_status") != "included":
+        raise PilotFailure(case_label + ": prior non-task node was not included in W1")
+    if prior.get("selected_content_has_task_marker") is not False:
+        raise PilotFailure(case_label + ": prior selected node was not proven free of task markers")
+    current_identities = _verified_content_identities(filtered_candidate_items)
+    if len(current_identities) != len(filtered_candidate_items):
+        raise PilotFailure(case_label + ": filtered SearchVault candidate identity could not be verified")
+    if any(item[:2] == identity[:2] for item in current_identities):
+        raise PilotFailure(case_label + ": literal task-marker filter retained the prior non-task Node ID")
+    return identity[0]
+
 def _retrieval_candidate_projection_items(items):
     """Exclude required dependency/parent context from retrieval-only filters."""
     return [
@@ -1451,15 +1506,26 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                         spec["label"] + ": E2 did not demonstrate filtering of any retrieved non-task source"
                     )
             prior_visible_path = None
+            prior_marker_visible_path = None
             prior_unfiltered_case = spec.get("prior_unfiltered_case")
             if prior_unfiltered_case is not None:
-                prior_visible_path = require_prior_unfiltered_hit(
-                    spec["label"],
-                    spec["query"],
-                    excluded_paths,
-                    prior_unfiltered_case,
-                    unfiltered_observations,
-                )
+                if literal_line_markers:
+                    prior_marker_visible_path = require_prior_unfiltered_non_task_hit(
+                        spec["label"],
+                        spec["query"],
+                        excluded_paths,
+                        prior_unfiltered_case,
+                        unfiltered_observations,
+                        candidate_items,
+                    )
+                else:
+                    prior_visible_path = require_prior_unfiltered_hit(
+                        spec["label"],
+                        spec["query"],
+                        excluded_paths,
+                        prior_unfiltered_case,
+                        unfiltered_observations,
+                    )
             if spec["label"] == "structured-exact-source-exclusion":
                 filtered_hits = excluded_filter_details.get("filtered_hit_count", 0)
                 if isinstance(filtered_hits, bool) or not isinstance(filtered_hits, int) or filtered_hits < 1:
@@ -1504,6 +1570,10 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                     "marker_match_candidates": (
                         candidate_filter_count if literal_line_markers else None
                     ),
+                    "marker_filter_prior_non_task_node_visible_on_all_surfaces": (
+                        prior_marker_visible_path is not None
+                    ),
+                    "marker_filter_prior_non_task_node_path": prior_marker_visible_path,
                     "b1_included_count": len(included_items),
                     "w1_projected_item_count": len(projected_items),
                     "b1_filter_checked_count": b1_filter_count,
@@ -1610,8 +1680,20 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             raise PilotFailure(spec["label"] + ": W1 read_source projection provenance mismatch")
 
         snapshot.verify_current()
+        selected_identities = _verified_content_identities((candidate,))
+        if len(selected_identities) != 1:
+            raise PilotFailure(
+                spec["label"] + ": selected SearchVault result has no exact verified node identity"
+            )
+        from sfra_context_builder.validation import has_literal_task_marker
+        selected_has_task_marker = has_literal_task_marker(
+            candidate.raw_text,
+            _PILOT_TASK_MARKERS,
+        )
         unfiltered_observations[spec["label"]] = {
             "query": spec["query"],
+            "selected_content_identity": selected_identities[0],
+            "selected_content_has_task_marker": selected_has_task_marker,
             "candidate_paths": _source_paths_from_items(candidate_items),
             "b1_paths": _source_paths_from_items(included_items),
             "w1_paths": _source_paths_from_items(search_projection.get("items", [])),
@@ -1893,37 +1975,29 @@ def main():
             "search_budget_tokens": 4000,
         },
         {
+            "label": "harry-potter-character-profile",
+            "query": "Гарри Поттер лидерские качества импульсивность страх неудачи",
+            "expected_path": "персонажи/ученики/Аристократия/Гарри и Адель Поттер/Гарри Поттер.md",
+        },
+        {
             "label": "structured-explicit-task-marker-search",
-            # Reuse a known-positive text search: Harry's profile contains ordinary
-            # hyphen bullets but no literal task markers, so E2 must reject it.
+            # Reuse the exact preceding unfiltered result: Harry's profile contains
+            # ordinary hyphen bullets but no literal task markers, so the marker
+            # filter must remove this same verified Node ID from SearchVault results.
             "query": "Гарри Поттер лидерские качества импульсивность страх неудачи",
             "excluded_paths": [
                 "Хоггвартс/Устройство Хогвартса.md",
                 "разобрать/Не использовать.md",
             ],
-            "literal_line_markers": [
-                "- [ ] ",
-                "- [x] ",
-                "- [X] ",
-                "* [ ] ",
-                "* [x] ",
-                "TODO:",
-                "FIXME:",
-                "TODO —",
-                "FIXME —",
-            ],
+            "literal_line_markers": list(_PILOT_TASK_MARKERS),
+            "prior_unfiltered_case": "harry-potter-character-profile",
             "filter_only": True,
             "search_budget_tokens": 4500,
         },
         {
             "label": "postwar-portal-network",
             "query": "портальная сеть Священные маги Великобритания 1944",
-            "expected_path": "История/великобритания/Великобритании после 1944.md",
-        },
-        {
-            "label": "harry-potter-character-profile",
-            "query": "Гарри Поттер лидерские качества импульсивность страх неудачи",
-            "expected_path": "персонажи/ученики/Аристократия/Гарри и Адель Поттер/Гарри Поттер.md",
+            "expected_path": "История/великобритании/Великобритании после 1944.md",
         },
         {
             "label": "student-memory-intervention-open-questions",

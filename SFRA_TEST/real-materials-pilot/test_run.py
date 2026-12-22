@@ -2139,6 +2139,102 @@ def test_prior_unfiltered_exclusion_rejects_same_path_with_different_node_identi
         require("filtered", "same query", (target,), "unfiltered", observations)
 
 
+def test_prior_task_marker_filter_requires_same_unfiltered_node_to_disappear() -> None:
+    require = _RUNNER_NAMESPACE["require_prior_unfiltered_non_task_hit"]
+    target = "персонажи/ученики/Гарри Поттер.md"
+    raw_text = "Harry profile with ordinary hyphen bullets.\n- ordinary list item\n"
+    digest = _RUNNER_NAMESPACE["sha256_text"](raw_text)
+    identity = (target, "node_" + "a" * 64, digest)
+    observations = {
+        "harry-profile": {
+            "query": "Harry leadership query",
+            "selected_content_identity": identity,
+            "selected_content_has_task_marker": False,
+            "w1_content_status": "included",
+        }
+    }
+
+    assert require(
+        "task-marker-filter",
+        "Harry leadership query",
+        ("excluded.md",),
+        "harry-profile",
+        observations,
+        [],
+    ) == target
+
+
+def test_prior_task_marker_filter_rejects_same_node_remaining_in_candidates() -> None:
+    require = _RUNNER_NAMESPACE["require_prior_unfiltered_non_task_hit"]
+    target = "персонажи/ученики/Гарри Поттер.md"
+    raw_text = "Harry profile without task markers"
+    digest = _RUNNER_NAMESPACE["sha256_text"](raw_text)
+    identity = (target, "node_" + "a" * 64, digest)
+    observations = {
+        "harry-profile": {
+            "query": "same query",
+            "selected_content_identity": identity,
+            "selected_content_has_task_marker": False,
+            "w1_content_status": "included",
+        }
+    }
+    filtered_candidate = {
+        "source_path": target,
+        "node_id": identity[1],
+        "content_hash": digest,
+        "raw_text": raw_text,
+    }
+
+    with pytest.raises(PilotFailure, match="filter retained the prior non-task Node ID"):
+        require(
+            "task-marker-filter",
+            "same query",
+            (),
+            "harry-profile",
+            observations,
+            [filtered_candidate],
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("selected_content_has_task_marker", True),
+        ("w1_content_status", "omitted_too_large"),
+    ],
+)
+def test_prior_task_marker_filter_rejects_unproven_prior_content(field: str, value: object) -> None:
+    require = _RUNNER_NAMESPACE["require_prior_unfiltered_non_task_hit"]
+    identity = ("profile.md", "node_" + "a" * 64, "sha256:" + "b" * 64)
+    prior = {
+        "query": "same query",
+        "selected_content_identity": identity,
+        "selected_content_has_task_marker": False,
+        "w1_content_status": "included",
+    }
+    prior[field] = value
+    observations = {"prior": prior}
+
+    with pytest.raises(PilotFailure, match="not proven|not included"):
+        require("filtered", "same query", (), "prior", observations, [])
+
+
+def test_prior_task_marker_filter_rejects_node_also_removed_by_path_exclusion() -> None:
+    require = _RUNNER_NAMESPACE["require_prior_unfiltered_non_task_hit"]
+    target = "profile.md"
+    identity = (target, "node_" + "a" * 64, "sha256:" + "b" * 64)
+    observations = {
+        "prior": {
+            "query": "same query",
+            "selected_content_identity": identity,
+            "selected_content_has_task_marker": False,
+            "w1_content_status": "included",
+        }
+    }
+
+    with pytest.raises(PilotFailure, match="also excluded by source path"):
+        require("filtered", "same query", (target,), "prior", observations, [])
+
 def test_verified_content_identity_requires_raw_text_to_match_digest() -> None:
     verified = _RUNNER_NAMESPACE["_verified_content_identities"]
     target = "Хоггвартс/Устройство Хогвартса.md"
