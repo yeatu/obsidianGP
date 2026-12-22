@@ -382,6 +382,111 @@ class BudgetedNetworkAuditPort:
         raise AssertionError("network-backed audit must not use unbudgeted read_file")
 
 
+def test_local_memory_audit_uses_one_snapshot_for_branch_inventory_and_file_readers() -> None:
+    delegate = AuditPort()
+
+    class OneShotLocalAuditPort:
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+            self.read_calls = 0
+
+        def _capture(self, name: str, reader):
+            count = self.lookups.get(name, 0) + 1
+            self.lookups[name] = count
+            if count > 1:
+                raise RuntimeError(f"local {name} descriptor was resolved twice")
+            return reader
+
+        @property
+        def branch_head(self):
+            return self._capture("branch_head", delegate.branch_head)
+
+        @property
+        def list_paths(self):
+            return self._capture("list_paths", delegate.list_paths)
+
+        @property
+        def read_file(self):
+            def tracked_read(commit_sha: str, exact_path: str):
+                self.read_calls += 1
+                return delegate.read_file(commit_sha, exact_path)
+            return self._capture("read_file", tracked_read)
+
+        @property
+        def branch_head_with_budget(self):
+            raise AssertionError("explicit local audit must skip budgeted branch reader")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("explicit local audit must skip budgeted exact reader")
+
+        @property
+        def iter_file_entries(self):
+            raise AssertionError("explicit local audit must skip blob-entry iterator")
+
+        @property
+        def read_blob_entry(self):
+            raise AssertionError("explicit local audit must skip blob-entry reader")
+
+    port = OneShotLocalAuditPort()
+    report = MemoryAuditor(port).audit()
+
+    assert report["empty_bootstrap"] is True
+    assert port.lookups == {
+        "branch_head": 1,
+        "list_paths": 1,
+        "read_file": 1,
+    }
+    assert port.read_calls > 0
+    assert delegate.head == INITIAL_HEAD
+
+
+def test_network_memory_audit_snapshots_budgeted_read_capabilities_once() -> None:
+    delegate = BudgetedNetworkAuditPort(AuditPort())
+
+    class OneShotNetworkAuditPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+
+        def __getattr__(self, name: str):
+            if name in {
+                "branch_head_with_budget",
+                "read_file_streaming_with_budget",
+                "iter_file_entries",
+                "read_blob_entry",
+            }:
+                count = self.lookups.get(name, 0) + 1
+                self.lookups[name] = count
+                if count > 1:
+                    raise RuntimeError(f"network {name} descriptor was resolved twice")
+                return getattr(delegate, name, None)
+            return getattr(delegate, name)
+
+    port = OneShotNetworkAuditPort()
+    report = MemoryAuditor(port).audit()
+
+    assert report["empty_bootstrap"] is True
+    assert report["api_gets_used"] == 2 + delegate.blob_reads
+    assert port.lookups == {
+        "branch_head_with_budget": 1,
+        "read_file_streaming_with_budget": 1,
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+    }
+    assert delegate.blob_reads > 0
+    assert delegate.api_budgets
+    assert len({id(budget) for budget in delegate.api_budgets}) == 1
+    assert len(delegate.tree_budgets) == 1
+    tree_budget, api_budget = delegate.tree_budgets[0]
+    assert tree_budget.parent is api_budget
+    assert delegate.api_budgets[0] is api_budget
+
+
 def test_auditor_uses_one_shared_api_budget_for_network_inventory_and_blobs():
     network_port = BudgetedNetworkAuditPort(AuditPort())
 
@@ -1318,3 +1423,356 @@ def test_auditor_rejects_noncanonical_schema_bytes_before_schema_validation() ->
     ):
         MemoryAuditor(port).audit()
 
+@pytest.mark.parametrize(
+    ("total_size", "part_sizes", "expected_error"),
+    [
+        (1, (1, 1), "payload manifest chunk sizes exceed its declared total size"),
+        (2, (1,), "payload manifest chunk sizes do not equal its declared total size"),
+    ],
+    ids=("declared-size-overrun", "declared-size-underrun"),
+)
+def test_auditor_preflights_all_payload_chunk_sizes_before_blob_reads(
+    total_size: int,
+    part_sizes: tuple[int, ...],
+    expected_error: str,
+) -> None:
+    class TrackingPort:
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.reads.append(path)
+            return b"x"
+
+    digests = [f"sha256:{letter * 64}" for letter in ("a", "b", "c")]
+    parts = [
+        {
+            "path": f"memory/v1/artifacts/chunks/{digest.split(':', 1)[1]}.bin",
+            "sha256": digest,
+            "byte_size": byte_size,
+        }
+        for digest, byte_size in zip(digests, part_sizes)
+    ]
+    record = {
+        "payload": {
+            "media_type": "application/octet-stream",
+            "sha256": "sha256:" + "d" * 64,
+            "byte_size": total_size,
+            "parts": parts,
+        }
+    }
+    port = TrackingPort()
+
+    with pytest.raises(MemoryAuditError, match=expected_error):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=port,
+            namespace="artifacts",
+        )
+
+    assert port.reads == []
+
+def test_auditor_preflights_payload_chunk_reference_limit_before_blob_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_CHUNKS", 1)
+
+    class TrackingPort:
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.reads.append(path)
+            return b"x"
+
+    digests = ["sha256:" + letter * 64 for letter in ("a", "b")]
+    record = {
+        "payload": {
+            "media_type": "application/octet-stream",
+            "sha256": "sha256:" + "c" * 64,
+            "byte_size": 2,
+            "parts": [
+                {
+                    "path": f"memory/v1/artifacts/chunks/{digest.split(':', 1)[1]}.bin",
+                    "sha256": digest,
+                    "byte_size": 1,
+                }
+                for digest in digests
+            ],
+        }
+    }
+    port = TrackingPort()
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="payload manifest exceeds the configured chunk reference limit",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=port,
+            namespace="artifacts",
+        )
+
+    assert port.reads == []
+
+def test_auditor_hashes_artifact_chunks_without_assembling_the_full_payload() -> None:
+    import tracemalloc
+
+    from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+
+    chunk_values = [
+        bytes([index]) * MAX_BLOB_BYTES
+        for index in range(12)
+    ]
+    content_digest_value = content_digest(b"".join(chunk_values))
+    descriptors = []
+    files = {}
+    for chunk in chunk_values:
+        digest = content_digest(chunk)
+        path = f"memory/v1/artifacts/chunks/{digest.split(':', 1)[1]}.bin"
+        descriptors.append({
+            "path": path,
+            "sha256": digest,
+            "byte_size": len(chunk),
+        })
+        files[path] = chunk
+    total_size = sum(len(chunk) for chunk in chunk_values)
+    del chunk_values
+
+    class LocalPayloadPort:
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            return files.get(path)
+
+    record = {
+        "payload": {
+            "media_type": "application/octet-stream",
+            "sha256": content_digest_value,
+            "byte_size": total_size,
+            "parts": descriptors,
+        }
+    }
+
+    tracemalloc.start()
+    try:
+        paths = MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=LocalPayloadPort(),
+            namespace="artifacts",
+        )
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert len(paths) == 12
+    # The 6 MiB fixture bytes are allocated before tracing. A whole-payload
+    # join would add another 6 MiB peak; incremental hashing stays far below it.
+    assert peak < 2 * 1024 * 1024
+
+
+
+def test_auditor_rejects_bytes_subclasses_before_bool_or_len_in_exact_reads() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+    class Port:
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            return HostileBytes(b"x")
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="synthetic exact file is empty or exceeds the configured size limit",
+    ):
+        MemoryAuditor(Port())._read(
+            "a" * 40,
+            "memory/v1/synthetic.json",
+            "synthetic exact file",
+        )
+
+
+def test_auditor_rejects_bytes_subclasses_before_payload_chunk_len_or_hash() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+    raw = b"x"
+    digest = content_digest(raw)
+    path = f"memory/v1/artifacts/chunks/{digest.split(':', 1)[1]}.bin"
+
+    class Port:
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            assert exact_path == path
+            return HostileBytes(raw)
+
+    record = {
+        "payload": {
+            "media_type": "application/octet-stream",
+            "sha256": digest,
+            "byte_size": len(raw),
+            "parts": [{"path": path, "sha256": digest, "byte_size": len(raw)}],
+        }
+    }
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="payload chunk integrity verification failed",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=Port(),
+            namespace="artifacts",
+        )
+
+
+
+def test_auditor_json_object_parser_rejects_hostile_bytes_before_bool_len_or_decode():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile auditor bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile auditor bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile auditor bytes decode executed")
+
+    with pytest.raises(MemoryAuditError, match="exact built-in bytes"):
+        MemoryAuditor._json_object(HostileBytes(b"{}"), "hostile document")
+
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+@pytest.mark.parametrize("pinned_commit", [None, "a" * 40])
+def test_memory_auditor_rejects_malformed_network_markers_before_any_io(
+    network_marker: object,
+    is_network_marker: object,
+    pinned_commit: str | None,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.branch_head_reads = 0
+            self.path_inventory_reads = 0
+            self.file_reads = 0
+
+        def branch_head(self, branch=BRANCH):
+            self.branch_head_reads += 1
+            raise AssertionError("malformed network markers must not select local branch-head")
+
+        def list_paths(self, commit_sha, prefix="memory/v1/"):
+            self.path_inventory_reads += 1
+            raise AssertionError("malformed network markers must not select local inventory")
+
+        def read_file(self, commit_sha, path):
+            self.file_reads += 1
+            raise AssertionError("malformed network markers must not select local exact reads")
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        MemoryAuditError,
+        match="network-backed memory audit requires",
+    ):
+        MemoryAuditor(port).audit(pinned_commit)
+
+    assert port.branch_head_reads == 0
+    assert port.path_inventory_reads == 0
+    assert port.file_reads == 0
+
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_memory_auditor_json_object_normalizes_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryAuditError,
+        match="synthetic auditor object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryAuditor._json_object(raw, "synthetic auditor object")
+
+
+def test_memory_auditor_json_object_normalizes_canonical_serialization_recursion(
+    monkeypatch,
+) -> None:
+    import sfra_memory.auditor as auditor_module
+
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic Auditor canonical serialization overflow")
+
+    monkeypatch.setattr(auditor_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        MemoryAuditError,
+        match="synthetic auditor object cannot be represented as canonical JSON",
+    ):
+        MemoryAuditor._json_object(
+            b'{"value":1}',
+            "synthetic auditor object",
+            require_canonical=True,
+        )
+
+
+def test_memory_auditor_schema_loader_normalizes_recursive_schema_walker_failures(
+    monkeypatch,
+) -> None:
+    import sfra_memory.auditor as auditor_module
+
+    def fail_check_schema(*_args, **_kwargs):
+        raise RecursionError("synthetic Auditor schema recursion overflow")
+
+    monkeypatch.setattr(
+        auditor_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+    with pytest.raises(
+        MemoryAuditError,
+        match="interaction-record.schema.json is not a valid JSON Schema",
+    ):
+        MemoryAuditor(AuditPort())._load_schema(
+            INITIAL_HEAD,
+            "interaction-record.schema.json",
+        )
+
+
+def test_memory_auditor_record_validator_normalizes_recursive_schema_walker_failures() -> None:
+    class RecursiveValidator:
+        @staticmethod
+        def validate(_value):
+            raise RecursionError("synthetic record schema recursion overflow")
+
+    with pytest.raises(MemoryAuditError, match="synthetic record failed its versioned schema"):
+        MemoryAuditor._validate(RecursiveValidator(), {}, "synthetic record")

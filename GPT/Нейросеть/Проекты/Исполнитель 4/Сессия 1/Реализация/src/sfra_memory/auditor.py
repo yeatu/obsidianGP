@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -22,8 +23,8 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     GitBlobEntry,
     GitHubGetRequestBudget,
+    GitHubGitDataPort,
     GitTreeRequestBudget,
-    is_network_backed_gitdata_port,
 )
 from .entity_registry_stream import EntityRegistryStreamAudit, EntityRegistryStreamAuditError
 
@@ -99,6 +100,125 @@ class MemoryAuditError(RuntimeError):
     """A memory snapshot failed one or more integrity invariants."""
 
 
+_AUDIT_CAPABILITY_LOOKUP_FAILED = object()
+
+
+def _capture_memory_audit_capability(port: object, name: str) -> Any:
+    try:
+        return getattr(port, name, None)
+    except Exception:
+        return _AUDIT_CAPABILITY_LOOKUP_FAILED
+
+
+def _snapshot_memory_audit_capabilities(port: object) -> tuple[bool, dict[str, Any]]:
+    """Capture network markers and every capability used by one audit exactly once."""
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
+    known_network_backed = (
+        issubclass(type(port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or marker_values_invalid
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in marker_values)
+    )
+    names = (
+        "branch_head_with_budget",
+        "read_file_streaming_with_budget",
+        "iter_file_entries",
+        "read_blob_entry",
+    )
+    capabilities: dict[str, Any] = {}
+    lookup_failed = False
+    if explicitly_local:
+        # Trusted local adapters do not need any REST/Tree-only descriptors.
+        capabilities.update({name: None for name in names})
+        return False, capabilities
+
+    for name in names:
+        value = _capture_memory_audit_capability(port, name)
+        capabilities[name] = value
+        if value is _AUDIT_CAPABILITY_LOOKUP_FAILED:
+            lookup_failed = True
+
+    network_backed = known_network_backed or lookup_failed or any(
+        callable(value) for value in capabilities.values()
+    )
+    return network_backed, capabilities
+
+
+class _SnapshotLocalMemoryAuditPort:
+    """Pin the exact local readers to one immutable Memory audit invocation."""
+
+    network_backed = False
+
+    def __init__(self, source: object, *, capture_branch_head: bool) -> None:
+        self._source = source
+        self._branch_head_reader = None
+        if capture_branch_head:
+            self._branch_head_reader = self._required_reader("branch_head")
+        self._list_paths_reader = self._required_reader("list_paths")
+        self._read_file_reader = self._required_reader("read_file")
+
+    def _required_reader(self, name: str) -> Any:
+        try:
+            reader = getattr(self._source, name, None)
+        except Exception:
+            raise MemoryAuditError(
+                f"local memory audit adapter capability lookup failed: {name}"
+            ) from None
+        if not callable(reader):
+            raise MemoryAuditError(
+                f"local memory audit adapter does not expose a callable {name}()"
+            )
+        return reader
+
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        if not callable(self._branch_head_reader):
+            raise MemoryAuditError("local memory audit branch-head reader was not captured")
+        try:
+            head = self._branch_head_reader(branch)
+        except Exception:
+            raise MemoryAuditError("local memory audit branch-head read failed") from None
+        if type(head) is not str or not _GIT_SHA_RE.fullmatch(head):
+            raise MemoryAuditError("memory commit SHA is invalid")
+        return head
+
+    def list_paths(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+    ) -> Any:
+        try:
+            return self._list_paths_reader(commit_sha, prefix)
+        except Exception:
+            raise MemoryAuditError(
+                "Git-data port cannot enumerate the exact memory snapshot"
+            ) from None
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        try:
+            raw = self._read_file_reader(commit_sha, path)
+        except Exception:
+            raise MemoryAuditError("local memory audit exact-path read failed") from None
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryAuditError("GitData adapter read did not return exact built-in bytes")
+        return raw
+
+
 class _BudgetedMemoryAuditPort:
     """Expose one network snapshot through exact, shared-budget Git blob entries.
 
@@ -110,7 +230,14 @@ class _BudgetedMemoryAuditPort:
 
     network_backed = False
 
-    def __init__(self, source: Any, *, max_api_gets: int) -> None:
+    def __init__(
+        self,
+        source: Any,
+        *,
+        max_api_gets: int,
+        capabilities: dict[str, Any],
+        require_branch_head: bool,
+    ) -> None:
         self._source = source
         self.request_budget = GitHubGetRequestBudget(
             max_api_gets,
@@ -121,26 +248,37 @@ class _BudgetedMemoryAuditPort:
             purpose="Memory snapshot audit Tree traversal",
             parent=self.request_budget,
         )
+        self._branch_head_reader = capabilities.get("branch_head_with_budget")
+        self._entry_iterator = capabilities.get("iter_file_entries")
+        self._blob_reader = capabilities.get("read_blob_entry")
+        if require_branch_head and not callable(self._branch_head_reader):
+            raise MemoryAuditError(
+                "network-backed memory audit requires budgeted branch-head resolution"
+            )
+        if not callable(self._entry_iterator) or not callable(self._blob_reader):
+            raise MemoryAuditError(
+                "network-backed memory audit requires exact Git blob-entry streaming"
+            )
         self._commit_sha: str | None = None
         self._entries: dict[str, GitBlobEntry] | None = None
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
-        try:
-            resolver = getattr(self._source, "branch_head_with_budget", None)
-        except Exception:
+        if not callable(self._branch_head_reader):
             raise MemoryAuditError(
-                "network-backed memory audit capability lookup failed"
-            ) from None
-        if not callable(resolver):
-            raise MemoryAuditError(
-                "network-backed memory audit requires budgeted branch-head resolution"
+                "network-backed memory audit has no captured branch-head resolver"
             )
         try:
-            return resolver(branch, request_budget=self.request_budget)
+            head = self._branch_head_reader(
+                branch,
+                request_budget=self.request_budget,
+            )
         except Exception:
             raise MemoryAuditError(
                 "memory audit branch-head lookup exceeded its shared API GET budget or failed"
             ) from None
+        if type(head) is not str or not _GIT_SHA_RE.fullmatch(head):
+            raise MemoryAuditError("memory commit SHA is invalid")
+        return head
 
     def list_paths(
         self,
@@ -156,22 +294,10 @@ class _BudgetedMemoryAuditPort:
                 raise MemoryAuditError("memory audit attempted to change its pinned commit")
             return tuple(sorted(self._entries))
 
-        try:
-            iterator = getattr(self._source, "iter_file_entries", None)
-            blob_reader = getattr(self._source, "read_blob_entry", None)
-        except Exception:
-            raise MemoryAuditError(
-                "network-backed memory audit capability lookup failed"
-            ) from None
-        if not callable(iterator) or not callable(blob_reader):
-            raise MemoryAuditError(
-                "network-backed memory audit requires exact Git blob-entry streaming"
-            )
-
         entries: dict[str, GitBlobEntry] = {}
         total_path_bytes = 0
         try:
-            for entry in iterator(
+            for entry in self._entry_iterator(
                 commit_sha,
                 prefix,
                 tree_get_budget=self.tree_get_budget,
@@ -247,7 +373,7 @@ class _BudgetedMemoryAuditPort:
         if entry is None:
             return None
         try:
-            raw = self._source.read_blob_entry(
+            raw = self._blob_reader(
                 entry,
                 request_budget=self.request_budget,
             )
@@ -258,6 +384,8 @@ class _BudgetedMemoryAuditPort:
         if type(raw) is not bytes or len(raw) > MAX_BLOB_BYTES:
             raise MemoryAuditError("memory audit blob read returned invalid or oversized bytes")
         return raw
+
+
 
 
 class MemoryAuditor:
@@ -293,6 +421,8 @@ class MemoryAuditor:
         *,
         require_canonical: bool = False,
     ) -> dict[str, Any]:
+        if type(raw) is not bytes:
+            raise MemoryAuditError(f"{label} is not exact built-in bytes")
         try:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
@@ -300,15 +430,17 @@ class MemoryAuditor:
             )
         except MemoryAuditError:
             raise
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise MemoryAuditError(f"{label} is not valid UTF-8 JSON") from None
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise MemoryAuditError(
+                f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+            ) from None
         if not isinstance(value, dict):
             raise MemoryAuditError(f"{label} must be a JSON object")
         if require_canonical:
             try:
                 if canonical_json_bytes(value) != raw:
                     raise MemoryAuditError(f"{label} is not stored in canonical JSON form")
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 raise MemoryAuditError(f"{label} cannot be represented as canonical JSON") from None
         return value
 
@@ -316,7 +448,7 @@ class MemoryAuditor:
         raw = self.port.read_file(head, path)
         if raw is None:
             raise MemoryAuditError(f"required {label} is missing")
-        if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+        if type(raw) is not bytes or len(raw) == 0 or len(raw) > MAX_BLOB_BYTES:
             raise MemoryAuditError(f"{label} is empty or exceeds the configured size limit")
         return raw
 
@@ -335,14 +467,14 @@ class MemoryAuditor:
         try:
             Draft202012Validator.check_schema(schema)
             return Draft202012Validator(schema, format_checker=FormatChecker())
-        except (SchemaError, TypeError, ValueError):
+        except (SchemaError, TypeError, ValueError, RecursionError):
             raise MemoryAuditError(f"{schema_name} is not a valid JSON Schema") from None
 
     @staticmethod
     def _validate(validator: Draft202012Validator, value: Mapping[str, Any], label: str) -> None:
         try:
             validator.validate(value)
-        except (ValidationError, TypeError, ValueError):
+        except (ValidationError, TypeError, ValueError, RecursionError):
             raise MemoryAuditError(f"{label} failed its versioned schema") from None
 
     @staticmethod
@@ -422,8 +554,15 @@ class MemoryAuditor:
             raise MemoryAuditError("payload manifest is invalid or outside configured bounds")
 
         expected_prefix = f"{MEMORY_ROOT}{namespace}/chunks/"
-        chunks: list[bytes] = []
-        paths: set[str] = set()
+        descriptors: list[tuple[str, str, int]] = []
+        declared_size = 0
+
+        # Validate the complete manifest before hydrating any physical blob.
+        # The object itself is blob-bounded, but a small manifest can still
+        # describe many large chunks whose combined size exceeds its declared
+        # payload ceiling. Reject that mismatch before the first chunk GET.
+        if len(parts) > _MAX_CHUNKS:
+            raise MemoryAuditError("payload manifest exceeds the configured chunk reference limit")
         for part in parts:
             if not isinstance(part, Mapping):
                 raise MemoryAuditError("payload chunk descriptor is invalid")
@@ -435,20 +574,35 @@ class MemoryAuditor:
             expected_path = f"{expected_prefix}{digest.split(':', 1)[1]}.bin"
             if path != expected_path or type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
                 raise MemoryAuditError("payload chunk path or size is invalid")
+            if byte_size > total_size - declared_size:
+                raise MemoryAuditError("payload manifest chunk sizes exceed its declared total size")
+            declared_size += byte_size
+            descriptors.append((expected_path, digest, byte_size))
+        if declared_size != total_size:
+            raise MemoryAuditError("payload manifest chunk sizes do not equal its declared total size")
+
+        retain_chunks = namespace == "interactions"
+        chunks: list[bytes] | None = [] if retain_chunks else None
+        payload_hasher = hashlib.sha256()
+        paths: set[str] = set()
+        combined_size = 0
+        for expected_path, digest, byte_size in descriptors:
             chunk = port.read_file(head, expected_path)
-            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
+            if type(chunk) is not bytes or len(chunk) != byte_size or content_digest(chunk) != digest:
                 raise MemoryAuditError("payload chunk integrity verification failed")
-            chunks.append(chunk)
+            payload_hasher.update(chunk)
+            if chunks is not None:
+                chunks.append(chunk)
             paths.add(expected_path)
-        combined_size = sum(len(chunk) for chunk in chunks)
-        combined = b"".join(chunks)
-        if (
-            combined_size != total_size
-            or len(combined) != total_size
-            or content_digest(combined) != expected_total_digest
-        ):
+            combined_size += len(chunk)
+        observed_total_digest = "sha256:" + payload_hasher.hexdigest()
+        if combined_size != total_size or observed_total_digest != expected_total_digest:
             raise MemoryAuditError("complete payload digest or size verification failed")
         if namespace == "interactions":
+            assert chunks is not None
+            combined = b"".join(chunks)
+            if len(combined) != total_size:
+                raise MemoryAuditError("complete payload digest or size verification failed")
             try:
                 entries = json.loads(
                     combined.decode("utf-8", errors="strict"),
@@ -456,13 +610,19 @@ class MemoryAuditor:
                 )
             except MemoryAuditError:
                 raise
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                raise MemoryAuditError("chunked interaction transcript is not valid UTF-8 JSON") from None
-            if (
-                not isinstance(entries, list)
-                or any(not isinstance(item, dict) for item in entries)
-                or canonical_json_bytes(entries) != combined
-            ):
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                ) from None
+            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
+            try:
+                canonical_entries = canonical_json_bytes(entries)
+            except (TypeError, ValueError, RecursionError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript cannot be represented as canonical JSON"
+                ) from None
+            if canonical_entries != combined:
                 raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
         return paths
 
@@ -493,25 +653,49 @@ class MemoryAuditor:
     def audit(self, commit_sha: str | None = None) -> dict[str, Any]:
         """Audit one immutable memory commit and return a deterministic summary."""
 
-        if is_network_backed_gitdata_port(self.port):
-            budgeted_port = _BudgetedMemoryAuditPort(
+        # Validate a caller-supplied commit before resolving any dynamic
+        # adapter descriptor. Invalid identities must not trigger callbacks.
+        if commit_sha is not None and (
+            type(commit_sha) is not str or not _GIT_SHA_RE.fullmatch(commit_sha)
+        ):
+            raise MemoryAuditError("memory commit SHA is invalid")
+
+        # Pin every adapter callable once for this immutable audit. The
+        # wrapper types are module-owned and intentionally bypass re-snapshotting
+        # when the call re-enters MemoryAuditor below.
+        snapshot_port_types = (_BudgetedMemoryAuditPort, _SnapshotLocalMemoryAuditPort)
+        if type(self.port) not in snapshot_port_types:
+            network_backed, capabilities = _snapshot_memory_audit_capabilities(self.port)
+            if network_backed:
+                budgeted_port = _BudgetedMemoryAuditPort(
+                    self.port,
+                    max_api_gets=self.max_api_gets,
+                    capabilities=capabilities,
+                    require_branch_head=commit_sha is None,
+                )
+                report = MemoryAuditor(
+                    budgeted_port,
+                    max_api_gets=self.max_api_gets,
+                ).audit(commit_sha)
+                report["api_gets_used"] = budgeted_port.request_budget.used
+                report["api_gets_limit"] = self.max_api_gets
+                return report
+            local_port = _SnapshotLocalMemoryAuditPort(
                 self.port,
-                max_api_gets=self.max_api_gets,
+                capture_branch_head=commit_sha is None,
             )
-            report = MemoryAuditor(
-                budgeted_port,
+            return MemoryAuditor(
+                local_port,
                 max_api_gets=self.max_api_gets,
             ).audit(commit_sha)
-            report["api_gets_used"] = budgeted_port.request_budget.used
-            report["api_gets_limit"] = self.max_api_gets
-            return report
+
         if commit_sha is None:
             head = self.port.branch_head(MEMORY_BRANCH)
         else:
-            if not isinstance(commit_sha, str) or not _GIT_SHA_RE.fullmatch(commit_sha):
+            if type(commit_sha) is not str or not _GIT_SHA_RE.fullmatch(commit_sha):
                 raise MemoryAuditError("memory commit SHA is invalid")
             head = commit_sha
-        if not isinstance(head, str) or not _GIT_SHA_RE.fullmatch(head):
+        if type(head) is not str or not _GIT_SHA_RE.fullmatch(head):
             raise MemoryAuditError("memory commit SHA is invalid")
 
         try:
