@@ -4852,3 +4852,27 @@ def test_v1_facet_assignment_append_rejects_duplicate_keys_in_pinned_taxonomy_be
     assert port.head == original_head
     assert len(port.snapshots) == before_snapshot_count
     assert port.commits == before_commit_count
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"value":1,"value":2}',
+        b'{\n  "value": 1\n}\n',
+    ],
+    ids=("duplicate-object-key", "noncanonical-whitespace"),
+)
+def test_memory_store_json_object_rejects_noncanonical_persisted_bytes(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="persisted test object is not canonical JSON",
+    ):
+        MemoryStore._json_object(raw, "persisted test object")
+
+
+def test_memory_store_json_object_accepts_exact_canonical_persisted_bytes() -> None:
+    raw = canonical_json_bytes({"value": 1, "nested": {"enabled": True}})
+    assert MemoryStore._json_object(raw, "persisted test object") == {
+        "value": 1,
+        "nested": {"enabled": True},
+    }
+
