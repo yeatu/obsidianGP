@@ -3460,3 +3460,21 @@ def test_v3_empty_inventory_classifies_from_the_captured_iterator() -> None:
     assert port.iterator_lookups == 1
     assert delegate.read_paths == []
     assert delegate.commits == 0
+
+
+
+def test_network_gitdata_classifier_short_circuits_after_first_capability() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class ShortCircuitPort:
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                return lambda *_args, **_kwargs: None
+            raise AssertionError(
+                f"later adapter descriptor must not be queried after network detection: {name}"
+            )
+
+    assert is_network_backed_gitdata_port(ShortCircuitPort()) is True
+
