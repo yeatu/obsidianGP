@@ -3347,3 +3347,116 @@ def test_v3_store_normalizes_unreadable_candidate_write_capability_before_io():
     assert "untrusted " not in str(exc.value)
     assert calls == []
     assert delegate.commits == 0
+
+def test_v3_exact_path_reader_classifies_from_the_captured_budgeted_reader() -> None:
+    delegate = _candidate_port()
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_reader_lookups += 1
+                if self.budgeted_reader_lookups == 1:
+                    return lambda *_args, **_kwargs: None
+                return None
+            if name in {"branch_head_with_budget", "iter_file_entries", "read_blob_entry"}:
+                return None
+            return getattr(delegate, name)
+
+    port = OneShotBudgetedReaderPort()
+    store = MemoryStore(port)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 exact-path reads require the shared Tree/API GET budget pair",
+    ):
+        v3_store_module._read_exact(
+            store,
+            HEAD_1,
+            v3_store_module._CATALOGUE_PATH,
+        )
+
+    assert port.budgeted_reader_lookups == 1
+    assert delegate.read_paths == []
+    assert delegate.budgeted_reads == []
+
+
+def test_v3_writer_classifies_from_the_captured_branch_head_capability() -> None:
+    delegate = _candidate_port()
+
+    class OneShotBranchHeadPort:
+        def __init__(self) -> None:
+            self.branch_reader_lookups = 0
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                return None
+            if name == "branch_head_with_budget":
+                self.branch_reader_lookups += 1
+                if self.branch_reader_lookups == 1:
+                    return delegate.branch_head_with_budget
+                return None
+            if name in {"iter_file_entries", "read_blob_entry"}:
+                return None
+            return getattr(delegate, name)
+
+    port = OneShotBranchHeadPort()
+    original_head = delegate.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 writes require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-one-shot-branch-budget-reader", sample_interaction(), {})
+        )
+
+    assert port.branch_reader_lookups == 1
+    assert delegate.head == original_head
+    assert delegate.commits == 0
+    assert delegate.read_paths == []
+    assert delegate.budgeted_reads == []
+    assert delegate.budgeted_branch_head_reads == []
+
+
+def test_v3_empty_inventory_classifies_from_the_captured_iterator() -> None:
+    delegate = _candidate_port()
+
+    class OneShotIteratorPort:
+        def __init__(self) -> None:
+            self.iterator_lookups = 0
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name in {"read_file_streaming_with_budget", "branch_head_with_budget", "read_blob_entry"}:
+                return None
+            if name == "iter_file_entries":
+                self.iterator_lookups += 1
+                if self.iterator_lookups == 1:
+                    return delegate.iter_file_entries
+                return None
+            return getattr(delegate, name)
+
+    port = OneShotIteratorPort()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed empty EventLedger namespace inventory requires the shared Tree/API GET budget pair",
+    ):
+        v3_store_module._verify_empty_ledger_namespace_inventory(
+            MemoryStore(port),
+            HEAD_1,
+            None,
+            None,
+        )
+
+    assert port.iterator_lookups == 1
+    assert delegate.read_paths == []
+    assert delegate.commits == 0
