@@ -2239,10 +2239,13 @@ def audit_event_ledger_stream(
             if explicitly_local and not inventory_requested
             else getattr(original_port, "read_file_streaming_with_budget", None)
         )
-        if not explicit_network_marker or inventory_requested:
+        if not explicitly_local and (
+            not explicit_network_marker or inventory_requested
+        ):
             capability_snapshot["branch_head_with_budget"] = getattr(
-                port, "branch_head_with_budget", None
+                original_port, "branch_head_with_budget", None
             )
+        if not explicit_network_marker or inventory_requested:
             capability_snapshot["iter_file_entries"] = getattr(
                 original_port, "iter_file_entries", None
             )
@@ -2286,6 +2289,11 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "EventLedger audit adapter capability lookup failed"
             ) from None
+    read_exact_file_legacy = (
+        capability_snapshot["read_file_streaming"]
+        if callable(capability_snapshot["read_file_streaming"])
+        else capability_snapshot["read_file"]
+    )
     if (
         inventory_requested
         and not network_backed
