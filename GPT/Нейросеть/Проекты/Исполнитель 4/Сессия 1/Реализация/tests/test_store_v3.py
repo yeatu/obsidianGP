@@ -22,6 +22,10 @@ from sfra_memory.payload_chunk_manifest import (
 )
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FacetAssignmentLineageIndex,
+)
 from sfra_memory.store import MemoryStore, MemoryStoreError
 from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
@@ -39,6 +43,8 @@ from test_store import (
     _install_candidate_knowledge_schema,
     _candidate_entity_record,
     _candidate_relation_record,
+    seed_candidate_assignment_environment,
+    make_candidate_assignment,
 )
 
 
@@ -2540,3 +2546,257 @@ def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_v
         append_knowledge(entity_a, "store-v3-knowledge-entity-a", "entity")
     assert port.head == corrupted_commit
     assert port.commits == before_replay_commits
+
+
+def _seed_v3_assignment_environment(port) -> str:
+    # The streaming Auditor replays taxonomy from the canonical sfra.core v1
+    # draft. Keep a compact synthetic facet fixture, pinned to this exact hash.
+    seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    taxonomy["status"] = "draft"
+    taxonomy["review"] = None
+    taxonomy["description"] = "Synthetic sfra.core v1 draft for candidate V3 assignment tests."
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(snapshot[catalogue_path])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    catalogue["taxonomy"]["status"] = "draft"
+    snapshot[catalogue_path] = canonical_json_bytes(catalogue)
+    return taxonomy_sha
+
+
+def _v3_assignment_with_taxonomy(taxonomy_sha, **kwargs):
+    assignment = make_candidate_assignment(**kwargs)
+    assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    return assignment
+
+
+def _v3_assignment_args(assignment, event_id, *, actor_type="assistant", actor_id="model"):
+    return {
+        "record": assignment,
+        "record_kind": "facet_assignment",
+        "event_id": event_id,
+        "actor_type": actor_type,
+        "actor_id": actor_id,
+        "created_at": assignment["created_at"],
+        "target_type": "facet_assignment",
+    }
+
+
+def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_anchor() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    proposal_args = _v3_assignment_args(proposal, "store-v3-facet-proposal")
+    proposed = store.append_record_v3(**proposal_args)
+    assert proposed.sequence == 1
+
+    first_snapshot = port.snapshots[proposed.commit_sha]
+    assert first_snapshot[proposed.object_path] == canonical_json_bytes(proposal)
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in first_snapshot
+    first_sidecar = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    first_event_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert first_sidecar["event_count"] == 1
+    assert first_sidecar["assignment_event_count"] == 1
+    assert first_sidecar["event_ledger_root_sha256"] == first_event_head["root_sha256"]
+
+    replay = store.append_record_v3(**proposal_args)
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == proposed.commit_sha
+    assert replay.event_sha256 == proposed.event_sha256
+    assert len(port.snapshots) == 2
+
+    interaction = store.append_record_v3(
+        **_append_args(
+            "store-v3-interaction-between-assignment-events",
+            sample_interaction("non-assignment event refreshes V3 lineage anchor"),
+        )
+    )
+    middle_snapshot = port.snapshots[interaction.commit_sha]
+    middle_sidecar = json.loads(middle_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    middle_event_head = json.loads(middle_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert interaction.sequence == 2
+    assert middle_sidecar["event_count"] == 2
+    assert middle_sidecar["assignment_event_count"] == 1
+    assert middle_sidecar["event_ledger_root_sha256"] == middle_event_head["root_sha256"]
+    assert middle_sidecar["event_ledger_root_sha256"] != first_sidecar["event_ledger_root_sha256"]
+
+    review_time = "2026-12-09T10:15:00Z"
+    review = dict(proposal)
+    review.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    review["assignment_id"] = logical_record_id(review, "assignment_id")
+    review_args = _v3_assignment_args(
+        review,
+        "store-v3-facet-review",
+        actor_type="user",
+        actor_id="owner",
+    )
+    reviewed = store.append_record_v3(**review_args)
+    final_snapshot = port.snapshots[reviewed.commit_sha]
+    final_event = json.loads(final_snapshot[event_record_path(reviewed.event_sha256)])
+    final_sidecar = json.loads(final_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    final_event_head = json.loads(final_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert reviewed.sequence == 3
+    assert final_event["event_type"] == "facet_assignment_reviewed"
+    assert final_sidecar["event_count"] == 3
+    assert final_sidecar["assignment_event_count"] == 2
+    assert final_sidecar["event_ledger_root_sha256"] == final_event_head["root_sha256"]
+
+    lineage_root = final_snapshot[final_sidecar["lineage_root_path"]]
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        reviewed.commit_sha,
+        lineage_root,
+    )
+    successor = lineage.get_reviewed_successor_reference(proposal["assignment_id"])
+    assert successor is not None
+    assert successor.assignment_sha256 == reviewed.object_sha256
+    assert successor.sequence == 3
+
+    before_replay_commits = port.commits
+    before_replay_snapshots = len(port.snapshots)
+    review_replay = store.append_record_v3(**review_args)
+    assert review_replay.idempotent_replay is True
+    assert review_replay.commit_sha == reviewed.commit_sha
+    assert review_replay.sequence == reviewed.sequence
+    assert port.commits == before_replay_commits
+    assert len(port.snapshots) == before_replay_snapshots
+
+    page = MemoryReader(port).read_catalogue_page(
+        "facet_assignments",
+        limit=10,
+        commit_sha=reviewed.commit_sha,
+    )
+    assert len(page["items"]) == 2
+    assert set(page["items"]) == {proposed.object_sha256, reviewed.object_sha256}
+
+    audited = audit_event_ledger_stream(
+        port,
+        reviewed.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.facet_assignment_reference_file_count == 2
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.catalogue_object_files_verified == 3
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 2,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_history() -> None:
+    port = _candidate_port()
+    store = MemoryStore(port)
+    history_scans: list[int] = []
+    original_scan = store._candidate_event_history_has_facet_assignments
+
+    def track_history_scan(head, event_pair):
+        history_scans.append(event_pair.event_count)
+        return original_scan(head, event_pair)
+
+    store._candidate_event_history_has_facet_assignments = track_history_scan
+
+    legacy = store.append_record_v3(
+        **_append_args(
+            "store-v3-legacy-no-lineage-sidecar",
+            sample_interaction("legacy ordinary V3 event predating lineage sidecar"),
+        )
+    )
+    legacy_sidecar = port.read_file(
+        legacy.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    assert legacy_sidecar is not None
+    legacy_head_without_sidecar = port.commit_files(
+        {},
+        expected_head=legacy.commit_sha,
+        message="synthetic legacy V3 descendant without lineage sidecar",
+        remove_paths=(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,),
+    )
+    assert legacy_head_without_sidecar != legacy.commit_sha
+    history_scans.clear()
+
+    first = store.append_record_v3(
+        **_append_args(
+            "store-v3-empty-lineage-bootstrap-first",
+            sample_interaction("first append upgrades legacy lineage state"),
+        )
+    )
+    first_snapshot = port.snapshots[first.commit_sha]
+    first_sidecar = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    first_event_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert first.sequence == 2
+    assert first_sidecar["event_count"] == 2
+    assert first_sidecar["assignment_event_count"] == 0
+    assert first_sidecar["event_ledger_root_sha256"] == first_event_head["root_sha256"]
+    root_sha = first_sidecar["lineage_root_sha256"]
+    assert history_scans == [1]
+
+    second = store.append_record_v3(
+        **_append_args(
+            "store-v3-empty-lineage-bootstrap-second",
+            sample_interaction("second append reuses the bootstrapped empty lineage"),
+        )
+    )
+    second_snapshot = port.snapshots[second.commit_sha]
+    second_sidecar = json.loads(second_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    second_event_head = json.loads(second_snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert second.sequence == 3
+    assert second_sidecar["event_count"] == 3
+    assert second_sidecar["assignment_event_count"] == 0
+    assert second_sidecar["lineage_root_sha256"] == root_sha
+    assert second_sidecar["event_ledger_root_sha256"] == second_event_head["root_sha256"]
+    assert history_scans == [1]
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        second.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.facet_assignment_events_verified == 0
+    assert audited.facet_assignment_reference_file_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 3
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 3,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
