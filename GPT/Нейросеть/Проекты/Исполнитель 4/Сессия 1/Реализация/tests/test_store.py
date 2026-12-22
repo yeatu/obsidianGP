@@ -4852,3 +4852,71 @@ def test_v1_facet_assignment_append_rejects_duplicate_keys_in_pinned_taxonomy_be
     assert port.head == original_head
     assert len(port.snapshots) == before_snapshot_count
     assert port.commits == before_commit_count
+
+
+def test_facet_review_rejects_duplicate_keys_in_existing_assignment_object() -> None:
+    port = FakeGitDataPort()
+    record = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "assignment_id": "placeholder",
+    }
+    record["assignment_id"] = logical_record_id(record, "assignment_id")
+    raw = canonical_json_bytes(record)
+    assert b'"format":"sfra.facet-assignment.v1"' in raw
+    ambiguous = raw.replace(
+        b'"format":"sfra.facet-assignment.v1"',
+        b'"format":"sfra.legacy-facet-assignment.v1","format":"sfra.facet-assignment.v1"',
+        1,
+    )
+    digest = content_digest(ambiguous)
+    path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    port.snapshots[port.head][path] = ambiguous
+    catalogue = {"facet_assignments": [digest]}
+    incoming = {"state": "confirmed"}
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet review predecessor assignment is not canonical JSON",
+    ):
+        MemoryStore(port)._validate_facet_assignment_review_append(
+            port.head,
+            catalogue,
+            incoming,
+            actor_type="user",
+            actor_id="owner",
+            event_created_at="2026-12-09T12:00:00Z",
+        )
+
+
+def test_entity_registry_rejects_duplicate_keys_in_existing_knowledge_object() -> None:
+    port = FakeGitDataPort()
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "entity",
+        "record_id": "placeholder",
+    }
+    record["record_id"] = logical_record_id(record, "record_id")
+    raw = canonical_json_bytes(record)
+    assert b'"format":"sfra.knowledge-record.v1"' in raw
+    ambiguous = raw.replace(
+        b'"format":"sfra.knowledge-record.v1"',
+        b'"format":"sfra.legacy-knowledge-record.v1","format":"sfra.knowledge-record.v1"',
+        1,
+    )
+    digest = content_digest(ambiguous)
+    path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    port.snapshots[port.head][path] = ambiguous
+    catalogue = {"knowledge_records": [digest]}
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="existing knowledge record is not canonical JSON",
+    ):
+        MemoryStore(port)._validate_entity_registry_append(
+            port.head,
+            catalogue,
+            {"record_kind": "entity"},
+        )
+
