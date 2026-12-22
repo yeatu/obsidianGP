@@ -99,54 +99,58 @@ def _read_exact(
     network_backed: bool = False,
     tree_get_budget: GitTreeRequestBudget | None = None,
     request_budget: GitHubGetRequestBudget | None = None,
+    budgeted_reader: Any | None = None,
+    streaming_reader: Any | None = None,
+    exact_reader: Any | None = None,
 ) -> bytes | None:
+    # Capability values are captured once by audit_catalogue_object_files().
+    # Resolving a dynamic property here for every catalogue root/object would
+    # permit it to change between preflight and the actual immutable read.
     if network_backed:
         if tree_get_budget is None:
             raise CatalogueObjectAuditError(
                 "network-backed catalogue object reads require the invocation Tree GET budget"
             )
-        reader = _callable_capability(
-            port,
-            "read_file_streaming_with_budget",
-            label="network-backed catalogue object read",
-        )
-        if reader is None:
+        if not callable(budgeted_reader):
             raise CatalogueObjectAuditError(
                 "network-backed catalogue object reads require read_file_streaming_with_budget()"
             )
         try:
             if request_budget is None:
-                raw = reader(commit_sha, path, tree_get_budget=tree_get_budget)
+                raw = budgeted_reader(
+                    commit_sha,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                )
             else:
-                raw = reader(
+                raw = budgeted_reader(
                     commit_sha,
                     path,
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
                 )
-        except CatalogueObjectAuditError:
-            raise
-        except Exception as exc:
+        except Exception:
             raise CatalogueObjectAuditError(
                 "bounded exact-commit catalogue object read failed"
-            ) from exc
-    else:
-        reader = _callable_capability(
-            port,
-            "read_file_streaming",
-            label="local catalogue object read",
-        )
-        if reader is None:
-            reader = _callable_capability(
-                port,
-                "read_file",
-                label="local catalogue object read",
-            )
-        if reader is None:
+            ) from None
+    elif callable(streaming_reader):
+        try:
+            raw = streaming_reader(commit_sha, path)
+        except Exception:
             raise CatalogueObjectAuditError(
-                "local catalogue object adapter does not expose a callable exact-file reader"
-            )
-        raw = reader(commit_sha, path)
+                "local catalogue object streaming read failed"
+            ) from None
+    elif callable(exact_reader):
+        try:
+            raw = exact_reader(commit_sha, path)
+        except Exception:
+            raise CatalogueObjectAuditError(
+                "local catalogue object exact-file read failed"
+            ) from None
+    else:
+        raise CatalogueObjectAuditError(
+            "local catalogue object adapter does not expose a callable exact-file reader"
+        )
     if raw is not None and type(raw) is not bytes:
         raise CatalogueObjectAuditError(
             "exact-commit catalogue object read did not return exact bytes"
@@ -217,6 +221,10 @@ def _iter_object_file_readers(
     network_backed: bool = False,
     tree_get_budget: GitTreeRequestBudget | None = None,
     request_budget: GitHubGetRequestBudget | None = None,
+    entry_iterator: Any | None = None,
+    blob_reader: Any | None = None,
+    iter_paths: Any | None = None,
+    exact_read: Callable[[str, str], bytes | None] | None = None,
 ):
     """Yield validated exact-commit object paths with deferred blob readers.
 
@@ -224,16 +232,7 @@ def _iter_object_file_readers(
     budget before invoking each reader, and can inspect one next path without
     hydrating its blob when deciding whether a batch cursor is necessary.
     """
-    entry_iterator = _callable_capability(
-        port,
-        "iter_file_entries",
-        label="catalogue object inventory",
-    )
-    blob_reader = _callable_capability(
-        port,
-        "read_blob_entry",
-        label="catalogue object inventory",
-    )
+    # Use the audit-wide capability snapshot supplied by the caller.
     has_iterator = entry_iterator is not None
     has_reader = blob_reader is not None
     if has_iterator != has_reader:
@@ -295,10 +294,15 @@ def _iter_object_file_readers(
                 current_entry=entry,
                 expected_size=size,
             ) -> bytes:
-                if request_budget is None:
-                    raw = blob_reader(current_entry)
-                else:
-                    raw = blob_reader(current_entry, request_budget=request_budget)
+                try:
+                    if request_budget is None:
+                        raw = blob_reader(current_entry)
+                    else:
+                        raw = blob_reader(current_entry, request_budget=request_budget)
+                except Exception:
+                    raise CatalogueObjectAuditError(
+                        "exact-commit object blob read failed"
+                    ) from None
                 if type(raw) is not bytes or (
                     expected_size is not None and len(raw) != expected_size
                 ):
@@ -310,19 +314,18 @@ def _iter_object_file_readers(
             yield object_path, read_blob
         return
 
-    iter_paths = _callable_capability(
-        port,
-        "iter_paths",
-        label="catalogue object inventory",
-    )
     if iter_paths is None:
         raise CatalogueObjectAuditError(
             "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
         )
     for object_path in iter_paths(commit_sha, OBJECT_DIRECTORY_PREFIX):
         _validate_object_directory_path(object_path)
-        yield object_path, lambda current_path=object_path: _read_exact(
-            port, commit_sha, current_path
+        if exact_read is None:
+            raise CatalogueObjectAuditError(
+                "catalogue object audit exact-read snapshot is unavailable"
+            )
+        yield object_path, lambda current_path=object_path: exact_read(
+            commit_sha, current_path
         )
 
 
@@ -362,7 +365,145 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
     if type(network_backed) is not bool:
         raise CatalogueObjectAuditError("catalogue object audit network-backed flag must be boolean")
-    network_backed = network_backed or is_network_backed_gitdata_port(port)
+
+    # Snapshot markers before network-only capabilities. An explicit local
+    # marker is the trusted opt-out used by in-memory adapters and must not
+    # require descriptors for REST/Tree methods they never call.
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+    known_network_backed = (
+        issubclass(type(port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in marker_values)
+    )
+    capabilities: dict[str, Any] = {}
+    capability_lookup_failed = False
+
+    def capture(name: str) -> Any:
+        nonlocal capability_lookup_failed
+        try:
+            value = getattr(port, name, None)
+        except Exception:
+            capability_lookup_failed = True
+            return None
+        return value if callable(value) else None
+
+    if network_backed or known_network_backed or not explicitly_local:
+        for name in (
+            "read_file_streaming_with_budget",
+            "branch_head_with_budget",
+            "iter_file_entries",
+            "read_blob_entry",
+        ):
+            capabilities[name] = capture(name)
+    else:
+        # The local blob-entry interface is optional. If either descriptor is
+        # unreadable, disable the pair and use the exact-path inventory fallback.
+        local_entry_error = False
+        for name in ("iter_file_entries", "read_blob_entry"):
+            try:
+                value = getattr(port, name, None)
+            except Exception:
+                local_entry_error = True
+                value = None
+            capabilities[name] = value if callable(value) else None
+        if local_entry_error:
+            capabilities["iter_file_entries"] = None
+            capabilities["read_blob_entry"] = None
+        capabilities["read_file_streaming_with_budget"] = None
+        capabilities["branch_head_with_budget"] = None
+
+    capability_values = tuple(
+        capabilities.get(name)
+        for name in (
+            "read_file_streaming_with_budget",
+            "branch_head_with_budget",
+            "iter_file_entries",
+            "read_blob_entry",
+        )
+    )
+    classified_network_backed = is_network_backed_gitdata_port(
+        port,
+        marker_values=tuple(marker_values),
+        capability_values=capability_values,
+        marker_lookup_failed=marker_lookup_failed,
+        capability_lookup_failed=capability_lookup_failed,
+    )
+    network_backed = network_backed or classified_network_backed
+
+    if network_backed and capability_lookup_failed:
+        raise CatalogueObjectAuditError(
+            "catalogue object audit adapter capability lookup failed"
+        )
+
+    if network_backed:
+        streaming_reader = None
+        exact_reader = None
+        budgeted_reader = capabilities.get("read_file_streaming_with_budget")
+    else:
+        try:
+            streaming_reader = capture("read_file_streaming")
+        except Exception:
+            streaming_reader = None
+        # A local streaming capability is optional; the direct exact reader is
+        # the fallback when the streaming getter is absent or unreadable.
+        try:
+            exact_reader = getattr(port, "read_file", None)
+        except Exception:
+            exact_reader = None
+        exact_reader = exact_reader if callable(exact_reader) else None
+        budgeted_reader = None
+
+    entry_iterator = capabilities.get("iter_file_entries")
+    blob_reader = capabilities.get("read_blob_entry")
+    if (entry_iterator is not None) != (blob_reader is not None):
+        raise CatalogueObjectAuditError(
+            "object audit adapter exposes an incomplete blob-entry streaming interface"
+        )
+    if network_backed and entry_iterator is None:
+        raise CatalogueObjectAuditError(
+            "network-backed catalogue object audit requires iter_file_entries() and read_blob_entry()"
+        )
+    if network_backed and (
+        tree_get_budget is None
+        or request_budget is None
+        or not callable(budgeted_reader)
+    ):
+        raise CatalogueObjectAuditError(
+            "network-backed catalogue object audit requires a linked API/Tree GET budget pair and read_file_streaming_with_budget()"
+        )
+
+    if network_backed:
+        iter_paths = None
+    else:
+        iter_paths = capture("iter_paths")
+        if iter_paths is None and entry_iterator is None:
+            raise CatalogueObjectAuditError(
+                "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
+            )
+
+    def exact_read(commit: str, exact_path: str) -> bytes | None:
+        return _read_exact(
+            port,
+            commit,
+            exact_path,
+            network_backed=network_backed,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
+            streaming_reader=streaming_reader,
+            exact_reader=exact_reader,
+        )
     if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
         raise CatalogueObjectAuditError("catalogue object audit Tree GET budget is invalid")
     if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
@@ -411,53 +552,7 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError(
             "budgeted catalogue object audit requires a full-inventory capacity preflight"
         )
-    entry_iterator = _callable_capability(
-        port,
-        "iter_file_entries",
-        label="catalogue object audit",
-    )
-    blob_reader = _callable_capability(
-        port,
-        "read_blob_entry",
-        label="catalogue object audit",
-    )
-    if (entry_iterator is not None) != (blob_reader is not None):
-        raise CatalogueObjectAuditError(
-            "object audit adapter exposes an incomplete blob-entry streaming interface"
-        )
-    if network_backed and entry_iterator is None:
-        raise CatalogueObjectAuditError(
-            "network-backed catalogue object audit requires iter_file_entries() and read_blob_entry()"
-        )
-    if network_backed and (
-        tree_get_budget is None
-        or request_budget is None
-        or _callable_capability(
-            port,
-            "read_file_streaming_with_budget",
-            label="network-backed catalogue object audit",
-        ) is None
-    ):
-        raise CatalogueObjectAuditError(
-            "network-backed catalogue object audit requires a linked API/Tree GET budget pair and read_file_streaming_with_budget()"
-        )
-    if entry_iterator is None and _callable_capability(
-        port,
-        "iter_paths",
-        label="catalogue object audit",
-    ) is None:
-        raise CatalogueObjectAuditError(
-            "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
-        )
-
-    catalogue_bytes = _read_exact(
-        port,
-        commit_sha,
-        CATALOGUE_V2_PATH,
-        network_backed=network_backed,
-        tree_get_budget=tree_get_budget,
-        request_budget=request_budget,
-    )
+    catalogue_bytes = exact_read(commit_sha, CATALOGUE_V2_PATH)
     if catalogue_bytes is None or not 0 < len(catalogue_bytes) <= MAX_BLOB_BYTES:
         raise CatalogueObjectAuditError("candidate v2 catalogue is missing, empty or oversized")
     catalogue = _strict_json_object(catalogue_bytes, "candidate v2 catalogue")
@@ -474,18 +569,7 @@ def audit_catalogue_object_files(
 
     pairs: dict[str, CatalogueIndexPair] = {}
     family_counts: dict[str, int] = {}
-    streaming_reads = (
-        _callable_capability(
-            port,
-            "read_file_streaming",
-            label="catalogue object audit",
-        ) is not None
-        or _callable_capability(
-            port,
-            "read_file_streaming_with_budget",
-            label="catalogue object audit",
-        ) is not None
-    )
+    streaming_reads = callable(streaming_reader) or callable(budgeted_reader)
     for family in CATALOGUE_FAMILIES:
         pointer = indexes.get(family)
         if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
@@ -505,14 +589,7 @@ def audit_catalogue_object_files(
             or root_count < 0
         ):
             raise CatalogueObjectAuditError(f"candidate v2 {family} root pointer identity is invalid")
-        root_bytes = _read_exact(
-            port,
-            commit_sha,
-            expected_root_path,
-            network_backed=network_backed,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
+        root_bytes = exact_read(commit_sha, expected_root_path)
         if (
             root_bytes is None
             or not 0 < len(root_bytes) <= MAX_BLOB_BYTES
@@ -621,6 +698,10 @@ def audit_catalogue_object_files(
                         network_backed=network_backed,
                         tree_get_budget=tree_get_budget,
                         request_budget=request_budget,
+                        entry_iterator=entry_iterator,
+                        blob_reader=blob_reader,
+                        iter_paths=iter_paths,
+                        exact_read=exact_read,
                     )
                     for object_path, read_object in object_files:
                         # The iterator yields validated metadata and a deferred
