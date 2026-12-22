@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import heapq
 import json
+import math
 import re
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -69,6 +70,8 @@ _MAX_INTERACTION_RECORDS = 1000
 _MAX_KNOWLEDGE_RECORDS = 1000
 _MAX_FACET_ASSIGNMENTS = 5000
 _MAX_COMPUTATION_ARTIFACTS = 5000
+_MAX_READER_JSON_DEPTH = 64
+_MAX_READER_INTEGER_TOKEN_DIGITS = 4300
 _ARTIFACT_KINDS = frozenset({
     "e1_index_snapshot",
     "e2_search_index",
@@ -92,6 +95,67 @@ def _reject_duplicate_reader_json_pairs(pairs: list[tuple[str, Any]]) -> dict[st
     return result
 
 
+def _preflight_reader_json_depth(text: str) -> None:
+    """Enforce a stable nesting limit before the recursive stdlib decoder runs."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in str.__iter__(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{" or character == "[":
+            depth += 1
+            if depth > _MAX_READER_JSON_DEPTH:
+                raise ValueError("memory reader JSON exceeds the nesting limit")
+        elif character == "}" or character == "]":
+            depth -= 1
+
+
+def _parse_reader_integer_token(token: str) -> int:
+    """Parse a bounded integer without depending on CPython's process-wide digit setting."""
+    digits = token[1:] if token.startswith("-") else token
+    if len(digits) > _MAX_READER_INTEGER_TOKEN_DIGITS:
+        raise ValueError("memory reader JSON integer token exceeds the digit limit")
+    value = 0
+    for offset in range(0, len(digits), 9):
+        chunk = digits[offset:offset + 9]
+        value = value * (10 ** len(chunk)) + int(chunk)
+    return -value if token.startswith("-") else value
+
+
+def _parse_reader_float_token(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("memory reader JSON float is not finite")
+    return value
+
+
+def _reject_reader_json_constant(token: str) -> None:
+    raise ValueError(f"memory reader JSON contains a non-standard constant: {token}")
+
+
+def _loads_reader_json(text: str) -> Any:
+    """Decode bounded strict JSON with duplicate-key and finite-number checks."""
+    if type(text) is not str:
+        raise ValueError("memory reader JSON text must be a built-in string")
+    _preflight_reader_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_reader_json_pairs,
+        parse_int=_parse_reader_integer_token,
+        parse_float=_parse_reader_float_token,
+        parse_constant=_reject_reader_json_constant,
+    )
+
+
 class MemoryReadError(RuntimeError):
     """A durable memory object is missing or fails integrity checks."""
 
@@ -101,10 +165,7 @@ def _catalogue_v2_validator() -> Draft202012Validator:
     """Load the packaged, strict candidate v2 catalogue schema once."""
     try:
         raw = files("sfra_memory").joinpath("schemas", "catalogue-v2.schema.json").read_bytes()
-        schema = json.loads(
-            raw.decode("utf-8", errors="strict"),
-            object_pairs_hook=_reject_duplicate_reader_json_pairs,
-        )
+        schema = _loads_reader_json(raw.decode("utf-8", errors="strict"))
         Draft202012Validator.check_schema(schema)
     except (
         OSError,
@@ -372,10 +433,7 @@ class MemoryReader:
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
         try:
-            value = json.loads(
-                raw.decode("utf-8", errors="strict"),
-                object_pairs_hook=_reject_duplicate_reader_json_pairs,
-            )
+            value = _loads_reader_json(raw.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             raise MemoryReadError(
                 f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
