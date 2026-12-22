@@ -3237,3 +3237,36 @@ def test_v3_legacy_history_detector_rejects_malformed_event_metadata(metadata) -
             event_pair,
         )
 
+
+
+
+
+def test_v3_candidate_exact_read_rejects_hostile_bytes_before_subclass_hooks() -> None:
+    callbacks: list[str] = []
+
+    class HostileBytes(bytes):
+        def __bool__(self):
+            callbacks.append("__bool__")
+            raise AssertionError("candidate reader bytes truthiness hook must not run")
+
+        def __len__(self):
+            callbacks.append("__len__")
+            raise AssertionError("candidate reader bytes length hook must not run")
+
+    class HostileReadPort:
+        network_backed = False
+
+        def read_file_streaming(self, _head: str, _path: str):
+            return HostileBytes(b'{"synthetic":"candidate"}')
+
+        def read_file(self, _head: str, _path: str):
+            raise AssertionError("streaming exact reader must be selected once")
+
+    store = MemoryStore(HostileReadPort())
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate exact-path reader did not return exact built-in bytes",
+    ):
+        store._read_exact_candidate_file("a" * 40, "memory/v1/synthetic.json")
+
+    assert callbacks == []
