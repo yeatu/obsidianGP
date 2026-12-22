@@ -1825,6 +1825,60 @@ def make_valid_candidate_taxonomy_history() -> AtomicEventLedgerPort:
     return port
 
 
+def test_streaming_event_audit_rejects_duplicate_keys_in_persisted_taxonomy_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_taxonomy_catalogue(port)
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    schema_bytes = canonical_json_bytes(candidate_taxonomy_schema())
+    schema_text = schema_bytes.decode("utf-8")
+    duplicate_schema = schema_text.replace(
+        '"type": "object"',
+        '"type": "object", "type": "object"',
+        1,
+    ).encode("utf-8")
+    assert duplicate_schema != schema_bytes
+    port.snapshots[port.head][schema_path] = duplicate_schema
+
+    with pytest.raises(EventLedgerStreamAuditError, match="facet taxonomy schema is invalid"):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_initial_taxonomy_snapshot() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, _initial_digest = seed_candidate_taxonomy_catalogue(port)
+    snapshot_path = "memory/v1/taxonomy/core-v1.json"
+    snapshot_bytes = canonical_json_bytes(initial)
+    snapshot_text = snapshot_bytes.decode("utf-8")
+    duplicate_snapshot = snapshot_text.replace(
+        '"taxonomy_id": "sfra.core"',
+        '"taxonomy_id": "sfra.core", "taxonomy_id": "sfra.core"',
+        1,
+    ).encode("utf-8")
+    assert duplicate_snapshot != snapshot_bytes
+
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[port.head][catalogue_path])
+    catalogue["taxonomy"]["sha256"] = content_digest(duplicate_snapshot)
+    port.snapshots[port.head][snapshot_path] = duplicate_snapshot
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="initial facet taxonomy snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )
+
+
 def test_streaming_event_audit_replays_taxonomy_proposal_activation_and_snapshot_reachability():
     port = make_valid_candidate_taxonomy_history()
     report = audit_event_ledger_stream(
