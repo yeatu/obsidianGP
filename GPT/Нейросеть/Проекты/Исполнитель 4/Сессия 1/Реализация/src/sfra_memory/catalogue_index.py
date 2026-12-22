@@ -28,7 +28,7 @@ from .github_gitdata import (
     GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
-    is_network_backed_gitdata_port,
+    capture_network_backed_gitdata_reader,
     _validate_tree_request_budget_chain,
 )
 
@@ -162,7 +162,9 @@ def _validate_tree_group_snapshot_binding(
 
     tree_get_budget = first._read_tree_get_budget
     request_budget = getattr(first, "_read_api_request_budget", None)
-    network_backed = is_network_backed_gitdata_port(first._read_port)
+    budgeted_reader, network_backed = capture_network_backed_gitdata_reader(
+        first._read_port
+    )
     if tree_get_budget is None:
         if request_budget is not None:
             raise CatalogueIndexError(
@@ -179,9 +181,7 @@ def _validate_tree_group_snapshot_binding(
             raise CatalogueIndexError(
                 f"{label} bounded Tree GET budgets require streaming persisted reads"
             )
-        if not callable(
-            getattr(first._read_port, "read_file_streaming_with_budget", None)
-        ):
+        if not callable(budgeted_reader):
             raise CatalogueIndexError(
                 f"{label} bounded reads require read_file_streaming_with_budget()"
             )
@@ -557,12 +557,9 @@ class PersistentBPlusTree:
         if self._read_port is not None:
             tree_get_budget = getattr(self, "_read_tree_get_budget", None)
             request_budget = getattr(self, "_read_api_request_budget", None)
-            budgeted_reader = getattr(
-                self._read_port,
-                "read_file_streaming_with_budget",
-                None,
+            budgeted_reader, network_backed = capture_network_backed_gitdata_reader(
+                self._read_port
             )
-            network_backed = is_network_backed_gitdata_port(self._read_port)
             if tree_get_budget is None:
                 if request_budget is not None or network_backed:
                     raise CatalogueIndexError(
@@ -884,8 +881,7 @@ class PersistentBPlusTree:
         tree._read_node_path_prefix = node_path_prefix
         tree._read_node_path_sharded = node_path_sharded
         tree._read_path_streaming = read_path_streaming
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-        network_backed = is_network_backed_gitdata_port(port)
+        budgeted_reader, network_backed = capture_network_backed_gitdata_reader(port)
         if tree_get_budget is not None and not read_path_streaming:
             raise CatalogueIndexError(
                 "linked Tree/API GET budgets require streaming persisted reads"
