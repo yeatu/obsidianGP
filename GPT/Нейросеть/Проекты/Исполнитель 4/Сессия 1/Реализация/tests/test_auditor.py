@@ -352,6 +352,43 @@ def _sample_interaction(content, *, sequence=1):
     }
 
 
+def test_auditor_counts_interaction_metadata_in_shared_json_item_budget(monkeypatch):
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_INTERACTION_JSON_ITEMS", 4)
+    record = {
+        "entries": [],
+        "participants": [{"participant_id": "owner", "role": "user"}],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": "sha256:" + "a" * 64,
+            "byte_size": 1,
+            "parts": [{
+                "path": "memory/v1/interactions/chunks/" + "a" * 64 + ".bin",
+                "sha256": "sha256:" + "a" * 64,
+                "byte_size": 1,
+            }],
+        },
+    }
+
+    class NoReadPort:
+        def read_file(self, *_args, **_kwargs):
+            raise AssertionError("metadata item budget must fail before chunk reads")
+
+    # Root fields (2) + participant array element (1) + participant fields (2) = 5.
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured JSON item-count limit",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=NoReadPort(),
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+        )
+
+
 def test_auditor_rejects_chunked_interaction_entries_outside_exact_persisted_schema():
     from jsonschema import Draft202012Validator, FormatChecker
 
