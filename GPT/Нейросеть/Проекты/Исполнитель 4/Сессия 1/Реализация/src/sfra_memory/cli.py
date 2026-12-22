@@ -1083,8 +1083,11 @@ def _query_knowledge(args: argparse.Namespace) -> int:
 
     try:
         port = GitHubGitDataPort(args.repository, token)
-        memory_commit_sha = _resolve_memory_commit(port, args.commit_sha)
-        reader = MemoryReader(port)
+        reader = MemoryReader(
+            port,
+            max_api_gets=getattr(args, "max_api_gets", DEFAULT_MEMORY_READER_API_GETS),
+        )
+        memory_commit_sha = _resolve_memory_commit(reader.port, args.commit_sha)
         result = reader.query_knowledge_records(
             required_facets=required_facets,
             mode=args.mode,
