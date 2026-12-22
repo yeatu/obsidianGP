@@ -1810,3 +1810,56 @@ def test_historical_audit_bounds_exact_current_anchor_reads_before_json_parse() 
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
     assert port.anchor_reads == [CATALOGUE_V2_PATH]
+
+
+
+@pytest.mark.parametrize(
+    "capability",
+    ("iter_file_entries", "read_blob_entry", "read_file_streaming_with_budget"),
+)
+def test_historical_audit_normalizes_unreadable_capability_properties_before_reads(
+    capability: str,
+) -> None:
+    class UnreadableCapabilityPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+            self.path_scans: list[str] = []
+
+        @property
+        def iter_file_entries(self):
+            if capability == "iter_file_entries":
+                raise RuntimeError("untrusted iterator capability getter")
+            return None
+
+        @property
+        def read_blob_entry(self):
+            if capability == "read_blob_entry":
+                raise RuntimeError("untrusted blob reader capability getter")
+            return None
+
+        @property
+        def read_file_streaming_with_budget(self):
+            if capability == "read_file_streaming_with_budget":
+                raise RuntimeError("untrusted budget reader capability getter")
+            return None
+
+        def iter_paths(self, commit_sha: str, prefix: str):
+            self.path_scans.append(prefix)
+            return iter(())
+
+        def read_file(self, commit_sha: str, path: str):
+            self.reads.append(path)
+            return None
+
+    port = UnreadableCapabilityPort()
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical index audit adapter capability lookup failed",
+    ) as exc:
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert "untrusted " not in str(exc.value)
+    assert port.path_scans == []
+    assert port.reads == []
