@@ -2664,3 +2664,30 @@ def test_event_ledger_pair_from_root_descriptor_snapshots_dynamic_reader_once() 
     assert port.read_paths
     assert tree_budget.used == len(port.read_paths)
     assert api_budget.used == tree_budget.used
+
+def test_event_ledger_bootstrap_read_rejects_hostile_bytes_before_length_or_decode():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    original_reader = port.read_file_streaming
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    def hostile_reader(commit_sha, path):
+        raw = original_reader(commit_sha, path)
+        if path == EVENT_LEDGER_HEAD_PATH and raw is not None:
+            return HostileBytes(raw)
+        return raw
+
+    port.read_file_streaming = hostile_reader
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="bootstrap read did not return exact bytes",
+    ):
+        audit_event_ledger_stream(port, result.commit_sha, page_size=1)
+
