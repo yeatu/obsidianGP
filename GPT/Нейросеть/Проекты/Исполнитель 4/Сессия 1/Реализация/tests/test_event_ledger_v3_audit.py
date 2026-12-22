@@ -8,7 +8,12 @@ import sfra_memory.event_ledger as event_ledger_module
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.github_gitdata import GitBlobEntry
+from sfra_memory.github_gitdata import (
+    GitBlobEntry,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+)
+from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
 from sfra_memory.event_ledger import (
     EventLedgerIndexError,
     EventLedgerStreamAuditError,
@@ -138,6 +143,122 @@ def _chunked_payload_fixture(
     root_path = event_ledger_root_path(content_digest(root_bytes))
     port.files[root_path] = root_bytes
     return port, manifest, payload, parts, root_bytes
+
+
+def test_payload_index_local_descriptor_reads_reuse_direct_reader_without_optional_getters() -> None:
+    base_port, _manifest, _payload, parts, root_bytes = _chunked_payload_fixture(
+        manifest_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+        index_schemes=(SHA256_PREFIX_2_V1, FLAT_SHA256_V1),
+    )
+
+    class ExplicitLocalPortWithUnavailableOptionalReaders:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.file_reads: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local payload index must not resolve budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise AssertionError("local payload index uses its captured direct reader")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            assert commit_sha == COMMIT
+            self.file_reads.append(exact_path)
+            return base_port.read_file(commit_sha, exact_path)
+
+    port = ExplicitLocalPortWithUnavailableOptionalReaders()
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+
+    resolved = [
+        index.resolve("interactions", part.sha256)
+        for part in parts
+    ]
+
+    assert all(item is not None for item in resolved)
+    assert [item.sha256 for item in resolved if item is not None] == [
+        part.sha256 for part in parts
+    ]
+    assert port.budgeted_getter_reads == 0
+    assert port.streaming_getter_reads == 0
+    assert len(port.file_reads) >= len(parts)
+
+
+def test_payload_index_descriptor_reads_reuse_the_btree_budgeted_reader_snapshot() -> None:
+    base_port, _manifest, _payload, parts, root_bytes = _chunked_payload_fixture(
+        manifest_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+        index_schemes=(SHA256_PREFIX_2_V1, FLAT_SHA256_V1),
+    )
+
+    class OneShotNetworkPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.budgeted_calls: list[tuple[str, str, object, object]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            if self.budgeted_getter_reads > 1:
+                raise AssertionError("budgeted reader descriptor must be snapshotted once")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ) -> bytes | None:
+            self.budgeted_calls.append(
+                (commit_sha, exact_path, tree_get_budget, request_budget)
+            )
+            tree_get_budget.consume()
+            return base_port.read_file(commit_sha, exact_path)
+
+    port = OneShotNetworkPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=64,
+        purpose="payload-index one-shot descriptor reader regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=64,
+        purpose="payload-index one-shot descriptor reader regression",
+        parent=api_budget,
+    )
+    index = EventLedgerPayloadChunkIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    resolved = [
+        index.resolve("interactions", part.sha256)
+        for part in parts
+    ]
+
+    assert all(item is not None for item in resolved)
+    assert port.budgeted_getter_reads == 1
+    assert len(port.budgeted_calls) >= len(parts) + 1
+    assert all(call[2] is tree_budget for call in port.budgeted_calls)
+    assert all(call[3] is api_budget for call in port.budgeted_calls)
+    assert tree_budget.used == len(port.budgeted_calls)
+    assert api_budget.used == len(port.budgeted_calls)
 
 
 def test_auditor_verifies_v3_manifest_through_exact_location_map() -> None:
