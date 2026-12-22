@@ -168,6 +168,58 @@ class EventLedgerIndexError(ValueError):
     """An event-ledger index identity, ordering, size, or cursor invariant failed."""
 
 
+
+
+def _capture_budgeted_reader_and_network_classification(
+    port: object,
+) -> tuple[Callable[..., bytes | None] | None, bool]:
+    """Capture a budgeted reader once and classify from the same adapter snapshot.
+
+    Dynamic descriptors may return different values on repeated reads. The
+    network decision must therefore use the exact callable captured for
+    execution, not a second getattr() performed by the classifier.
+    """
+    budget_lookup_failed = False
+    try:
+        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+    except Exception:
+        budgeted_reader = None
+        budget_lookup_failed = True
+
+    marker_lookup_failed = False
+    try:
+        marker_values = (
+            getattr(port, "network_backed", None),
+            getattr(port, "is_network_backed", None),
+        )
+    except Exception:
+        marker_values = (None, None)
+        marker_lookup_failed = True
+
+    capability_lookup_failed = budget_lookup_failed
+    capability_values: tuple[object, ...] | None = None
+    if not marker_lookup_failed and not any(
+        value is True or value is False for value in marker_values
+    ):
+        try:
+            capability_values = (
+                budgeted_reader,
+                getattr(port, "branch_head_with_budget", None),
+                getattr(port, "iter_file_entries", None),
+                getattr(port, "read_blob_entry", None),
+            )
+        except Exception:
+            capability_lookup_failed = True
+
+    network_backed = is_network_backed_gitdata_port(
+        port,
+        marker_values=marker_values,
+        capability_values=capability_values,
+        marker_lookup_failed=marker_lookup_failed,
+        capability_lookup_failed=capability_lookup_failed,
+    )
+    return budgeted_reader, network_backed
+
 def _validate_event_ledger_tree_budget_chain(
     tree_get_budget: GitTreeRequestBudget,
     request_budget: GitHubGetRequestBudget | None,
@@ -487,8 +539,9 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger linked Tree/API budgets require streaming persisted reads"
             )
-        network_backed = is_network_backed_gitdata_port(port)
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        budgeted_reader, network_backed = (
+            _capture_budgeted_reader_and_network_classification(port)
+        )
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
@@ -1036,13 +1089,12 @@ def _prepare_payload_chunk_refs(
     request_budget = getattr(pair, "_sidecar_read_request_budget", None)
     if request_budget is None:
         request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
-    budgeted_reader = (
-        getattr(read_port, "read_file_streaming_with_budget", None)
+    budgeted_reader, network_backed = (
+        _capture_budgeted_reader_and_network_classification(read_port)
         if read_port is not None
-        else None
+        else (None, False)
     )
     if tree_get_budget is not None:
-        network_backed = is_network_backed_gitdata_port(read_port)
         if (
             type(tree_get_budget) is not GitTreeRequestBudget
             or not callable(budgeted_reader)
@@ -1183,13 +1235,10 @@ def prepare_event_ledger_commit(
             sidecar_tree_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
             sidecar_api_budget = getattr(pair.ordered, "_read_api_request_budget", None)
         if exact_port is not None:
-            budgeted_sidecar_reader = getattr(
-                exact_port,
-                "read_file_streaming_with_budget",
-                None,
+            budgeted_sidecar_reader, network_backed_sidecar = (
+                _capture_budgeted_reader_and_network_classification(exact_port)
             )
             if sidecar_tree_budget is not None:
-                network_backed = is_network_backed_gitdata_port(exact_port)
                 if (
                     type(sidecar_tree_budget) is not GitTreeRequestBudget
                     or not callable(budgeted_sidecar_reader)
@@ -1215,8 +1264,7 @@ def prepare_event_ledger_commit(
                     **sidecar_kwargs,
                 )
             else:
-                network_backed = is_network_backed_gitdata_port(exact_port)
-                if sidecar_api_budget is not None or network_backed:
+                if sidecar_api_budget is not None or network_backed_sidecar:
                     raise EventLedgerIndexError(
                         "network-backed facet-assignment sidecar reads require linked Tree/API GET budgets"
                     )
@@ -2161,8 +2209,9 @@ def audit_event_ledger_stream(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
-    budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = is_network_backed_gitdata_port(port)
+    budgeted_exact_read, network_backed = (
+        _capture_budgeted_reader_and_network_classification(port)
+    )
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     # Only network-backed adapters issue GitHub REST GETs. A local adapter
@@ -5132,8 +5181,9 @@ def empty_event_ledger_pair_for_commit(
         ) from None
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = is_network_backed_gitdata_port(port)
+    budgeted_reader, network_backed = (
+        _capture_budgeted_reader_and_network_classification(port)
+    )
     if tree_get_budget is None:
         if request_budget is not None or network_backed:
             raise EventLedgerIndexError(
