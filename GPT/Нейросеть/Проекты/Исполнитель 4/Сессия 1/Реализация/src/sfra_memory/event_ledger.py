@@ -3167,23 +3167,24 @@ def audit_event_ledger_stream(
                         )
                         if group_key is not None:
                             representative = lineage.get_cardinality_representative(group_key)
-                            if representative is None or representative.sequence > sequence:
+                            if representative is None:
                                 raise FacetAssignmentLineageError(
-                                    "cardinality-one assignment has no prior indexed representative"
+                                    "cardinality-one assignment has no indexed representative"
                                 )
                             if representative.sequence == sequence:
                                 if representative.assignment_sha256 != payload_sha:
                                     raise FacetAssignmentLineageError(
-                                        "first cardinality representative does not match its event"
+                                        "cardinality representative does not match its indexed event"
                                     )
                                 facet_assignment_cardinality_groups_verified += 1
-                            else:
-                                validate_cardinality_one_assignment(
-                                    lineage,
-                                    payload_record,
-                                    cardinality_one=True,
-                                    load_assignment=lambda digest: read_assignment_object(digest),
-                                )
+                            validate_cardinality_one_assignment(
+                                lineage,
+                                payload_record,
+                                cardinality_one=True,
+                                load_assignment=lambda digest: read_assignment_object(digest),
+                                candidate_v3=True,
+                                current_sequence=sequence,
+                            )
                     except FacetAssignmentLineageError as exc:
                         raise EventLedgerStreamAuditError(
                             f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
