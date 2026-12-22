@@ -4866,8 +4866,12 @@ def audit_event_ledger_stream(
                     else None
                 ),
                 network_backed=network_backed,
-                tree_get_budget=payload_tree_get_budget or bootstrap_tree_get_budget,
-                request_budget=api_request_budget,
+                tree_get_budget=(
+                    payload_tree_get_budget or bootstrap_tree_get_budget
+                    if network_backed
+                    else None
+                ),
+                request_budget=api_request_budget if network_backed else None,
             )
             if not catalogue_object_summary.complete:
                 if (
