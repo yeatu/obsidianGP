@@ -2217,15 +2217,14 @@ class GitHubGitDataPort:
 
 
 def is_network_backed_gitdata_port(port: object) -> bool:
-    """Fail closed for network-capable ports unless a local adapter opts out.
+    """Fail closed for network-capable ports unless a trusted adapter opts out.
 
-    An explicit ``network_backed=False`` declaration is reserved for trusted
-    in-memory/test adapters. Real GitHub ports and explicit true markers always
-    win. Unmarked ports exposing budget-aware network capabilities are treated
-    as network-backed so callers cannot bypass shared request budgets merely
-    by omitting a marker.
+    Marker values must be exact booleans. Any malformed or unreadable marker
+    is ambiguous and therefore network-backed. Every capability that can
+    trigger REST GETs participates in classification, including Tree inventory
+    and immutable blob hydration.
     """
-    if isinstance(port, GitHubGitDataPort):
+    if issubclass(type(port), GitHubGitDataPort):
         return True
 
     marker_values: list[object] = []
@@ -2233,15 +2232,21 @@ def is_network_backed_gitdata_port(port: object) -> bool:
         try:
             marker_values.append(getattr(port, marker, None))
         except Exception:
-            # An unreadable marker cannot be used to claim a port is local.
             return True
 
     if any(value is True for value in marker_values):
         return True
+    if any(value is not None and type(value) is not bool for value in marker_values):
+        return True
     if any(value is False for value in marker_values):
         return False
 
-    for capability in ("read_file_streaming_with_budget", "branch_head_with_budget"):
+    for capability in (
+        "read_file_streaming_with_budget",
+        "branch_head_with_budget",
+        "iter_file_entries",
+        "read_blob_entry",
+    ):
         try:
             if callable(getattr(port, capability, None)):
                 return True
