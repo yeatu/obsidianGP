@@ -7,8 +7,8 @@ or reinterpretation is attempted.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
 import copy
+from collections.abc import Mapping
 from dataclasses import dataclass
 import codecs
 import json
