@@ -2193,8 +2193,7 @@ def audit_event_ledger_stream(
         capability_snapshot["read_file_streaming"] = getattr(
             port, "read_file_streaming", None
         )
-        if not callable(capability_snapshot["read_file_streaming"]):
-            capability_snapshot["read_file"] = getattr(port, "read_file", None)
+        capability_snapshot["read_file"] = getattr(port, "read_file", None)
         capability_snapshot["read_file_streaming_with_budget"] = getattr(
             port, "read_file_streaming_with_budget", None
         )
