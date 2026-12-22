@@ -7797,7 +7797,7 @@ def test_event_ledger_root_bytes_are_rejected_before_any_adapter_capability_look
     ):
         EventLedgerIndexPair.from_root_descriptor(
             port,
-            COMMIT,
+            "a" * 40,
             HostileRootBytes(b"{}"),
         )
 
