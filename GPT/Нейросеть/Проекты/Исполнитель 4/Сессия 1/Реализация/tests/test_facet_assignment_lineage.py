@@ -982,3 +982,17 @@ def test_lineage_sha_validator_rejects_str_subclasses_before_regex() -> None:
             HostileString(f"sha256:{'a' * 64}"),
             "lineage identity",
         )
+
+
+def test_lineage_strict_json_parser_normalizes_non_finite_numbers() -> None:
+    from sfra_memory.facet_assignment_lineage import (
+        FacetAssignmentLineageError,
+        _strict_json_object,
+    )
+
+    for raw in (b'{"value":NaN}', b'{"value":1e10000}'):
+        with pytest.raises(
+            FacetAssignmentLineageError,
+            match="is not a canonical JSON object",
+        ):
+            _strict_json_object(raw, "synthetic lineage object")
