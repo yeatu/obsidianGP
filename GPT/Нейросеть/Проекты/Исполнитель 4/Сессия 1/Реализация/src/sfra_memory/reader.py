@@ -578,9 +578,9 @@ class MemoryReader:
                 )
         try:
             raw = reader(commit_sha, path)
-        except MemoryReadError:
-            raise
         except Exception:
+            # Adapter exceptions are untrusted input too. Do not let a port
+            # leak arbitrary exception text by raising MemoryReadError itself.
             raise MemoryReadError("exact-commit memory read failed") from None
         if raw is not None and type(raw) is not bytes:
             raise MemoryReadError("exact-commit memory read did not return exact bytes")
@@ -818,7 +818,7 @@ class MemoryReader:
                 raise MemoryReadError("memory branch-head read failed") from None
         else:
             head = commit_sha
-        if not isinstance(head, str):
+        if not issubclass(type(head), str):
             raise MemoryReadError("memory commit identity is invalid")
         # A Git commit identity is exactly 40 hexadecimal characters. Check
         # the caller-owned string before making a builtin copy so an oversized
