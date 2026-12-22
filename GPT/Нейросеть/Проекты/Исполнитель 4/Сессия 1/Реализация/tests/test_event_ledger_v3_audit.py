@@ -62,6 +62,7 @@ class ExactCommitPort:
         path: str,
         *,
         tree_get_budget,
+        request_budget=None,
     ) -> bytes | None:
         tree_get_budget.consume()
         return self.read_file_streaming(commit_sha, path)
@@ -578,6 +579,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             observed.append((id(tree_get_budget), path))
             budget_paths.append((tree_get_budget, path))
@@ -588,6 +590,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
         def iter_file_entries(
@@ -596,6 +599,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             prefix: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ):
             # Model GitHubGitDataPort's per-directory child beneath the
             # persistent descriptor or namespace budget supplied by the Auditor.
@@ -803,6 +807,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             if path == EVENT_LEDGER_HEAD_PATH:
                 parent_budgets.append(tree_get_budget)
@@ -816,6 +821,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
         def iter_file_entries(
@@ -837,6 +843,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                     commit_sha,
                     prefix,
                     tree_get_budget=walk_budget,
+                request_budget=request_budget,
                 )
                 return
 
@@ -857,6 +864,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                 commit_sha,
                 prefix,
                 tree_get_budget=walk_budget,
+            request_budget=request_budget,
             )
 
     with pytest.raises(EventLedgerStreamAuditError):
@@ -970,6 +978,7 @@ def test_public_v3_audit_normalizes_budget_exhaustion_during_persisted_reads(
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             if blocked_path_fragment in path:
                 raise GitDataError("synthetic shared Tree GET budget exhausted")
@@ -977,6 +986,7 @@ def test_public_v3_audit_normalizes_budget_exhaustion_during_persisted_reads(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
     with pytest.raises(EventLedgerStreamAuditError):
@@ -1428,12 +1438,13 @@ def test_public_v3_manifest_part_reference_ceiling_fails_before_terminal_walk(mo
     directory_walks: list[str] = []
     original_iterator = port.iter_file_entries
 
-    def track_directory_walk(commit_sha, prefix, *, tree_get_budget):
+    def track_directory_walk(commit_sha, prefix, *, tree_get_budget, request_budget=None):
         directory_walks.append(prefix)
         yield from original_iterator(
             commit_sha,
             prefix,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     port.iter_file_entries = track_directory_walk
@@ -1620,12 +1631,13 @@ def test_public_v3_payload_inventory_preflights_minimum_completion_capacity() ->
     directory_walks: list[str] = []
     original_iterator = port.iter_file_entries
 
-    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget):
+    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget, request_budget=None):
         directory_walks.append(prefix)
         yield from original_iterator(
             commit_sha,
             prefix,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     port.iter_file_entries = tracked_iter_file_entries
@@ -1724,12 +1736,13 @@ def test_public_v3_payload_inventory_preflights_reused_manifest_parts_against_un
     directory_walks: list[str] = []
     original_iterator = port.iter_file_entries
 
-    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget):
+    def tracked_iter_file_entries(commit_sha, prefix, *, tree_get_budget, request_budget=None):
         directory_walks.append(prefix)
         yield from original_iterator(
             commit_sha,
             prefix,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     port.iter_file_entries = tracked_iter_file_entries
