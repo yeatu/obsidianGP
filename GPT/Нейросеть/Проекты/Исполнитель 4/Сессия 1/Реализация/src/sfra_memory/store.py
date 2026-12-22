@@ -1446,6 +1446,9 @@ class MemoryStore:
         actor_id: str,
         event_created_at: str,
         next_sequence: int,
+        knowledge_index_pair: CatalogueIndexPair,
+        knowledge_record_count: int,
+        read_exact,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
@@ -1458,6 +1461,17 @@ class MemoryStore:
                 taxonomy,
                 existing_assignments=(),
             )
+            target = assignment.get("target")
+            if isinstance(target, Mapping) and target.get("target_type") in {"entity", "relation"}:
+                self._validate_candidate_entity_registry_append(
+                    head,
+                    knowledge_index_pair,
+                    knowledge_record_count,
+                    None,
+                    read_exact,
+                    expected_target=target,
+                    require_target_content_hash=True,
+                )
             facet_id = assignment.get("facet_id")
             facet = next(
                 (item for item in taxonomy.get("facets", []) if item.get("facet_id") == facet_id),
@@ -2253,8 +2267,11 @@ class MemoryStore:
         head: str,
         index_pair: CatalogueIndexPair,
         existing_count: int,
-        incoming: Mapping[str, Any],
+        incoming: Mapping[str, Any] | None,
         read_exact,
+        *,
+        expected_target: Mapping[str, Any] | None = None,
+        require_target_content_hash: bool = False,
     ) -> None:
         """Validate one candidate Entity/Relation write using bounded exact-commit pages.
 
@@ -2264,16 +2281,43 @@ class MemoryStore:
         append-ordered object references from its immutable B+ index rather
         than a materialized catalogue array.
         """
-        incoming_kind = incoming.get("record_kind")
-        if incoming_kind not in {"entity", "relation"}:
+        incoming_kind = incoming.get("record_kind") if incoming is not None else None
+        if incoming is not None and incoming_kind not in {"entity", "relation"}:
             return
-        if type(existing_count) is not int or not 0 <= existing_count < 1000:
+        if type(require_target_content_hash) is not bool:
+            raise MemorySchemaError("candidate Entity Registry revision-pin mode is invalid")
+        if expected_target is not None and (
+            not isinstance(expected_target, Mapping)
+            or expected_target.get("target_type") not in {"entity", "relation"}
+            or not isinstance(expected_target.get("target_id"), str)
+            or not expected_target.get("target_id")
+            or (
+                require_target_content_hash
+                and (
+                    not isinstance(expected_target.get("content_hash"), str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_target["content_hash"])
+                )
+            )
+        ):
+            target_type = expected_target.get("target_type") if isinstance(expected_target, Mapping) else "unknown"
+            raise MemorySchemaError(
+                f"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision"
+            )
+        if (
+            type(existing_count) is not int
+            or existing_count < 0
+            or existing_count > 1000
+            or (incoming_kind in {"entity", "relation"} and existing_count >= 1000)
+        ):
             raise MemorySchemaError(
                 "candidate entity registry exceeds the v1 knowledge-record bound"
             )
 
         existing: list[dict[str, Any]] = []
         record_positions: dict[str, int] = {}
+        expected_target_revision_digests: set[str] = set()
+        expected_target_type = expected_target.get("target_type") if expected_target is not None else None
+        expected_target_id = expected_target.get("target_id") if expected_target is not None else None
         page_size = min(MAX_PAGE_ENTRIES, 128)
         for start in range(0, existing_count, page_size):
             expected_count = min(page_size, existing_count - start)
@@ -2342,6 +2386,20 @@ class MemoryStore:
                         "candidate knowledge catalogue contains duplicate record IDs"
                     )
                 record_positions[record_id] = sequence
+                if expected_target is not None and previous.get("record_kind") == expected_target_type:
+                    previous_body = previous.get("body")
+                    previous_typed = (
+                        previous_body.get(expected_target_type)
+                        if isinstance(previous_body, Mapping)
+                        else None
+                    )
+                    stable_id = (
+                        previous_typed.get(f"{expected_target_type}_id")
+                        if isinstance(previous_typed, Mapping)
+                        else None
+                    )
+                    if stable_id == expected_target_id:
+                        expected_target_revision_digests.add(digest)
                 existing.append(previous)
 
             # Bound cached tree material to one page even if this catalogue
@@ -2375,7 +2433,7 @@ class MemoryStore:
             if incoming_kind == "entity":
                 validate_entity_record(incoming)
                 validate_entity_revision(existing, incoming)
-            else:
+            elif incoming_kind == "relation":
                 relation = validate_relation_record(incoming)
                 validate_relation_revision(existing, incoming)
                 if (
@@ -2385,7 +2443,23 @@ class MemoryStore:
                     raise EntityRegistryValidationError(
                         "new relation must resolve both endpoints in the current memory snapshot"
                     )
-        except EntityRegistryValidationError:
+            if expected_target is not None:
+                target_type = expected_target["target_type"]
+                target_id = expected_target["target_id"]
+                family = "entities" if target_type == "entity" else "relations"
+                if target_id not in current[family]:
+                    raise EntityRegistryValidationError(
+                        f"facet assignment {target_type} target is missing from the exact knowledge registry"
+                    )
+                target_hash = expected_target.get("content_hash")
+                if require_target_content_hash and target_hash not in expected_target_revision_digests:
+                    raise EntityRegistryValidationError(
+                        f"facet assignment {target_type} target content hash does not match an exact knowledge registry revision"
+                    )
+        except EntityRegistryValidationError as exc:
+            message = str(exc)
+            if message.startswith("facet assignment "):
+                raise MemorySchemaError(f"candidate {message}") from None
             raise MemorySchemaError(
                 "candidate entity identity or relation link failed validation"
             ) from None
