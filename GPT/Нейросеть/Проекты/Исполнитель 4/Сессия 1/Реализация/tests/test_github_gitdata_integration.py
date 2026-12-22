@@ -2875,3 +2875,37 @@ def test_gitdata_constructor_rejects_hostile_string_subclasses_before_string_met
             "test-token",
             api_url=HostileString("https://api.github.com"),
         )
+
+
+
+def test_get_budget_purposes_reject_hostile_strings_before_strip() -> None:
+    class HostilePurpose(str):
+        def strip(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined strip must not run")
+
+    with pytest.raises(ValueError, match="GitHub GET request budget purpose must be non-empty"):
+        GitHubGetRequestBudget(limit=1, purpose=HostilePurpose("api label"))
+
+    with pytest.raises(ValueError, match="Git tree request budget purpose must be non-empty"):
+        GitTreeRequestBudget(limit=1, purpose=HostilePurpose("tree label"))
+
+
+def test_get_budget_consume_revalidates_mutable_fields_before_formatting() -> None:
+    class HostilePurpose(str):
+        def strip(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined strip must not run")
+
+        def __format__(self, _spec):
+            raise AssertionError("caller-defined __format__ must not run")
+
+    api_budget = GitHubGetRequestBudget(limit=1)
+    api_budget.used = 1
+    api_budget.purpose = HostilePurpose("mutated API label")
+    with pytest.raises(GitDataError, match="GitHub GET request budget state is invalid"):
+        api_budget.consume()
+
+    tree_budget = GitTreeRequestBudget(limit=1)
+    tree_budget.used = 1
+    tree_budget.purpose = HostilePurpose("mutated Tree label")
+    with pytest.raises(GitDataError, match="Git tree request budget state is invalid"):
+        tree_budget.consume()
