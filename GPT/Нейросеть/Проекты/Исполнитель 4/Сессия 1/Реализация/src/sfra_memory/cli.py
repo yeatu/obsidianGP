@@ -23,7 +23,12 @@ from .catalogue_trust import (
     TrustedSignerPolicy,
 )
 from .store import MemoryStore, MemoryStoreError
-from .auditor import MemoryAuditError, MemoryAuditor
+from .auditor import (
+    DEFAULT_MEMORY_AUDIT_API_GETS,
+    MAX_MEMORY_AUDIT_API_GETS,
+    MemoryAuditError,
+    MemoryAuditor,
+)
 from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from .event_ledger import (
     DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
@@ -324,6 +329,16 @@ def _parser() -> argparse.ArgumentParser:
     audit = commands.add_parser("audit", help="verify one exact sfra-memory snapshot")
     audit.add_argument("--repository", required=True)
     audit.add_argument("--commit-sha")
+    audit.add_argument(
+        "--max-api-gets",
+        type=int,
+        default=DEFAULT_MEMORY_AUDIT_API_GETS,
+        help=(
+            "maximum GitHub commit/tree/blob GET attempts in this invocation "
+            f"(default: {DEFAULT_MEMORY_AUDIT_API_GETS}, "
+            f"maximum: {MAX_MEMORY_AUDIT_API_GETS})"
+        ),
+    )
 
     event_audit = commands.add_parser(
         "audit-event-ledger",
@@ -1982,7 +1997,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "audit":
         try:
             port = GitHubGitDataPort(args.repository, token)
-            report = MemoryAuditor(port).audit(args.commit_sha)
+            report = MemoryAuditor(port).audit(
+                args.commit_sha,
+                max_api_gets=args.max_api_gets,
+            )
         except (MemoryAuditError, GitDataError, OSError, ValueError) as exc:
             if isinstance(exc, (MemoryAuditError, GitDataError, ValueError)):
                 detail = str(exc)
