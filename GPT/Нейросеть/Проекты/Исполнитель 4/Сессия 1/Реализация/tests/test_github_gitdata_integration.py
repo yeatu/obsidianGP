@@ -29,9 +29,12 @@ from sfra_memory.facet_assignment_lineage import (
 )
 from sfra_memory.github_gitdata import (
     BranchConflict,
+    GitBlobEntry,
     GitDataError,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
+    GitTreeRequestBudget,
+    MAX_BLOB_BYTES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
@@ -413,7 +416,7 @@ def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypat
 def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verification(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    budget = GitHubGetRequestBudget(limit=2)
+    budget = GitHubGetRequestBudget(limit=20)
     original_head = fake.branch_head
 
     commit_sha = port.commit_files(
@@ -425,7 +428,12 @@ def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verificati
     )
 
     assert fake.branch_head == commit_sha
-    assert budget.used == 2
+    get_calls = [
+        i for i, call in enumerate(fake.calls)
+        if call[0] == "GET"
+    ]
+    assert budget.used == len(get_calls)
+    assert budget.used > 2
     assert list(fake.refs) == [MEMORY_BRANCH]
     assert any(method == "POST" and route.endswith("/graphql") for method, route, *_ in fake.calls)
     assert not any(
@@ -436,11 +444,20 @@ def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verificati
         i for i, call in enumerate(fake.calls)
         if call[0] == "GET" and call[1].endswith("/commits/" + commit_sha)
     )
+    readback_blob = next(
+        i for i, call in enumerate(fake.calls)
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    )
     ref_update = next(
         i for i, call in enumerate(fake.calls)
         if call[0] == "PATCH" and call[1].endswith("/git/refs/heads/sfra-memory")
     )
-    assert commit_read < ref_update
+    assert commit_read < readback_blob < ref_update
+    assert all(
+        i < ref_update
+        for i, call in enumerate(fake.calls)
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    )
 
 
 def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
@@ -448,7 +465,7 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
     fake.created_commit_verified = False
     port = make_port(monkeypatch, fake)
     original_head = fake.branch_head
-    budget = GitHubGetRequestBudget(limit=2)
+    budget = GitHubGetRequestBudget(limit=3)
 
     with pytest.raises(GitDataError, match="verified single-parent"):
         port.commit_files(
@@ -460,7 +477,69 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
         )
 
     assert fake.branch_head == original_head
-    assert budget.used == 2
+    assert budget.used == 3
+    assert list(fake.refs) == [MEMORY_BRANCH]
+    assert not any(
+        method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
+
+
+def test_gitdata_trusted_write_preflights_base64_graphql_size_before_staging(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    budget = GitHubGetRequestBudget(limit=10)
+    updates = {
+        f"memory/v1/objects/encoded-size-{index:02d}.bin": b"x" * MAX_BLOB_BYTES
+        for index in range(24)
+    }
+    assert sum(map(len, updates.values())) < 16 * 1024 * 1024
+
+    with pytest.raises(
+        GitDataError,
+        match="GitHub GraphQL request exceeded the configured size limit",
+    ):
+        port.commit_files(
+            updates,
+            expected_head=original_head,
+            message="reject Base64-expanded GraphQL body before staging",
+            require_trusted_memory_commit=True,
+            request_budget=budget,
+        )
+
+    assert fake.branch_head == original_head
+    assert budget.used == 1
+    assert not any(
+        method == "POST" and route.endswith("/git/refs")
+        for method, route, *_ in fake.calls
+    )
+    assert not any(
+        method == "POST" and route.endswith("/graphql")
+        for method, route, *_ in fake.calls
+    )
+
+
+def test_gitdata_trusted_commit_readback_budget_exhaustion_prevents_publication(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    budget = GitHubGetRequestBudget(limit=3)
+
+    with pytest.raises(
+        GitDataError,
+        match=r"exceeded its 3-request GitHub GET budget",
+    ):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=original_head,
+            message="budget exhaustion must not publish",
+            require_trusted_memory_commit=True,
+            request_budget=budget,
+        )
+
+    assert fake.branch_head == original_head
+    assert budget.used == 3
     assert list(fake.refs) == [MEMORY_BRANCH]
     assert not any(
         method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
@@ -2528,5 +2607,554 @@ def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monk
 
     assert not any(
         method == "GET" and "/commits/" in route
+        for method, route, *_ in fake.calls
+    )
+
+
+def test_gitdata_blob_reader_rejects_hostile_entry_subclasses_before_http(monkeypatch):
+    class HostileEntry(GitBlobEntry):
+        __slots__ = ()
+
+        def __getattribute__(self, _name):
+            raise AssertionError("caller-controlled blob-entry attribute access must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    entry = object.__new__(HostileEntry)
+
+    with pytest.raises(TypeError, match="exact GitBlobEntry"):
+        port.read_blob_entry(entry)
+
+    assert fake.calls == []
+
+
+def test_gitdata_public_string_inputs_are_snapshotted_before_string_methods(monkeypatch):
+    class HostileString(str):
+        def strip(self):
+            raise AssertionError("caller-defined strip must not run")
+
+        def startswith(self, *_args):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def rstrip(self, *_args):
+            raise AssertionError("caller-defined rstrip must not run")
+
+        def split(self, *_args):
+            raise AssertionError("caller-defined split must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined equality must not run")
+
+        __hash__ = str.__hash__
+
+    port = GitHubGitDataPort(
+        HostileString("yeatu/obsidianGP"),
+        HostileString("test-token"),
+        api_url=HostileString("https://api.github.com"),
+        timeout=1.0,
+    )
+    assert type(port.repository) is str
+    assert type(port._token) is str
+    assert type(port.api_url) is str
+
+    budget = GitHubGetRequestBudget(
+        limit=2,
+        purpose=HostileString("catalogue page"),
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=2,
+        purpose=HostileString("catalogue tree"),
+        parent=budget,
+    )
+    assert type(budget.purpose) is str
+    assert type(tree_budget.purpose) is str
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    monkeypatch.setattr(
+        port,
+        "_request",
+        lambda method, route, *args, **kwargs: {"object": {"sha": "a" * 40}},
+    )
+    assert port.branch_head(HostileString(MEMORY_BRANCH)) == "a" * 40
+
+    normalized_path = port._validate_memory_path(
+        HostileString("memory/v1/objects/example.json")
+    )
+    assert type(normalized_path) is str
+    assert normalized_path == "memory/v1/objects/example.json"
+
+
+def test_gitdata_streaming_read_uses_snapshotted_path_and_commit_sha(monkeypatch):
+    class HostileString(str):
+        def split(self, *_args):
+            raise AssertionError("caller-defined split must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        __hash__ = str.__hash__
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    assert port.read_file_streaming(
+        HostileString(fake.branch_head),
+        HostileString("memory/v1/missing.json"),
+    ) is None
+
+
+def test_gitdata_exact_tree_index_snapshots_commit_before_cache_lookup(monkeypatch):
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    seen = []
+
+    def commit_tree(commit_sha):
+        assert type(commit_sha) is str
+        seen.append(commit_sha)
+        return fake.initial_tree
+
+    monkeypatch.setattr(port, "_commit_tree_sha", commit_tree)
+    monkeypatch.setattr(
+        port,
+        "_request",
+        lambda method, route, *args, **kwargs: {"truncated": False, "tree": []},
+    )
+
+    assert port._tree_index(HostileString(fake.branch_head)) == {}
+    assert seen == [fake.branch_head]
+
+
+def test_gitdata_prefix_iterator_snapshots_hostile_prefix_and_commit_sha(monkeypatch):
+    class HostileString(str):
+        def startswith(self, *_args):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def endswith(self, *_args):
+            raise AssertionError("caller-defined endswith must not run")
+
+        def rstrip(self, *_args):
+            raise AssertionError("caller-defined rstrip must not run")
+
+        def split(self, *_args):
+            raise AssertionError("caller-defined split must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        __hash__ = str.__hash__
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    seen = []
+
+    def commit_tree(commit_sha):
+        assert type(commit_sha) is str
+        seen.append(commit_sha)
+        return fake.initial_tree
+
+    monkeypatch.setattr(port, "_commit_tree_sha", commit_tree)
+    monkeypatch.setattr(port, "_tree_entries", lambda _tree_sha, **_kwargs: [])
+
+    assert list(
+        port.iter_file_entries(
+            HostileString(fake.branch_head),
+            HostileString("memory/v1/"),
+        )
+    ) == []
+    assert seen == [fake.branch_head]
+
+
+def test_gitdata_commit_snapshots_branch_head_message_and_update_paths(monkeypatch):
+    class HostileString(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined equality must not run")
+
+        def startswith(self, *_args):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def split(self, *_args):
+            raise AssertionError("caller-defined split must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        __hash__ = str.__hash__
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    content = b'{"fixture":true}'
+    result = port.commit_files(
+        {
+            HostileString("memory/v1/objects/fixture.json"): content,
+        },
+        expected_head=HostileString(fake.branch_head),
+        message=HostileString("synthetic hostile-string boundary test"),
+        branch=HostileString(MEMORY_BRANCH),
+    )
+
+    assert result == fake.branch_head
+    committed_tree = fake.trees[fake.commits[result]["tree"]]
+    blob_sha = committed_tree["memory/v1/objects/fixture.json"]
+    assert fake.blobs[blob_sha] == content
+
+
+def test_gitdata_request_budgets_reject_subclasses_that_can_override_consume(monkeypatch):
+    class UnlimitedApiBudget(GitHubGetRequestBudget):
+        def consume(self):
+            return None
+
+    class UnlimitedTreeBudget(GitTreeRequestBudget):
+        def consume(self):
+            return None
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    api_subclass = UnlimitedApiBudget(limit=10)
+    tree_subclass = UnlimitedTreeBudget(limit=10)
+
+    with pytest.raises(ValueError, match="parent must be"):
+        GitHubGetRequestBudget(limit=2, parent=api_subclass)
+
+    with pytest.raises(ValueError, match="parent must be"):
+        GitTreeRequestBudget(limit=2, parent=api_subclass)
+
+    with pytest.raises(ValueError, match="parent must be"):
+        GitTreeRequestBudget(limit=2, parent=tree_subclass)
+
+    with pytest.raises(
+        GitDataError,
+        match="exact GitHubGetRequestBudget",
+    ):
+        port._request(
+            "GET",
+            "/repos/yeatu/obsidianGP/git/commits/" + fake.branch_head,
+            request_budget=api_subclass,
+        )
+
+    with pytest.raises(
+        GitDataError,
+        match="exact GitTreeRequestBudget",
+    ):
+        port._request(
+            "GET",
+            "/repos/yeatu/obsidianGP/git/trees/" + fake.initial_tree,
+            tree_get_budget=tree_subclass,
+        )
+
+    with pytest.raises(ValueError, match="exact GitHubGetRequestBudget"):
+        port.branch_head_with_budget(request_budget=api_subclass)
+
+    with pytest.raises(ValueError, match="exact GitTreeRequestBudget"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/missing.json",
+            tree_get_budget=tree_subclass,
+        )
+
+    assert fake.calls == []
+
+@pytest.mark.parametrize(
+    ("budget_kind", "field", "replacement"),
+    [
+        ("api", "limit", 1000000),
+        ("api", "used", 0),
+        ("api", "purpose", "unlimited API budget"),
+        ("api", "parent", None),
+        ("api", "_limit", 1000000),
+        ("api", "_used", 0),
+        ("api", "_purpose", "unlimited API budget"),
+        ("api", "_parent", None),
+        ("tree", "limit", 1000000),
+        ("tree", "used", 0),
+        ("tree", "purpose", "unlimited Tree budget"),
+        ("tree", "parent", None),
+        ("tree", "_limit", 1000000),
+        ("tree", "_used", 0),
+        ("tree", "_purpose", "unlimited Tree budget"),
+        ("tree", "_parent", None),
+    ],
+)
+def test_gitdata_request_budget_configuration_and_usage_are_read_only(
+    budget_kind,
+    field,
+    replacement,
+):
+    api_budget = GitHubGetRequestBudget(limit=2, purpose="invocation")
+    tree_budget = GitTreeRequestBudget(
+        limit=1,
+        purpose="one tree walk",
+        parent=api_budget,
+    )
+    budget = api_budget if budget_kind == "api" else tree_budget
+    original = {
+        "limit": budget.limit,
+        "used": budget.used,
+        "purpose": budget.purpose,
+        "parent": budget.parent,
+    }
+
+    with pytest.raises(AttributeError, match="configuration and usage are read-only"):
+        setattr(budget, field, replacement)
+    with pytest.raises(AttributeError, match="configuration and usage are read-only"):
+        delattr(budget, field)
+
+    assert {
+        "limit": budget.limit,
+        "used": budget.used,
+        "purpose": budget.purpose,
+        "parent": budget.parent,
+    } == original
+
+    tree_budget.consume()
+    assert tree_budget.used == 1
+    assert api_budget.used == 1
+    with pytest.raises(GitDataError, match="one tree walk exceeded its 1-request"):
+        tree_budget.consume()
+    assert tree_budget.used == 1
+    assert api_budget.used == 1
+
+
+def test_gitdata_nested_request_budget_counters_only_advance_through_consume():
+    api_budget = GitHubGetRequestBudget(limit=3, used=1)
+    invocation_tree_budget = GitTreeRequestBudget(
+        limit=2,
+        purpose="invocation tree ceiling",
+        parent=api_budget,
+    )
+    walk_budget = invocation_tree_budget.child(1, purpose="single walk")
+
+    walk_budget.consume()
+    assert walk_budget.used == 1
+    assert invocation_tree_budget.used == 1
+    assert api_budget.used == 2
+
+    with pytest.raises(GitDataError, match="single walk exceeded its 1-request"):
+        walk_budget.consume()
+    assert walk_budget.used == 1
+    assert invocation_tree_budget.used == 1
+    assert api_budget.used == 2
+
+
+def test_gitdata_commit_snapshots_builtin_update_mapping_before_custom_methods(monkeypatch):
+    class HostileUpdates(dict):
+        def __bool__(self):
+            raise AssertionError("caller-defined mapping truthiness must not run")
+
+        def items(self):
+            raise AssertionError("caller-defined mapping items must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-defined mapping iteration must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    path = "memory/v1/objects/hostile-mapping.json"
+    content = b'{"snapshot":"builtin mapping"}'
+    updates = HostileUpdates({path: content})
+
+    result = port.commit_files(
+        updates,
+        expected_head=fake.branch_head,
+        message="snapshot hostile update mapping",
+    )
+
+    committed_tree = fake.trees[fake.commits[result]["tree"]]
+    blob_sha = committed_tree[path]
+    assert fake.blobs[blob_sha] == content
+    assert type(fake.blobs[blob_sha]) is bytes
+
+
+def test_gitdata_commit_snapshots_bytes_subclass_before_truthiness_and_length(monkeypatch):
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("caller-defined byte truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined byte length must not run")
+
+        def __bytes__(self):
+            raise AssertionError("caller-defined bytes conversion must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    path = "memory/v1/objects/hostile-bytes.json"
+    expected = b'{"snapshot":"builtin bytes"}'
+    hostile = HostileBytes(expected)
+
+    result = port.commit_files(
+        {path: hostile},
+        expected_head=fake.branch_head,
+        message="snapshot hostile byte payload",
+    )
+
+    committed_tree = fake.trees[fake.commits[result]["tree"]]
+    blob_sha = committed_tree[path]
+    stored = fake.blobs[blob_sha]
+    assert stored == expected
+    assert type(stored) is bytes
+
+def test_gitdata_commit_rejects_oversized_bytes_subclass_before_copy_or_http(monkeypatch):
+    class OversizedHostileBytes(bytes):
+        def __bytes__(self):
+            raise AssertionError("oversized bytes must be rejected before copying")
+
+        def __bool__(self):
+            raise AssertionError("oversized bytes truthiness must not be evaluated")
+
+        def __len__(self):
+            raise AssertionError("oversized bytes length hook must not be invoked")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    oversized = OversizedHostileBytes(b"x" * (MAX_BLOB_BYTES + 1))
+
+    with pytest.raises(
+        ValueError,
+        match="memory blob exceeds the configured size limit",
+    ):
+        port.commit_files(
+            {"memory/v1/objects/oversized-hostile.bin": oversized},
+            expected_head=fake.branch_head,
+            message="reject oversized bytes subclass before copying",
+        )
+
+    assert fake.calls == []
+
+
+def test_gitdata_commit_rejects_unsafe_paths_before_any_github_request(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(ValueError, match="memory path contains an unsafe component"):
+        port.commit_files(
+            {"memory/v1/objects/../escape.json": b'{"blocked":true}'},
+            expected_head=fake.branch_head,
+            message="reject unsafe path before network access",
+        )
+
+    assert fake.calls == []
+
+
+def test_gitdata_commit_rejects_oversized_blob_before_any_github_request(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(ValueError, match="memory blob exceeds the configured size limit"):
+        port.commit_files(
+            {"memory/v1/objects/oversized.bin": b"x" * (MAX_BLOB_BYTES + 1)},
+            expected_head=fake.branch_head,
+            message="reject oversized blob before network access",
+        )
+
+    assert fake.calls == []
+
+def test_gitdata_untrusted_commit_charges_every_get_to_shared_budget(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=50)
+    expected_head = fake.branch_head
+
+    commit_sha = port.commit_files(
+        {"memory/v1/objects/budgeted-write.json": b'{"budgeted":true}'},
+        expected_head=expected_head,
+        message="charge the entire budgeted write",
+        request_budget=budget,
+    )
+
+    actual_gets = [
+        call
+        for call in fake.calls
+        if call[0] == "GET"
+    ]
+    assert commit_sha == fake.branch_head
+    assert budget.used == len(actual_gets)
+    assert any(
+        route.endswith("/git/commits/" + expected_head)
+        for method, route, *_rest in actual_gets
+    )
+    assert any(
+        route.endswith("/git/commits/" + commit_sha)
+        for method, route, *_rest in actual_gets
+    )
+
+def test_gitdata_untrusted_commit_base_tree_budget_exhaustion_prevents_staging(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+    original_head = fake.branch_head
+
+    with pytest.raises(
+        GitDataError,
+        match=r"GitHub REST API exceeded its 1-request GitHub GET budget",
+    ):
+        port.commit_files(
+            {"memory/v1/objects/budget-exhaustion.json": b'{"blocked":true}'},
+            expected_head=original_head,
+            message="base tree lookup must obey the shared GET budget",
+            request_budget=budget,
+        )
+
+    assert budget.used == 1
+    assert fake.branch_head == original_head
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == "GET"
+    assert fake.calls[0][1].endswith("/git/ref/heads/sfra-memory")
+    assert not any(method == "POST" for method, *_rest in fake.calls)
+
+def test_gitdata_trusted_write_rejects_staging_readback_mismatch_before_publication(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    budget = GitHubGetRequestBudget(limit=32)
+    original_reader = port.read_file_streaming_with_budget
+    readbacks = []
+
+    def corrupted_readback(commit_sha, path, *, tree_get_budget, request_budget=None):
+        observed = original_reader(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        readbacks.append((commit_sha, path))
+        if path == "memory/v1/ledger/HEAD.json":
+            return observed + b" "
+        return observed
+
+    monkeypatch.setattr(port, "read_file_streaming_with_budget", corrupted_readback)
+
+    with pytest.raises(
+        GitDataError,
+        match="trusted staging memory commit read-back verification failed",
+    ):
+        port.commit_files(
+            {
+                "memory/v1/ledger/HEAD.json": b'{"sequence":1}',
+                "memory/v1/objects/verified.json": b'{"verified":true}',
+            },
+            expected_head=original_head,
+            message="a read-back mismatch must not publish the trusted commit",
+            require_trusted_memory_commit=True,
+            request_budget=budget,
+        )
+
+    assert readbacks
+    assert readbacks[0][0] != original_head
+    assert fake.branch_head == original_head
+    assert list(fake.refs) == [MEMORY_BRANCH]
+    assert not any(
+        method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
+    assert any(
+        method == "DELETE" and "/git/refs/heads/" in route and "-staging-" in route
         for method, route, *_ in fake.calls
     )
