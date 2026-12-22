@@ -3877,6 +3877,34 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
         (0, False),
     ],
 )
+@pytest.mark.parametrize(
+    "capability",
+    ["iter_file_entries", "read_blob_entry"],
+)
+def test_unmarked_tree_or_blob_capabilities_classify_port_as_network_backed(
+    capability: str,
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class UnmarkedPort:
+        def __init__(self) -> None:
+            self.capability_calls = 0
+
+        def __getattr__(self, name: str):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == capability:
+                def unused(*args, **kwargs):
+                    self.capability_calls += 1
+                    raise AssertionError("classification must not invoke capabilities")
+                return unused
+            return None
+
+    port = UnmarkedPort()
+    assert is_network_backed_gitdata_port(port) is True
+    assert port.capability_calls == 0
+
+
 def test_non_boolean_network_markers_fail_closed_even_with_local_opt_out(
     network_marker: object,
     is_network_marker: object,
