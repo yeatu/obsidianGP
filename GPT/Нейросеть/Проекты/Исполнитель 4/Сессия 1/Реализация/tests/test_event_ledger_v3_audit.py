@@ -9,6 +9,7 @@ import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
+    EventLedgerIndexError,
     EventLedgerStreamAuditError,
     _open_event_ledger_audit_indexes,
     _validate_payload_inventory_mode,
@@ -2308,3 +2309,28 @@ def test_event_ledger_stream_rejects_non_boolean_historical_reachability_option(
             COMMIT,
             include_historical_index_reachability=1,
         )
+
+
+
+def test_event_ledger_json_parsers_reject_bytes_subclasses_before_methods() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="hostile event JSON is not valid unambiguous UTF-8 JSON",
+    ):
+        event_ledger_module._strict_json_object(
+            HostileBytes(b"{}"),
+            "hostile event JSON",
+        )
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event JSON must be non-empty and within the Git blob size limit",
+    ):
+        event_ledger_module._validated_event_record(HostileBytes(b"{}"))
