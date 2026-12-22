@@ -876,9 +876,16 @@ def test_structured_task_marker_filters_ignore_hidden_and_fenced_markers():
         "<div hidden>hidden-evidence-token</div>",
         '<span style="display:none !important">hidden-evidence-token</span>',
         '<div style="visibility:collapse">hidden-evidence-token</div>',
+        '<span style="opacity: 0">hidden-evidence-token</span>',
         "<dialog>hidden-evidence-token</dialog>",
     ],
-    ids=("hidden-attribute", "display-none", "visibility-collapse", "closed-dialog"),
+    ids=(
+        "hidden-attribute",
+        "display-none",
+        "visibility-collapse",
+        "opacity-zero",
+        "closed-dialog",
+    ),
 )
 def test_visible_markdown_projection_ignores_hidden_html_attributes(hidden_markup):
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
