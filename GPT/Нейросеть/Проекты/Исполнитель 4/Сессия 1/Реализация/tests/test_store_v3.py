@@ -5117,3 +5117,153 @@ def test_v3_lineage_bootstrap_scans_all_pages_before_returning_assignment_histor
     assert len(read_paths) == 129
     assert len(set(read_paths)) == 129
 
+
+
+
+class _BudgetedCandidatePort:
+    """In-memory candidate port that counts simulated GitHub GET attempts."""
+
+    network_backed = True
+
+    def __init__(self, delegate):
+        self.delegate = delegate
+        self.request_budgets = []
+        self.tree_budgets = []
+        self.branch_head_budgets = []
+        self.read_budgets = []
+        self.assignment_object_paths = set()
+        self.assignment_object_reads = 0
+        self.api_get_attempts = 0
+        self.tree_get_attempts = 0
+        self.blob_get_attempts = 0
+
+    def __getattr__(self, name):
+        return getattr(self.delegate, name)
+
+    def branch_head(self, branch, *, request_budget=None):
+        assert request_budget is not None
+        self.branch_head_budgets.append(request_budget)
+        if not any(request_budget is item for item in self.request_budgets):
+            self.request_budgets.append(request_budget)
+        request_budget.consume()
+        self.api_get_attempts += 1
+        return self.delegate.branch_head(branch)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        assert request_budget is not None
+        self.read_budgets.append(request_budget)
+        if not any(request_budget is item for item in self.request_budgets):
+            self.request_budgets.append(request_budget)
+        if tree_get_budget is not None:
+            self.tree_budgets.append(tree_get_budget)
+            tree_get_budget.consume()
+            self.tree_get_attempts += 1
+            self.api_get_attempts += 1
+        request_budget.consume()
+        self.blob_get_attempts += 1
+        self.api_get_attempts += 1
+        if path in self.assignment_object_paths:
+            self.assignment_object_reads += 1
+        return self.delegate.read_file(commit_sha, path)
+
+
+def test_v3_append_shares_one_real_get_budget_across_branch_schema_indexes_and_assignment_objects() -> None:
+    delegate = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(delegate)
+    port = _BudgetedCandidatePort(delegate)
+    store = MemoryStore(port)
+
+    assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
+    result = store.append_record_v3(
+        **_v3_assignment_args(assignment, "v3-one-shared-get-budget")
+    )
+
+    assert result.sequence == 1
+    assert len(port.request_budgets) == 1
+    budget = port.request_budgets[0]
+    assert port.branch_head_budgets == [budget]
+    assert port.read_budgets
+    assert all(item is budget for item in port.read_budgets)
+    assert port.tree_budgets
+    assert len({id(item) for item in port.tree_budgets}) == 1
+    assert port.tree_budgets[0].parent is budget
+    assert port.tree_get_attempts > 0
+    assert port.api_get_attempts == port.tree_get_attempts + port.blob_get_attempts + 1
+    assert port.api_get_attempts <= 256
+
+
+def test_v3_assignment_validation_stops_at_shared_get_budget_without_committing(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+
+    delegate = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(delegate)
+    port = _BudgetedCandidatePort(delegate)
+    store = MemoryStore(port)
+
+    # Distinct targets produce distinct cardinality-one groups. Each later
+    # append must inspect the earlier assignment objects when validating the
+    # complete current candidate lineage.
+    for index in range(24):
+        assignment = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            created_at=f"2026-12-22T12:{index:02d}:00Z",
+        )
+        assignment["target"]["target_id"] = f"artifact:budget-fixture-{index}"
+        assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                f"v3-budget-history-{index}",
+            )
+        )
+        port.assignment_object_paths.add(result.object_path)
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    port.assignment_object_reads = 0
+    port.request_budgets.clear()
+    port.branch_head_budgets.clear()
+    port.read_budgets.clear()
+    port.tree_budgets.clear()
+    port.api_get_attempts = 0
+    port.tree_get_attempts = 0
+    port.blob_get_attempts = 0
+
+    # Low per-call ceiling makes the regression deterministic while preserving
+    # the production default (256) for normal candidate V3 writes.
+    monkeypatch.setattr(
+        store_module,
+        "_MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS",
+        48,
+    )
+    with pytest.raises(MemoryStoreError, match="GET budget"):
+        next_assignment = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            created_at="2026-12-22T13:00:00Z",
+        )
+        next_assignment["target"]["target_id"] = "artifact:budget-fixture-final"
+        next_assignment["assignment_id"] = logical_record_id(
+            next_assignment,
+            "assignment_id",
+        )
+        store.append_record_v3(
+            **_v3_assignment_args(
+                next_assignment,
+                "v3-budget-must-stop-before-commit",
+            )
+        )
+
+    assert len(port.request_budgets) == 1
+    assert port.api_get_attempts == 48
+    assert port.assignment_object_reads > 0
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots

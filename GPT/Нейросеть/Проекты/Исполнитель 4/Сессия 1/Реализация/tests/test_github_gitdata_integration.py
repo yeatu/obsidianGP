@@ -395,6 +395,25 @@ def test_gitdata_retries_transient_504_for_read_requests(monkeypatch):
 
 
 
+def test_gitdata_branch_head_charges_shared_get_budget(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    budget = module.GitHubGetRequestBudget(limit=1)
+
+    assert port.branch_head(request_budget=budget) == fake.branch_head
+    assert budget.used == 1
+    assert len(fake.calls) == 1
+    assert fake.calls[0][1].endswith("/git/ref/heads/sfra-memory")
+
+
 def test_gitdata_does_not_retry_rate_limited_429_get_and_charges_one_budget_slot(monkeypatch):
     import sfra_memory.github_gitdata as module
 
