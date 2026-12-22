@@ -8325,8 +8325,8 @@ def test_event_ledger_audit_reuses_one_snapshot_of_inventory_capabilities() -> N
     ]
     assert fallback_path_calls == []
     assert capability_lookups == {
-        "read_file_streaming": 1,
-        "read_file": 1,
+        "read_file_streaming": 0,
+        "read_file": 0,
         "read_file_streaming_with_budget": 1,
         "branch_head_with_budget": 1,
         "iter_file_entries": 1,
@@ -8350,6 +8350,10 @@ def test_event_ledger_audit_normalizes_unreadable_capability_before_any_read(
 
     class UnreadableAuditPort:
         network_backed = False
+
+        @property
+        def read_file_streaming_with_budget(self):
+            return None
 
         @property
         def read_file_streaming(self):
