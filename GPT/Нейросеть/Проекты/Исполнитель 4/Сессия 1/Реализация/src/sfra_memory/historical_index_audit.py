@@ -187,21 +187,20 @@ def _snapshot_historical_index_audit_capabilities(
                 or resolved["read_blob_entry"] is not None
             )
 
-    # Only resolve local path-based fallbacks when this adapter is local
-    # and does not expose the immutable Git blob-entry interface. When blob
-    # entries exist they already provide both paths and bytes; when a
-    # budget-aware exact reader exists it replaces the unbudgeted local readers.
-    if (
-        not network_backed
-        and resolved["iter_file_entries"] is None
-        and resolved["read_blob_entry"] is None
-    ):
-        try:
-            value = getattr(port, "iter_paths", None)
-        except Exception:
-            lookup_errors.add("iter_paths")
-            value = None
-        resolved["iter_paths"] = value if callable(value) else None
+    if not network_backed:
+        # A complete immutable-entry interface replaces local path enumeration,
+        # but it does not replace exact root-anchor reads. Keep those local
+        # readers available whenever the budget-aware reader is absent.
+        if (
+            resolved["iter_file_entries"] is None
+            and resolved["read_blob_entry"] is None
+        ):
+            try:
+                value = getattr(port, "iter_paths", None)
+            except Exception:
+                lookup_errors.add("iter_paths")
+                value = None
+            resolved["iter_paths"] = value if callable(value) else None
 
         if resolved["read_file_streaming_with_budget"] is None:
             for name in ("read_file_streaming", "read_file"):
