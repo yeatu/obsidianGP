@@ -149,6 +149,15 @@ def _snapshot_historical_index_audit_capabilities(
         "read_file_streaming",
         "read_file",
     )
+    explicitly_network_backed = (
+        issubclass(type(port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not explicitly_network_backed
+        and any(value is False for value in marker_values)
+    )
     required_capabilities = {
         "iter_file_entries",
         "read_blob_entry",
@@ -160,7 +169,11 @@ def _snapshot_historical_index_audit_capabilities(
         try:
             value = getattr(port, name, None)
         except Exception:
-            if name in required_capabilities:
+            # An explicit local marker is a trusted opt-out: blob-entry and
+            # budget-aware methods are optional there, because the exact local
+            # path fallback may be the adapter's only supported interface.
+            # Unmarked and network-backed adapters remain fail-closed.
+            if name in required_capabilities and not explicitly_local:
                 raise HistoricalIndexAuditError(
                     "historical index audit adapter capability lookup failed"
                 ) from None
@@ -168,11 +181,9 @@ def _snapshot_historical_index_audit_capabilities(
             value = None
         resolved[name] = value if callable(value) else None
 
-    if issubclass(type(port), GitHubGitDataPort) or marker_lookup_failed:
+    if explicitly_network_backed:
         network_backed = True
-    elif any(value is True for value in marker_values):
-        network_backed = True
-    elif any(value is False for value in marker_values):
+    elif explicitly_local:
         network_backed = False
     else:
         try:
