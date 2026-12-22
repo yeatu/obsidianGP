@@ -7,6 +7,7 @@ from datetime import datetime
 from importlib.resources import files as resource_files
 import hashlib
 import json
+import math
 import re
 import unicodedata
 from typing import Any, Iterator, Mapping, Protocol, Sequence
