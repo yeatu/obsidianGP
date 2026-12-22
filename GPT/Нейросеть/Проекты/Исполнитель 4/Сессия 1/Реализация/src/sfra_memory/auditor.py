@@ -422,8 +422,15 @@ class MemoryAuditor:
             raise MemoryAuditError("payload manifest is invalid or outside configured bounds")
 
         expected_prefix = f"{MEMORY_ROOT}{namespace}/chunks/"
-        chunks: list[bytes] = []
-        paths: set[str] = set()
+        descriptors: list[tuple[str, str, int]] = []
+        declared_size = 0
+
+        # Validate the complete manifest before hydrating any physical blob.
+        # The object itself is blob-bounded, but a small manifest can still
+        # describe many large chunks whose combined size exceeds its declared
+        # payload ceiling. Reject that mismatch before the first chunk GET.
+        if len(parts) > _MAX_CHUNKS:
+            raise MemoryAuditError("payload manifest exceeds the configured chunk reference limit")
         for part in parts:
             if not isinstance(part, Mapping):
                 raise MemoryAuditError("payload chunk descriptor is invalid")
@@ -435,12 +442,23 @@ class MemoryAuditor:
             expected_path = f"{expected_prefix}{digest.split(':', 1)[1]}.bin"
             if path != expected_path or type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
                 raise MemoryAuditError("payload chunk path or size is invalid")
+            if byte_size > total_size - declared_size:
+                raise MemoryAuditError("payload manifest chunk sizes exceed its declared total size")
+            declared_size += byte_size
+            descriptors.append((expected_path, digest, byte_size))
+        if declared_size != total_size:
+            raise MemoryAuditError("payload manifest chunk sizes do not equal its declared total size")
+
+        chunks: list[bytes] = []
+        paths: set[str] = set()
+        combined_size = 0
+        for expected_path, digest, byte_size in descriptors:
             chunk = port.read_file(head, expected_path)
             if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
                 raise MemoryAuditError("payload chunk integrity verification failed")
             chunks.append(chunk)
             paths.add(expected_path)
-        combined_size = sum(len(chunk) for chunk in chunks)
+            combined_size += len(chunk)
         combined = b"".join(chunks)
         if (
             combined_size != total_size
