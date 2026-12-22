@@ -125,10 +125,7 @@ class _PreparedPayload:
 
 
 def _read_exact(store: Any, commit_sha: str, path: str) -> bytes | None:
-    streaming_reader = getattr(store.port, "read_file_streaming", None)
-    if callable(streaming_reader):
-        return streaming_reader(commit_sha, path)
-    return store.port.read_file(commit_sha, path)
+    return store._read_exact_candidate_file(commit_sha, path)
 
 
 def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
@@ -234,7 +231,14 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
     if not isinstance(root_bytes, bytes) or content_digest(root_bytes) != root_sha:
         raise MemoryStoreError("candidate v3 EventLedger root is missing or corrupt")
     try:
-        writer = EventLedgerV3IndexWriter.from_root_descriptor(store.port, head, root_bytes)
+        tree_get_budget, request_budget = store._candidate_v3_read_budgets()
+        writer = EventLedgerV3IndexWriter.from_root_descriptor(
+            store.port,
+            head,
+            root_bytes,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
     except EventLedgerV3WriterError as exc:
         raise MemoryStoreError(
             f"candidate Store v3 writer refuses this root (v2 migration is not implicit): {exc}"
@@ -319,11 +323,14 @@ def _catalogue_index(
     if not isinstance(root_bytes, bytes) or content_digest(root_bytes) != root_sha:
         raise MemoryStoreError("candidate catalogue index root is missing or corrupt")
     try:
+        tree_get_budget, request_budget = store._candidate_v3_read_budgets()
         pair = CatalogueIndexPair.from_root_descriptor(
             store.port,
             head,
             root_bytes,
             read_path_streaming=callable(getattr(store.port, "read_file_streaming", None)),
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
     except CatalogueIndexError:
         raise MemoryStoreError("candidate catalogue index failed exact-head validation") from None
