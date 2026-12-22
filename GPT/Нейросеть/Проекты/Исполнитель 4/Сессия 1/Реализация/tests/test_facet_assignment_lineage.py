@@ -931,6 +931,33 @@ def test_lineage_public_read_rejects_replaced_tree_object() -> None:
         index.root_descriptor()
 
 
+def test_lineage_normalizes_catalogue_index_error_during_root_initialization(monkeypatch) -> None:
+    from sfra_memory.catalogue_index import CatalogueIndexError
+
+    port = MemoryPort()
+    index = make_index()
+    root_bytes, _root_sha = persist(index, port)
+
+    def fail_from_persisted_root(cls, *_args, **_kwargs):
+        raise CatalogueIndexError("synthetic tree initialization failure")
+
+    monkeypatch.setattr(
+        PersistentBPlusTree,
+        "from_persisted_root",
+        classmethod(fail_from_persisted_root),
+    )
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="persisted lineage root initialization failed: synthetic tree initialization failure",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+        )
+
+
 def test_lineage_public_read_rejects_cleared_persisted_ports() -> None:
     index = make_index()
     port = MemoryPort()
