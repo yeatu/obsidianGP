@@ -740,8 +740,8 @@ def append_record_v3(
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
     if (
         record_kind == "knowledge_record"
-        and supplied.get("record_kind") in {"entity", "relation"}
-        and target_type != supplied.get("record_kind")
+        and record.get("record_kind") in {"entity", "relation"}
+        and target_type != record.get("record_kind")
     ):
         raise ValueError("Entity/Relation knowledge events require a matching target_type")
     if not isinstance(created_at, str):
