@@ -2210,10 +2210,6 @@ def audit_event_ledger_stream(
             capability_snapshot["read_blob_entry"] = getattr(
                 port, "read_blob_entry", None
             )
-        if inventory_requested:
-            capability_snapshot["iter_paths"] = getattr(
-                port, "iter_paths", None
-            )
     except Exception:
         raise EventLedgerStreamAuditError(
             "EventLedger audit adapter capability lookup failed"
@@ -2235,6 +2231,17 @@ def audit_event_ledger_stream(
             capability_snapshot["read_blob_entry"],
         ),
     )
+    if (
+        inventory_requested
+        and not network_backed
+        and not callable(capability_snapshot["iter_file_entries"])
+    ):
+        try:
+            capability_snapshot["iter_paths"] = getattr(port, "iter_paths", None)
+        except Exception:
+            raise EventLedgerStreamAuditError(
+                "EventLedger audit adapter capability lookup failed"
+            ) from None
 
     class _CapturedEventLedgerAuditPort:
         __slots__ = (
