@@ -3494,3 +3494,78 @@ def test_v3_exact_path_reader_skips_unused_budgeted_getter_for_explicit_local_po
     assert raw == b"{}"
     assert port.budgeted_reader_getter_reads == 0
     assert port.read_calls == [(HEAD_1, v3_store_module._CATALOGUE_PATH)]
+
+
+
+def test_v3_empty_ledger_inventory_classifies_from_captured_one_shot_iterator() -> None:
+    delegate = _candidate_port()
+
+    class OneShotIteratorPort:
+        def __init__(self) -> None:
+            self.iterator_lookups = 0
+            self.iterator_calls = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "iter_file_entries":
+                self.iterator_lookups += 1
+                if self.iterator_lookups == 1:
+                    def iterate(*args, **kwargs):
+                        self.iterator_calls.append((args, kwargs))
+                        return []
+                    return iterate
+                return None
+            if name in {
+                "read_file_streaming_with_budget",
+                "branch_head_with_budget",
+                "read_blob_entry",
+            }:
+                return None
+            return getattr(delegate, name)
+
+    port = OneShotIteratorPort()
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed empty EventLedger namespace inventory requires the shared Tree/API GET budget pair",
+    ):
+        v3_store_module._verify_empty_ledger_namespace_inventory(
+            MemoryStore(port),
+            HEAD_1,
+            None,
+            None,
+        )
+
+    assert port.iterator_lookups == 1
+    assert port.iterator_calls == []
+
+
+def test_v3_writer_reuses_one_shot_branch_head_capability_snapshot() -> None:
+    delegate = _candidate_port()
+    original_head = delegate.head
+
+    class OneShotBranchHeadPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.branch_head_lookups = 0
+
+        def __getattr__(self, name):
+            if name == "branch_head_with_budget":
+                self.branch_head_lookups += 1
+                if self.branch_head_lookups == 1:
+                    return delegate.branch_head_with_budget
+                return None
+            return getattr(delegate, name)
+
+    port = OneShotBranchHeadPort()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-one-shot-branch-head", sample_interaction(), {})
+    )
+
+    assert result.event_id == "store-v3-one-shot-branch-head"
+    assert port.branch_head_lookups >= 1
+    assert delegate.budgeted_branch_head_reads
+    assert delegate.commits == 1
+    assert delegate.head != original_head
+
