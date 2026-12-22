@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 from dataclasses import dataclass
@@ -188,6 +189,44 @@ class EventIdempotencyConflict(EventLedgerIndexError):
 
 class DuplicateEventDigest(EventLedgerIndexError):
     """An immutable event digest is already assigned to another sequence."""
+
+
+def _strict_json_schema_object(raw: bytes, label: str) -> dict[str, Any]:
+    """Parse a persisted JSON schema without requiring canonical whitespace/key order."""
+    if type(raw) is not bytes:
+        raise EventLedgerIndexError(f"{label} is not exact built-in bytes")
+
+    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_non_finite_constant(token: str) -> None:
+        raise ValueError(f"{token} is not a JSON number")
+
+    def parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("JSON number is outside the finite float range")
+        return value
+
+    try:
+        value = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_finite_constant,
+            parse_float=parse_finite_float,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise EventLedgerIndexError(
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
+        ) from None
+    if type(value) is not dict:
+        raise EventLedgerIndexError(f"{label} is not a JSON object")
+    return value
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -3320,7 +3359,7 @@ def audit_event_ledger_stream(
                 f"required {record_kind} schema is missing or oversized"
             )
         try:
-            schema = _strict_json_object(schema_bytes, f"{record_kind} schema")
+            schema = _strict_json_schema_object(schema_bytes, f"{record_kind} schema")
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema, format_checker=FormatChecker())
         except (EventLedgerIndexError, SchemaError, TypeError, ValueError, RecursionError):
@@ -3370,7 +3409,7 @@ def audit_event_ledger_stream(
                     "facet-assignment schema is missing or oversized"
                 )
             try:
-                assignment_schema = _strict_json_object(
+                assignment_schema = _strict_json_schema_object(
                     schema_bytes,
                     "facet-assignment schema",
                 )
@@ -3402,7 +3441,7 @@ def audit_event_ledger_stream(
         if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
         try:
-            schema = _strict_json_object(schema_bytes, "facet taxonomy schema")
+            schema = _strict_json_schema_object(schema_bytes, "facet taxonomy schema")
             Draft202012Validator.check_schema(schema)
             taxonomy_schema_validator = Draft202012Validator(
                 schema,
