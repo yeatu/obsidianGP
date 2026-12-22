@@ -1482,15 +1482,16 @@ class MemoryStore:
         knowledge_index_pair: CatalogueIndexPair | None = None,
         knowledge_record_count: int | None = None,
         replay_reference: tuple[int, str, str] | None = None,
-    ) -> bool:
+        candidate_v3: bool = False,
+    ) -> bool | tuple[bool, bool]:
         """Validate one candidate assignment using bounded sidecar and Registry reads."""
         try:
             state = assignment.get("state")
-            if state == "superseded":
+            if candidate_v3 and state == "superseded":
                 raise FacetValidationError(
                     "candidate lineage does not yet support superseded assignment transitions"
                 )
-            if state == "proposed" and assignment.get("supersedes") is not None:
+            if candidate_v3 and state == "proposed" and assignment.get("supersedes") is not None:
                 raise FacetValidationError(
                     "proposed assignments cannot carry a predecessor edge"
                 )
@@ -1507,7 +1508,8 @@ class MemoryStore:
 
             target = assignment.get("target")
             if (
-                isinstance(target, Mapping)
+                candidate_v3
+                and isinstance(target, Mapping)
                 and target.get("target_type") in {"entity", "relation"}
             ):
                 if knowledge_index_pair is None or knowledge_record_count is None:
@@ -1542,6 +1544,7 @@ class MemoryStore:
                         head,
                         digest,
                     ),
+                    candidate_v3=candidate_v3,
                 )
 
             if state in {"confirmed", "rejected", "disputed"}:
@@ -1575,7 +1578,11 @@ class MemoryStore:
                     actor_id=actor_id,
                     event_created_at=event_created_at,
                 )
-            return cardinality_one, replace_cardinality_group
+            return (
+                (cardinality_one, replace_cardinality_group)
+                if candidate_v3
+                else cardinality_one
+            )
         except MemoryStoreError:
             raise
         except (FacetValidationError, FacetAssignmentLineageError) as exc:
