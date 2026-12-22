@@ -83,6 +83,15 @@ _ARTIFACT_KINDS = frozenset({
 })
 
 
+def _reject_duplicate_reader_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("memory reader JSON contains duplicate object keys")
+        result[key] = value
+    return result
+
+
 class MemoryReadError(RuntimeError):
     """A durable memory object is missing or fails integrity checks."""
 
@@ -92,9 +101,20 @@ def _catalogue_v2_validator() -> Draft202012Validator:
     """Load the packaged, strict candidate v2 catalogue schema once."""
     try:
         raw = files("sfra_memory").joinpath("schemas", "catalogue-v2.schema.json").read_bytes()
-        schema = json.loads(raw.decode("utf-8", errors="strict"))
+        schema = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_reader_json_pairs,
+        )
         Draft202012Validator.check_schema(schema)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        SchemaError,
+        TypeError,
+        ValueError,
+        RecursionError,
+    ):
         raise MemoryReadError("packaged v2 catalogue schema is missing or invalid") from None
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
@@ -103,7 +123,7 @@ def _validate_catalogue_v2(catalogue: Mapping[str, Any]) -> None:
     """Reject incomplete/extended candidate v2 catalogues before any index I/O."""
     try:
         _catalogue_v2_validator().validate(catalogue)
-    except ValidationError:
+    except (ValidationError, RecursionError):
         # Catalogue fields are metadata, but keep the error projection stable and terse.
         raise MemoryReadError("v2 catalogue failed strict schema validation") from None
 
@@ -352,9 +372,14 @@ class MemoryReader:
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
         try:
-            value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise MemoryReadError(f"{label} is not valid UTF-8 JSON") from None
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=_reject_duplicate_reader_json_pairs,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise MemoryReadError(
+                f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+            ) from None
         if not isinstance(value, dict):
             raise MemoryReadError(f"{label} must be a JSON object")
         return value
