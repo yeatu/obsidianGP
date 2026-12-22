@@ -944,7 +944,7 @@ def _snapshot_transition_prior_assignments(
 ) -> list[Mapping[str, Any]]:
     """Snapshot bounded prior history and detach every predecessor's transition fields."""
     try:
-        if issubclass(type(existing_assignments), Sequence):
+        if type(existing_assignments) in (list, tuple):
             base_snapshot = _snapshot_effective_facet_assignments(existing_assignments)
         else:
             try:
