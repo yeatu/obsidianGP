@@ -200,6 +200,11 @@ def _snapshot_historical_index_audit_capabilities(
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes:
+        raise HistoricalIndexAuditError(
+            f"{label} is not exact built-in bytes"
+        )
+
     def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         value: dict[str, Any] = {}
         for key, item in pairs:
