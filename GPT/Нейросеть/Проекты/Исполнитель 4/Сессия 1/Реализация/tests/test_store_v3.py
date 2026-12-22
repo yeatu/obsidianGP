@@ -3348,6 +3348,132 @@ def test_v3_store_normalizes_unreadable_candidate_write_capability_before_io():
     assert calls == []
     assert delegate.commits == 0
 
+@pytest.mark.parametrize("read_mode", ["direct", "streaming", "budgeted"])
+def test_v3_exact_path_reader_rejects_hostile_bytes_before_any_bytes_method(
+    read_mode: str,
+) -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port = _candidate_port()
+    hostile = HostileBytes(b"x")
+    kwargs = {}
+
+    if read_mode == "direct":
+        port.read_file_streaming = None
+        port.read_file = lambda _commit_sha, _path: hostile
+    elif read_mode == "streaming":
+        port.read_file_streaming = lambda _commit_sha, _path: hostile
+    else:
+        def hostile_budgeted_read(
+            _commit_sha,
+            _path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            return hostile
+
+        port.read_file_streaming_with_budget = hostile_budgeted_read
+        api_budget = GitHubGetRequestBudget(
+            limit=8,
+            purpose="hostile exact-byte V3 budgeted read regression",
+        )
+        tree_budget = GitTreeRequestBudget(
+            limit=8,
+            purpose="hostile exact-byte V3 budgeted read regression",
+            parent=api_budget,
+        )
+        kwargs = {
+            "tree_get_budget": tree_budget,
+            "request_budget": api_budget,
+        }
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 exact-path read did not return exact bytes",
+    ):
+        v3_store_module._read_exact(
+            MemoryStore(port),
+            HEAD_1,
+            v3_store_module._CATALOGUE_PATH,
+            **kwargs,
+        )
+
+
+@pytest.mark.parametrize("network_backed", [False, True])
+def test_v3_append_rejects_noncanonical_branch_head_before_any_file_read(
+    network_backed: bool,
+) -> None:
+    delegate = _candidate_port()
+    if network_backed:
+        delegate.network_backed = True
+
+        def invalid_budgeted_head(_branch, *, request_budget):
+            request_budget.consume()
+            return "A" * 40
+
+        delegate.branch_head_with_budget = invalid_budgeted_head
+        port = delegate
+    else:
+        class ExplicitLocalPort:
+            network_backed = False
+            read_file_streaming_with_budget = None
+            branch_head_with_budget = None
+            iter_file_entries = None
+            read_blob_entry = None
+
+            def branch_head(self, _branch=BRANCH):
+                return "A" * 40
+
+            def read_file(self, commit_sha, exact_path):
+                return delegate.read_file(commit_sha, exact_path)
+
+            def read_file_streaming(self, commit_sha, exact_path):
+                return delegate.read_file(commit_sha, exact_path)
+
+            def commit_files(self, *args, **kwargs):
+                return delegate.commit_files(*args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(delegate, name)
+
+        port = ExplicitLocalPort()
+
+    before_head = delegate.head
+    before_commits = delegate.commits
+    record, chunks = _chunked_interaction()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 branch-head read did not return an exact commit SHA",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-invalid-branch-head-" + str(network_backed).lower(),
+                record,
+                chunks,
+            )
+        )
+
+    assert delegate.read_paths == []
+    assert delegate.head == before_head
+    assert delegate.commits == before_commits
+    assert delegate.budgeted_reads == []
+    assert delegate.budgeted_branch_head_reads == []
+
+
 def test_v3_exact_path_reader_classifies_from_the_captured_budgeted_reader() -> None:
     delegate = _candidate_port()
 
