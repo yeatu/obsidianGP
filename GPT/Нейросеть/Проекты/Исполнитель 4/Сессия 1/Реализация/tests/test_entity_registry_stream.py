@@ -132,13 +132,23 @@ def test_facet_assignment_target_guard_rejects_unsupported_and_hostile_values() 
         None,
         [],
         "entity",
-        {"target_type": "unknown", "target_id": "id"},
         {"target_type": "entity"},
         {"target_type": "entity", "target_id": HostileString("id")},
         HostileMapping({"target_type": "entity", "target_id": "id"}),
     ):
         with pytest.raises(EventLedgerStreamAuditError):
             _validate_facet_assignment_registry_target(target, audit)
+
+
+def test_non_registry_facet_assignment_targets_skip_entity_registry_membership() -> None:
+    audit = EntityRegistryStreamAudit()
+
+    # Artifact targets are valid under the existing facet-assignment contract,
+    # but they are not Entity Registry identities.
+    _validate_facet_assignment_registry_target(
+        {"target_type": "artifact", "target_id": "artifact-1"},
+        audit,
+    )
 
 
 def test_entity_registry_membership_probes_reject_hostile_string_subclasses() -> None:
