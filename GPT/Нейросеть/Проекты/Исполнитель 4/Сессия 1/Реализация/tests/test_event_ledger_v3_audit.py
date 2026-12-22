@@ -2557,3 +2557,43 @@ def test_event_ledger_classifies_unmarked_blob_capability_before_any_io(
 
     assert port.capability_lookups == 1
     assert port.io_calls == []
+
+
+
+def test_event_ledger_local_audit_skips_unused_branch_head_budget_descriptor() -> None:
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class ExplicitLocalAuditPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.branch_head_getter_reads = 0
+            self.budgeted_reads = 0
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_head_getter_reads += 1
+            raise AssertionError(
+                "local exact-commit audit must not inspect an unused branch-head reader"
+            )
+
+        def __getattr__(self, name):
+            value = getattr(delegate, name)
+            if name == "read_file_streaming_with_budget":
+                def tracked(*args, **kwargs):
+                    self.budgeted_reads += 1
+                    return value(*args, **kwargs)
+                return tracked
+            return value
+
+    port = ExplicitLocalAuditPort()
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+    )
+
+    assert report.commit_sha == result.commit_sha
+    assert port.branch_head_getter_reads == 0
+    assert port.budgeted_reads > 0
+
