@@ -1174,14 +1174,28 @@ def _prepare_payload_chunk_refs(
             raise EventLedgerIndexError(
                 "payload chunk reuse requires the exact linked Tree/API GET budget pair"
             )
-        streaming_reader = (
-            getattr(read_port, "read_file_streaming", None)
-            if read_port is not None
-            else None
-        )
-        read_exact = streaming_reader if callable(streaming_reader) else (
-            read_port.read_file if read_port is not None else None
-        )
+        # Local adapters may omit the optional streaming capability or
+        # expose a descriptor that raises. Resolve it once, then fall back to
+        # the required exact-path reader without re-entering that descriptor.
+        try:
+            streaming_reader = (
+                getattr(read_port, "read_file_streaming", None)
+                if read_port is not None
+                else None
+            )
+        except Exception:
+            streaming_reader = None
+        if callable(streaming_reader):
+            read_exact = streaming_reader
+        else:
+            try:
+                read_exact = (
+                    getattr(read_port, "read_file", None)
+                    if read_port is not None
+                    else None
+                )
+            except Exception:
+                read_exact = None
     running_hash = hashlib.sha256()
     transcript_bytes = bytearray() if namespace == "interactions" else None
     observed_total = 0
