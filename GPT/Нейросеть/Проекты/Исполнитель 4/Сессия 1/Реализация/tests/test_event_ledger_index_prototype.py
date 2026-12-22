@@ -8081,3 +8081,47 @@ def test_event_ledger_captures_budgeted_reader_once_for_network_classification()
     assert network_backed is True
     assert port.budgeted_reader_lookups == 1
 
+
+
+def test_payload_chunk_reuse_rejects_network_reader_without_tree_budget() -> None:
+    from sfra_memory.event_ledger import _prepare_payload_chunk_refs
+
+    port, _root = make_empty_atomic_ledger_port()
+    record, _chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=record,
+        chunk_path=record["transcript_payload"]["parts"][0]["path"],
+        chunk_bytes=chunk_bytes,
+    )
+    pair = load_pair_from_atomic_port(port)
+
+    class NetworkReadPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.read_calls = []
+
+        def read_file(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return port.read_file(commit_sha, path)
+
+    network_port = NetworkReadPort()
+    pair._sidecar_read_port = network_port
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk reuse requires the exact linked Tree/API GET budget pair",
+    ):
+        _prepare_payload_chunk_refs(
+            record,
+            record_kind="interaction_record",
+            pair=pair,
+            expected_head_sha=port.head,
+            additional_blobs={},
+        )
+
+    assert network_port.read_calls == []
+
