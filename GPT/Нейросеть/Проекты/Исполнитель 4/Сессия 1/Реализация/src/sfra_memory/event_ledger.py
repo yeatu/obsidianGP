@@ -191,35 +191,86 @@ class DuplicateEventDigest(EventLedgerIndexError):
     """An immutable event digest is already assigned to another sequence."""
 
 
+
+_MAX_EVENT_LEDGER_JSON_DEPTH = 64
+_MAX_EVENT_LEDGER_INTEGER_TOKEN_DIGITS = 4_300
+
+
+def _preflight_event_ledger_json_depth(text: str) -> None:
+    """Apply a stable JSON nesting limit before the recursive stdlib decoder."""
+    if type(text) is not str:
+        raise ValueError("EventLedger JSON text must be an exact built-in string")
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{" or character == "[":
+            depth += 1
+            if depth > _MAX_EVENT_LEDGER_JSON_DEPTH:
+                raise ValueError("EventLedger JSON exceeds the nesting limit")
+        elif character == "}" or character == "]":
+            depth -= 1
+
+
+def _parse_event_ledger_integer_token(token: str) -> int:
+    """Parse bounded integer tokens independently of CPython's global digit setting."""
+    digits = token[1:] if token.startswith("-") else token
+    if len(digits) > _MAX_EVENT_LEDGER_INTEGER_TOKEN_DIGITS:
+        raise ValueError("EventLedger JSON integer token exceeds the digit limit")
+    value = 0
+    for offset in range(0, len(digits), 9):
+        chunk = digits[offset:offset + 9]
+        value = value * (10 ** len(chunk)) + int(chunk)
+    return -value if token.startswith("-") else value
+
+
+def _parse_event_ledger_float_token(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("EventLedger JSON float is not finite")
+    return value
+
+
+def _reject_event_ledger_json_constant(token: str) -> None:
+    raise ValueError(f"EventLedger JSON contains a non-standard constant: {token}")
+
+
+def _reject_duplicate_event_ledger_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("EventLedger JSON contains duplicate object keys")
+        result[key] = value
+    return result
+
+
+def _loads_bounded_event_ledger_json(text: str) -> Any:
+    _preflight_event_ledger_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_event_ledger_pairs,
+        parse_int=_parse_event_ledger_integer_token,
+        parse_float=_parse_event_ledger_float_token,
+        parse_constant=_reject_event_ledger_json_constant,
+    )
+
+
 def _parse_unambiguous_json_object(raw: bytes, label: str) -> dict[str, Any]:
-    """Parse persisted schemas/snapshots without canonical whitespace requirements."""
-    if type(raw) is not bytes:
-        raise EventLedgerIndexError(f"{label} is not exact built-in bytes")
-
-    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    def reject_non_finite_constant(token: str) -> None:
-        raise ValueError(f"{token} is not a JSON number")
-
-    def parse_finite_float(token: str) -> float:
-        value = float(token)
-        if not math.isfinite(value):
-            raise ValueError("JSON number is outside the finite float range")
-        return value
-
+    """Parse bounded persisted schemas/snapshots without canonical whitespace requirements."""
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise EventLedgerIndexError(f"{label} is empty, oversized or not exact built-in bytes")
     try:
-        value = json.loads(
-            raw.decode("utf-8", errors="strict"),
-            object_pairs_hook=reject_duplicate_keys,
-            parse_constant=reject_non_finite_constant,
-            parse_float=parse_finite_float,
-        )
+        value = _loads_bounded_event_ledger_json(raw.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
         raise EventLedgerIndexError(
             f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
@@ -230,22 +281,13 @@ def _parse_unambiguous_json_object(raw: bytes, label: str) -> dict[str, Any]:
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
-    if type(raw) is not bytes:
-        raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON")
-
-    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise EventLedgerIndexError(
+            f"{label} is empty, oversized or not valid unambiguous UTF-8 JSON"
+        )
 
     try:
-        value = json.loads(
-            raw.decode("utf-8", errors="strict"),
-            object_pairs_hook=reject_duplicate_keys,
-        )
+        value = _loads_bounded_event_ledger_json(raw.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
         raise EventLedgerIndexError(
             f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
@@ -1331,7 +1373,9 @@ def _prepare_payload_chunk_refs(
     if transcript_bytes is not None:
         transcript_raw = bytes(transcript_bytes)
         try:
-            entries = json.loads(transcript_raw.decode("utf-8", errors="strict"))
+            entries = _loads_bounded_event_ledger_json(
+                transcript_raw.decode("utf-8", errors="strict")
+            )
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             raise EventLedgerIndexError(
                 "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
@@ -3832,7 +3876,7 @@ def audit_event_ledger_stream(
                                 "facet-assignment schema is missing or oversized"
                             )
                         if facet_assignment_schema_validator is None:
-                            schema_object = json.loads(
+                            schema_object = _loads_bounded_event_ledger_json(
                                 assignment_schema.decode("utf-8", errors="strict")
                             )
                             if not isinstance(schema_object, dict):
