@@ -8065,3 +8065,41 @@ def test_public_v2_local_audit_skips_unused_network_only_capability_getters() ->
         "iter_paths": 0,
     }
 
+
+def test_public_v2_local_audit_keeps_plain_budget_reader_for_tree_accounting() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+
+    class ExplicitLocalPortWithBudgetedMethod:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reads = 0
+            self.tree_budgets = []
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            assert request_budget is None
+            self.budgeted_reads += 1
+            self.tree_budgets.append(tree_get_budget)
+            tree_get_budget.consume()
+            return delegate.read_file_streaming(commit_sha, path)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithBudgetedMethod()
+    result = audit_event_ledger_stream(port, delegate.head, page_size=1)
+
+    assert result.commit_sha == delegate.head
+    assert result.event_count == 0
+    assert port.budgeted_reads > 0
+    assert port.tree_budgets
+    assert all(type(budget) is event_ledger_module.GitTreeRequestBudget for budget in port.tree_budgets)
+    assert all(budget.used > 0 for budget in set(port.tree_budgets))
+
