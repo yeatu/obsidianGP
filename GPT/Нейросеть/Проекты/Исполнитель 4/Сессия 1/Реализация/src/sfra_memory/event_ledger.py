@@ -488,12 +488,101 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger linked Tree/API budgets require streaming persisted reads"
             )
-        network_backed = is_network_backed_gitdata_port(port)
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        original_port = port
+
+        def read_port_capability(name: str) -> Any | None:
+            try:
+                value = getattr(original_port, name, None)
+            except Exception:
+                raise EventLedgerIndexError(
+                    "event-ledger adapter capability lookup failed"
+                ) from None
+            return value if callable(value) else None
+
+        marker_values: list[object] = []
+        marker_lookup_failed = False
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                marker_values.append(getattr(original_port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+
+        known_network_backed = (
+            issubclass(type(original_port), GitHubGitDataPort)
+            or marker_lookup_failed
+            or any(value is True for value in marker_values)
+        )
+        explicitly_local = (
+            not known_network_backed
+            and any(value is False for value in marker_values)
+        )
+        # An explicitly local adapter does not need a network-only reader
+        # capability unless the caller supplied a Tree budget to charge.
+        if known_network_backed or not explicitly_local or tree_get_budget is not None:
+            budgeted_reader = read_port_capability(
+                "read_file_streaming_with_budget"
+            )
+        else:
+            budgeted_reader = None
+
+        entry_iterator_capability = None
+        blob_reader_capability = None
+        branch_head_capability = None
+        if known_network_backed:
+            network_backed = True
+        elif explicitly_local:
+            network_backed = False
+        else:
+            entry_iterator_capability = read_port_capability("iter_file_entries")
+            blob_reader_capability = read_port_capability("read_blob_entry")
+            branch_head_capability = read_port_capability("branch_head_with_budget")
+            network_backed = any(
+                callable(capability)
+                for capability in (
+                    budgeted_reader,
+                    branch_head_capability,
+                    entry_iterator_capability,
+                    blob_reader_capability,
+                )
+            )
+
+        streaming_reader = None
+        file_reader = None
+        if tree_get_budget is None and not network_backed:
+            if read_path_streaming:
+                streaming_reader = read_port_capability("read_file_streaming")
+            if not callable(streaming_reader):
+                file_reader = read_port_capability("read_file")
+
+        captured_capabilities = {
+            "read_file_streaming_with_budget": budgeted_reader,
+            "iter_file_entries": entry_iterator_capability,
+            "read_blob_entry": blob_reader_capability,
+            "branch_head_with_budget": branch_head_capability,
+            "read_file_streaming": streaming_reader,
+            "read_file": file_reader,
+        }
+
+        class CapturedEventLedgerIndexPort:
+            def __init__(self) -> None:
+                self.network_backed = network_backed
+                self.is_network_backed = network_backed
+
+            def __getattr__(self, name: str):
+                if name in captured_capabilities:
+                    return captured_capabilities[name]
+                return getattr(original_port, name)
+
+        port = CapturedEventLedgerIndexPort()
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
                     "event-ledger request requires its exact linked Tree/API GET budget pair"
+                )
+            if network_backed:
+                raise EventLedgerIndexError(
+                    "event-ledger network-backed reads require a linked API/Tree GET budget pair"
                 )
         else:
             if type(tree_get_budget) is not GitTreeRequestBudget:
