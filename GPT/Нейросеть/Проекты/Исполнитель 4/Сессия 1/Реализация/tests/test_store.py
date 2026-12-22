@@ -5358,3 +5358,107 @@ def test_v1_store_rejects_hostile_adapter_bytes_before_any_byte_hook(
     else:
         assert port.head == HEAD_1
 
+
+def test_v2_writer_rejects_hostile_bytes_from_existing_payload_chunk_before_size_or_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    record = sample_interaction("transcript-" + ("x" * 600_000))
+    first = store.append_interaction_record_v2(
+        record,
+        event_id="v2-hostile-existing-chunk-first",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T12:00:00Z",
+    )
+    stored = json.loads(port.snapshots[first.commit_sha][first.object_path])
+    chunk_path = stored["transcript_payload"]["parts"][0]["path"]
+    original_reader = port.read_file
+
+    class HostileChunkBytes(bytes):
+        def __len__(self):
+            raise AssertionError("hostile V2 chunk __len__ executed")
+
+        def __bool__(self):
+            raise AssertionError("hostile V2 chunk __bool__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile V2 chunk decode executed")
+
+        def __eq__(self, other):
+            raise AssertionError("hostile V2 chunk __eq__ executed")
+
+    def hostile_reader(commit_sha, path):
+        raw = original_reader(commit_sha, path)
+        if path == chunk_path and raw is not None:
+            return HostileChunkBytes(raw)
+        return raw
+
+    monkeypatch.setattr(port, "read_file", hostile_reader)
+
+    with pytest.raises(MemoryStoreError, match="exact built-in bytes"):
+        store.append_interaction_record_v2(
+            record,
+            event_id="v2-hostile-existing-chunk-second",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:01:00Z",
+        )
+
+    assert port.commits == 1
+    assert port.head == first.commit_sha
+
+
+def test_v2_writer_uses_one_captured_budgeted_reader_capability() -> None:
+    delegate = make_v2_fake_port()
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.read_calls = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                return None
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_reader_lookups += 1
+                if self.budgeted_reader_lookups == 1:
+                    return lambda *_args, **_kwargs: None
+                return None
+            if name in {
+                "branch_head_with_budget",
+                "iter_file_entries",
+                "read_blob_entry",
+                "read_file_streaming",
+            }:
+                return None
+            if name == "read_file":
+                def tracked_read(commit_sha, exact_path):
+                    self.read_calls.append((commit_sha, exact_path))
+                    return delegate.read_file(commit_sha, exact_path)
+                return tracked_read
+            return getattr(delegate, name)
+
+    port = OneShotBudgetedReaderPort()
+    original_head = delegate.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate index reads require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-one-shot-budgeted-reader",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.budgeted_reader_lookups == 1
+    assert port.read_calls == []
+    assert delegate.head == original_head
+    assert delegate.commits == 0
+
