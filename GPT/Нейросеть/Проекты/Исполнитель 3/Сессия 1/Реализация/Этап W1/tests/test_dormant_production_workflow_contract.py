@@ -8,6 +8,21 @@ def _repo_root() -> Path:
     raise AssertionError("repository root with .github directory was not found")
 
 
+def _w1_adapter_source_root() -> Path:
+    return (
+        _repo_root()
+        / "GPT"
+        / "Нейросеть"
+        / "Проекты"
+        / "Исполнитель 3"
+        / "Сессия 1"
+        / "Реализация"
+        / "Этап W1"
+        / "src"
+        / "sfra_web_adapter"
+    )
+
+
 def test_production_worker_workflow_is_dedicated_and_default_off():
     workflow_path = _repo_root() / ".github" / "workflows" / "sfra-w1-issue-worker.yml"
     text = workflow_path.read_text(encoding="utf-8")
@@ -117,7 +132,7 @@ def test_synthetic_issue_probe_title_is_excluded_from_production_worker():
     )
     exclusion = "!" + synthetic_prefix
     synthetic_title_prefix = synthetic_prefix.split("'", maxsplit=2)[1]
-    adapter_root = _repo_root() / "src" / "sfra_web_adapter"
+    adapter_root = _w1_adapter_source_root()
     event_parser = (adapter_root / "event.py").read_text(encoding="utf-8")
     synthetic_probe = (adapter_root / "synthetic_issue_probe.py").read_text(encoding="utf-8")
     assert synthetic_prefix in synthetic_job
@@ -141,7 +156,7 @@ def test_synthetic_issue_probe_title_is_excluded_from_production_worker():
 
 
 def test_synthetic_probe_parser_is_confined_to_explicit_probe_handler_path():
-    root = _repo_root() / "src" / "sfra_web_adapter"
+    root = _w1_adapter_source_root()
     production_worker = (root / "github_worker.py").read_text(encoding="utf-8")
     handler = (root / "handler.py").read_text(encoding="utf-8")
     synthetic_probe = (root / "synthetic_issue_probe.py").read_text(encoding="utf-8")
