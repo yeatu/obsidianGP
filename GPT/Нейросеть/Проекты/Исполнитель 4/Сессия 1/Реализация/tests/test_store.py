@@ -5046,6 +5046,30 @@ def test_v1_store_snapshots_budgeted_branch_and_file_capabilities_once() -> None
     assert store.port is port
 
 
+def test_v1_writer_explicit_network_marker_wins_over_local_marker() -> None:
+    class ContradictoryNetworkPort(_BudgetedNetworkFakeGitDataPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.network_backed = False
+            self.is_network_backed = True
+
+    port = ContradictoryNetworkPort()
+    result = MemoryStore(port).append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-conflicting-network-markers",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:13:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+    assert port.budgeted_branch_head_reads
+    assert port.budgeted_reads
+
+
 def test_v1_writer_rejects_unmarked_blob_capability_without_shared_budget_before_reads() -> None:
     delegate = FakeGitDataPort()
 
