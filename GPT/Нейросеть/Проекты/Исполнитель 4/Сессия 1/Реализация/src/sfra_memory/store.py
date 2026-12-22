@@ -1446,14 +1446,14 @@ def _v1_memory_store_network_capabilities(
             marker_lookup_failed = True
             break
 
-    if not marker_lookup_failed and any(value is False for value in marker_values):
-        # Trusted explicit local marker: do not touch REST/Tree/blob getters.
-        return False, None, None
-
     known_network_backed = (
         marker_lookup_failed
         or any(value is True for value in marker_values)
     )
+    if not known_network_backed and any(value is False for value in marker_values):
+        # Trusted explicit local marker: do not touch REST/Tree/blob getters.
+        # An explicit True marker or an unreadable marker always wins.
+        return False, None, None
     capability_names = (
         "branch_head_with_budget",
         "read_file_streaming_with_budget",
