@@ -70,6 +70,8 @@ LINEAGE_NODE_PREFIXES = (FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,)
 # Keep aligned with GitData's 4,096-character memory-path contract while
 # validating adapter output independently at the Auditor boundary.
 MAX_HISTORICAL_AUDIT_PATH_LENGTH = 4_096
+# Bound the combined UTF-8 path bytes retained in the disk-backed inventory.
+MAX_HISTORICAL_INDEX_AUDIT_PATH_BYTES = 512 * 1024 * 1024
 MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS = 4_096
 MAX_HISTORICAL_INDEX_AUDIT_API_GETS = 4_096
 # Leave headroom below GitHub's 900 REST secondary-limit points per minute.
@@ -1356,11 +1358,30 @@ def audit_historical_index_nodes(
 
     node_file_count = 0
     node_total_bytes = 0
+    inventory_path_total_bytes = 0
     namespace_counts = {"catalogue": 0, "event_ledger": 0, "facet_lineage": 0}
     root_counts = {"catalogue": 0, "event_ledger": 0, "facet_lineage": 0}
     reachable_node_count = 0
 
-    def preflight_node_blob(_path: str, declared_size: int | None) -> None:
+    def preflight_inventory_path(path: str) -> None:
+        nonlocal inventory_path_total_bytes
+        try:
+            path_bytes = len(path.encode("utf-8", errors="strict"))
+        except UnicodeEncodeError:
+            raise HistoricalIndexAuditError(
+                "historical B+ inventory contains a non-UTF-8 path"
+            ) from None
+        if path_bytes > MAX_HISTORICAL_INDEX_AUDIT_PATH_BYTES - inventory_path_total_bytes:
+            raise HistoricalIndexAuditError(
+                "historical B+ inventory exceeded its total path-byte budget"
+            )
+        inventory_path_total_bytes += path_bytes
+
+    def preflight_node_blob(path: str, declared_size: int | None) -> None:
+        # Account for the exact path while only Tree metadata is available.
+        # This bounds the disk-backed SQLite inventory independently of blob
+        # payload size and prevents the next GET when path storage is exhausted.
+        preflight_inventory_path(path)
         # Apply aggregate limits while Tree metadata is available and before
         # fetching the next immutable blob. A rejected inventory must not spend
         # another REST GET or materialize an over-budget payload.
@@ -1380,7 +1401,8 @@ def audit_historical_index_nodes(
                 "historical B+ node inventory exceeded its total byte budget"
             )
 
-    def preflight_root_blob(_path: str, _declared_size: int | None) -> None:
+    def preflight_root_blob(path: str, _declared_size: int | None) -> None:
+        preflight_inventory_path(path)
         if sum(root_counts.values()) >= max_root_descriptors:
             raise HistoricalIndexAuditError(
                 "historical B+ root inventory exceeded its descriptor-count bound"
@@ -1441,6 +1463,22 @@ def audit_historical_index_nodes(
 
                 # Inventory and verify every physical node blob once.
                 for namespace, prefix, allow_flat, allow_sharded, allow_two_level_sharded in node_scans:
+                    def preflight_node_entry(
+                        path: str,
+                        declared_size: int | None,
+                    ) -> None:
+                        # Validate the namespace-specific content-addressed
+                        # filename before any immutable blob GET is attempted.
+                        _digest_from_path(
+                            path,
+                            prefix,
+                            allow_flat=allow_flat,
+                            allow_sharded=allow_sharded,
+                            allow_two_level_sharded=allow_two_level_sharded,
+                            label=f"{namespace} node inventory",
+                        )
+                        preflight_node_blob(path, declared_size)
+
                     try:
                         for node_path, raw in _iter_exact_files(
                             adapter_capabilities,
@@ -1450,7 +1488,7 @@ def audit_historical_index_nodes(
                             tree_get_budget=tree_get_budget,
                             request_budget=api_get_budget,
                             network_backed=network_backed,
-                            before_read=preflight_node_blob,
+                            before_read=preflight_node_entry,
                         ):
                             digest = _digest_from_path(
                                 node_path,
@@ -1515,6 +1553,20 @@ def audit_historical_index_nodes(
 
                 # Each root descriptor is an immutable retained starting point.
                 for category, prefix, root_type, family, allow_flat, allow_sharded, allow_two_level_sharded in root_scans:
+                    def preflight_root_entry(
+                        path: str,
+                        declared_size: int | None,
+                    ) -> None:
+                        _digest_from_path(
+                            path,
+                            prefix,
+                            allow_flat=allow_flat,
+                            allow_sharded=allow_sharded,
+                            allow_two_level_sharded=allow_two_level_sharded,
+                            label=f"{category} root inventory",
+                        )
+                        preflight_root_blob(path, declared_size)
+
                     try:
                         for root_path, raw in _iter_exact_files(
                             adapter_capabilities,
@@ -1524,7 +1576,7 @@ def audit_historical_index_nodes(
                             tree_get_budget=tree_get_budget,
                             request_budget=api_get_budget,
                             network_backed=network_backed,
-                            before_read=preflight_root_blob,
+                            before_read=preflight_root_entry,
                         ):
                             if sum(root_counts.values()) >= max_root_descriptors:
                                 raise HistoricalIndexAuditError(
