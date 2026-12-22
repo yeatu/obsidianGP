@@ -9,6 +9,7 @@ from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexError,
     _strict_json_object,
+    _validated_event_record,
     event_id_key,
     event_ledger_root_path,
     event_payload_object_path,
@@ -80,6 +81,24 @@ def test_event_ledger_strict_json_parser_enforces_stable_bounds() -> None:
     assert _strict_json_object(string_with_delimiters, "synthetic event") == {
         "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
     }
+
+
+def test_event_ledger_rejects_bytes_subclasses_before_user_hooks() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("bytes subclass length must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("bytes subclass decoder must not run")
+
+    raw = HostileBytes(b"{}")
+    with pytest.raises(EventLedgerIndexError):
+        _strict_json_object(raw, "synthetic event")
+    with pytest.raises(EventLedgerIndexError):
+        _validated_event_record(raw)
 
 
 @pytest.mark.parametrize(
