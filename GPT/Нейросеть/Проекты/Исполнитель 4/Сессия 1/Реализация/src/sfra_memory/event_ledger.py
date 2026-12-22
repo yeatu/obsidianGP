@@ -2371,33 +2371,55 @@ def audit_event_ledger_stream(
             not explicit_network_marker or inventory_requested
         )
         if capture_inventory_capabilities:
-            capability_snapshot["iter_file_entries"] = getattr(
-                original_port, "iter_file_entries", None
-            )
+            try:
+                capability_snapshot["iter_file_entries"] = getattr(
+                    original_port, "iter_file_entries", None
+                )
+            except Exception:
+                if not explicitly_local:
+                    raise
+                capability_snapshot["iter_file_entries"] = None
+
         if capture_inventory_capabilities and (
             not explicitly_local
             or callable(capability_snapshot["iter_file_entries"])
         ):
-            capability_snapshot["read_blob_entry"] = getattr(
-                original_port, "read_blob_entry", None
-            )
-        if (
-            explicitly_local
-            and inventory_requested
-            and not callable(capability_snapshot["iter_file_entries"])
-        ):
-            capability_snapshot["iter_paths"] = getattr(
-                original_port, "iter_paths", None
-            )
+            try:
+                capability_snapshot["read_blob_entry"] = getattr(
+                    original_port, "read_blob_entry", None
+                )
+            except Exception:
+                if not explicitly_local:
+                    raise
+                capability_snapshot["read_blob_entry"] = None
+
+        if explicitly_local and inventory_requested:
+            # GitBlobEntry inventory is an all-or-nothing pair. A partial
+            # local interface is an optional optimization, not a reason to
+            # fail an otherwise complete exact-path audit.
+            if not (
+                callable(capability_snapshot["iter_file_entries"])
+                and callable(capability_snapshot["read_blob_entry"])
+            ):
+                capability_snapshot["iter_file_entries"] = None
+                capability_snapshot["read_blob_entry"] = None
+                capability_snapshot["iter_paths"] = getattr(
+                    original_port, "iter_paths", None
+                )
 
         # Ordinary exact readers are only needed when the snapshot has no
         # budget-aware reader. Capture them before the first HEAD/root read.
         if not callable(
             capability_snapshot["read_file_streaming_with_budget"]
         ):
-            capability_snapshot["read_file_streaming"] = getattr(
-                original_port, "read_file_streaming", None
-            )
+            try:
+                capability_snapshot["read_file_streaming"] = getattr(
+                    original_port, "read_file_streaming", None
+                )
+            except Exception:
+                if not explicitly_local:
+                    raise
+                capability_snapshot["read_file_streaming"] = None
             capability_snapshot["read_file"] = getattr(
                 original_port, "read_file", None
             )
