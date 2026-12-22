@@ -6,7 +6,11 @@ import json
 import re
 from typing import Callable, Mapping, Protocol
 from sfra_issue_core import validate_transport_status_v2, validate_transport_status_v3
-from .event import OpenedIssueRequest, parse_opened_issue_event
+from .event import (
+    OpenedIssueRequest,
+    parse_opened_issue_event,
+    parse_synthetic_probe_issue_event,
+)
 from .github_api import MAX_COMMENT_BODY_BYTES
 from .ledger import LedgerDecision, MarkerLedger
 from .corpus import CORPUS_ID, CORPUS_SHA256, CORPUS_VERSION
@@ -300,10 +304,36 @@ def _expected_content_snapshot_id(
 
 @dataclass(frozen=True, slots=True)
 class PreparedOpenedEvent:
-    """One ledger decision made before the expensive W1 snapshot build."""
+    """One validated ledger decision made before the expensive W1 snapshot build."""
 
     request: OpenedIssueRequest
     decision: LedgerDecision
+    synthetic_probe: bool = False
+
+
+def _prepare_opened_event(
+    payload: Mapping[str, object],
+    *,
+    event_name: str,
+    action: str,
+    comments: CommentPort,
+    synthetic_probe: bool,
+) -> PreparedOpenedEvent:
+    parser = parse_synthetic_probe_issue_event if synthetic_probe else parse_opened_issue_event
+    request = parser(payload, event_name=event_name, action=action)
+    decision = MarkerLedger().inspect(
+        request.issue_number, request.body, comments.list_comments(request.issue_number)
+    )
+    if decision.action == "START":
+        assert decision.marker is not None
+        comments.create_comment(request.issue_number, decision.marker)
+    elif decision.action == "REJECT" and decision.reason == "request_body_changed":
+        comments.create_comment(request.issue_number, "SFRA request rejected: request_body_changed")
+    return PreparedOpenedEvent(
+        request=request,
+        decision=decision,
+        synthetic_probe=synthetic_probe,
+    )
 
 
 def prepare_opened_event(
@@ -313,23 +343,31 @@ def prepare_opened_event(
     action: str,
     comments: CommentPort,
 ) -> PreparedOpenedEvent:
-    """Validate and persist the first-seen marker before any source indexing.
-
-    The caller may use the returned decision to skip completed/terminal events
-    without constructing E1/E3. A STARTED marker is written before expensive
-    work so an interrupted build is recoverable as RETRY on the next delivery.
-    Cross-run serialization remains the responsibility of the workflow.
-    """
-    request = parse_opened_issue_event(payload, event_name=event_name, action=action)
-    decision = MarkerLedger().inspect(
-        request.issue_number, request.body, comments.list_comments(request.issue_number)
+    """Validate production W1 admission and persist its first-seen marker."""
+    return _prepare_opened_event(
+        payload,
+        event_name=event_name,
+        action=action,
+        comments=comments,
+        synthetic_probe=False,
     )
-    if decision.action == "START":
-        assert decision.marker is not None
-        comments.create_comment(request.issue_number, decision.marker)
-    elif decision.action == "REJECT" and decision.reason == "request_body_changed":
-        comments.create_comment(request.issue_number, "SFRA request rejected: request_body_changed")
-    return PreparedOpenedEvent(request=request, decision=decision)
+
+
+def prepare_synthetic_probe_opened_event(
+    payload: Mapping[str, object],
+    *,
+    event_name: str,
+    action: str,
+    comments: CommentPort,
+) -> PreparedOpenedEvent:
+    """Validate the isolated synthetic probe and persist its first-seen marker."""
+    return _prepare_opened_event(
+        payload,
+        event_name=event_name,
+        action=action,
+        comments=comments,
+        synthetic_probe=True,
+    )
 
 
 def handle_opened_event(payload: Mapping[str, object], *, event_name: str, action: str,
@@ -338,15 +376,20 @@ def handle_opened_event(payload: Mapping[str, object], *, event_name: str, actio
                         response_projection: Callable[[str], object] | None = None,
                         content_snapshot: object | None = None,
                         prepared: PreparedOpenedEvent | None = None) -> str:
-    request: OpenedIssueRequest = parse_opened_issue_event(
-        payload, event_name=event_name, action=action
-    )
     if prepared is None:
         prepared = prepare_opened_event(
             payload, event_name=event_name, action=action, comments=comments
         )
-    elif prepared.request != request:
-        raise ValueError("prepared ledger decision belongs to a different opened Issue event")
+        request = prepared.request
+    else:
+        parser = (
+            parse_synthetic_probe_issue_event
+            if prepared.synthetic_probe
+            else parse_opened_issue_event
+        )
+        request = parser(payload, event_name=event_name, action=action)
+        if prepared.request != request:
+            raise ValueError("prepared ledger decision belongs to a different opened Issue event")
 
     decision = prepared.decision
     if decision.action == "SKIP":
