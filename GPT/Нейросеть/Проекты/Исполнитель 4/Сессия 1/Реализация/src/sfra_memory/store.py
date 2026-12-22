@@ -3408,10 +3408,24 @@ class MemoryStore:
             iter_entries_reader = None
             blob_entry_reader = None
             network_backed = False
+        elif known_network_backed:
+            # A positive, malformed or unreadable network marker (or the
+            # concrete GitHub port type) already decides classification.
+            # Candidate V2 appends never enumerate physical file entries, so
+            # do not resolve those optional inventory getters at all.
+            budgeted_file_reader = capture_network_capability(
+                "read_file_streaming_with_budget"
+            )
+            branch_head_reader = capture_network_capability(
+                "branch_head_with_budget"
+            )
+            iter_entries_reader = None
+            blob_entry_reader = None
+            network_backed = True
         else:
-            # Capture every capability participating in network classification
-            # exactly once, then classify those captured values. Calling the
-            # generic classifier first would resolve dynamic getters twice.
+            # An unmarked adapter needs every GitData signal to be classified
+            # fail-closed. Capture each descriptor once; a lookup failure is
+            # treated as network-backed by the capability_lookup_failed flag.
             budgeted_file_reader = capture_network_capability(
                 "read_file_streaming_with_budget"
             )
@@ -3421,8 +3435,7 @@ class MemoryStore:
             iter_entries_reader = capture_network_capability("iter_file_entries")
             blob_entry_reader = capture_network_capability("read_blob_entry")
             network_backed = (
-                known_network_backed
-                or capability_lookup_failed
+                capability_lookup_failed
                 or any(
                     callable(capability)
                     for capability in (
