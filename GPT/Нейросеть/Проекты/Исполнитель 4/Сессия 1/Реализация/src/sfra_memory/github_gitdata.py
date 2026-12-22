@@ -2227,41 +2227,60 @@ class GitHubGitDataPort:
         return dict(sorted(changes.items()))
 
 
-def is_network_backed_gitdata_port(port: object) -> bool:
-    """Fail closed for network-capable ports unless a local adapter opts out.
+def is_network_backed_gitdata_port(
+    port: object,
+    *,
+    marker_values: tuple[object, ...] | None = None,
+    capability_values: tuple[object, ...] | None = None,
+    marker_lookup_failed: bool = False,
+    capability_lookup_failed: bool = False,
+) -> bool:
+    """Fail closed for network-capable ports, optionally from one captured snapshot.
 
-    An explicit ``network_backed=False`` declaration is reserved for trusted
-    in-memory/test adapters. Real GitHub ports and explicit true markers always
-    win. Unmarked ports exposing budget-aware network capabilities are treated
-    as network-backed so callers cannot bypass shared request budgets merely
-    by omitting a marker.
+    Callers that already resolved capabilities for execution should pass those
+    exact values here. Re-reading descriptors can observe a different adapter
+    surface and classify the port as local even though the captured callable
+    will still be used by the operation.
     """
     if isinstance(port, GitHubGitDataPort):
         return True
+    if marker_lookup_failed:
+        return True
 
-    marker_values: list[object] = []
-    for marker in ("network_backed", "is_network_backed"):
-        try:
-            marker_values.append(getattr(port, marker, None))
-        except Exception:
-            # An unreadable marker cannot be used to claim a port is local.
-            return True
+    if marker_values is None:
+        resolved_markers: list[object] = []
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                resolved_markers.append(getattr(port, marker, None))
+            except Exception:
+                return True
+        marker_values = tuple(resolved_markers)
+    elif type(marker_values) is not tuple or len(marker_values) != 2:
+        return True
 
     if any(value is True for value in marker_values):
         return True
     if any(value is False for value in marker_values):
+        # An explicit local adapter declaration is authoritative.
         return False
+    if capability_lookup_failed:
+        return True
 
-    for capability in (
-        "read_file_streaming_with_budget",
-        "branch_head_with_budget",
-        "iter_file_entries",
-        "read_blob_entry",
-    ):
-        try:
-            if callable(getattr(port, capability, None)):
+    if capability_values is None:
+        resolved_capabilities: list[object] = []
+        for capability in (
+            "read_file_streaming_with_budget",
+            "branch_head_with_budget",
+            "iter_file_entries",
+            "read_blob_entry",
+        ):
+            try:
+                resolved_capabilities.append(getattr(port, capability, None))
+            except Exception:
+                # An unreadable capability is ambiguous; retain the fail-closed rule.
                 return True
-        except Exception:
-            # An unreadable capability is ambiguous; retain the fail-closed rule.
-            return True
-    return False
+        capability_values = tuple(resolved_capabilities)
+    elif type(capability_values) is not tuple or len(capability_values) != 4:
+        return True
+
+    return any(callable(value) for value in capability_values)
