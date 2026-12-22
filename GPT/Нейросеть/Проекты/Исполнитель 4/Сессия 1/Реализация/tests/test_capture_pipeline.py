@@ -1456,3 +1456,61 @@ def test_bundle_loader_preflights_full_request_contract_before_any_payload_read(
         "requests/full-preflight-second.json",
     ]
     assert payload_reads == []
+
+
+
+@pytest.mark.parametrize(
+    ("subdirectory", "filename"),
+    [
+        ("", "capture-manifest.json"),
+        ("requests", "request.json"),
+        ("payloads", ("a" * 64) + ".bin"),
+    ],
+)
+def test_inbox_reader_rejects_external_hardlinks_before_body_read(
+    tmp_path,
+    monkeypatch,
+    subdirectory: str,
+    filename: str,
+) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    target_directory = root / subdirectory if subdirectory else root
+    target_directory.mkdir(parents=True)
+    target = target_directory / filename
+    outside = tmp_path / "outside-private-file.bin"
+    content = b"same bytes as a valid staged inbox file"
+    outside.write_bytes(content)
+    os.link(outside, target)
+
+    opened_identity = (outside.stat().st_dev, outside.stat().st_ino)
+    assert target.stat().st_nlink == 2
+
+    original_read = os.read
+    payload_body_reads: list[int] = []
+
+    def recording_read(file_descriptor: int, size: int) -> bytes:
+        opened = os.fstat(file_descriptor)
+        if (opened.st_dev, opened.st_ino) == opened_identity:
+            payload_body_reads.append(size)
+        return original_read(file_descriptor, size)
+
+    monkeypatch.setattr(write_request_module.os, "read", recording_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input is not a stable regular file",
+    ):
+        _read_regular_file(
+            target,
+            root,
+            max_bytes=1024,
+        )
+
+    # The inode has a second name outside the pinned inbox. Reject on metadata
+    # before os.read can materialize bytes from that external path.
+    assert payload_body_reads == []
