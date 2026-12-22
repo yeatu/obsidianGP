@@ -3359,3 +3359,181 @@ def test_task_marker_filter_preserves_same_verified_candidate_across_search_b1_a
     assert b1_included[1]["inclusion_reason"] == "required_parent_context"
     assert w1_projected[1]["inclusion_reason"] == "required_parent_context"
 
+def test_indented_code_blocks_cannot_supply_semantic_or_structural_evidence(indent):
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "Visible introduction.\n\n"
+        + indent + "hidden-evidence-token\n"
+        + indent + "## Hidden code heading\n"
+        + indent + "- [ ] hidden code task\n\n"
+        + "## Visible heading\n"
+        + "- [ ] Visible task"
+    )
+
+    assert "hidden-evidence-token" not in project(raw_text).casefold()
+    assert headings(raw_text) == {"Visible heading"}
+    assert bullets(raw_text) == ("- [ ] Visible task",)
+
+def test_indented_html_block_content_remains_semantically_visible():
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    raw_text = (
+        '<div class="visible-note">\n'
+        "    visible-html-content-token\n"
+        "</div>\n\n"
+        "    hidden-indented-code-token"
+    )
+    visible = project(raw_text).casefold()
+
+    assert "visible-html-content-token" in visible
+    assert "hidden-indented-code-token" not in visible
+
+def test_multiline_markdown_code_spans_remain_semantically_visible_and_escape_literal_html():
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    raw_text = (
+        "Visible before.\n"
+        "`literal code starts\n"
+        "<script>multiline-code-evidence-token</script>\n"
+        "[code link](https://example.test/multiline-code-destination)\n"
+        "and ends` visible after."
+    )
+
+    visible = project(raw_text).casefold()
+    assert "multiline-code-evidence-token" in visible
+    assert "multiline-code-destination" in visible
+    assert "visible after" in visible
+
+def test_multiline_markdown_code_spans_cannot_supply_structural_heading_or_task_evidence():
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "Visible opening.\n"
+        "`code span starts\n"
+        "## Hidden code heading\n"
+        "- [ ] hidden code task\n"
+        "and ends`\n"
+        "## Visible heading\n"
+        "- [ ] visible task"
+    )
+
+    assert headings(raw_text) == {"Visible heading"}
+    assert bullets(raw_text) == ("- [ ] visible task",)
+
+def test_multiline_code_span_literal_html_comments_remain_semantically_visible():
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    raw_text = (
+        "Visible before.\n"
+        "`code span opens\n"
+        "<!-- literal-html-comment-token -->\n"
+        "<div>literal-html-element-token</div>\n"
+        "and closes` Visible after."
+    )
+    visible = project(raw_text).casefold()
+
+    assert "literal-html-comment-token" in visible
+    assert "literal-html-element-token" in visible
+    assert "visible after" in visible
+
+def test_multiline_code_span_html_comment_content_is_not_structural_evidence():
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "Visible before.\n"
+        "`code span opens\n"
+        "<!--\n"
+        "## Hidden comment heading\n"
+        "- [ ] hidden comment task\n"
+        "-->\n"
+        "<div>\n"
+        "## Hidden HTML heading\n"
+        "- [ ] hidden HTML task\n"
+        "</div>\n"
+        "and closes`\n"
+        "## Visible heading\n"
+        "- [ ] visible task"
+    )
+
+    assert headings(raw_text) == {"Visible heading"}
+    assert bullets(raw_text) == ("- [ ] visible task",)
+
+def test_visible_markdown_projection_ignores_hidden_html_attributes(hidden_markup):
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    visible = project(hidden_markup).casefold()
+    assert "hidden-evidence-token" not in visible
+
+def test_blockquoted_fenced_code_cannot_supply_semantic_or_structural_evidence(
+    quote_prefix,
+    fence,
+):
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    quoted_code = (
+        fence + "text",
+        "hidden-evidence-token",
+        "## Hidden subheading",
+        "- [ ] hidden task",
+        fence,
+    )
+    raw_text = "\n".join(
+        quote_prefix + line for line in quoted_code
+    ) + "\nVisible semantic evidence.\n## Visible heading\n- [ ] Visible task"
+
+    visible = project(raw_text).casefold()
+    assert "hidden-evidence-token" not in visible
+    assert heading_inventory(raw_text) == {"Visible heading"}
+    assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
+
+def test_list_nested_fenced_code_cannot_supply_semantic_or_structural_evidence(
+    container_prefix,
+    content_prefix,
+    fence,
+):
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = "\n".join(
+        [
+            container_prefix + fence + "text",
+            content_prefix + "hidden-list-evidence-token",
+            content_prefix + "## Hidden list subheading",
+            content_prefix + "- [ ] hidden list task",
+            content_prefix + fence,
+            "Visible semantic evidence.",
+            "## Visible heading",
+            "- [ ] Visible task",
+        ]
+    )
+
+    visible = project(raw_text).casefold()
+    assert "hidden-list-evidence-token" not in visible
+    assert heading_inventory(raw_text) == {"Visible heading"}
+    assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
+
+def test_fenced_code_closes_with_list_and_blockquote_in_either_order(
+    container_prefix,
+    content_prefix,
+    fence,
+):
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = "\n".join(
+        [
+            container_prefix + fence + "text",
+            content_prefix + "hidden-evidence-token",
+            content_prefix + "## Hidden subheading",
+            content_prefix + "- [ ] hidden task",
+            content_prefix + fence,
+            "Visible semantic evidence.",
+            "## Visible heading",
+            "- [ ] Visible task",
+        ]
+    )
+
+    visible = project(raw_text).casefold()
+    assert "hidden-evidence-token" not in visible
+    assert "visible semantic evidence" in visible
+    assert heading_inventory(raw_text) == {"Visible heading"}
+    assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
