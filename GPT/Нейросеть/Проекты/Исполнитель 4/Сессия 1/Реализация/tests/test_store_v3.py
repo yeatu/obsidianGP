@@ -1038,6 +1038,10 @@ def test_v3_store_rejects_a_populated_v2_event_ledger_without_migration():
 
 def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
