@@ -2337,10 +2337,23 @@ def audit_event_ledger_stream(
         return None
 
     try:
-        if not explicitly_local or inventory_requested:
+        if not explicitly_local:
             capability_snapshot["read_file_streaming_with_budget"] = getattr(
                 original_port, "read_file_streaming_with_budget", None
             )
+        elif inventory_requested:
+            try:
+                capability_snapshot["read_file_streaming_with_budget"] = getattr(
+                    original_port, "read_file_streaming_with_budget", None
+                )
+            except Exception:
+                # A local inventory may use a plain budget-aware method for
+                # Tree accounting, but that network-oriented capability is
+                # optional. If its descriptor is unavailable, use exact local
+                # readers and keep the bounded inventory/item limits.
+                capability_snapshot["read_file_streaming_with_budget"] = (
+                    read_explicit_local_budgeted_reader()
+                )
         else:
             capability_snapshot["read_file_streaming_with_budget"] = (
                 read_explicit_local_budgeted_reader()
