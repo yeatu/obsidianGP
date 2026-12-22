@@ -294,7 +294,7 @@ def _copy_bounded_additional_objects(
     )
     total_bytes = 0
     for path, chunk in copied.items():
-        if not isinstance(chunk, bytes):
+        if type(chunk) is not bytes:
             continue
         chunk_size = bytes.__len__(chunk)
         if chunk_size > MAX_BLOB_BYTES:
@@ -1267,11 +1267,15 @@ class MemoryStore:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        # FileDataPort results are immutable Git blobs, not arbitrary bytes
+        # subclasses. Check exact type before bool/len/decode hooks can run.
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryStoreError(f"{label} is not exact, non-empty, bounded built-in bytes")
         try:
             value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError, OverflowError):
             raise MemoryStoreError(f"{label} is not valid UTF-8 JSON") from None
-        if not isinstance(value, dict):
+        if type(value) is not dict:
             raise MemoryStoreError(f"{label} must contain a JSON object")
         return value
 
@@ -1349,7 +1353,7 @@ class MemoryStore:
             for sequence, digest in page_entries:
                 raw = self._read_exact_candidate_file(head, event_record_path(digest))
                 if (
-                    not isinstance(raw, bytes)
+                    type(raw) is not bytes
                     or content_digest(raw) != digest
                 ):
                     raise MemoryStoreError(
@@ -1430,7 +1434,7 @@ class MemoryStore:
                 sidecar_head["lineage_root_path"],
             )
             if (
-                not isinstance(root_bytes, bytes)
+                type(root_bytes) is not bytes
                 or content_digest(root_bytes) != sidecar_head["lineage_root_sha256"]
             ):
                 raise FacetAssignmentLineageError(
@@ -1462,7 +1466,7 @@ class MemoryStore:
             raise MemoryStoreError("candidate assignment reference digest is invalid")
         path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
         raw = self._read_exact_candidate_file(head, path)
-        if not isinstance(raw, bytes) or content_digest(raw) != digest:
+        if type(raw) is not bytes or content_digest(raw) != digest:
             raise MemoryStoreError("candidate assignment object is missing or corrupt")
         assignment = self._json_object(raw, "candidate assignment object")
         if (
@@ -2433,7 +2437,7 @@ class MemoryStore:
                 )
                 raw = read_exact(head, object_path)
                 if (
-                    not isinstance(raw, bytes)
+                    type(raw) is not bytes
                     or not raw
                     or len(raw) > MAX_BLOB_BYTES
                     or content_digest(raw) != digest
@@ -2632,7 +2636,7 @@ class MemoryStore:
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin", extra_path
             ):
                 raise ValueError("additional objects are restricted to content-addressed memory chunks")
-            if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
+            if type(extra_payload) is not bytes or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
                 raise ValueError("artifact chunks must be non-empty bounded byte strings")
             chunk_namespace = (
                 "interactions"
@@ -2892,7 +2896,7 @@ class MemoryStore:
                 extra_path,
             ):
                 raise ValueError("additional objects are restricted to content-addressed memory chunks")
-            if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
+            if type(extra_payload) is not bytes or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
                 raise ValueError("artifact chunks must be non-empty bounded byte strings")
             chunk_namespace = (
                 "interactions"
@@ -2951,7 +2955,7 @@ class MemoryStore:
                         if chunk is None:
                             chunk = read_exact(head, expected_path)
                         if (
-                            not isinstance(chunk, bytes)
+                            type(chunk) is not bytes
                             or len(chunk) != part["byte_size"]
                             or content_digest(chunk) != part["sha256"]
                         ):
@@ -2999,7 +3003,7 @@ class MemoryStore:
                     if chunk is None:
                         chunk = read_exact(head, expected_path)
                     if (
-                        not isinstance(chunk, bytes)
+                        type(chunk) is not bytes
                         or len(chunk) != part["byte_size"]
                         or content_digest(chunk) != part["sha256"]
                     ):
@@ -3176,7 +3180,7 @@ class MemoryStore:
                     else:
                         tail_event_bytes = read_exact(head, event_record_path(event_sha))
                         if (
-                            not isinstance(tail_event_bytes, bytes)
+                            type(tail_event_bytes) is not bytes
                             or content_digest(tail_event_bytes) != event_sha
                         ):
                             raise MemoryStoreError("current event ledger references a missing or corrupt tail event")
@@ -3291,7 +3295,7 @@ class MemoryStore:
             if prior_event_sha is not None:
                 prior_event_bytes = read_exact(head, event_record_path(prior_event_sha))
                 if (
-                    not isinstance(prior_event_bytes, bytes)
+                    type(prior_event_bytes) is not bytes
                     or content_digest(prior_event_bytes) != prior_event_sha
                 ):
                     raise MemoryStoreError("idempotent event record is missing or corrupt")
