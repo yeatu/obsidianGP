@@ -5393,6 +5393,7 @@ def test_store_normalizes_exact_read_adapter_call_failures(reader_kind: str) -> 
 
     assert str(exc.value) in {
         "GitData adapter exact-path read failed",
+        "GitData adapter streaming exact-path read failed",
         "candidate exact-path read failed",
     }
     assert "untrusted " not in str(exc.value)
