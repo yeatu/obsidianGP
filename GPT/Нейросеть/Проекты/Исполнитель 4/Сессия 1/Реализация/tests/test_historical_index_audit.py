@@ -1810,3 +1810,34 @@ def test_historical_audit_bounds_exact_current_anchor_reads_before_json_parse() 
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
     assert port.anchor_reads == [CATALOGUE_V2_PATH]
+
+class _HostileHistoricalAuditBytes(bytes):
+    def __bool__(self):
+        raise AssertionError("hostile historical bytes __bool__ executed")
+
+    def __len__(self):
+        raise AssertionError("hostile historical bytes __len__ executed")
+
+    def decode(self, *args, **kwargs):
+        raise AssertionError("hostile historical bytes decode executed")
+
+
+def test_historical_blob_inventory_rejects_hostile_bytes_before_size_or_hash():
+    local = populated_fixture()
+    port = BudgetedBlobEntryPort(local)
+    original_reader = port.read_blob_entry
+
+    def hostile_blob_reader(entry, *, request_budget):
+        raw = original_reader(entry, request_budget=request_budget)
+        return _HostileHistoricalAuditBytes(raw)
+
+    port.read_blob_entry = hostile_blob_reader
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="blob did not return exact built-in bytes",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert len(port.blob_reads) == 1
+
