@@ -503,6 +503,10 @@ def _schema() -> dict[str, Any]:
 
 
 def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes:
+        raise MemoryWriteRequestError(
+            f"{label} is not exact built-in bytes"
+        )
     try:
         value = json.loads(
             raw.decode("utf-8", errors="strict"),
