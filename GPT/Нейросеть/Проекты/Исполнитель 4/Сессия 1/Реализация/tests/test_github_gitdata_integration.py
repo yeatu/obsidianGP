@@ -3938,9 +3938,9 @@ def test_network_backed_classification_requires_explicit_opt_out_for_network_cap
 @pytest.mark.parametrize(
     ("network_marker", "is_network_marker"),
     [
-        (False, 1),
-        (False, "false"),
-        (0, False),
+        pytest.param(False, 1, id="local-plus-integer"),
+        pytest.param(0, False, id="integer-plus-local"),
+        pytest.param(False, "false", id="local-plus-string"),
     ],
 )
 def test_non_boolean_network_markers_fail_closed_even_with_local_opt_out(
@@ -3953,12 +3953,60 @@ def test_non_boolean_network_markers_fail_closed_even_with_local_opt_out(
         network_backed = network_marker
         is_network_backed = is_network_marker
 
-    reader, network_backed = capture_network_backed_gitdata_reader(
-        InvalidMarkerPort()
-    )
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.forbidden_network_capability_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            return None
+
+        def __getattr__(self, name):
+            if name in {
+                "branch_head_with_budget",
+                "iter_file_entries",
+                "read_blob_entry",
+            }:
+                self.forbidden_network_capability_lookups += 1
+                raise AssertionError(
+                    "malformed markers must fail closed before capability probing"
+                )
+            raise AttributeError(name)
+
+    port = InvalidMarkerPort()
+    reader, network_backed = capture_network_backed_gitdata_reader(port)
 
     assert reader is None
     assert network_backed is True
+    assert port.budgeted_reader_lookups == 1
+    assert port.forbidden_network_capability_lookups == 0
+
+
+@pytest.mark.parametrize(
+    "marker_values",
+    [
+        pytest.param((False, 1), id="local-plus-integer"),
+        pytest.param((0, False), id="integer-plus-local"),
+        pytest.param((False, "false"), id="local-plus-string"),
+    ],
+)
+def test_network_backed_classifier_rejects_malformed_marker_values(
+    marker_values: tuple[object, object],
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class MarkerPort:
+        network_backed = marker_values[0]
+        is_network_backed = marker_values[1]
+
+    assert is_network_backed_gitdata_port(
+        MarkerPort(),
+        marker_values=marker_values,
+        capability_values=(None, None, None, None),
+    ) is True
+
+
 
 
 def test_effective_git_tree_cache_methods_snapshot_hostile_sha_before_lookup(monkeypatch):
