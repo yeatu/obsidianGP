@@ -982,3 +982,105 @@ def test_lineage_sha_validator_rejects_str_subclasses_before_regex() -> None:
             HostileString(f"sha256:{'a' * 64}"),
             "lineage identity",
         )
+
+def test_lineage_public_byte_parsers_reject_hostile_bytes_before_any_byte_hook():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile lineage bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile lineage bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile lineage bytes decode executed")
+
+    port = MemoryPort()
+    index = make_index()
+    root_bytes, _root_sha = persist(index, port)
+    event_root_sha = sha(b"synthetic-event-ledger-root")
+
+    with pytest.raises(FacetAssignmentLineageError, match="exact built-in bytes"):
+        _strict_json_object(HostileBytes(root_bytes), "hostile lineage root")
+
+    with pytest.raises(FacetAssignmentLineageError, match="empty or oversized"):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            HostileBytes(root_bytes),
+        )
+
+    with pytest.raises(FacetAssignmentLineageError, match="empty or oversized"):
+        build_facet_assignment_lineage_head(
+            event_count=0,
+            event_ledger_root_sha256=event_root_sha,
+            lineage_root_bytes=HostileBytes(root_bytes),
+        )
+
+    valid_head = build_facet_assignment_lineage_head(
+        event_count=0,
+        event_ledger_root_sha256=event_root_sha,
+        lineage_root_bytes=root_bytes,
+    )
+    with pytest.raises(FacetAssignmentLineageError, match="empty or oversized"):
+        validate_facet_assignment_lineage_head(
+            HostileBytes(valid_head),
+            expected_event_count=0,
+            expected_event_ledger_root_sha256=event_root_sha,
+        )
+
+
+def test_lineage_reference_loader_rejects_hostile_adapter_bytes_before_size_or_hash():
+    index = make_index()
+    assignment_id = sha(b"hostile-reference-assignment-id")
+    event_sha = sha(b"hostile-reference-event")
+    assignment_sha = sha(b"hostile-reference-assignment")
+    group_key = facet_assignment_cardinality_group_key(
+        "entity",
+        "entity-hostile-reference",
+        "role",
+    )
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+        cardinality_group_key=group_key,
+    )
+
+    delegate = MemoryPort()
+    root_bytes, _root_sha = persist(index, delegate)
+    reference_path = facet_assignment_lineage_reference_path(assignment_id)
+
+    class HostileReferencePort:
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            raw = delegate.read_file(commit_sha, path)
+            if path == reference_path and raw is not None:
+                return HostileBytes(raw)
+            return raw
+
+        def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+            return self.read_file(commit_sha, path)
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("hostile reference __len__ executed")
+
+        def __bool__(self):
+            raise AssertionError("hostile reference __bool__ executed")
+
+    opened = FacetAssignmentLineageIndex.from_root_descriptor(
+        HostileReferencePort(),
+        COMMIT,
+        root_bytes,
+    )
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="reference object is not exact built-in bytes",
+    ):
+        opened.verify_assignment_event(
+            sequence=1,
+            event_sha256=event_sha,
+            assignment_sha256=assignment_sha,
+            assignment_id=assignment_id,
+        )
+
