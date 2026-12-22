@@ -2221,3 +2221,36 @@ def test_historical_audit_classification_does_not_read_untrusted_class_attribute
     assert callable(capabilities.read_blob_entry)
     assert callable(capabilities.read_file_streaming_with_budget)
 
+
+
+def test_historical_audit_explicit_local_port_falls_back_when_optional_network_capabilities_are_unreadable() -> None:
+    delegate = populated_fixture()
+
+    class ExplicitLocalPortWithUnavailableNetworkCapabilities:
+        network_backed = False
+        is_network_backed = False
+
+        @property
+        def iter_file_entries(self):
+            raise RuntimeError("unused local blob iterator getter")
+
+        @property
+        def read_blob_entry(self):
+            raise RuntimeError("unused local blob reader getter")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise RuntimeError("unused local budgeted reader getter")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithUnavailableNetworkCapabilities()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert delegate.reads
+    assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
+
