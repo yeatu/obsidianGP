@@ -4942,12 +4942,14 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         budgeted_read_budgets.append(tree_get_budget)
         return original_budgeted_read(
             commit_sha,
             path,
             tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     def iter_file_entries(
@@ -4955,6 +4957,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         nonlocal inventory_started
         assert commit_sha == exact_commit
@@ -4974,7 +4977,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
                     blob_sha="a" * 40,
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
         assert entry.commit_sha == exact_commit
         blob_entry_reads.append(entry.path)
         raw = snapshot.get(entry.path)
@@ -5096,6 +5099,7 @@ def test_assignment_reference_inventory_rejects_network_path_only_adapter_before
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         tree_get_budget.consume()
         return original_read_file(commit_sha, path)
@@ -5164,6 +5168,7 @@ def test_network_terminal_inventory_rejects_incomplete_blob_entry_capability_bef
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         iterator_calls.append(prefix)
         raise AssertionError("half-advertised blob-entry capability must fail before iteration")
