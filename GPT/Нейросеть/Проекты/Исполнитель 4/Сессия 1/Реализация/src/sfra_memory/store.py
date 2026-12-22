@@ -1329,6 +1329,8 @@ class MemoryStore:
         if raw_schema is None:
             raise MemorySchemaError(f"required schema is missing: {schema_name}")
         schema = self._json_object(raw_schema, schema_name)
+        if canonical_json_bytes(schema) != raw_schema:
+            raise MemorySchemaError(f"record schema is not canonical JSON: {schema_name}")
         try:
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema, format_checker=FormatChecker()).validate(record)
