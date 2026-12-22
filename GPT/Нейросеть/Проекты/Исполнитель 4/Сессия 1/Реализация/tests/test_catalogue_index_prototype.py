@@ -202,9 +202,9 @@ def test_persisted_bplus_node_reads_forward_shared_api_and_tree_budgets(
         commit_sha=commit_sha,
         node_path_prefix=INDEX_NODE_PATH_PREFIX,
         node_path_sharded=False,
-        read_path_streaming=True,
         tree_get_budget=tree_budget,
         request_budget=api_budget,
+        read_path_streaming=True,
     )
 
     # Discard the constructor's root-envelope load so the point lookup itself
@@ -1119,6 +1119,68 @@ def make_persisted_index_port(
             files[INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"] = node_bytes
     port = Port(files)
     return port, ordered, membership, root_bytes
+
+
+def test_persisted_bplus_tree_accepts_nested_tree_budget_with_exact_api_ancestor() -> None:
+    from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+
+    class BudgetedPort(InMemoryPinnedReadPort):
+        network_backed = False
+
+        def __init__(self, files):
+            super().__init__(files)
+            self.observed_tree_budgets = []
+            self.observed_api_budgets = []
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            self.observed_tree_budgets.append(tree_get_budget)
+            self.observed_api_budgets.append(request_budget)
+            return self.read_file(commit_sha, path)
+
+    _values, ordered, _membership, _root_bytes, original_port, _reader = make_pinned_reader(128)
+    port = BudgetedPort(original_port.files)
+    api_budget = GitHubGetRequestBudget(limit=128)
+    invocation_tree_budget = GitTreeRequestBudget(
+        limit=64,
+        parent=api_budget,
+        purpose="synthetic invocation Tree budget",
+    )
+    namespace_tree_budget = invocation_tree_budget.child(
+        32,
+        purpose="synthetic namespace Tree budget",
+    )
+    terminal_tree_budget = namespace_tree_budget.child(
+        8,
+        purpose="synthetic exact-path Tree budget",
+    )
+
+    tree = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+        read_path_streaming=True,
+        tree_get_budget=terminal_tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert tree.root == ordered.root
+    assert port.calls
+    assert all(observed is terminal_tree_budget for observed in port.observed_tree_budgets)
+    assert all(observed is api_budget for observed in port.observed_api_budgets)
+    assert invocation_tree_budget.used == namespace_tree_budget.used == terminal_tree_budget.used == 0
+    assert api_budget.used == 0
 
 
 def test_catalogue_root_loader_rejects_network_port_before_node_reads_without_budgets() -> None:
@@ -2525,7 +2587,7 @@ def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() ->
     [
         (
             "unlinked",
-            "Tree GET budget must be parented to the same API GET budget",
+            "tree and GitHub GET budgets must share the same parent chain",
         ),
         (
             "tree_subclass",
@@ -2533,7 +2595,7 @@ def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() ->
         ),
         (
             "api_subclass",
-            "request_budget must be an exact GitHubGetRequestBudget",
+            "Git tree budget chain contains a non-canonical parent",
         ),
         (
             "missing_api",
