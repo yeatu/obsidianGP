@@ -410,7 +410,9 @@ def test_v3_inventory_rejects_an_incomplete_blob_entry_capability():
 
 def test_v3_inventory_uses_one_aggregate_tree_get_budget_across_all_prefixes():
     port, index, _entries, chunks, _root_bytes = _inventory_fixture()
-    api_budget = GitHubGetRequestBudget(2, purpose="synthetic shared prefix budget API")
+    # Blob hydration consumes the API budget but not the Tree-only budget.
+    # Leave API headroom so the intended third-prefix Tree rejection is tested.
+    api_budget = GitHubGetRequestBudget(16, purpose="synthetic shared prefix budget API")
     budget = GitTreeRequestBudget(2, purpose="synthetic shared prefix budget", parent=api_budget)
 
     with pytest.raises(
@@ -478,7 +480,9 @@ def test_v3_inventory_charges_bplus_map_node_reads_to_shared_tree_budget():
 
 def test_v3_inventory_shared_budget_covers_all_three_physical_prefixes():
     port, index, _entries, _chunks, _root_bytes = _inventory_fixture()
-    api_budget = GitHubGetRequestBudget(2, purpose="synthetic shared prefix budget API")
+    # Keep the aggregate REST budget above the Tree ceiling; descriptor/chunk
+    # blob GETs must not mask the third physical Tree-walk rejection.
+    api_budget = GitHubGetRequestBudget(16, purpose="synthetic shared prefix budget API")
     budget = GitTreeRequestBudget(2, purpose="synthetic shared prefix budget", parent=api_budget)
 
     with pytest.raises(
