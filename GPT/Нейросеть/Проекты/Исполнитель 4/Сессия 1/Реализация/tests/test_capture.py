@@ -13,6 +13,7 @@ from sfra_memory.capture import (
     CaptureError,
     build_b1_context_pack_request,
     build_computation_artifact_request,
+    preview_computation_artifact,
     preview_computation_artifact_batch,
     build_e1_index_snapshot_request,
     build_e2_index_snapshot_request,
