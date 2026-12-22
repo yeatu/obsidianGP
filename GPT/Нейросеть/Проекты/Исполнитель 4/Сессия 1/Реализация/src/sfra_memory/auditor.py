@@ -74,8 +74,9 @@ _MEMORY_SCHEMA_NAMES = frozenset(
 _MAX_EVENTS = 20_000
 _MAX_OBJECTS = 50_000
 _MAX_CHUNKS = 50_000
-# Match MemoryStore._MAX_WRITE_JSON_ITEMS for transcript replay.
+# Match MemoryStore._MAX_WRITE_JSON_ITEMS for the full interaction JSON graph.
 _MAX_INTERACTION_ENTRIES = 50_000
+_MAX_INTERACTION_JSON_ITEMS = 50_000
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
 # A valid V1 snapshot has at most one taxonomy snapshot per event, plus core-v1,
 # two root files, and the complete fixed schema bundle.
@@ -522,6 +523,8 @@ class MemoryAuditor:
     def _validate_chunked_interaction_entries(
         raw: bytes,
         entry_validator: Any,
+        *,
+        initial_item_count: int = 0,
     ) -> None:
         """Validate a canonical transcript array one bounded entry at a time."""
         if type(raw) is not bytes:
@@ -541,12 +544,20 @@ class MemoryAuditor:
                 "chunked interaction transcript is not a canonical array of entry objects"
             )
 
+        if (
+            type(initial_item_count) is not int
+            or not 0 <= initial_item_count <= _MAX_INTERACTION_JSON_ITEMS
+        ):
+            raise MemoryAuditError(
+                "interaction transcript exceeds the configured JSON item-count limit"
+            )
         decoder = json.JSONDecoder(
             object_pairs_hook=MemoryAuditor._reject_duplicate_pairs,
         )
         position = 1
         text_length = len(text)
         entry_count = 0
+        item_count = initial_item_count
         if position < text_length and text[position] == "]":
             if position + 1 != text_length:
                 raise MemoryAuditError(
@@ -594,6 +605,30 @@ class MemoryAuditor:
                 ) from None
 
             entry_count += 1
+            if item_count >= _MAX_INTERACTION_JSON_ITEMS:
+                raise MemoryAuditError(
+                    "chunked interaction transcript exceeds the configured JSON item-count limit"
+                )
+            item_count += 1  # The entry itself is an item in the outer entries array.
+            pending_items = [entry]
+            while pending_items:
+                current = pending_items.pop()
+                if type(current) is dict:
+                    child_count = dict.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - item_count:
+                        raise MemoryAuditError(
+                            "chunked interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    item_count += child_count
+                    pending_items.extend(value for _key, value in dict.items(current))
+                elif type(current) is list:
+                    child_count = list.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - item_count:
+                        raise MemoryAuditError(
+                            "chunked interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    item_count += child_count
+                    pending_items.extend(list.__getitem__(current, index) for index in range(child_count))
             position = entry_end
             if position >= text_length:
                 raise MemoryAuditError(
@@ -633,12 +668,47 @@ class MemoryAuditor:
                     raise MemoryAuditError("inline interaction entries are invalid")
                 return set()
             raise MemoryAuditError("computation artifact payload manifest is missing")
+        interaction_item_count = 0
         if namespace == "interactions":
             inline_entries = record.get("entries")
             if type(inline_entries) is not list or inline_entries:
                 raise MemoryAuditError(
                     "chunked interaction record must have an empty inline entries list"
                 )
+            if type(record) is not dict:
+                raise MemoryAuditError("chunked interaction record is not an exact JSON object")
+            # The writer counts every child edge in the full interaction record.
+            # The persisted chunk manifest is added only after the writer's
+            # preflight, so exclude it and count the remaining record metadata
+            # (including the empty entries array) as the initial budget.
+            pending_metadata: list[Any] = []
+            for key, value in dict.items(record):
+                if key == "transcript_payload":
+                    continue
+                if interaction_item_count >= _MAX_INTERACTION_JSON_ITEMS:
+                    raise MemoryAuditError(
+                        "interaction transcript exceeds the configured JSON item-count limit"
+                    )
+                interaction_item_count += 1
+                pending_metadata.append(value)
+            while pending_metadata:
+                current = pending_metadata.pop()
+                if type(current) is dict:
+                    child_count = dict.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - interaction_item_count:
+                        raise MemoryAuditError(
+                            "interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    interaction_item_count += child_count
+                    pending_metadata.extend(value for _key, value in dict.items(current))
+                elif type(current) is list:
+                    child_count = list.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - interaction_item_count:
+                        raise MemoryAuditError(
+                            "interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    interaction_item_count += child_count
+                    pending_metadata.extend(list.__getitem__(current, index) for index in range(child_count))
 
         media_type = manifest.get("media_type")
         if not isinstance(media_type, str) or not media_type:
@@ -715,6 +785,7 @@ class MemoryAuditor:
             MemoryAuditor._validate_chunked_interaction_entries(
                 combined,
                 interaction_entry_validator,
+                initial_item_count=interaction_item_count,
             )
         return paths
 
