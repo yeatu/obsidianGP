@@ -317,11 +317,11 @@ def test_v3_writer_revalidates_mutated_pair_snapshot_before_direct_reads():
         request_budget=api_budget,
     )
     pair = writer._pair
-    # Neither a caller-supplied tree replacement nor an instance-level shadow
-    # validator may weaken the built-in pair's snapshot guard.
-    pair._validate_snapshot_binding = lambda: None
-    pair.ordered = object()
+    reads_before = len(port.read_paths)
 
+    # A caller-supplied tree replacement must be rejected before direct reads.
+    original_ordered = pair.ordered
+    pair.ordered = object()
     with pytest.raises(
         EventLedgerV3WriterError,
         match="not bound to one exact built-in EventLedger snapshot",
@@ -330,6 +330,20 @@ def test_v3_writer_revalidates_mutated_pair_snapshot_before_direct_reads():
             "interactions",
             content_digest(b"synthetic payload chunk"),
         )
+    pair.ordered = original_ordered
+
+    # An instance-level shadow validator is independently rejected before it
+    # can suppress the pair's built-in snapshot check.
+    pair._validate_snapshot_binding = lambda: None
+    with pytest.raises(
+        EventLedgerV3WriterError,
+        match="shadows a built-in method or property",
+    ):
+        writer.location_descriptor_sha256(
+            "interactions",
+            content_digest(b"synthetic payload chunk"),
+        )
+    assert len(port.read_paths) == reads_before
 
 
 def test_v3_writer_rejects_pair_substitution_after_construction():
@@ -1393,10 +1407,28 @@ def test_v3_writer_normalizes_catalogue_index_preflight_read_errors(monkeypatch)
         request_budget=api_budget,
     )
 
-    def fail_lookup(_key):
-        raise CatalogueIndexError("synthetic payload map read failure")
+    payload_root_path = event_ledger_node_path(writer._pair.payload_chunks.root.sha256)
+    original_reader = port.read_file_streaming_with_budget
 
-    monkeypatch.setattr(writer._pair.payload_chunks, "get", fail_lookup)
+    def fail_lookup_read(
+        commit_sha,
+        exact_path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        if exact_path == payload_root_path:
+            raise CatalogueIndexError("synthetic payload map read failure")
+        return original_reader(
+            commit_sha,
+            exact_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+
+    # Simulate the immutable read failing at the port boundary. Do not shadow
+    # the protected B+ tree's built-in get() method; that is blocked by design.
+    monkeypatch.setattr(port, "read_file_streaming_with_budget", fail_lookup_read)
 
     with pytest.raises(EventLedgerV3WriterError, match="payload location index lookup failed"):
         writer.append_event(
