@@ -2253,21 +2253,31 @@ class MemoryStore:
         head: str,
         index_pair: CatalogueIndexPair,
         existing_count: int,
-        incoming: Mapping[str, Any],
+        incoming: Mapping[str, Any] | None,
         read_exact,
+        *,
+        expected_target: Mapping[str, Any] | None = None,
     ) -> None:
-        """Validate one candidate Entity/Relation write using bounded exact-commit pages.
+        """Validate a new typed write or replay target against bounded exact-commit pages.
 
-        The v1 contract caps the complete knowledge catalogue at 1,000 records
-        while enforcing stable entity/relation revision chains and relation
-        endpoint integrity. Candidate v2 keeps those semantics but obtains the
-        append-ordered object references from its immutable B+ index rather
-        than a materialized catalogue array.
+        The v1 contract caps the complete knowledge catalogue at 1,000 records.
+        Candidate writers retain those semantics while obtaining append-ordered
+        object references from the immutable B+ index rather than materializing
+        the catalogue's complete digest array.
         """
-        incoming_kind = incoming.get("record_kind")
-        if incoming_kind not in {"entity", "relation"}:
+        incoming_kind = incoming.get("record_kind") if incoming is not None else None
+        if incoming is not None and incoming_kind not in {"entity", "relation"}:
             return
-        if type(existing_count) is not int or not 0 <= existing_count < 1000:
+        if incoming is None and (
+            not isinstance(expected_target, Mapping)
+            or set(expected_target) != {"target_type", "target_id"}
+            or expected_target.get("target_type") not in {"entity", "relation"}
+            or type(expected_target.get("target_id")) is not str
+            or not expected_target.get("target_id")
+        ):
+            raise MemorySchemaError("candidate Entity Registry replay target is malformed")
+        maximum_existing_count = 1000 if incoming is None else 999
+        if type(existing_count) is not int or not 0 <= existing_count <= maximum_existing_count:
             raise MemorySchemaError(
                 "candidate entity registry exceeds the v1 knowledge-record bound"
             )
@@ -2372,7 +2382,19 @@ class MemoryStore:
 
         try:
             current = build_entity_registry(existing)
-            if incoming_kind == "entity":
+            if incoming is None:
+                target_type = expected_target["target_type"]
+                target_id = expected_target["target_id"]
+                target_registry = (
+                    current["entities"]
+                    if target_type == "entity"
+                    else current["relations"]
+                )
+                if target_id not in target_registry:
+                    raise EntityRegistryValidationError(
+                        "idempotent replay target is missing from the current Entity Registry"
+                    )
+            elif incoming_kind == "entity":
                 validate_entity_record(incoming)
                 validate_entity_revision(existing, incoming)
             else:
