@@ -217,7 +217,7 @@ class _BudgetedMemoryReaderPort:
             "read_file_streaming_with_budget()",
         )
         try:
-            return reader(
+            raw = reader(
                 commit_sha,
                 path,
                 tree_get_budget=self._tree_get_budget,
@@ -227,6 +227,11 @@ class _BudgetedMemoryReaderPort:
             raise MemoryReadError(
                 "exact memory file read failed or exceeded its shared GitHub GET budget after bounded GET budget checks"
             ) from None
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryReadError(
+                "exact memory file read did not return exact bytes"
+            )
+        return raw
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         return self.read_file_streaming(commit_sha, path)
