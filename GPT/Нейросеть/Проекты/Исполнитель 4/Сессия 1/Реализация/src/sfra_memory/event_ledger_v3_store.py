@@ -8,6 +8,7 @@ or reinterpretation is attempted.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import copy
 from dataclasses import dataclass
 import codecs
 import json
@@ -131,19 +132,6 @@ class _CapturedV3StorePort:
     def __getattr__(self, name: str) -> Any:
         if name in self._capabilities:
             return self._capabilities[name]
-        return getattr(self._delegate, name)
-
-
-class _CapturedV3Store:
-    """Store facade whose port resolves to one append-scoped capability snapshot."""
-
-    __slots__ = ("_delegate", "port")
-
-    def __init__(self, delegate: Any, port: _CapturedV3StorePort) -> None:
-        self._delegate = delegate
-        self.port = port
-
-    def __getattr__(self, name: str) -> Any:
         return getattr(self._delegate, name)
 
 
@@ -1311,7 +1299,12 @@ def append_record_v3(
         captured_capabilities,
         network_backed,
     )
-    store = _CapturedV3Store(store, captured_port)
+    # Copy the Store so its bound methods keep their normal self-binding
+    # while every method sees the captured port. A delegating facade would
+    # return methods still bound to the original Store and therefore bypass
+    # the proxy through the original self.port attribute.
+    store = copy.copy(store)
+    store.port = captured_port
     if network_backed and not callable(budgeted_reader):
         raise MemoryStoreError(
             "network-backed candidate v3 writes require read_file_streaming_with_budget()"
