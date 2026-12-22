@@ -131,7 +131,7 @@ class _HistoricalIndexAuditAdapterCapabilities:
 def _snapshot_historical_index_audit_capabilities(
     port: object,
 ) -> _HistoricalIndexAuditAdapterCapabilities:
-    """Resolve adapter markers and read capabilities once before any I/O."""
+    """Resolve the required adapter surface once before audit I/O."""
     marker_values: list[object] = []
     marker_lookup_failed = False
     for marker in ("network_backed", "is_network_backed"):
@@ -141,26 +141,38 @@ def _snapshot_historical_index_audit_capabilities(
             marker_lookup_failed = True
             break
 
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
+    explicitly_network_backed = (
+        issubclass(type(port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or marker_values_invalid
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not explicitly_network_backed
+        and any(value is False for value in marker_values)
+    )
+
     capability_names = (
         "iter_file_entries",
         "read_blob_entry",
         "read_file_streaming_with_budget",
-        "iter_paths",
-        "read_file_streaming",
-        "read_file",
     )
-    required_capabilities = {
-        "iter_file_entries",
-        "read_blob_entry",
-        "read_file_streaming_with_budget",
-    }
+    required_capabilities = set(capability_names)
     resolved: dict[str, Callable[..., Any] | None] = {}
     lookup_errors: set[str] = set()
     for name in capability_names:
         try:
             value = getattr(port, name, None)
         except Exception:
-            if name in required_capabilities:
+            # Explicitly local adapters may not implement the optional
+            # immutable-blob/budgeted interface. A failed optional lookup
+            # falls back to their exact local path reader. Unmarked and
+            # network-backed adapters remain fail-closed.
+            if name in required_capabilities and not explicitly_local:
                 raise HistoricalIndexAuditError(
                     "historical index audit adapter capability lookup failed"
                 ) from None
@@ -168,16 +180,16 @@ def _snapshot_historical_index_audit_capabilities(
             value = None
         resolved[name] = value if callable(value) else None
 
-    if issubclass(type(port), GitHubGitDataPort) or marker_lookup_failed:
+    if explicitly_network_backed:
         network_backed = True
-    elif any(value is True for value in marker_values):
-        network_backed = True
-    elif any(value is False for value in marker_values):
+    elif explicitly_local:
         network_backed = False
     else:
         try:
             branch_head_reader = getattr(port, "branch_head_with_budget", None)
         except Exception:
+            # An unmarked adapter with an unreadable network capability is
+            # ambiguous and must never be downgraded to the local path route.
             network_backed = True
         else:
             network_backed = (
@@ -187,19 +199,48 @@ def _snapshot_historical_index_audit_capabilities(
                 or resolved["read_blob_entry"] is not None
             )
 
+    # A local path inventory is needed only when the immutable Git
+    # blob-entry interface is unavailable. Exact-file readers are also needed
+    # for retained root anchors whenever no budgeted exact reader exists,
+    # even if node/blob inventory uses GitBlobEntry.
+    if (
+        not network_backed
+        and resolved["iter_file_entries"] is None
+        and resolved["read_blob_entry"] is None
+    ):
+        try:
+            value = getattr(port, "iter_paths", None)
+        except Exception:
+            lookup_errors.add("iter_paths")
+            value = None
+        resolved["iter_paths"] = value if callable(value) else None
+
+    if not network_backed and resolved["read_file_streaming_with_budget"] is None:
+        for name in ("read_file_streaming", "read_file"):
+            try:
+                value = getattr(port, name, None)
+            except Exception:
+                lookup_errors.add(name)
+                value = None
+            resolved[name] = value if callable(value) else None
+
     return _HistoricalIndexAuditAdapterCapabilities(
         network_backed=network_backed,
         iter_file_entries=resolved["iter_file_entries"],
         read_blob_entry=resolved["read_blob_entry"],
         read_file_streaming_with_budget=resolved["read_file_streaming_with_budget"],
-        iter_paths=resolved["iter_paths"],
-        read_file_streaming=resolved["read_file_streaming"],
-        read_file=resolved["read_file"],
+        iter_paths=resolved.get("iter_paths"),
+        read_file_streaming=resolved.get("read_file_streaming"),
+        read_file=resolved.get("read_file"),
         lookup_errors=frozenset(lookup_errors),
     )
 
-
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes:
+        raise HistoricalIndexAuditError(
+            f"{label} is not exact built-in bytes"
+        )
+
     def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         value: dict[str, Any] = {}
         for key, item in pairs:
@@ -390,10 +431,9 @@ def _iter_exact_files(
             tree_get_budget=tree_get_budget,
         )
     else:
-        if "read_file_streaming" in capabilities.lookup_errors:
-            raise HistoricalIndexAuditError(
-                f"{label} adapter capability lookup failed"
-            ) from None
+        # A local streaming reader is optional. Its lookup may fail or return
+        # None; in either case use the already captured exact read_file()
+        # capability. Only an unreadable/missing direct reader is fatal.
         reader = capabilities.read_file_streaming
         if reader is None:
             if "read_file" in capabilities.lookup_errors:
@@ -899,10 +939,8 @@ def _read_exact(
                     "network-backed historical root-anchor reads require "
                     "read_file_streaming_with_budget()"
                 )
-            if "read_file_streaming" in capabilities.lookup_errors:
-                raise HistoricalIndexAuditError(
-                    "historical exact-commit root-anchor adapter capability lookup failed"
-                ) from None
+            # Optional local streaming may be absent or unreadable; use
+            # the exact reader captured during the same adapter snapshot.
             reader = capabilities.read_file_streaming
             if reader is None:
                 if "read_file" in capabilities.lookup_errors:

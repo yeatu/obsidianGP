@@ -2141,9 +2141,6 @@ def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_r
         "iter_file_entries",
         "read_blob_entry",
         "read_file_streaming_with_budget",
-        "iter_paths",
-        "read_file_streaming",
-        "read_file",
         "network_backed",
         "is_network_backed",
     }
@@ -2175,9 +2172,6 @@ def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_r
         "iter_file_entries": 1,
         "read_blob_entry": 1,
         "read_file_streaming_with_budget": 1,
-        "iter_paths": 1,
-        "read_file_streaming": 1,
-        "read_file": 1,
         "network_backed": 1,
         "is_network_backed": 1,
     }
@@ -2221,3 +2215,308 @@ def test_historical_audit_classification_does_not_read_untrusted_class_attribute
     assert callable(capabilities.read_blob_entry)
     assert callable(capabilities.read_file_streaming_with_budget)
 
+
+
+def test_historical_audit_explicit_local_port_falls_back_when_optional_network_capabilities_are_unreadable() -> None:
+    delegate = populated_fixture()
+
+    class ExplicitLocalPortWithUnavailableNetworkCapabilities:
+        network_backed = False
+        is_network_backed = False
+
+        @property
+        def iter_file_entries(self):
+            raise RuntimeError("unused local blob iterator getter")
+
+        @property
+        def read_blob_entry(self):
+            raise RuntimeError("unused local blob reader getter")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise RuntimeError("unused local budgeted reader getter")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithUnavailableNetworkCapabilities()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert delegate.reads
+    assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
+
+def test_historical_audit_falls_back_when_optional_local_streaming_reader_is_unreadable() -> None:
+    delegate = populated_fixture()
+
+    class ExplicitLocalPortWithUnreadableStreamingReader:
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.exact_reader_calls = 0
+
+        @property
+        def iter_file_entries(self):
+            return None
+
+        @property
+        def read_blob_entry(self):
+            return None
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("local historical audit must skip budgeted reader")
+
+        @property
+        def iter_paths(self):
+            return delegate.iter_paths
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise RuntimeError("local exact reader descriptor was resolved twice")
+
+            def exact_reader(commit_sha: str, exact_path: str):
+                self.exact_reader_calls += 1
+                return delegate.read_file(commit_sha, exact_path)
+            return exact_reader
+
+    port = ExplicitLocalPortWithUnreadableStreamingReader()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.exact_reader_calls > 0
+    assert delegate.reads
+    assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
+
+
+def test_historical_audit_snapshots_only_required_local_path_fallback_capabilities() -> None:
+    delegate = populated_fixture()
+    capability_names = {
+        "iter_file_entries",
+        "read_blob_entry",
+        "read_file_streaming_with_budget",
+        "iter_paths",
+        "read_file_streaming",
+        "read_file",
+    }
+
+    class OneShotLocalFallbackPort:
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+
+        def __getattr__(self, name: str):
+            if name not in capability_names:
+                raise AttributeError(name)
+            count = self.lookups.get(name, 0) + 1
+            self.lookups[name] = count
+            if count > 1:
+                raise RuntimeError("local fallback capability was resolved more than once")
+            value = getattr(delegate, name, None)
+            return value if callable(value) else None
+
+    port = OneShotLocalFallbackPort()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert port.lookups == {
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+        "read_file_streaming_with_budget": 1,
+        "iter_paths": 1,
+        "read_file_streaming": 1,
+        "read_file": 1,
+    }
+    assert delegate.reads
+
+
+
+def test_historical_audit_local_blob_inventory_keeps_exact_root_reader_without_budgeted_reader() -> None:
+    delegate = populated_fixture()
+
+    class LocalBlobEntryPort:
+        network_backed = False
+        is_network_backed = False
+
+        def iter_file_entries(
+            self,
+            commit_sha: str,
+            prefix: str,
+            *,
+            tree_get_budget,
+        ):
+            tree_get_budget.consume()
+            for exact_path, raw in sorted(delegate.files.items()):
+                if exact_path.startswith(prefix):
+                    yield GitBlobEntry(
+                        commit_sha=commit_sha,
+                        path=exact_path,
+                        blob_sha="a" * 40,
+                        size=len(raw),
+                    )
+
+        def read_blob_entry(self, entry):
+            return delegate.files[entry.path]
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise RuntimeError("local adapter does not expose a budgeted reader")
+
+        def read_file_streaming(self, commit_sha: str, exact_path: str):
+            return delegate.read_file_streaming(commit_sha, exact_path)
+
+        def read_file(self, commit_sha: str, exact_path: str):
+            return delegate.read_file(commit_sha, exact_path)
+
+    port = LocalBlobEntryPort()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert delegate.reads
+    assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
+
+
+def test_historical_strict_json_parser_rejects_hostile_bytes_before_bool_len_or_decode():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile historical bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile historical bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile historical bytes decode executed")
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="exact built-in bytes",
+    ):
+        historical_index_audit._strict_json_object(
+            HostileBytes(b"{}"),
+            "hostile historical document",
+        )
+
+
+
+
+def test_historical_audit_runtime_type_check_ignores_hostile_instance_class() -> None:
+    delegate = populated_fixture()
+
+    class HostileInstanceClassPort:
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self) -> None:
+            self.delegate = delegate
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be inspected")
+
+        def __getattr__(self, name: str):
+            return getattr(self.delegate, name)
+
+    port = HostileInstanceClassPort()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert delegate.reads
+    assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_historical_audit_malformed_network_markers_fail_closed_before_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = populated_fixture()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.reads == []
+
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_historical_index_strict_json_normalizes_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="synthetic historical index is not a canonical UTF-8 JSON object",
+    ):
+        historical_index_audit._strict_json_object(
+            raw,
+            "synthetic historical index",
+        )
+
+
+def test_historical_index_strict_json_normalizes_canonical_serialization_recursion(
+    monkeypatch,
+) -> None:
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic historical index canonical serialization overflow")
+
+    monkeypatch.setattr(
+        historical_index_audit,
+        "canonical_json_bytes",
+        fail_canonicalize,
+    )
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="synthetic historical index is not a canonical UTF-8 JSON object",
+    ):
+        historical_index_audit._strict_json_object(
+            b'{"value":1}',
+            "synthetic historical index",
+        )
