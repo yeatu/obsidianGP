@@ -2292,3 +2292,51 @@ def test_historical_audit_snapshots_only_required_local_path_fallback_capabiliti
     }
     assert delegate.reads
 
+
+
+def test_historical_audit_local_blob_inventory_keeps_exact_root_reader_without_budgeted_reader() -> None:
+    delegate = populated_fixture()
+
+    class LocalBlobEntryPort:
+        network_backed = False
+        is_network_backed = False
+
+        def iter_file_entries(
+            self,
+            commit_sha: str,
+            prefix: str,
+            *,
+            tree_get_budget,
+        ):
+            tree_get_budget.consume()
+            for exact_path, raw in sorted(delegate.files.items()):
+                if exact_path.startswith(prefix):
+                    yield GitBlobEntry(
+                        commit_sha=commit_sha,
+                        path=exact_path,
+                        blob_sha="a" * 40,
+                        size=len(raw),
+                    )
+
+        def read_blob_entry(self, entry):
+            return delegate.files[entry.path]
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise RuntimeError("local adapter does not expose a budgeted reader")
+
+        def read_file_streaming(self, commit_sha: str, exact_path: str):
+            return delegate.read_file_streaming(commit_sha, exact_path)
+
+        def read_file(self, commit_sha: str, exact_path: str):
+            return delegate.read_file(commit_sha, exact_path)
+
+    port = LocalBlobEntryPort()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert delegate.reads
+    assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
+
