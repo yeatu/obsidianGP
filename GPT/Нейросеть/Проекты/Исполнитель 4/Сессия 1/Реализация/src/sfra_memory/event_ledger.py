@@ -547,6 +547,10 @@ class EventLedgerIndexPair:
                 raise EventLedgerIndexError(
                     "event-ledger request requires its exact linked Tree/API GET budget pair"
                 )
+            if network_backed:
+                raise EventLedgerIndexError(
+                    "event-ledger network-backed reads require a linked API/Tree GET budget pair"
+                )
         else:
             if type(tree_get_budget) is not GitTreeRequestBudget:
                 raise EventLedgerIndexError("event-ledger Tree GET budget has an invalid type")
