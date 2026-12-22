@@ -4156,3 +4156,37 @@ def test_v3_legacy_lineage_bootstrap_fails_before_scanning_unbounded_event_histo
 
     assert page_calls == []
     assert read_calls == []
+
+
+def test_v2_assignment_validator_keeps_boolean_cardinality_contract() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
+    store = MemoryStore(port)
+    catalogue = json.loads(
+        port.snapshots[port.head]["memory/v1/catalogue/current.json"]
+    )
+    lineage = FacetAssignmentLineageIndex.create_empty(commit_sha=port.head)
+
+    arguments = {
+        "head": port.head,
+        "catalogue": catalogue,
+        "lineage": lineage,
+        "assignment": assignment,
+        "actor_type": "assistant",
+        "actor_id": "model",
+        "event_created_at": assignment["created_at"],
+        "next_sequence": 1,
+    }
+
+    # The existing candidate V2 EventLedger planner requires an exact bool.
+    v2_result = store._validate_candidate_facet_assignment_append(**arguments)
+    assert type(v2_result) is bool
+    assert v2_result is True
+
+    # V3 opts into the additional registry/cardinality-replacement result.
+    v3_result = store._validate_candidate_facet_assignment_append(
+        **arguments,
+        candidate_v3=True,
+    )
+    assert v3_result == (True, False)
