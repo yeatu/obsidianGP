@@ -1403,3 +1403,31 @@ def test_lineage_network_classification_does_not_read_untrusted_class_attribute(
             COMMIT,
             root_bytes,
         )
+
+
+def test_facet_assignment_lineage_json_parser_normalizes_deep_recursion_failures() -> None:
+    nested = b"[" * 2_000 + b"0" + b"]" * 2_000
+    raw = b'{"value":' + nested + b"}"
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="deep lineage object is not valid unambiguous UTF-8 JSON",
+    ):
+        _strict_json_object(raw, "deep lineage object")
+
+
+def test_facet_assignment_lineage_json_parser_normalizes_canonicalization_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.facet_assignment_lineage as lineage_module
+
+    monkeypatch.setattr(
+        lineage_module,
+        "canonical_json_bytes",
+        lambda _value: (_ for _ in ()).throw(RecursionError("deep serializer")),
+    )
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="lineage object is not a canonical JSON object",
+    ):
+        _strict_json_object(b'{"value":1}', "lineage object")
