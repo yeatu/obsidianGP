@@ -3492,3 +3492,66 @@ def test_network_gitdata_classifier_does_not_read_untrusted_class_attribute() ->
 
     assert is_network_backed_gitdata_port(HostilePort()) is True
 
+
+
+@pytest.mark.parametrize("read_mode", ["direct", "streaming", "budgeted"])
+def test_v3_exact_path_reader_rejects_hostile_bytes_before_any_bytes_method(
+    read_mode: str,
+) -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port = _candidate_port()
+    hostile = HostileBytes(b"x")
+    kwargs = {}
+
+    if read_mode == "direct":
+        port.read_file = lambda _commit_sha, _path: hostile
+    elif read_mode == "streaming":
+        port.read_file_streaming = lambda _commit_sha, _path: hostile
+    else:
+        def hostile_budgeted_read(
+            _commit_sha,
+            _path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            return hostile
+
+        port.read_file_streaming_with_budget = hostile_budgeted_read
+        api_budget = GitHubGetRequestBudget(
+            limit=8,
+            purpose="hostile exact-byte V3 budgeted read regression",
+        )
+        tree_budget = GitTreeRequestBudget(
+            limit=8,
+            purpose="hostile exact-byte V3 budgeted read regression",
+            parent=api_budget,
+        )
+        kwargs = {
+            "tree_get_budget": tree_budget,
+            "request_budget": api_budget,
+        }
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 exact-path read did not return exact bytes",
+    ):
+        v3_store_module._read_exact(
+            MemoryStore(port),
+            HEAD_1,
+            v3_store_module._CATALOGUE_PATH,
+            **kwargs,
+        )
