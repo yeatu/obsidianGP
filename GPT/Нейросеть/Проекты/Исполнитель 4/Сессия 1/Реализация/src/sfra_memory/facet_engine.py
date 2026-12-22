@@ -1157,8 +1157,85 @@ _MAX_FACET_QUERY_INTEGER_DECIMAL_DIGITS = 512
 _MAX_FACET_QUERY_INTEGER_BIT_LENGTH = 1_701
 _MAX_FACET_QUERY_CANDIDATE_KEY_CHARS = 128
 _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
-    "assignment_id", "supersedes", "state", "facet_id", "valid_from", "valid_until",
+    "assignment_id", "supersedes", "state", "facet_id", "origin",
+    "created_at", "valid_from", "valid_until",
 })
+
+
+def _snapshot_assignment_metadata_mapping(value: Any, label: str) -> dict[str, Any]:
+    """Detach a bounded assignment target/review object into builtin scalars."""
+    if not issubclass(type(value), Mapping):
+        raise ValueError(f"{label} must be an object")
+
+    is_builtin_dict = issubclass(type(value), dict)
+    try:
+        iterator = iter(dict.items(value) if is_builtin_dict else value)
+    except Exception:
+        raise ValueError(f"{label} could not be enumerated safely") from None
+
+    copied: dict[str, Any] = {}
+    observed_keys: list[str] = []
+    while True:
+        try:
+            entry = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError(f"{label} could not be enumerated safely") from None
+
+        if len(copied) >= _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+            raise ValueError(f"{label} exceeds the configured field-count limit")
+        if is_builtin_dict:
+            key, item_value = entry
+        else:
+            key, item_value = entry, None
+        if not issubclass(type(key), str):
+            raise ValueError(f"{label} contains a non-string key")
+        if str.__len__(key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS:
+            raise ValueError(f"{label} contains an invalid key")
+        canonical_key = str.__str__(key)
+        if not canonical_key or canonical_key in copied:
+            raise ValueError(f"{label} contains an empty or duplicate canonical key")
+        if not is_builtin_dict:
+            try:
+                item_value = value[canonical_key]
+            except Exception:
+                raise ValueError(f"{label} field lookup failed safely") from None
+        copied[canonical_key] = _normalize_facet_filter_scalar(
+            item_value,
+            f"{label}.{canonical_key}",
+        )
+        observed_keys.append(canonical_key)
+
+    if not is_builtin_dict:
+        try:
+            iterator = iter(value)
+            current_keys: list[str] = []
+            while True:
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    break
+                except Exception:
+                    raise ValueError(f"{label} changed during snapshot") from None
+                if len(current_keys) >= _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+                    raise ValueError(f"{label} changed during snapshot")
+                if not issubclass(type(key), str):
+                    raise ValueError(f"{label} changed during snapshot")
+                if str.__len__(key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS:
+                    raise ValueError(f"{label} changed during snapshot")
+                canonical_key = str.__str__(key)
+                if not canonical_key or canonical_key in current_keys:
+                    raise ValueError(f"{label} changed during snapshot")
+                current_keys.append(canonical_key)
+            if len(current_keys) != len(observed_keys) or set(current_keys) != set(observed_keys):
+                raise ValueError(f"{label} changed during snapshot")
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError(f"{label} changed during snapshot") from None
+
+    return copied
 
 
 _DEFERRED_INVALID_FACET_FILTER_VALUE = object()
@@ -1392,6 +1469,33 @@ def _snapshot_effective_facet_assignment(
                 if str(exc).endswith("field 'value' must be a finite JSON number"):
                     raise ValueError("facet value must be a finite number") from None
                 raise
+        elif canonical_key == "target":
+            item_value = _snapshot_assignment_metadata_mapping(
+                item_value,
+                f"{label}.target",
+            )
+            for field in ("target_type", "target_id"):
+                field_value = item_value.get(field)
+                if type(field_value) is not str or not field_value:
+                    raise ValueError(
+                        f"{label}.target.{field} must be a non-empty string"
+                    )
+            for field in ("content_hash", "source_commit_sha"):
+                field_value = item_value.get(field)
+                if field_value is not None and type(field_value) is not str:
+                    raise ValueError(f"{label}.target.{field} must be a string or null")
+        elif canonical_key == "review" and item_value is not None:
+            item_value = _snapshot_assignment_metadata_mapping(
+                item_value,
+                f"{label}.review",
+            )
+            for field in ("reviewer", "reviewed_at", "outcome"):
+                if field in item_value and (
+                    type(item_value[field]) is not str or not item_value[field]
+                ):
+                    raise ValueError(
+                        f"{label}.review.{field} must be a non-empty string"
+                    )
         elif canonical_key == "taxonomy":
             if not issubclass(type(item_value), Mapping):
                 raise ValueError(f"{label}.taxonomy must be an object")
