@@ -176,9 +176,19 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
 
     try:
         value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON") from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise EventLedgerIndexError(
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
+        ) from None
+    if not isinstance(value, dict):
+        raise EventLedgerIndexError(f"{label} is not a canonical JSON object")
+    try:
+        canonical = canonical_json_bytes(value)
+    except (RecursionError, TypeError, ValueError):
+        raise EventLedgerIndexError(
+            f"{label} exceeds canonical JSON serialization bounds"
+        ) from None
+    if canonical != raw:
         raise EventLedgerIndexError(f"{label} is not a canonical JSON object")
     return value
 
