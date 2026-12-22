@@ -3593,3 +3593,42 @@ def test_v3_store_production_adapter_guard_does_not_read_untrusted_class_propert
     assert delegate.read_paths == []
     assert delegate.budgeted_reads == []
     assert delegate.commits == 0
+
+
+def test_v3_empty_ledger_inventory_rejects_hostile_descriptor_before_field_access() -> None:
+    delegate = _candidate_port()
+    descriptor_accesses: list[str] = []
+
+    class HostileEntry:
+        def __getattribute__(self, name):
+            if name in {"commit_sha", "path"}:
+                descriptor_accesses.append(name)
+                raise AssertionError("caller-defined descriptor field access must not run")
+            return object.__getattribute__(self, name)
+
+    class HostileInventoryPort:
+        network_backed = False
+
+        def __getattr__(self, name):
+            if name == "iter_file_entries":
+                def iter_file_entries(commit_sha, prefix, **_kwargs):
+                    assert commit_sha == HEAD_1
+                    yield HostileEntry()
+                return iter_file_entries
+            return getattr(delegate, name)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="empty candidate EventLedger bootstrap namespace inventory is invalid",
+    ):
+        v3_store_module._verify_empty_ledger_namespace_inventory(
+            MemoryStore(HostileInventoryPort()),
+            HEAD_1,
+            None,
+            None,
+        )
+
+    assert descriptor_accesses == []
+    assert delegate.read_paths == []
+    assert delegate.budgeted_reads == []
+    assert delegate.commits == 0
