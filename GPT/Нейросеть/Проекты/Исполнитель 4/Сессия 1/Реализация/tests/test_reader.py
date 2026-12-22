@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 
@@ -115,6 +116,57 @@ def test_memory_reader_json_object_rejects_ambiguous_or_over_bound_json(raw: byt
         match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
     ):
         MemoryReader._json_object(raw, "synthetic reader object")
+
+
+def test_memory_reader_json_object_has_an_explicit_depth_boundary() -> None:
+    maximum_array_depth = 63  # plus the root object: 64 nested containers total
+    accepted = b'{"value":' + b"[" * maximum_array_depth + b"0" + b"]" * maximum_array_depth + b"}"
+    rejected = b'{"value":' + b"[" * (maximum_array_depth + 1) + b"0" + b"]" * (maximum_array_depth + 1) + b"}"
+
+    assert isinstance(MemoryReader._json_object(accepted, "bounded reader object"), dict)
+    with pytest.raises(
+        MemoryReadError,
+        match="bounded reader object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(rejected, "bounded reader object")
+
+
+def test_memory_reader_integer_limit_is_independent_of_cpython_setting() -> None:
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(0)
+        raw = b'{"value":' + b"9" * 5000 + b"}"
+        with pytest.raises(
+            MemoryReadError,
+            match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+        ):
+            MemoryReader._json_object(raw, "synthetic reader object")
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan-constant"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity-constant"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity-constant"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_memory_reader_json_object_rejects_non_finite_numbers(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(raw, "synthetic reader object")
+
+
+def test_memory_reader_json_depth_scanner_ignores_brackets_inside_strings() -> None:
+    raw = b'{"value":"' + b"[" * 100 + b'"}'
+    assert MemoryReader._json_object(raw, "synthetic reader object") == {
+        "value": "[" * 100
+    }
 
 
 def test_memory_reader_catalogue_schema_loader_normalizes_recursive_schema_walker(
