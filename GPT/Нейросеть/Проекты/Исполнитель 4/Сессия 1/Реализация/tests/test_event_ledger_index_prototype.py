@@ -8868,6 +8868,32 @@ def test_public_v2_local_inventory_falls_back_when_blob_entry_pair_is_partial() 
     ]
 
 
+class _HostileBooleanFailureFlag:
+    def __bool__(self):
+        raise AssertionError("caller-controlled failure flag truthiness must not run")
+
+
+@pytest.mark.parametrize(
+    "flag_name",
+    ["marker_lookup_failed", "capability_lookup_failed"],
+)
+def test_event_ledger_network_classifier_rejects_non_builtin_failure_flags(
+    flag_name: str,
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class ExplicitLocalPort:
+        network_backed = False
+
+    kwargs = {
+        "marker_values": (False, None),
+        "capability_values": (None, None, None, None),
+        flag_name: _HostileBooleanFailureFlag(),
+    }
+
+    assert is_network_backed_gitdata_port(ExplicitLocalPort(), **kwargs) is True
+
+
 def test_event_ledger_network_classifier_does_not_read_untrusted_class_attribute() -> None:
     from sfra_memory.github_gitdata import is_network_backed_gitdata_port
 
