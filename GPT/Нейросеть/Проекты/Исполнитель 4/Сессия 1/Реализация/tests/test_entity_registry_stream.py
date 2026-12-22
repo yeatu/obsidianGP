@@ -663,3 +663,55 @@ def test_stream_auditor_does_not_skip_duplicate_normalized_record_kind_keys() ->
 
     assert audit.entity_revision_count == 0
     assert audit.relation_revision_count == 0
+
+
+def test_stream_auditor_binds_every_typed_registry_revision_to_its_object_digest():
+    entity_v1 = entity_record("digest-entity", "Synthetic Entity v1")
+    entity_v2 = entity_record(
+        "digest-entity",
+        "Synthetic Entity v2",
+        supersedes=entity_v1["record_id"],
+    )
+    other_entity = entity_record("digest-other", "Synthetic Other Entity")
+    source_id = entity_v1["body"]["entity"]["entity_id"]
+    other_id = other_entity["body"]["entity"]["entity_id"]
+    relation = relation_record(source_id, other_id)
+
+    entity_v1_digest = content_digest(canonical_json_bytes(entity_v1))
+    entity_v2_digest = content_digest(canonical_json_bytes(entity_v2))
+    other_entity_digest = content_digest(canonical_json_bytes(other_entity))
+    relation_digest = content_digest(canonical_json_bytes(relation))
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(entity_v1, object_sha256=entity_v1_digest)
+    audit.add_knowledge_record(entity_v2, object_sha256=entity_v2_digest)
+    audit.add_knowledge_record(other_entity, object_sha256=other_entity_digest)
+    audit.add_knowledge_record(relation, object_sha256=relation_digest)
+
+    assert audit.contains_entity(source_id)
+    assert audit.contains_entity(other_id)
+    assert audit.contains_relation(relation["body"]["relation"]["relation_id"])
+    assert audit.contains_target_revision("entity", source_id, entity_v1_digest)
+    assert audit.contains_target_revision("entity", source_id, entity_v2_digest)
+    assert audit.contains_target_revision("entity", other_id, other_entity_digest)
+    assert audit.contains_target_revision(
+        "relation",
+        relation["body"]["relation"]["relation_id"],
+        relation_digest,
+    )
+    assert not audit.contains_target_revision("relation", source_id, entity_v1_digest)
+    assert not audit.contains_target_revision("entity", source_id, relation_digest)
+    assert not audit.contains_target_revision("entity", "missing", entity_v1_digest)
+    assert not audit.contains_target_revision("entity", source_id, "sha256:" + "f" * 64)
+    audit.validate()
+
+
+def test_stream_auditor_rejects_malformed_object_digest_before_registry_mutation():
+    entity = entity_record("malformed-object-digest", "Synthetic Entity")
+    audit = EntityRegistryStreamAudit()
+
+    with pytest.raises(EntityRegistryStreamAuditError, match="object digest is malformed"):
+        audit.add_knowledge_record(entity, object_sha256="not-a-sha256")
+
+    assert audit.entity_revision_count == 0
+    assert not audit.contains_entity(entity["body"]["entity"]["entity_id"])
