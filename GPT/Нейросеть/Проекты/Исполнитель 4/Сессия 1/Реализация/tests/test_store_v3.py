@@ -4087,21 +4087,44 @@ def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_reg
     relation_result = store.append_record_v3(
         relation,
         record_kind="knowledge_record",
-        event_id="v3-relation-assignment-relation",
+        event_id="v3-relation-assignment-relation-v1",
         actor_type="system",
         actor_id="synthetic-relation-assignment-test",
         created_at=relation["created_at"],
         target_type="relation",
     )
+    relation_v2 = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-relation-assignment"},
+        supersedes=relation["record_id"],
+    )
+    relation_v2["created_at"] = "2026-12-09T12:01:30Z"
+    relation_v2["body"]["label"] = "Synthetic revised relation label"
+    relation_v2["record_id"] = logical_record_id(relation_v2, "record_id")
+    relation_v2_result = store.append_record_v3(
+        relation_v2,
+        record_kind="knowledge_record",
+        event_id="v3-relation-assignment-relation-v2",
+        actor_type="system",
+        actor_id="synthetic-relation-assignment-test",
+        created_at=relation_v2["created_at"],
+        target_type="relation",
+    )
+    relation_id = relation["body"]["relation"]["relation_id"]
+    assert relation_v2["body"]["relation"]["relation_id"] == relation_id
+    assert relation_result.object_sha256 != relation_v2_result.object_sha256
 
     assignment = _v3_assignment_with_taxonomy(
         taxonomy_sha,
         created_at="2026-12-09T12:02:00Z",
     )
-    relation_id = relation["body"]["relation"]["relation_id"]
     assignment["target"].update({
         "target_type": "relation",
         "target_id": relation_id,
+        # Historical immutable revisions remain valid assignment targets.
+        "content_hash": relation_result.object_sha256,
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     assignment_args = _v3_assignment_args(
@@ -4109,7 +4132,13 @@ def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_reg
         "v3-relation-assignment-valid-target",
     )
     appended = store.append_record_v3(**assignment_args)
-    assert (first.sequence, second.sequence, relation_result.sequence, appended.sequence) == (1, 2, 3, 4)
+    assert (
+        first.sequence,
+        second.sequence,
+        relation_result.sequence,
+        relation_v2_result.sequence,
+        appended.sequence,
+    ) == (1, 2, 3, 4, 5)
 
     final_snapshot = port.snapshots[appended.commit_sha]
     event = json.loads(final_snapshot[event_record_path(appended.event_sha256)])
@@ -4118,7 +4147,7 @@ def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_reg
         "target_type": "facet_assignment",
         "target_id": assignment["assignment_id"],
     }
-    assert sidecar["event_count"] == 4
+    assert sidecar["event_count"] == 5
     assert sidecar["assignment_event_count"] == 1
 
     missing_relation_assignment = dict(assignment)
@@ -4141,6 +4170,48 @@ def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_reg
             **_v3_assignment_args(
                 missing_relation_assignment,
                 "v3-relation-assignment-missing-target",
+            )
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+    wrong_hash_assignment = dict(assignment)
+    wrong_hash_assignment["target"] = dict(assignment["target"])
+    wrong_hash_assignment["target"]["content_hash"] = "sha256:" + ("f" * 64)
+    wrong_hash_assignment["created_at"] = "2026-12-09T12:04:00Z"
+    wrong_hash_assignment["assignment_id"] = logical_record_id(
+        wrong_hash_assignment,
+        "assignment_id",
+    )
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment relation target content hash does not match an exact knowledge registry revision",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                wrong_hash_assignment,
+                "v3-relation-assignment-wrong-revision-hash",
+            )
+        )
+
+    missing_hash_assignment = dict(assignment)
+    missing_hash_assignment["target"] = dict(assignment["target"])
+    missing_hash_assignment["target"].pop("content_hash")
+    missing_hash_assignment["created_at"] = "2026-12-09T12:05:00Z"
+    missing_hash_assignment["assignment_id"] = logical_record_id(
+        missing_hash_assignment,
+        "assignment_id",
+    )
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment knowledge target content hash must identify an exact immutable revision",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                missing_hash_assignment,
+                "v3-relation-assignment-missing-revision-hash",
             )
         )
 
