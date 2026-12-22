@@ -1243,7 +1243,12 @@ def _build_candidate_v3_payload_manifest(
 
 
 class GitDataPort(Protocol):
-    def branch_head(self, branch: str = MEMORY_BRANCH) -> str: ...
+    def branch_head(
+        self,
+        branch: str = MEMORY_BRANCH,
+        *,
+        request_budget: Any | None = None,
+    ) -> str: ...
     def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]: ...
     def verify_trusted_memory_commit(
@@ -2902,7 +2907,14 @@ class MemoryStore:
             index_tree_get_budget = None
 
         for _attempt in range(self.max_retries):
-            head = self.port.branch_head(MEMORY_BRANCH)
+            head = (
+                self.port.branch_head(
+                    MEMORY_BRANCH,
+                    request_budget=index_api_get_budget,
+                )
+                if index_api_get_budget is not None
+                else self.port.branch_head(MEMORY_BRANCH)
+            )
             self._schema_validate(
                 head,
                 schema_name,
