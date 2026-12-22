@@ -761,3 +761,110 @@ def test_semantic_acceptance_rejects_a_same_count_but_substituted_task_list() ->
             expected_bullets=("- first task", "- second task"),
             expected_subheadings=("7.1. One",),
         )
+
+
+
+@pytest.mark.parametrize(
+    "hidden_markup",
+    [
+        "<script>hidden-evidence-token</script>",
+        "<style>hidden-evidence-token { display: none; }</style>",
+        "<!-- hidden-evidence-token -->",
+        " ```text\nhidden-evidence-token\n```",
+        "[visible label](https://example.test/hidden-evidence-token)",
+    ],
+    ids=("script", "style", "comment", "fenced-code", "link-destination"),
+)
+def test_find_candidate_uses_visible_semantic_projection_for_expected_terms(hidden_markup):
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    candidate = SimpleNamespace(
+        source_path="source/note.md",
+        heading_path=("Expected heading",),
+        raw_text=hidden_markup,
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[candidate]))
+
+    with pytest.raises(PilotFailure, match="expected path and heading and semantic content not retrieved"):
+        find(
+            result,
+            "source/note.md",
+            expected_heading="Expected heading",
+            expected_content_terms=("hidden-evidence-token",),
+        )
+
+
+@pytest.mark.parametrize(
+    "hidden_tag",
+    [
+        "head", "iframe", "noframes", "noscript", "pre",
+        "script", "style", "template", "textarea", "title",
+    ],
+)
+def test_markdown_structural_inventories_ignore_hidden_raw_html(hidden_tag):
+    heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "## Visible heading\n"
+        + "<" + hidden_tag + ">\n"
+        + "## Hidden subheading\n"
+        + "- [ ] hidden task\n"
+        + "</" + hidden_tag + ">\n"
+        + "- [ ] visible task"
+    )
+
+    assert "Visible heading" in heading_inventory(raw_text)
+    assert "Hidden subheading" not in heading_inventory(raw_text)
+    assert bullet_inventory(raw_text) == ("- [ ] visible task",)
+
+
+def test_require_expected_search_content_rejects_hidden_structure_and_terms():
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    raw_text = (
+        "Visible summary.\n"
+        "<script>\n"
+        "## Hidden subheading\n"
+        "- [ ] hidden task\n"
+        "hidden-evidence-token\n"
+        "</script>\n"
+        "- [ ] visible task"
+    )
+    digest = _RUNNER_NAMESPACE["sha256_text"](raw_text)
+    candidate = SimpleNamespace(
+        node_id="selected-node",
+        source_path="source/note.md",
+        heading_path=("Expected heading",),
+        raw_text=raw_text,
+        content_hash=digest,
+    )
+    b1_item = {
+        "node_id": candidate.node_id,
+        "source_path": candidate.source_path,
+        "heading_path": list(candidate.heading_path),
+        "raw_text": raw_text,
+        "content_hash": digest,
+    }
+    w1_item = dict(b1_item)
+    common = ("semantic-hidden-structure", candidate, [b1_item], [w1_item], "included")
+
+    with pytest.raises(PilotFailure, match="omitted expected subheading Hidden subheading"):
+        require(*common, expected_subheadings=("Hidden subheading",))
+    with pytest.raises(PilotFailure, match="exposes 1 task bullets; expected 2"):
+        require(*common, expected_bullet_count=2)
+    with pytest.raises(PilotFailure, match="omitted expected semantic content"):
+        require(*common, expected_content_terms=("hidden-evidence-token",))
+
+
+def test_structured_task_marker_filters_ignore_hidden_and_fenced_markers():
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    items = [{
+        "source_path": "source/tasks.md",
+        "raw_text": (
+            "<script>\n- [ ] hidden task\n</script>\n"
+            "```text\nTODO: hidden task\n```\n"
+            "<!-- - [ ] hidden comment -->\n"
+            "- ordinary visible text"
+        ),
+    }]
+
+    with pytest.raises(PilotFailure, match="does not contain a requested literal task marker"):
+        verify("visible-task-filter", items, literal_line_markers=("- [ ] ", "TODO:"))
