@@ -3503,8 +3503,13 @@ class MemoryStore:
                 getattr(self.port, "network_backed", None),
                 getattr(self.port, "is_network_backed", None),
             )
+            marker_values_invalid = any(
+                value is not None and type(value) is not bool
+                for value in marker_values
+            )
             explicitly_local = (
                 not issubclass(type(self.port), GitHubGitDataPort)
+                and not marker_values_invalid
                 and not any(value is True for value in marker_values)
                 and any(value is False for value in marker_values)
             )
@@ -3572,7 +3577,7 @@ class MemoryStore:
             raise MemoryStoreError(
                 "candidate index adapter capability lookup failed"
             ) from None
-        network_backed = is_network_backed_gitdata_port(
+        network_backed = marker_values_invalid or is_network_backed_gitdata_port(
             self.port,
             marker_values=marker_values,
             capability_values=(
