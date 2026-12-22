@@ -595,6 +595,7 @@ class FacetAssignmentLineageIndex:
         assignment_id: str,
         predecessor_assignment_id: str | None = None,
         cardinality_group_key: str | None = None,
+        replace_cardinality_group: bool = False,
     ) -> bool:
         """Index one new assignment event; return False only for an exact sequence replay.
 
@@ -611,6 +612,10 @@ class FacetAssignmentLineageIndex:
             _require_sha256(predecessor_assignment_id, "predecessor assignment ID")
         if cardinality_group_key is not None:
             _require_sha256(cardinality_group_key, "cardinality group key")
+        if type(replace_cardinality_group) is not bool:
+            raise FacetAssignmentLineageError("cardinality group replacement flag must be boolean")
+        if replace_cardinality_group and cardinality_group_key is None:
+            raise FacetAssignmentLineageError("cardinality group replacement requires a group key")
 
         reference = FacetAssignmentLineageReference(
             sequence=sequence,
@@ -675,14 +680,21 @@ class FacetAssignmentLineageIndex:
                     "a proposed assignment can have only one reviewed successor"
                 )
 
-        if cardinality_group_key is not None:
-            representative_sha = self.cardinality_groups.get(cardinality_group_key)
-            if representative_sha is not None:
-                representative = self._read_reference(representative_sha)
-                if representative.sequence >= sequence:
-                    raise FacetAssignmentLineageConflict(
-                        "cardinality representative must occur at an earlier event sequence"
-                    )
+        representative_sha = (
+            self.cardinality_groups.get(cardinality_group_key)
+            if cardinality_group_key is not None
+            else None
+        )
+        if replace_cardinality_group and representative_sha is None:
+            raise FacetAssignmentLineageConflict(
+                "cannot replace a missing cardinality-group representative"
+            )
+        if representative_sha is not None:
+            representative = self._read_reference(representative_sha)
+            if representative.sequence >= sequence:
+                raise FacetAssignmentLineageConflict(
+                    "cardinality representative must occur at an earlier event sequence"
+                )
 
         trees = (
             self.assignment_sequences,
@@ -726,13 +738,19 @@ class FacetAssignmentLineageIndex:
             else:
                 new_roots.append(self.reviewed_successors.root)
 
-            if (
-                cardinality_group_key is not None
-                and self.cardinality_groups.get(cardinality_group_key) is None
-            ):
+            if cardinality_group_key is None:
+                new_roots.append(self.cardinality_groups.root)
+            elif representative_sha is None:
                 new_roots.append(
                     self._replacement_root(
                         self.cardinality_groups,
+                        cardinality_group_key,
+                        reference_sha,
+                    )
+                )
+            elif replace_cardinality_group:
+                new_roots.append(
+                    self.cardinality_groups._planned_replace_root(
                         cardinality_group_key,
                         reference_sha,
                     )
@@ -975,73 +993,55 @@ def validate_cardinality_one_assignment(
     *,
     cardinality_one: bool,
     load_assignment: Callable[[str], Mapping[str, Any]],
-) -> None:
-    """Preserve target+facet cardinality across active, temporally-overlapping assignments.
+) -> bool:
+    """Check one cardinality-one value and report whether its representative must be replaced.
 
-    The lineage cardinality root is a compact group-presence index. Its first
-    reference is not sufficient to validate later transitions: a proposal may
-    have been rejected, and older active values may have non-overlapping
-    valid-time windows. Resolve the bounded assignment-ID index so every
-    still-active member of this group participates in the check.
+    A rejected review successor releases the previous proposal's target+facet
+    slot. The next active proposal becomes the new representative so later
+    writes cannot keep consulting an obsolete rejected proposal.
     """
     group_key = cardinality_group_key_for_assignment(
         assignment,
         cardinality_one=cardinality_one,
     )
     if group_key is None:
-        return
-    if index.get_cardinality_representative(group_key) is None:
-        return
-
-    assignment_count = index.assignment_id_count
-    if assignment_count > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
-        raise FacetAssignmentLineageError(
-            "cardinality assignment history exceeds the configured scan limit"
-        )
-
+        return False
+    representative = index.get_cardinality_representative(group_key)
+    if representative is None:
+        return False
+    prior = load_assignment(representative.assignment_sha256)
+    if not isinstance(prior, Mapping):
+        raise FacetAssignmentLineageError("cardinality representative object is invalid")
+    prior_id = prior.get("assignment_id")
     current_id = assignment.get("assignment_id")
-    observed = 0
-    for _assignment_key, reference_sha in index.iter_assignment_id_items():
-        observed += 1
-        if observed > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
+
+    if prior.get("state") in {"rejected", "superseded"}:
+        return True
+
+    successor_reference = (
+        index.get_reviewed_successor_reference(prior_id)
+        if isinstance(prior_id, str)
+        else None
+    )
+    if successor_reference is not None:
+        successor = load_assignment(successor_reference.assignment_sha256)
+        if not isinstance(successor, Mapping):
+            raise FacetAssignmentLineageError("cardinality review successor object is invalid")
+        successor_state = successor.get("state")
+        if successor_state in {"rejected", "superseded"}:
+            return True
+        if successor_state not in {"confirmed", "disputed"}:
             raise FacetAssignmentLineageError(
-                "cardinality assignment history exceeds the configured scan limit"
+                "cardinality review successor has an unsupported terminal state"
             )
-        reference = index.read_reference(reference_sha)
-        prior = load_assignment(reference.assignment_sha256)
-        if not isinstance(prior, Mapping):
-            raise FacetAssignmentLineageError(
-                "cardinality assignment history contains an invalid object"
-            )
-        prior_id = prior.get("assignment_id")
-        if (
-            cardinality_group_key_for_assignment(
-                prior,
-                cardinality_one=True,
-            ) != group_key
-            or prior_id == current_id
-            or prior.get("state") not in _ACTIVE_CARDINALITY_STATES
-        ):
-            continue
+        prior = successor
 
-        # A reviewed successor consumes its proposed predecessor. A rejected
-        # successor releases the slot; a confirmed/disputed successor remains
-        # active and is checked as its own assignment below.
-        if (
-            prior.get("state") == "proposed"
-            and index.get_reviewed_successor_reference(prior_id) is not None
-        ):
-            continue
-
-        if (
-            prior.get("value") != assignment.get("value")
-            and assignment_validity_intervals_overlap(prior, assignment)
-        ):
-            raise FacetAssignmentLineageConflict(
-                "single-cardinality facet already has a different active value"
-            )
-
-    if observed != assignment_count:
+    if prior.get("state") not in _ACTIVE_CARDINALITY_STATES:
         raise FacetAssignmentLineageError(
-            "cardinality assignment history does not match the lineage ID count"
+            "cardinality representative is neither active nor released by review"
         )
+    if prior_id != current_id and prior.get("value") != assignment.get("value"):
+        raise FacetAssignmentLineageConflict(
+            "single-cardinality facet already has a different active value"
+        )
+    return False
