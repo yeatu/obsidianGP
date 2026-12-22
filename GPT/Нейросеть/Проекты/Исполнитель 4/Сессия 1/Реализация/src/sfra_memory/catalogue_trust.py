@@ -2242,12 +2242,14 @@ def _verify_event_ledger_index_append_delta(
                 )
             unchanged_sibling_refs += len(children) - 1
 
-        added_node_candidates = sorted(
-            event_ledger_node_path(digest)
-            for digest in old_tree.created_nodes
-        )
+        expected_node_blobs = {
+            event_ledger_node_path(digest): raw
+            for digest, raw in old_tree.created_nodes.items()
+        }
+        added_node_candidates = sorted(expected_node_blobs)
         return {
             "added_node_candidates": added_node_candidates,
+            "expected_node_blobs": expected_node_blobs,
             "node_reads": node_reads,
             "unchanged_sibling_refs": unchanged_sibling_refs,
             "old_root_sha256": old_root_sha256,
@@ -2281,6 +2283,7 @@ def _verify_event_ledger_index_append_delta(
     )
     tree_proofs: dict[str, Any] = {}
     child_node_candidates: set[str] = set()
+    expected_event_node_blobs: dict[str, bytes] = {}
     node_reads_used = 0
     for name, old_tree, new_tree, inserted_key, inserted_value in expected_trees:
         remaining_node_reads = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS - node_reads_used
@@ -2301,6 +2304,13 @@ def _verify_event_ledger_index_append_delta(
         tree_proofs[name] = proof
         node_reads_used += proof["node_reads"]
         child_node_candidates.update(proof["added_node_candidates"])
+        for node_path, expected_raw in proof["expected_node_blobs"].items():
+            previous_raw = expected_event_node_blobs.get(node_path)
+            if previous_raw is not None and previous_raw != expected_raw:
+                raise CatalogueTrustError(
+                    "EventLedger append indexes produced conflicting bytes for one content-addressed node"
+                )
+            expected_event_node_blobs[node_path] = expected_raw
 
     def exact_namespace_delta(prefix: str, expected: set[str]) -> None:
         try:
@@ -2330,37 +2340,6 @@ def _verify_event_ledger_index_append_delta(
             raise CatalogueTrustError(
                 "EventLedger namespace delta contains an unexpected addition, modification or deletion"
             )
-
-    expected_node_additions: set[str] = set()
-    for node_path in child_node_candidates:
-        child_raw = _read_exact_commit_file(
-            port,
-            child_sha,
-            node_path,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        parent_raw = _read_exact_commit_file(
-            port,
-            parent_sha,
-            node_path,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        if type(child_raw) is not bytes:
-            raise CatalogueTrustError("child EventLedger append node is missing")
-        if parent_raw is None:
-            expected_node_additions.add(node_path)
-        elif parent_raw != child_raw:
-            raise CatalogueTrustError(
-                "content-addressed EventLedger append node changed immutable bytes"
-            )
-    exact_namespace_delta(EVENT_LEDGER_NODE_PATH_PREFIX, expected_node_additions)
-
-    child_root_path = event_ledger_root_path(content_digest(child_root_bytes))
-    exact_namespace_delta(EVENT_LEDGER_ROOT_PATH_PREFIX, {child_root_path})
-    child_event_path = event_record_path(event_sha)
-    exact_namespace_delta(EVENT_RECORD_PATH_PREFIX, {child_event_path})
 
     payload_object_digest = child_event.get("payload_sha256")
     try:
@@ -2737,11 +2716,25 @@ def _verify_event_ledger_index_append_delta(
         )
 
     expected_node_additions: set[str] = set()
-    # The EventLedger root binds three event indexes plus a fourth payload-chunk
-    # index. Its deterministic path-copy nodes are reconstructed above from the
-    # exact event manifest and must participate in the same commit-tree delta
-    # proof; otherwise every valid new payload-map node appears "unexpected".
-    all_child_node_candidates = child_node_candidates | set(expected_payload_node_blobs)
+    # Every added event-index and payload-map node is deterministically
+    # reconstructed from the exact parent snapshot. Root equality and a
+    # content-addressed path alone do not prove that the child commit actually
+    # stores those bytes at every newly referenced descendant path.
+    all_expected_node_blobs = dict(expected_event_node_blobs)
+    for node_path, expected_raw in expected_payload_node_blobs.items():
+        previous_raw = all_expected_node_blobs.get(node_path)
+        if previous_raw is not None and previous_raw != expected_raw:
+            raise CatalogueTrustError(
+                "EventLedger event and payload indexes produced conflicting bytes for one content-addressed node"
+            )
+        all_expected_node_blobs[node_path] = expected_raw
+    all_child_node_candidates = (
+        child_node_candidates | set(expected_payload_node_blobs)
+    )
+    if set(all_expected_node_blobs) != all_child_node_candidates:
+        raise CatalogueTrustError(
+            "EventLedger append node proof does not cover every generated child path"
+        )
     for node_path in sorted(all_child_node_candidates):
         child_raw = _read_exact_commit_file(
             port,
@@ -2759,10 +2752,9 @@ def _verify_event_ledger_index_append_delta(
         )
         if type(child_raw) is not bytes:
             raise CatalogueTrustError("child EventLedger append node is missing")
-        expected_payload_raw = expected_payload_node_blobs.get(node_path)
-        if expected_payload_raw is not None and child_raw != expected_payload_raw:
+        if child_raw != all_expected_node_blobs[node_path]:
             raise CatalogueTrustError(
-                "child EventLedger payload index node differs from deterministic parent path-copy output"
+                "child EventLedger append node differs from deterministic parent path-copy output"
             )
         if parent_raw is None:
             expected_node_additions.add(node_path)
