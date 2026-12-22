@@ -128,3 +128,26 @@ def test_plan_rejects_unexpected_paths_and_symlinks(tmp_path):
     (root / "requests" / "linked.json").symlink_to(target)
     with pytest.raises(InboxPlanError, match="symlink"):
         build_inbox_plan(root)
+
+
+def test_rejection_file_read_is_capped_after_size_preflight(tmp_path, monkeypatch) -> None:
+    import os
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good")
+    requested_bytes: list[int] = []
+
+    def oversized_stream_read(_fd: int, size: int) -> bytes:
+        requested_bytes.append(size)
+        return b"x" * size
+
+    monkeypatch.setattr(os, "read", oversized_stream_read)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="rejection record is unsafe or exceeds the configured size limit",
+    ):
+        build_inbox_plan(root)
+
+    assert sum(requested_bytes) == 4097
+    assert max(requested_bytes) <= 64 * 1024
