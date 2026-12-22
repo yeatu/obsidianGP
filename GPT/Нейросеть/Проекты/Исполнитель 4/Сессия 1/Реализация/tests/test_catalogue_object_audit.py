@@ -1278,3 +1278,14 @@ def test_catalogue_object_audit_json_parser_rejects_hostile_bytes_before_bool_le
     with pytest.raises(CatalogueObjectAuditError, match="exact built-in bytes"):
         _strict_json_object(HostileBytes(b"{}"), "hostile catalogue object")
 
+
+
+def test_catalogue_object_audit_strict_json_normalizes_deep_recursion_failures() -> None:
+    nested = b"[" * 2_000 + b"0" + b"]" * 2_000
+    raw = b'{"value":' + nested + b"}"
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="deep catalogue object is not a canonical UTF-8 JSON object",
+    ):
+        _strict_json_object(raw, "deep catalogue object")
