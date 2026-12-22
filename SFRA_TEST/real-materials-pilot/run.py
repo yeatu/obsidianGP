@@ -1098,13 +1098,14 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         "title",
     })
 
-    def __init__(self) -> None:
+    def __init__(self, *, hide_code: bool = False) -> None:
         super().__init__(convert_charrefs=True)
+        self._hide_code = hide_code
         self._hidden_tags: list[str] = []
         self._visible_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs) -> None:
-        if tag in self._HIDDEN_TAGS:
+        if tag in self._HIDDEN_TAGS or (tag == "code" and self._hide_code):
             if not self._hidden_tags:
                 self._visible_parts.append("\n")
             self._hidden_tags.append(tag)
@@ -1269,7 +1270,7 @@ def _visible_markdown_lines_for_structural_checks(raw_text):
         # interpreted as raw markup by the HTML parser.
         protected = _protect_markdown_code_spans_from_html_parsing(line)
         projected_lines.append(_strip_markdown_link_destinations(protected))
-    parser = _VisibleSemanticHTMLParser()
+    parser = _VisibleSemanticHTMLParser(hide_code=True)
     parser.feed("\\n".join(projected_lines))
     parser.close()
     return _markdown_lines_outside_fenced_blocks(parser.visible_text())
