@@ -116,6 +116,7 @@ def validate_facet_assignment(
 ) -> None:
     """Validate an assignment against one exact taxonomy version."""
     assignment = _mapping(assignment, "assignment")
+    _assignment_validity_interval(assignment, label="facet assignment")
     validate_taxonomy(taxonomy)
     if taxonomy.get("status") == "retired":
         raise FacetValidationError("retired taxonomies cannot receive new assignments")
