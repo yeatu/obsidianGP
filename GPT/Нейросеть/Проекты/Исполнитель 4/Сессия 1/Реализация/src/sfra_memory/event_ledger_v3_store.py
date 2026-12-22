@@ -714,6 +714,7 @@ def append_record_v3(
         IdempotencyConflict,
         MemorySchemaError,
         MemoryStoreError,
+        _copy_bounded_additional_objects,
         _copy_bounded_json_value,
         _copy_bounded_record_mapping,
         _prepare_bounded_record_payload,
@@ -779,6 +780,18 @@ def append_record_v3(
     )
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
+
+    if record_kind in {"knowledge_record", "facet_assignment"}:
+        try:
+            bounded_additional_objects = _copy_bounded_additional_objects(
+                additional_objects
+            )
+        except ValueError as exc:
+            raise MemoryStoreError(str(exc)) from None
+        if bounded_additional_objects:
+            raise MemoryStoreError(
+                f"{record_kind} records cannot add payload chunk objects"
+            )
 
     for _attempt in range(store.max_retries):
         head = store.port.branch_head(MEMORY_BRANCH)
@@ -867,10 +880,6 @@ def append_record_v3(
             ) from None
 
         if record_kind in {"knowledge_record", "facet_assignment"}:
-            if additional_objects:
-                raise MemoryStoreError(
-                    f"{record_kind} records cannot add payload chunk objects"
-                )
             payload = _PreparedPayload(
                 namespace="knowledge" if record_kind == "knowledge_record" else "assignments",
                 manifest=None,
