@@ -411,3 +411,15 @@ The production synthetic-Issue isolation candidate [PR #1640](https://github.com
 Exact-head fixture #51032440443 and synthetic round-trip #51032440451 are **PENDING**; read-only pilot harness #51032440491 is **QUEUED**, with its real-materials job **SKIPPED** on a PR event. GitHub rejected approval by the PR author account; independent review is still outstanding. No pass or live-source acceptance is claimed.
 
 The unified W1/E2/B1 read-only candidate is [PR #1701](https://github.com/yeatu/obsidianGP/pull/1701), exact HEAD `d5978a5bd14e1efc7083013a6f35371d8f814f0a`; all ten fresh combined-head checks remain queued/pending. Keep the manual read-only pilot and all production gates separate. No source, Memory, production setting, live Issue or comment was changed by these documentation updates.
+
+
+## W1 REST input hardening restack — 22 December 2026
+
+The W1 GitHub REST client input boundary is now carried on the current main base in [PR #1883](https://github.com/yeatu/obsidianGP/pull/1883), exact HEAD `aaee057aa2676433062bdf845896718e6b0526f0`.
+
+- Issue IDs must be exact positive built-in integers within the signed 64-bit range before URL formatting or REST calls.
+- The same preflight applies to `get_issue`, `list_comments` and `create_comment`.
+- Connection identity rejects hostile string subclasses; comment bodies are bounded to 60 KiB UTF-8 before request construction and reject malformed Unicode.
+- Exact-head Web-adapter fixture [#51037428694](https://github.com/yeatu/obsidianGP/actions/runs/51037428694), W1 synthetic round-trip [#51037428567](https://github.com/yeatu/obsidianGP/actions/runs/51037428567), and read-only pilot harness [#51037428581](https://github.com/yeatu/obsidianGP/actions/runs/51037428581) are **QUEUED**. The actual `real-materials-pilot` execution remains skipped for the PR event; harness completion does not imply live-source acceptance.
+- This is REST-client input validation only. It does not submit a live Issue/comment, activate the worker, change production settings, or implement Gateway.
+- Old #1607 is closed as superseded by #1883. Its earlier green checks are historical and do not transfer to the new exact head.
