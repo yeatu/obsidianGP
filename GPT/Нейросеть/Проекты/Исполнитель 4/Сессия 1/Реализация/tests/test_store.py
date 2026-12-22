@@ -4425,6 +4425,59 @@ def test_authoritative_v1_writer_shares_one_get_budget_per_nested_write_and_retr
     assert second_budget.used > 1
     assert first_budget.used <= first_budget.limit
     assert second_budget.used <= second_budget.limit
+    assert store.port is port
+
+
+def test_authoritative_v1_writer_keeps_one_get_budget_across_branch_conflict_retry():
+    class ConflictOnceNetworkPort(_BudgetedNetworkFakeGitDataPort):
+        def commit_files(
+            self,
+            updates,
+            *,
+            expected_head,
+            message,
+            branch=BRANCH,
+            require_trusted_memory_commit=False,
+            request_budget=None,
+        ):
+            self.commit_budgets.append(request_budget)
+            if not self.force_used:
+                self.force_used = True
+                raise BranchConflict("synthetic first-attempt conflict")
+            return super(FakeGitDataPort, self).commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+                require_trusted_memory_commit=require_trusted_memory_commit,
+                request_budget=request_budget,
+            )
+
+    port = ConflictOnceNetworkPort()
+    store = MemoryStore(port, max_api_gets=64)
+    result = store.append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-budgeted-retry",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.force_used is True
+    assert port.commits == 1
+    assert len(port.commit_budgets) == 2
+    budget = port.commit_budgets[0]
+    assert budget is not None
+    assert all(item is budget for item in port.commit_budgets)
+    assert port.api_budgets
+    assert all(item is budget for item in port.api_budgets)
+    assert port.tree_budgets
+    assert all(item.parent is budget for item in port.tree_budgets)
+    assert budget.used <= budget.limit
+    assert store.port is port
 
 
 def test_authoritative_v1_writer_fails_closed_before_commit_when_shared_get_budget_exhausts():
@@ -4449,6 +4502,7 @@ def test_authoritative_v1_writer_fails_closed_before_commit_when_shared_get_budg
     assert port.api_budgets[0].used == 4
     assert port.tree_budgets
     assert all(tree.parent is port.api_budgets[0] for tree in port.tree_budgets)
+    assert store.port is port
 
 
 @pytest.mark.parametrize("invalid_limit", [True, 0, -1, 4097, 1.5, "10"])
