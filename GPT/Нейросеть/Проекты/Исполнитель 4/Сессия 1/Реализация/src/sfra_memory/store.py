@@ -3327,7 +3327,7 @@ class MemoryStore:
             None,
         )
         network_backed = (
-            isinstance(self.port, GitHubGitDataPort)
+            issubclass(type(self.port), GitHubGitDataPort)
             or any(
                 getattr(self.port, marker, False) is True
                 for marker in ("network_backed", "is_network_backed")
