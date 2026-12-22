@@ -1446,7 +1446,7 @@ class MemoryStore:
         actor_id: str,
         event_created_at: str,
         next_sequence: int,
-        knowledge_index_pair: CatalogueIndexPair,
+        knowledge_index_pair: CatalogueIndexPair | None,
         knowledge_record_count: int,
         read_exact,
     ) -> bool:
@@ -1463,6 +1463,10 @@ class MemoryStore:
             )
             target = assignment.get("target")
             if isinstance(target, Mapping) and target.get("target_type") in {"entity", "relation"}:
+                if knowledge_index_pair is None:
+                    raise MemoryStoreError(
+                        "candidate facet assignment cannot resolve the exact Knowledge Registry index"
+                    )
                 self._validate_candidate_entity_registry_append(
                     head,
                     knowledge_index_pair,
@@ -3157,7 +3161,13 @@ class MemoryStore:
 
                 knowledge_index_pair: CatalogueIndexPair | None = None
                 knowledge_record_count = 0
-                if record_kind == "facet_assignment":
+                assignment_target = supplied.get("target")
+                requires_typed_registry_pin = (
+                    record_kind == "facet_assignment"
+                    and isinstance(assignment_target, Mapping)
+                    and assignment_target.get("target_type") in {"entity", "relation"}
+                )
+                if requires_typed_registry_pin:
                     knowledge_pointer = indexes.get("knowledge_records")
                     if (
                         not isinstance(knowledge_pointer, Mapping)
@@ -3322,10 +3332,6 @@ class MemoryStore:
                 if lineage_index is None:
                     raise MemoryStoreError(
                         "candidate facet assignment cannot append without its lineage sidecar"
-                    )
-                if knowledge_index_pair is None:
-                    raise MemoryStoreError(
-                        "candidate facet assignment cannot resolve the exact Knowledge Registry index"
                     )
                 facet_assignment_cardinality_one = self._validate_candidate_facet_assignment_append(
                     head,
