@@ -562,6 +562,13 @@ def make_synthetic_event(
             "target_type": "facet_assignment",
         }
         created_at = payload_record.get("created_at", "2026-12-20T12:00:00Z")
+    elif record_kind == "computation_artifact":
+        target = {"target_id": "synthetic-target", "target_type": "artifact"}
+        created_at = (
+            payload_record.get("created_at", "2026-12-20T12:00:00Z")
+            if type(payload_record) is dict
+            else "2026-12-20T12:00:00Z"
+        )
     else:
         target = {"target_id": "synthetic-target", "target_type": "interaction"}
         created_at = (
@@ -2521,6 +2528,7 @@ def make_event_ledger_append_delta_fixture(
     chunk_files: dict[str, bytes] | None = None,
     tamper_child_event_node_bytes: bool = False,
     prior_chunk_refs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
+    child_record_kind: str = "interaction_record",
 ):
     parent_sha = "e" * 40
     child_sha = "f" * 40
@@ -2585,6 +2593,7 @@ def make_event_ledger_append_delta_fixture(
 
     child_event_raw, child_event_head = make_synthetic_event(
         "synthetic-appended-event",
+        record_kind=child_record_kind,
         sequence=prior_event_count + 1,
         previous_event_sha256=parent_event_sha,
         payload_bytes=child_payload_object_bytes,
@@ -3794,6 +3803,184 @@ def test_event_ledger_payload_delta_proves_v2_reused_immutable_chunks() -> None:
     assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 0
     assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
     assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
+
+
+
+
+def test_event_ledger_payload_delta_proves_v2_artifact_multi_insert_and_root_split() -> None:
+    port = FakeGitDataPort()
+    chunks = (
+        b"first immutable artifact part",
+        b"second immutable artifact part",
+        b"third immutable artifact part",
+    )
+    aggregate = b"".join(chunks)
+    parts = []
+    chunk_refs = []
+    chunk_files = {}
+    for chunk in chunks:
+        chunk_sha = content_digest(chunk)
+        chunk_path = (
+            "memory/v1/artifacts/chunks/"
+            + chunk_sha.split(":", 1)[1]
+            + ".bin"
+        )
+        parts.append({
+            "path": chunk_path,
+            "sha256": chunk_sha,
+            "byte_size": len(chunk),
+        })
+        chunk_refs.append(("artifacts", chunk_sha))
+        chunk_files[chunk_path] = chunk
+
+    artifact_record = {
+        "payload": {
+            "media_type": "application/octet-stream",
+            "sha256": content_digest(aggregate),
+            "byte_size": len(aggregate),
+            "parts": parts,
+        },
+    }
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=8,
+        child_payload_object_bytes=canonical_json_bytes(artifact_record),
+        chunk_refs=chunk_refs,
+        chunk_files=chunk_files,
+        child_record_kind="computation_artifact",
+    )
+
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    payload_root_ref = child_root["payload_chunk_root"]
+    payload_root_raw = port.snapshots[fixture["child_sha"]][
+        event_ledger_node_path(payload_root_ref["sha256"])
+    ]
+    assert json.loads(payload_root_raw.decode("utf-8"))["leaf"] is False
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 2
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 3
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 3
+    assert proof["payload_chunk_delta"]["node_reads"] < 100
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
+
+
+def test_event_ledger_payload_delta_proves_v2_artifact_reuses_immutable_chunks() -> None:
+    port = FakeGitDataPort()
+    chunk_raw = b"reused immutable artifact payload"
+    chunk_sha = content_digest(chunk_raw)
+    chunk_path = (
+        "memory/v1/artifacts/chunks/"
+        + chunk_sha.split(":", 1)[1]
+        + ".bin"
+    )
+    artifact_record = canonical_json_bytes({
+        "payload": {
+            "media_type": "application/octet-stream",
+            "sha256": chunk_sha,
+            "byte_size": len(chunk_raw),
+            "parts": [{
+                "path": chunk_path,
+                "sha256": chunk_sha,
+                "byte_size": len(chunk_raw),
+            }],
+        },
+    })
+    first = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=8,
+        child_payload_object_bytes=artifact_record,
+        chunk_refs=[("artifacts", chunk_sha)],
+        chunk_files={chunk_path: chunk_raw},
+        child_record_kind="computation_artifact",
+    )
+
+    parent_sha = first["child_sha"]
+    child_sha = "9" * 40
+    parent_files = port.snapshots[parent_sha]
+    parent_head = json.loads(parent_files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    parent_root_bytes = first["child_root_bytes"]
+    reused_payload_raw = parent_files[
+        event_payload_object_path(first["child_event"]["payload_sha256"])
+    ]
+    child_event_raw, child_event_head = make_synthetic_event(
+        "synthetic-v2-reused-artifact-chunk-event",
+        record_kind="computation_artifact",
+        sequence=parent_head["event_count"] + 1,
+        previous_event_sha256=parent_head["event_sha256"],
+        payload_bytes=reused_payload_raw,
+    )
+    child_event = json.loads(child_event_raw.decode("utf-8"))
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        parent_sha,
+        parent_root_bytes,
+    )
+    assert pair.append(
+        child_event_head["event_id"],
+        child_event_head["event_sha256"],
+        chunk_refs=[("artifacts", chunk_sha)],
+    )
+    child_root_bytes = pair.root_descriptor()
+    child_root_sha = content_digest(child_root_bytes)
+    child_files = dict(parent_files)
+    for digest, raw in pair.created_nodes.items():
+        child_files[event_ledger_node_path(digest)] = raw
+    child_files[event_ledger_root_path(child_root_sha)] = child_root_bytes
+    child_files[event_record_path(child_event_head["event_sha256"])] = child_event_raw
+    child_files[event_payload_object_path(child_event["payload_sha256"])] = reused_payload_raw
+    child_head = dict(parent_head)
+    child_head.update({
+        "event_count": parent_head["event_count"] + 1,
+        "event_id_key": event_id_key(child_event["event_id"]),
+        "event_sha256": child_event_head["event_sha256"],
+        "previous_event_sha256": parent_head["event_sha256"],
+        "root_path": event_ledger_root_path(child_root_sha),
+        "root_sha256": child_root_sha,
+        "sequence": parent_head["event_count"] + 1,
+    })
+    child_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(child_head)
+    port.snapshots[child_sha] = child_files
+    port.commit_parents[child_sha] = parent_sha
+
+    parent_root = json.loads(parent_root_bytes.decode("utf-8"))
+    child_root = json.loads(child_root_bytes.decode("utf-8"))
+    assert parent_root["payload_chunk_root"] == child_root["payload_chunk_root"]
+    assert child_files[chunk_path] == parent_files[chunk_path]
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root_bytes,
+        child_root_bytes,
+        child_event,
+        child_event_head["event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 2
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 0
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 0
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
     assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
 
 
