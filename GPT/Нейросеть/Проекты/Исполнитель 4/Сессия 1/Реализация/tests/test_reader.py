@@ -704,3 +704,38 @@ def test_generic_knowledge_record_cannot_match_typed_registry_targets() -> None:
         {"target": {"target_type": "entity", "target_id": record["record_id"]}},
         record,
     )
+
+
+
+def test_reader_rejects_hostile_bytes_subclasses_before_any_byte_hooks() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("caller-defined bytes truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined bytes length must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined bytes decode must not run")
+
+    hostile = HostileBytes(b'{"value":1}')
+
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic reader object is not exact built-in bytes",
+    ):
+        MemoryReader._json_object(hostile, "synthetic reader object")
+
+    port = ReaderPort(sample_record())
+
+    def hostile_read_file(commit_sha, path):
+        assert commit_sha == HEAD
+        assert path == CATALOGUE
+        return hostile
+
+    port.read_file = hostile_read_file
+    with pytest.raises(
+        MemoryReadError,
+        match="exact-commit memory reader returned non-exact bytes",
+    ):
+        MemoryReader(port)._read_exact_file(HEAD, CATALOGUE)
