@@ -470,3 +470,111 @@ def test_reader_rejects_oversized_explicit_commit_sha_before_copy(tmp_path) -> N
 
     assert branch_head_calls == []
     assert read_calls == []
+
+def _budgeted_network_reader_port():
+    catalogue = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+        "generation": 0,
+        "branch": BRANCH,
+        "root": "memory/v1",
+        "knowledge_records": [],
+        "interaction_records": [],
+        "facet_assignments": [],
+        "computation_artifacts": [],
+    })
+
+    class BudgetedNetworkReaderPort:
+        network_backed = True
+
+        def __init__(self):
+            self.files = {CATALOGUE: catalogue}
+            self.api_budget = None
+            self.tree_budget = None
+            self.file_reads = []
+
+        def branch_head_with_budget(self, branch, *, request_budget):
+            assert branch == BRANCH
+            self.api_budget = request_budget
+            request_budget.consume()
+            return HEAD
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == HEAD
+            self.api_budget = request_budget
+            self.tree_budget = tree_get_budget
+            self.file_reads.append(path)
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.files.get(path)
+
+    return BudgetedNetworkReaderPort()
+
+
+def test_network_backed_reader_shares_api_and_tree_get_budget_across_snapshot_reads():
+    port = _budgeted_network_reader_port()
+    reader = MemoryReader(port, max_api_gets=8)
+
+    result = reader.read_catalogue_page("knowledge_records")
+
+    assert result["items"] == []
+    assert port.file_reads == [CATALOGUE]
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.tree_budget.parent is port.api_budget
+    assert port.api_budget.used == 3
+    assert port.tree_budget.used == 1
+
+
+def test_network_backed_reader_fails_closed_when_branch_and_tree_exhaust_shared_budget():
+    port = _budgeted_network_reader_port()
+    reader = MemoryReader(port, max_api_gets=1)
+
+    with pytest.raises(MemoryReadError, match="shared GitHub GET budget"):
+        reader.read_catalogue_page("knowledge_records")
+
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.api_budget.used == 1
+    assert port.tree_budget.used == 0
+    assert port.file_reads == [CATALOGUE]
+
+
+@pytest.mark.parametrize("invalid_limit", [True, 0, -1, 4097, 1.5, "10"])
+def test_memory_reader_rejects_invalid_shared_get_budget(invalid_limit):
+    port = _budgeted_network_reader_port()
+    with pytest.raises(MemoryReadError, match="maximum MemoryReader API GETs"):
+        MemoryReader(port, max_api_gets=invalid_limit)
+
+    assert port.api_budget is None
+    assert port.tree_budget is None
+    assert port.file_reads == []
+
+
+def test_memory_read_cli_commands_expose_shared_get_budget():
+    from sfra_memory.cli import _parser
+
+    parser = _parser()
+    commands = [
+        ("query-artifacts", []),
+        ("query-knowledge", []),
+        ("list-entities", []),
+        ("resolve-entity", ["--identifier", "entity:test"]),
+        ("query-relations", []),
+        ("query-memory", []),
+        ("facet-review-queue", []),
+        ("facet-review-preview", ["--assignment-id", "sha256:" + "a" * 64, "--outcome", "confirmed"]),
+    ]
+    for command, extra in commands:
+        defaults = parser.parse_args([command, *extra])
+        explicit = parser.parse_args([command, *extra, "--max-api-gets", "37"])
+        assert defaults.max_api_gets == 800
+        assert explicit.max_api_gets == 37
+
