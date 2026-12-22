@@ -18,10 +18,21 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-
-def _safe_isinstance(value: Any, expected_type: type) -> bool:
+def _safe_isinstance(value: Any, expected_type: type | tuple[type, ...]) -> bool:
     """Check caller-controlled values without reading their __class__ attribute."""
     return issubclass(type(value), expected_type)
+
+
+def _builtin_text(value: Any, label: str, *, maximum_length: int | None = None) -> str:
+    """Snapshot a string input without invoking subclass hooks or copying oversized text."""
+    if not _safe_isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if maximum_length is not None and str.__len__(value) > maximum_length:
+        raise ValueError(f"{label} exceeds the configured length limit")
+    normalized = str.__str__(value)
+    if type(normalized) is not str:
+        raise ValueError(f"{label} could not be normalized safely")
+    return normalized
 
 
 MEMORY_BRANCH = "sfra-memory"
@@ -39,16 +50,19 @@ GITHUB_WEB_FLOW_ID = 19864447
 GITHUB_ACTIONS_BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 GITHUB_WEB_FLOW_EMAIL = "noreply@github.com"
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# A trusted commit read-back must remain inside the same API and Tree GET budgets
+# as staging-ref and signature verification, and must finish before publication.
+MAX_TRUSTED_COMMIT_READBACK_TREE_GETS = 800
 # Keep the GraphQL mutation request (including base64 expansion) bounded. Very large
 # atomic writes fail closed rather than falling back to unsigned Git Data REST commits.
 MAX_TRUSTED_GRAPHQL_REQUEST_BYTES = 16 * 1024 * 1024
-# Bound path-resolution Tree GETs while verifying every trusted commit blob.
-MAX_TRUSTED_MEMORY_READBACK_TREE_GETS = 4_096
 MAX_BLOB_BYTES = 512 * 1024
 # Keep each API tree response and the traversal frontier bounded. The iterator has no
 # global path-count ceiling; MAX_TREE_ENTRIES applies to one directory response only.
 MAX_TREE_ENTRIES = 250_000
 MAX_PENDING_TREE_NODES = 8_192
+MAX_COMMIT_TREE_DIFF_TREES = 8_192
+MAX_COMMIT_TREE_DIFF_PATHS = 1_024
 # A canonical payload namespace has four ancestor trees, the chunks tree,
 # the sha256 directory and at most 256 two-hex shard trees.
 MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS = 262
@@ -69,7 +83,7 @@ def _rate_limit_backoff_guidance(error: HTTPError) -> str:
     hints: list[str] = []
     if headers is not None:
         retry_after = headers.get("Retry-After")
-        if isinstance(retry_after, str):
+        if _safe_isinstance(retry_after, str):
             value = retry_after.strip()
             if re.fullmatch(r"[0-9]{1,9}", value):
                 hints.append(f"Retry-After={value}s")
@@ -87,7 +101,7 @@ def _rate_limit_backoff_guidance(error: HTTPError) -> str:
                     pass
 
         reset = headers.get("X-RateLimit-Reset")
-        if isinstance(reset, str):
+        if _safe_isinstance(reset, str):
             value = reset.strip()
             if re.fullmatch(r"[0-9]{1,12}", value):
                 hints.append(f"X-RateLimit-Reset={value}")
@@ -108,63 +122,137 @@ class BranchConflict(GitDataError):
     """The memory branch changed since the writer read its head."""
 
 
-@dataclass(slots=True)
 class GitHubGetRequestBudget:
-    """Shared ceiling over all outbound GitHub REST GET attempts."""
+    """Shared GET ceiling with immutable configuration and a private monotonic counter.
 
-    limit: int
-    used: int = 0
-    purpose: str = "GitHub REST API"
-    parent: "GitHubGetRequestBudget | None" = field(default=None, repr=False, compare=False)
+    The request ceiling, purpose and parent chain are fixed at construction.
+    Callers can observe the usage counter but only consume() can advance it.
+    """
 
-    def __post_init__(self) -> None:
-        if type(self.limit) is not int or self.limit < 1:
+    __slots__ = ("_limit", "_used", "_purpose", "_parent")
+
+    def __init__(
+        self,
+        limit: int,
+        used: int = 0,
+        purpose: str = "GitHub REST API",
+        parent: "GitHubGetRequestBudget | None" = None,
+    ) -> None:
+        if type(limit) is not int or limit < 1:
             raise ValueError("GitHub GET request budget limit must be a positive integer")
-        if type(self.used) is not int or not 0 <= self.used <= self.limit:
+        if type(used) is not int or not 0 <= used <= limit:
             raise ValueError("GitHub GET request budget usage is invalid")
-        if not isinstance(self.purpose, str) or not self.purpose.strip():
+        try:
+            normalized_purpose = _builtin_text(
+                purpose,
+                "GitHub GET request budget purpose",
+                maximum_length=256,
+            )
+        except ValueError:
+            raise ValueError("GitHub GET request budget purpose must be non-empty") from None
+        if not normalized_purpose.strip():
             raise ValueError("GitHub GET request budget purpose must be non-empty")
-        if self.parent is not None and type(self.parent) is not GitHubGetRequestBudget:
-            raise ValueError("GitHub GET request budget parent must be an exact built-in API budget")
+        if parent is not None and type(parent) is not GitHubGetRequestBudget:
+            raise ValueError("GitHub GET request budget parent must be another API budget")
+        object.__setattr__(self, "_limit", limit)
+        object.__setattr__(self, "_used", used)
+        object.__setattr__(self, "_purpose", normalized_purpose)
+        object.__setattr__(self, "_parent", parent)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("GitHub GET request budget configuration and usage are read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("GitHub GET request budget configuration and usage are read-only")
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def used(self) -> int:
+        return self._used
+
+    @property
+    def purpose(self) -> str:
+        return self._purpose
+
+    @property
+    def parent(self) -> "GitHubGetRequestBudget | None":
+        return self._parent
 
     def consume(self) -> None:
-        if self.used >= self.limit:
+        if self._used >= self._limit:
             raise GitDataError(
-                f"{self.purpose} exceeded its {self.limit}-request GitHub GET budget"
+                f"{self._purpose} exceeded its {self._limit}-request GitHub GET budget"
             )
-        if self.parent is not None:
-            self.parent.consume()
-        self.used += 1
+        if self._parent is not None:
+            self._parent.consume()
+        object.__setattr__(self, "_used", self._used + 1)
 
 
-@dataclass(slots=True)
 class GitTreeRequestBudget:
-    """Shared ceiling over actual non-recursive Git tree GET attempts.
+    """Shared Tree GET ceiling with immutable configuration and parent binding.
 
     The counter is consumed in the outbound request retry loop, before each
     network attempt. When nested, each Tree GET also consumes its parent API
-    budget.
+    budget or enclosing Tree scope.
     """
 
-    limit: int
-    used: int = 0
-    purpose: str = "payload inventory"
-    parent: "GitTreeRequestBudget | GitHubGetRequestBudget | None" = field(default=None, repr=False, compare=False)
+    __slots__ = ("_limit", "_used", "_purpose", "_parent")
 
-    def __post_init__(self) -> None:
-        if type(self.limit) is not int or self.limit < 1:
+    def __init__(
+        self,
+        limit: int,
+        used: int = 0,
+        purpose: str = "payload inventory",
+        parent: "GitTreeRequestBudget | GitHubGetRequestBudget | None" = None,
+    ) -> None:
+        if type(limit) is not int or limit < 1:
             raise ValueError("Git tree request budget limit must be a positive integer")
-        if type(self.used) is not int or not 0 <= self.used <= self.limit:
+        if type(used) is not int or not 0 <= used <= limit:
             raise ValueError("Git tree request budget usage is invalid")
-        if not isinstance(self.purpose, str) or not self.purpose.strip():
+        try:
+            normalized_purpose = _builtin_text(
+                purpose,
+                "Git tree request budget purpose",
+                maximum_length=256,
+            )
+        except ValueError:
+            raise ValueError("Git tree request budget purpose must be non-empty") from None
+        if not normalized_purpose.strip():
             raise ValueError("Git tree request budget purpose must be non-empty")
-        if self.parent is not None and type(self.parent) not in {
+        if parent is not None and type(parent) not in (
             GitTreeRequestBudget,
             GitHubGetRequestBudget,
-        }:
-            raise ValueError(
-                "Git tree request budget parent must be an exact built-in request budget"
-            )
+        ):
+            raise ValueError("Git tree request budget parent must be another request budget")
+        object.__setattr__(self, "_limit", limit)
+        object.__setattr__(self, "_used", used)
+        object.__setattr__(self, "_purpose", normalized_purpose)
+        object.__setattr__(self, "_parent", parent)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("Git tree request budget configuration and usage are read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("Git tree request budget configuration and usage are read-only")
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def used(self) -> int:
+        return self._used
+
+    @property
+    def purpose(self) -> str:
+        return self._purpose
+
+    @property
+    def parent(self) -> "GitTreeRequestBudget | GitHubGetRequestBudget | None":
+        return self._parent
 
     def child(self, limit: int, *, purpose: str) -> "GitTreeRequestBudget":
         """Create a per-walk ceiling that also consumes this invocation budget."""
@@ -177,86 +265,18 @@ class GitTreeRequestBudget:
     def consume(self) -> None:
         # Check this scope first so an exhausted local ceiling does not consume
         # an invocation-level slot for a request that must not be sent.
-        if self.used >= self.limit:
+        if self._used >= self._limit:
             raise GitDataError(
-                f"{self.purpose} exceeded its "
-                f"{self.limit}-request non-recursive Git tree GET budget"
+                f"{self._purpose} exceeded its "
+                f"{self._limit}-request non-recursive Git tree GET budget"
             )
-        if self.parent is not None:
-            self.parent.consume()
-        self.used += 1
+        if self._parent is not None:
+            self._parent.consume()
+        object.__setattr__(self, "_used", self._used + 1)
 
 
 # Preserve the older private name for the existing v2 namespace scanner/tests.
 _TreeGetBudget = GitTreeRequestBudget
-
-
-def _validate_api_request_budget_chain(
-    request_budget: GitHubGetRequestBudget,
-) -> None:
-    """Reject mutable API-budget chains containing overridable consume methods."""
-    current: GitHubGetRequestBudget | None = request_budget
-    seen: set[int] = set()
-    while current is not None:
-        if type(current) is not GitHubGetRequestBudget:
-            raise ValueError(
-                "GitHub GET budget chain must contain exact built-in API budgets"
-            )
-        identity = id(current)
-        if identity in seen:
-            raise ValueError("GitHub GET budget chain contains a cycle")
-        seen.add(identity)
-        current = current.parent
-
-
-def _validate_tree_request_budget_chain(
-    tree_get_budget: GitTreeRequestBudget,
-    request_budget: GitHubGetRequestBudget | None,
-) -> None:
-    """Validate every Tree/API ancestor and require the supplied invocation budget."""
-    current: GitTreeRequestBudget = tree_get_budget
-    api_parent: GitHubGetRequestBudget | None = None
-    seen: set[int] = set()
-    while True:
-        if type(current) is not GitTreeRequestBudget:
-            raise ValueError(
-                "Git tree budget chain must contain exact built-in Tree budgets"
-            )
-        identity = id(current)
-        if identity in seen:
-            raise ValueError("Git tree budget chain contains a cycle")
-        seen.add(identity)
-        parent = current.parent
-        if parent is None:
-            break
-        if type(parent) is GitTreeRequestBudget:
-            current = parent
-            continue
-        if type(parent) is GitHubGetRequestBudget:
-            api_parent = parent
-            _validate_api_request_budget_chain(parent)
-            break
-        raise ValueError(
-            "Git tree budget chain contains a non-canonical parent"
-        )
-
-    if request_budget is None:
-        if api_parent is not None:
-            raise ValueError(
-                "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
-            )
-        return
-
-    if type(request_budget) is not GitHubGetRequestBudget:
-        raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
-    _validate_api_request_budget_chain(request_budget)
-    current_api = api_parent
-    while current_api is not None and current_api is not request_budget:
-        current_api = current_api.parent
-    if current_api is None:
-        raise ValueError(
-            "tree and GitHub GET budgets must share the same parent chain"
-        )
 
 
 # A v3 inventory invocation shares this cap across payload-map B+ node reads,
@@ -287,17 +307,48 @@ class GitHubGitDataPort:
         *,
         api_url: str = "https://api.github.com",
         timeout: float = 20.0,
+        catalogue_trust_policy: Any | None = None,
+        catalogue_attestation_verifier: Any | None = None,
     ) -> None:
-        if not isinstance(repository, str) or not _REPO_RE.fullmatch(repository):
+        try:
+            repository = _builtin_text(repository, "repository", maximum_length=255)
+            token = _builtin_text(token, "token", maximum_length=8_192)
+            api_url = _builtin_text(api_url, "api_url", maximum_length=2_048)
+        except ValueError:
+            raise ValueError("GitHub repository, token or API URL is invalid") from None
+        if not _REPO_RE.fullmatch(repository):
             raise ValueError("repository must use owner/name syntax")
-        if not isinstance(token, str) or not token.strip():
+        if not token.strip():
             raise ValueError("a GitHub token is required")
-        if not isinstance(api_url, str) or not api_url.startswith("https://"):
+        if not api_url.startswith("https://"):
             raise ValueError("api_url must use HTTPS")
         self.repository = repository
         self._token = token
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
+        if catalogue_trust_policy is None:
+            if catalogue_attestation_verifier is not None:
+                raise ValueError(
+                    "a Catalogue attestation verifier requires a pinned trust policy"
+                )
+            self._catalogue_trust_policy = None
+            self._catalogue_attestation_verifier = None
+        else:
+            from .catalogue_trust import GhAttestationVerifier, TrustedSignerPolicy
+
+            if (
+                type(catalogue_trust_policy) is not TrustedSignerPolicy
+                or catalogue_trust_policy.repository != repository
+            ):
+                raise ValueError(
+                    "Catalogue attestation policy must be pinned to this exact repository"
+                )
+            if catalogue_attestation_verifier is None:
+                catalogue_attestation_verifier = GhAttestationVerifier(token=token)
+            if not callable(getattr(catalogue_attestation_verifier, "verify", None)):
+                raise ValueError("Catalogue attestation verifier does not expose verify()")
+            self._catalogue_trust_policy = catalogue_trust_policy
+            self._catalogue_attestation_verifier = catalogue_attestation_verifier
         # Entries are short-lived capabilities: only this adapter instance may
         # dereference the exact commit/path/blob tuple it emitted.
         self._blob_entry_signing_key = secrets.token_bytes(32)
@@ -324,18 +375,21 @@ class GitHubGitDataPort:
         tree_get_budget: _TreeGetBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> dict[str, Any]:
-        try:
-            if request_budget is not None:
-                _validate_api_request_budget_chain(request_budget)
-            if tree_get_budget is not None:
-                if type(tree_get_budget) is not GitTreeRequestBudget:
-                    raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
-                _validate_tree_request_budget_chain(
-                    tree_get_budget,
-                    request_budget,
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise GitDataError("request budget must be an exact GitHubGetRequestBudget")
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
+            raise GitDataError("tree request budget must be an exact GitTreeRequestBudget")
+        if tree_get_budget is not None and request_budget is not None:
+            # A Tree request consumes its parent chain. If the separately
+            # supplied invocation budget is not in that chain, silently
+            # accepting both arguments would leave the API ceiling unused.
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise GitDataError(
+                    "tree and GitHub GET budgets must share the same parent chain"
                 )
-        except ValueError as exc:
-            raise GitDataError(str(exc)) from None
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
         attempts = _MAX_GET_ATTEMPTS if method == "GET" else 1
         raw: bytes | None = None
@@ -404,7 +458,7 @@ class GitHubGitDataPort:
             value = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise GitDataError("GitHub returned an invalid JSON response") from None
-        if not isinstance(value, dict):
+        if not _safe_isinstance(value, dict):
             raise GitDataError("GitHub returned an unexpected response shape")
         return value
 
@@ -465,7 +519,8 @@ class GitHubGitDataPort:
 
     @staticmethod
     def _validate_memory_path(path: str) -> str:
-        if not isinstance(path, str) or not path.startswith(MEMORY_ROOT):
+        path = _builtin_text(path, "memory path", maximum_length=4_096)
+        if not path.startswith(MEMORY_ROOT):
             raise ValueError("writes are restricted to memory/v1/**")
         if path.startswith("/") or "\\" in path or "\x00" in path:
             raise ValueError("memory path is not a safe relative POSIX path")
@@ -473,23 +528,35 @@ class GitHubGitDataPort:
             raise ValueError("memory path contains an unsafe component")
         return path
 
-    def branch_head(
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        branch = _builtin_text(branch, "branch", maximum_length=64)
+        if branch != MEMORY_BRANCH:
+            raise ValueError("only the sfra-memory branch is supported")
+        ref = self._request("GET", f"{self._repo_api}/git/ref/heads/{quote(branch, safe='')}")
+        sha = ref.get("object", {}).get("sha")
+        if not _safe_isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+            raise GitDataError("GitHub returned an invalid memory branch head")
+        return sha
+
+    def branch_head_with_budget(
         self,
         branch: str = MEMORY_BRANCH,
         *,
-        request_budget: GitHubGetRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget,
     ) -> str:
+        """Resolve the moving memory ref while charging the caller's GET budget."""
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        branch = _builtin_text(branch, "branch", maximum_length=64)
         if branch != MEMORY_BRANCH:
             raise ValueError("only the sfra-memory branch is supported")
-        if request_budget is not None:
-            _validate_api_request_budget_chain(request_budget)
         ref = self._request(
             "GET",
             f"{self._repo_api}/git/ref/heads/{quote(branch, safe='')}",
             request_budget=request_budget,
         )
         sha = ref.get("object", {}).get("sha")
-        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+        if not _safe_isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
             raise GitDataError("GitHub returned an invalid memory branch head")
         return sha
 
@@ -509,15 +576,17 @@ class GitHubGitDataPort:
         one exact parent. The independent Historical Index Auditor still
         recomputes every stored height from the immutable graph.
         """
-        if not _safe_isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
-        if expected_parent_sha is not None and (
-            not _safe_isinstance(expected_parent_sha, str)
-            or not _SHA_RE.fullmatch(expected_parent_sha)
-        ):
-            raise ValueError("expected_parent_sha must be a full Git SHA")
-        if request_budget is not None:
-            _validate_api_request_budget_chain(request_budget)
+        if expected_parent_sha is not None:
+            expected_parent_sha = _builtin_text(
+                expected_parent_sha,
+                "expected_parent_sha",
+                maximum_length=40,
+            )
+            if not _SHA_RE.fullmatch(expected_parent_sha):
+                raise ValueError("expected_parent_sha must be a full Git SHA")
 
         value = self._request(
             "GET",
@@ -527,22 +596,22 @@ class GitHubGitDataPort:
         author = value.get("author")
         committer = value.get("committer")
         commit = value.get("commit")
-        if not isinstance(commit, dict):
+        if not _safe_isinstance(commit, dict):
             return False
         git_author = commit.get("author")
         git_committer = commit.get("committer")
         verification = commit.get("verification")
         parents = value.get("parents")
         if not all(
-            isinstance(item, dict)
+            _safe_isinstance(item, dict)
             for item in (author, committer, git_author, git_committer, verification)
         ):
             return False
-        if not isinstance(parents, list) or len(parents) != 1:
+        if not _safe_isinstance(parents, list) or len(parents) != 1:
             return False
         parent_sha = parents[0].get("sha")
         if (
-            not isinstance(parent_sha, str)
+            not _safe_isinstance(parent_sha, str)
             or not _SHA_RE.fullmatch(parent_sha)
             or (
                 expected_parent_sha is not None
@@ -573,11 +642,11 @@ class GitHubGitDataPort:
         *,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> str:
-        if request_budget is not None:
-            _validate_api_request_budget_chain(request_budget)
-        if type(commit_sha) is not str or not _SHA_RE.fullmatch(commit_sha):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
-        # Validate before dictionary lookup: str subclasses may override __hash__.
         cached = self._commit_tree_cache.get(commit_sha)
         if cached is not None:
             self._commit_tree_cache.move_to_end(commit_sha)
@@ -592,7 +661,7 @@ class GitHubGitDataPort:
             )
         )
         tree_sha = value.get("tree", {}).get("sha")
-        if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+        if not _safe_isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("GitHub commit has no valid tree identity")
         self._commit_tree_cache[commit_sha] = tree_sha
         while len(self._commit_tree_cache) > self._commit_tree_cache_limit:
@@ -601,8 +670,6 @@ class GitHubGitDataPort:
 
     def _tree_index_from_subtrees(self, root_tree_sha: str) -> dict[str, dict[str, Any]]:
         """Build the exact path index using bounded non-recursive tree reads."""
-        if type(root_tree_sha) is not str or not _SHA_RE.fullmatch(root_tree_sha):
-            raise GitDataError("GitHub returned an invalid memory subtree identity")
         pending: list[tuple[str, str]] = [("", root_tree_sha)]
         index: dict[str, dict[str, Any]] = {}
 
@@ -612,11 +679,11 @@ class GitHubGitDataPort:
             if tree.get("truncated") is True:
                 raise GitDataError("memory subtree response was truncated")
             entries = tree.get("tree")
-            if not isinstance(entries, list):
+            if not _safe_isinstance(entries, list):
                 raise GitDataError("GitHub returned an invalid memory subtree")
 
             for item in entries:
-                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                if not _safe_isinstance(item, dict) or not _safe_isinstance(item.get("path"), str):
                     raise GitDataError("GitHub returned an invalid memory tree entry")
                 name = item["path"]
                 # A non-recursive Git tree contains direct child names only.
@@ -641,15 +708,15 @@ class GitHubGitDataPort:
 
                 if item.get("type") == "tree" and item.get("mode") == "040000":
                     child_sha = item.get("sha")
-                    if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                    if not _safe_isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
                         raise GitDataError("GitHub returned an invalid memory subtree identity")
                     pending.append((full_path, child_sha))
 
         return index
 
     def _tree_index(self, commit_sha: str) -> dict[str, dict[str, Any]]:
-        # Reject caller-overridable str subclasses before hashing cache keys.
-        if type(commit_sha) is not str or not _SHA_RE.fullmatch(commit_sha):
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
         cached = self._tree_cache.get(commit_sha)
         if cached is not None:
@@ -664,14 +731,14 @@ class GitHubGitDataPort:
             index = self._tree_index_from_subtrees(tree_sha)
         else:
             entries = tree.get("tree")
-            if not isinstance(entries, list):
+            if not _safe_isinstance(entries, list):
                 raise GitDataError("GitHub returned an invalid tree")
             if len(entries) > MAX_TREE_ENTRIES:
                 raise GitDataError("memory tree exceeded the configured entry limit")
 
             index = {}
             for item in entries:
-                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                if not _safe_isinstance(item, dict) or not _safe_isinstance(item.get("path"), str):
                     raise GitDataError("GitHub returned an invalid tree entry")
                 entry_path = item["path"]
                 if entry_path in index:
@@ -693,9 +760,8 @@ class GitHubGitDataPort:
         tree_get_budget: _TreeGetBudget | None = None,
     ) -> list[dict[str, Any]]:
         """Read and validate one complete non-recursive tree response."""
-        if type(tree_sha) is not str or not _SHA_RE.fullmatch(tree_sha):
+        if not _safe_isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("Git tree identity is invalid")
-        # Cache keys must be exact builtin strings, not caller-overridable hashes.
         cached = self._tree_entry_cache.get(tree_sha)
         if cached is not None:
             self._tree_entry_cache.move_to_end(tree_sha)
@@ -714,13 +780,13 @@ class GitHubGitDataPort:
         if tree.get("truncated") is True:
             raise GitDataError("memory subtree response was truncated")
         entries = tree.get("tree")
-        if not isinstance(entries, list):
+        if not _safe_isinstance(entries, list):
             raise GitDataError("GitHub returned an invalid memory subtree")
         if len(entries) > MAX_TREE_ENTRIES:
             raise GitDataError("one memory subtree exceeded the configured direct-entry limit")
         seen_names: set[str] = set()
         for item in entries:
-            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            if not _safe_isinstance(item, dict) or not _safe_isinstance(item.get("path"), str):
                 raise GitDataError("GitHub returned an invalid memory tree entry")
             name = item["path"]
             if (
@@ -778,9 +844,10 @@ class GitHubGitDataPort:
         was read while walking this pinned commit. Call read_blob_entry(entry)
         to fetch and verify the blob without resolving the path again.
         """
+        prefix = _builtin_text(prefix, "path prefix", maximum_length=4_096)
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
         if (
-            not isinstance(prefix, str)
-            or not prefix.startswith(MEMORY_ROOT)
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or prefix.endswith("//")
             or "\\" in prefix
@@ -788,7 +855,7 @@ class GitHubGitDataPort:
             or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
         ):
             raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
-        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+        if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
 
         normalized_prefix = prefix.rstrip("/")
@@ -802,17 +869,30 @@ class GitHubGitDataPort:
         is_payload_location_directory = (
             normalized_prefix == PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY
         )
-        if request_budget is not None and tree_get_budget is None:
-            raise ValueError(
-                "request_budget requires tree_get_budget for exact prefix traversal"
-            )
-        if tree_get_budget is not None:
-            _validate_tree_request_budget_chain(
-                tree_get_budget,
-                request_budget,
-            )
-        elif request_budget is not None:
-            _validate_api_request_budget_chain(request_budget)
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
+            raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        if request_budget is not None:
+            if tree_get_budget is None:
+                raise ValueError(
+                    "request_budget requires tree_get_budget for exact prefix traversal"
+                )
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise ValueError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
+        elif tree_get_budget is not None:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
+                ancestor = ancestor.parent
+            if ancestor is not None:
+                raise ValueError(
+                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+                )
         if is_payload_chunk_namespace:
             local_budget_limit = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
             local_budget_purpose = f"{prefix_parts[2]} payload chunk namespace inventory"
@@ -858,7 +938,7 @@ class GitHubGitDataPort:
             if match.get("type") != "tree" or match.get("mode") != "040000":
                 raise GitDataError("requested memory path prefix is not a regular directory")
             child_sha = match.get("sha")
-            if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+            if not _safe_isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
                 raise GitDataError("GitHub returned an invalid memory subtree identity")
             tree_sha = child_sha
 
@@ -874,7 +954,7 @@ class GitHubGitDataPort:
                 mode = item.get("mode")
                 if entry_type == "tree" and mode == "040000":
                     child_sha = item.get("sha")
-                    if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                    if not _safe_isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
                         raise GitDataError("GitHub returned an invalid memory subtree identity")
                     child_trees.append((full_path, child_sha))
                     if len(pending) + len(child_trees) > MAX_PENDING_TREE_NODES:
@@ -883,7 +963,7 @@ class GitHubGitDataPort:
                 if entry_type != "blob" or mode != "100644":
                     raise GitDataError("memory tree contains a non-regular file entry")
                 blob_sha = item.get("sha")
-                if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
+                if not _safe_isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
                     raise GitDataError("GitHub returned an invalid memory blob identity")
                 blob_size = item.get("size")
                 if blob_size is not None and (
@@ -924,41 +1004,48 @@ class GitHubGitDataPort:
         the exact commit tree. The returned bytes are checked against that Git
         object SHA and, when present, the tree entry's declared size.
         """
-        if request_budget is not None:
-            _validate_api_request_budget_chain(request_budget)
-        if not isinstance(entry, GitBlobEntry):
-            raise TypeError("entry must be a GitBlobEntry returned by iter_file_entries")
-        if not isinstance(entry.commit_sha, str) or not _SHA_RE.fullmatch(entry.commit_sha):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        if type(entry) is not GitBlobEntry:
+            raise TypeError("entry must be an exact GitBlobEntry returned by iter_file_entries")
+        # Snapshot every descriptor field once before network activity. A
+        # caller cannot mutate or override a field between HMAC validation
+        # and the response's exact blob/size verification.
+        commit_sha = _builtin_text(entry.commit_sha, "entry commit SHA", maximum_length=40)
+        path = self._validate_memory_path(entry.path)
+        blob_sha = _builtin_text(entry.blob_sha, "entry blob SHA", maximum_length=40)
+        signature = _builtin_text(entry._signature, "entry signature", maximum_length=64)
+        entry_size = entry.size
+        if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("entry commit SHA is invalid")
-        self._validate_memory_path(entry.path)
-        if not isinstance(entry.blob_sha, str) or not _SHA_RE.fullmatch(entry.blob_sha):
+        if not _SHA_RE.fullmatch(blob_sha):
             raise ValueError("entry blob SHA is invalid")
-        if entry.size is not None and (
-            type(entry.size) is not int or entry.size < 0 or entry.size > MAX_BLOB_BYTES
+        if entry_size is not None and (
+            type(entry_size) is not int or entry_size < 0 or entry_size > MAX_BLOB_BYTES
         ):
             raise ValueError("entry blob size is invalid")
         expected_signature = self._blob_entry_signature(
-            entry.commit_sha,
-            entry.path,
-            entry.blob_sha,
-            entry.size,
+            commit_sha,
+            path,
+            blob_sha,
+            entry_size,
         )
-        if not isinstance(entry._signature, str) or not hmac.compare_digest(
-            entry._signature,
+        if not hmac.compare_digest(
+            signature,
             expected_signature,
         ):
             raise ValueError("blob entry descriptor was not issued by this adapter for these exact fields")
 
         blob = (
-            self._request("GET", f"{self._repo_api}/git/blobs/{entry.blob_sha}")
+            self._request("GET", f"{self._repo_api}/git/blobs/{blob_sha}")
             if request_budget is None
             else self._request(
                 "GET",
-                f"{self._repo_api}/git/blobs/{entry.blob_sha}",
+                f"{self._repo_api}/git/blobs/{blob_sha}",
                 request_budget=request_budget,
             )
         )
-        if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
+        if blob.get("encoding") != "base64" or not _safe_isinstance(blob.get("content"), str):
             raise GitDataError("GitHub blob is not base64 encoded")
         try:
             content = base64.b64decode(blob["content"], validate=False)
@@ -966,20 +1053,20 @@ class GitHubGitDataPort:
             raise GitDataError("GitHub returned an invalid blob payload") from None
         if len(content) > MAX_BLOB_BYTES:
             raise GitDataError("memory object exceeds the configured blob size limit")
-        if entry.size is not None and len(content) != entry.size:
+        if entry_size is not None and len(content) != entry_size:
             raise GitDataError("GitHub blob content size differs from its exact-commit tree entry")
         git_blob_header = f"blob {len(content)}\x00".encode("ascii")
         actual_blob_sha = hashlib.sha1(git_blob_header + content).hexdigest()
-        if actual_blob_sha != entry.blob_sha:
+        if actual_blob_sha != blob_sha:
             raise GitDataError("GitHub blob content does not match its immutable Git blob SHA")
         return content
 
 
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]:
         """List regular files below a fixed memory/v1 prefix at an exact commit."""
+        prefix = _builtin_text(prefix, "path prefix", maximum_length=4_096)
         if (
-            not isinstance(prefix, str)
-            or not prefix.startswith(MEMORY_ROOT)
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or "\\" in prefix
             or "\x00" in prefix
@@ -1003,7 +1090,10 @@ class GitHubGitDataPort:
 
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
-        self._validate_memory_path(path)
+        path = self._validate_memory_path(path)
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        if not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
         entry = self._tree_index(commit_sha).get(path)
         if entry is None:
             return None
@@ -1012,10 +1102,10 @@ class GitHubGitDataPort:
         if entry.get("type") != "blob" or entry.get("mode") != "100644":
             raise GitDataError("requested memory path is not a regular file blob")
         blob_sha = entry.get("sha")
-        if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
+        if not _safe_isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
             raise GitDataError("GitHub returned an invalid blob identity")
         blob = self._request("GET", f"{self._repo_api}/git/blobs/{blob_sha}")
-        if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
+        if blob.get("encoding") != "base64" or not _safe_isinstance(blob.get("content"), str):
             raise GitDataError("GitHub blob is not base64 encoded")
         try:
             content = base64.b64decode(blob["content"], validate=False)
@@ -1047,10 +1137,26 @@ class GitHubGitDataPort:
         descriptor inventory reads. A caller reuses one budget across B+ node
         loads, descriptor paths and physical prefix walks.
         """
-        _validate_tree_request_budget_chain(
-            tree_get_budget,
-            request_budget,
-        )
+        if type(tree_get_budget) is not GitTreeRequestBudget:
+            raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        if request_budget is not None:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise ValueError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
+        else:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
+                ancestor = ancestor.parent
+            if ancestor is not None:
+                raise ValueError(
+                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+                )
         if request_budget is None:
             return self._read_file_streaming(
                 commit_sha,
@@ -1072,7 +1178,10 @@ class GitHubGitDataPort:
         tree_get_budget: GitTreeRequestBudget | None,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
-        self._validate_memory_path(path)
+        path = self._validate_memory_path(path)
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        if not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
         tree_sha = (
             self._commit_tree_sha(commit_sha)
             if request_budget is None
@@ -1093,7 +1202,7 @@ class GitHubGitDataPort:
                 if entry.get("type") != "tree" or entry.get("mode") != "040000":
                     raise GitDataError("requested memory path parent is not a regular tree")
                 child_sha = entry.get("sha")
-                if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                if not _safe_isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
                     raise GitDataError("GitHub returned an invalid memory subtree identity")
                 tree_sha = child_sha
                 continue
@@ -1101,7 +1210,7 @@ class GitHubGitDataPort:
             if entry.get("type") != "blob" or entry.get("mode") != "100644":
                 raise GitDataError("requested memory path is not a regular file blob")
             blob_sha = entry.get("sha")
-            if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
+            if not _safe_isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
                 raise GitDataError("GitHub returned an invalid blob identity")
             blob = (
                 self._request("GET", f"{self._repo_api}/git/blobs/{blob_sha}")
@@ -1112,7 +1221,7 @@ class GitHubGitDataPort:
                     request_budget=request_budget,
                 )
             )
-            if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
+            if blob.get("encoding") != "base64" or not _safe_isinstance(blob.get("content"), str):
                 raise GitDataError("GitHub blob is not base64 encoded")
             try:
                 content = base64.b64decode(blob["content"], validate=False)
@@ -1135,7 +1244,7 @@ class GitHubGitDataPort:
             request_budget=request_budget,
         )
         sha = ref.get("object", {}).get("sha")
-        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+        if not _safe_isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
             raise GitDataError("GitHub returned an invalid temporary branch head")
         return sha
 
@@ -1148,18 +1257,6 @@ class GitHubGitDataPort:
         request_budget: GitHubGetRequestBudget,
     ) -> str:
         """Create and verify a signed commit off-branch before publishing memory HEAD."""
-        viewer_data = self._graphql_request(
-            "query TrustedMemoryWriterIdentity { viewer { login databaseId } }",
-            {},
-        )
-        viewer = viewer_data.get("viewer")
-        if (
-            not _safe_isinstance(viewer, dict)
-            or viewer.get("login") != GITHUB_ACTIONS_BOT_LOGIN
-            or viewer.get("databaseId") != GITHUB_ACTIONS_BOT_ID
-        ):
-            raise GitDataError("trusted memory writes require the GitHub Actions bot identity")
-
         additions: list[dict[str, str]] = []
         total_content_bytes = 0
         # Snapshot the mapping once. The request size check below includes JSON
@@ -1169,7 +1266,7 @@ class GitHubGitDataPort:
             raise ValueError("at least one memory file update is required")
         for path, content in items:
             self._validate_memory_path(path)
-            if not isinstance(content, bytes) or not content:
+            if not _safe_isinstance(content, bytes) or not content:
                 raise ValueError("Git blobs must be non-empty bytes")
             if len(content) > MAX_BLOB_BYTES:
                 raise ValueError("memory blob exceeds the configured size limit")
@@ -1189,6 +1286,49 @@ class GitHubGitDataPort:
             commit_message["body"] = "\n".join(message_lines[1:])
 
         staging_branch = f"{MEMORY_BRANCH}-staging-{secrets.token_hex(16)}"
+        mutation = """
+            mutation CreateTrustedMemoryCommit($input: CreateCommitOnBranchInput!) {
+              createCommitOnBranch(input: $input) {
+                commit { oid }
+                ref { name target { oid } }
+              }
+            }
+        """
+        variables = {
+            "input": {
+                "branch": {
+                    "repositoryNameWithOwner": self.repository,
+                    "branchName": staging_branch,
+                },
+                "expectedHeadOid": expected_head,
+                "message": commit_message,
+                "fileChanges": {"additions": additions},
+            }
+        }
+        # The raw-content ceiling above is only a cheap first bound. Enforce the
+        # exact UTF-8 GraphQL envelope size, including Base64 expansion, JSON
+        # framing, paths and message, before creating any temporary ref.
+        encoded_request = json.dumps(
+            {"query": mutation, "variables": variables},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(encoded_request) > MAX_TRUSTED_GRAPHQL_REQUEST_BYTES:
+            raise GitDataError(
+                "GitHub GraphQL request exceeded the configured size limit"
+            )
+
+        viewer_data = self._graphql_request(
+            "query TrustedMemoryWriterIdentity { viewer { login databaseId } }",
+            {},
+        )
+        viewer = viewer_data.get("viewer")
+        if (
+            not _safe_isinstance(viewer, dict)
+            or viewer.get("login") != GITHUB_ACTIONS_BOT_LOGIN
+            or viewer.get("databaseId") != GITHUB_ACTIONS_BOT_ID
+        ):
+            raise GitDataError("trusted memory writes require the GitHub Actions bot identity")
+
         created_staging_ref = False
         try:
             self._request(
@@ -1197,28 +1337,7 @@ class GitHubGitDataPort:
                 {"ref": f"refs/heads/{staging_branch}", "sha": expected_head},
             )
             created_staging_ref = True
-            mutation = """
-                mutation CreateTrustedMemoryCommit($input: CreateCommitOnBranchInput!) {
-                  createCommitOnBranch(input: $input) {
-                    commit { oid }
-                    ref { name target { oid } }
-                  }
-                }
-            """
-            result = self._graphql_request(
-                mutation,
-                {
-                    "input": {
-                        "branch": {
-                            "repositoryNameWithOwner": self.repository,
-                            "branchName": staging_branch,
-                        },
-                        "expectedHeadOid": expected_head,
-                        "message": commit_message,
-                        "fileChanges": {"additions": additions},
-                    }
-                },
-            )
+            result = self._graphql_request(mutation, variables)
 
             mutation_result = result.get("createCommitOnBranch")
             if not _safe_isinstance(mutation_result, dict):
@@ -1232,7 +1351,7 @@ class GitHubGitDataPort:
             target = updated_ref.get("target") if _safe_isinstance(updated_ref, dict) else None
             target_sha = target.get("oid") if _safe_isinstance(target, dict) else None
             if (
-                not isinstance(commit_sha, str)
+                not _safe_isinstance(commit_sha, str)
                 or not _SHA_RE.fullmatch(commit_sha)
                 or returned_ref_name != staging_branch
                 or target_sha != commit_sha
@@ -1253,24 +1372,25 @@ class GitHubGitDataPort:
                     "new memory commit is not a verified single-parent GitHub Actions commit"
                 )
 
-            # Verify every committed path while the signed commit is still only
-            # reachable through its temporary staging ref. A read-back failure or
-            # exhausted request budget must never leave the authoritative branch
-            # advanced to content that this writer could not verify.
-            readback_tree_get_budget = GitTreeRequestBudget(
-                limit=MAX_TRUSTED_MEMORY_READBACK_TREE_GETS,
-                purpose="trusted memory commit read-back",
+            # Verify every staged blob through the same bounded exact-commit
+            # reader before publishing the branch ref. A failed or exhausted
+            # read-back must never leave a partially accepted production write.
+            readback_tree_budget = GitTreeRequestBudget(
+                limit=MAX_TRUSTED_COMMIT_READBACK_TREE_GETS,
+                purpose="trusted memory commit staging read-back",
                 parent=request_budget,
             )
-            for path, expected in updates.items():
-                observed = self.read_file_streaming_with_budget(
+            for path, expected_content in updates.items():
+                observed_content = self.read_file_streaming_with_budget(
                     commit_sha,
                     path,
-                    tree_get_budget=readback_tree_get_budget,
+                    tree_get_budget=readback_tree_budget,
                     request_budget=request_budget,
                 )
-                if observed != expected:
-                    raise GitDataError("trusted memory commit read-back verification failed")
+                if observed_content != expected_content:
+                    raise GitDataError(
+                        "trusted staging memory commit read-back verification failed"
+                    )
 
             # The verified commit is a child of expected_head. A non-forced ref
             # update publishes it only while sfra-memory is still on that parent.
@@ -1317,27 +1437,59 @@ class GitHubGitDataPort:
     ) -> str:
         if type(require_trusted_memory_commit) is not bool:
             raise ValueError("require_trusted_memory_commit must be boolean")
-        if require_trusted_memory_commit:
-            if type(request_budget) is not GitHubGetRequestBudget:
-                raise ValueError("trusted memory commits require an invocation GET budget")
-            _validate_api_request_budget_chain(request_budget)
-        elif request_budget is not None:
-            _validate_api_request_budget_chain(request_budget)
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if require_trusted_memory_commit and request_budget is None:
+            raise ValueError("trusted memory commits require an invocation GET budget")
+        branch = _builtin_text(branch, "branch", maximum_length=64)
+        expected_head = _builtin_text(expected_head, "expected_head", maximum_length=40)
+        message = _builtin_text(message, "commit message", maximum_length=65_536)
+        if not _SHA_RE.fullmatch(expected_head):
+            raise ValueError("expected_head must be a full Git SHA")
         if branch != MEMORY_BRANCH:
             raise ValueError("only the sfra-memory branch is supported")
-        if not updates:
+        if not _safe_isinstance(updates, dict):
+            raise ValueError("updates must be a built-in dictionary")
+        # Bypass caller-defined mapping methods and detach the complete key/value
+        # set before validating or performing any network operation.
+        update_items = tuple(dict.items(updates))
+        if not update_items:
             raise ValueError("at least one memory file update is required")
-        if self.branch_head(
-            branch,
-            request_budget=request_budget if require_trusted_memory_commit else None,
-        ) != expected_head:
-            raise BranchConflict("memory branch changed before commit construction")
-        for path, content in updates.items():
-            self._validate_memory_path(path)
-            if not isinstance(content, bytes) or not content:
+        normalized_updates: dict[str, bytes] = {};
+        for path, content in update_items:
+            path = self._validate_memory_path(path)
+            if path in normalized_updates:
+                raise ValueError("memory file updates contain duplicate normalized paths")
+            if not _safe_isinstance(content, bytes):
                 raise ValueError("Git blobs must be non-empty bytes")
-            if len(content) > MAX_BLOB_BYTES:
+            # Inspect the underlying builtin bytes length before copying. The
+            # base descriptor bypasses subclass __len__ hooks and prevents an
+            # oversized caller buffer from forcing a second large allocation.
+            raw_size = bytes.__len__(content)
+            if raw_size <= 0:
+                raise ValueError("Git blobs must be non-empty bytes")
+            if raw_size > MAX_BLOB_BYTES:
                 raise ValueError("memory blob exceeds the configured size limit")
+            # Only bounded input is detached; bytes.__bytes__ bypasses a
+            # subclass __bytes__ override and returns exact builtin bytes.
+            content = bytes.__bytes__(content)
+            if type(content) is not bytes or bytes.__len__(content) != raw_size:
+                raise ValueError("Git blob could not be snapshotted as exact bytes")
+            normalized_updates[path] = content
+        updates = normalized_updates
+
+        # All caller-controlled update paths and payloads are now detached and
+        # validated. Only after preflight may the adapter read the moving ref.
+        current_head = (
+            self.branch_head(branch)
+            if request_budget is None
+            else self.branch_head_with_budget(
+                branch,
+                request_budget=request_budget,
+            )
+        )
+        if current_head != expected_head:
+            raise BranchConflict("memory branch changed before commit construction")
 
         if require_trusted_memory_commit:
             assert request_budget is not None
@@ -1348,7 +1500,10 @@ class GitHubGitDataPort:
                 request_budget=request_budget,
             )
         else:
-            base_tree = self._commit_tree_sha(expected_head)
+            base_tree = self._commit_tree_sha(
+                expected_head,
+                request_budget=request_budget,
+            )
             tree_items = []
             for path, content in sorted(updates.items()):
                 blob = self._request(
@@ -1357,7 +1512,7 @@ class GitHubGitDataPort:
                     {"content": base64.b64encode(content).decode("ascii"), "encoding": "base64"},
                 )
                 blob_sha = blob.get("sha")
-                if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
+                if not _safe_isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
                     raise GitDataError("GitHub did not acknowledge the new blob")
                 tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": blob_sha})
 
@@ -1367,7 +1522,7 @@ class GitHubGitDataPort:
                 {"base_tree": base_tree, "tree": tree_items},
             )
             tree_sha = tree.get("sha")
-            if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+            if not _safe_isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
                 raise GitDataError("GitHub did not acknowledge the new memory tree")
             commit = self._request(
                 "POST",
@@ -1375,7 +1530,7 @@ class GitHubGitDataPort:
                 {"message": message, "tree": tree_sha, "parents": [expected_head]},
             )
             commit_sha = commit.get("sha")
-            if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+            if not _safe_isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
                 raise GitDataError("GitHub did not acknowledge the new memory commit")
 
             self._request(
@@ -1385,14 +1540,501 @@ class GitHubGitDataPort:
             )
 
         if not require_trusted_memory_commit:
-            # Legacy writes retain their ordinary post-publication read-back.
-            # Trusted writes were fully read back from the staging commit before
-            # the authoritative branch ref was advanced.
-            for path, expected in updates.items():
-                observed = self.read_file_streaming(commit_sha, path)
-                if observed != expected:
-                    raise GitDataError("memory commit read-back verification failed")
+            if request_budget is None:
+                for path, expected in updates.items():
+                    observed = self.read_file_streaming(commit_sha, path)
+                    if observed != expected:
+                        raise GitDataError("memory commit read-back verification failed")
+            else:
+                readback_tree_budget = GitTreeRequestBudget(
+                    limit=MAX_TRUSTED_COMMIT_READBACK_TREE_GETS,
+                    purpose="memory commit read-back",
+                    parent=request_budget,
+                )
+                for path, expected in updates.items():
+                    observed = self.read_file_streaming_with_budget(
+                        commit_sha,
+                        path,
+                        tree_get_budget=readback_tree_budget,
+                        request_budget=request_budget,
+                    )
+                    if observed != expected:
+                        raise GitDataError("memory commit read-back verification failed")
         return commit_sha
+
+
+    def verify_catalogue_root_attestation(
+        self,
+        subject: Any,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> Any | None:
+        """Verify one exact Catalogue subject with an optional pinned online signer.
+
+        Missing policy deliberately returns no evidence: Store then fails closed.
+        Online lookup is bounded by the verifier's result limit, wall-clock
+        timeout and stdout cap. The shared request budget is charged for the
+        maximum bounded lookup cost, not merely one shell invocation.
+        """
+        policy = self._catalogue_trust_policy
+        verifier = self._catalogue_attestation_verifier
+        if policy is None or verifier is None:
+            return None
+        if request_budget is None:
+            raise GitDataError(
+                "online Catalogue attestation verification requires a shared GET request budget"
+            )
+        if not _safe_isinstance(request_budget, GitHubGetRequestBudget):
+            raise GitDataError("Catalogue attestation request budget is invalid")
+        from .catalogue_trust import MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+
+        for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+            request_budget.consume()
+        from .catalogue_trust import (
+            CatalogueTrustError,
+            ExactCatalogueSubject,
+            verify_catalogue_root_attestation,
+        )
+
+        if type(subject) is not ExactCatalogueSubject:
+            raise GitDataError("Catalogue trust subject is not an exact captured descriptor")
+        try:
+            return verify_catalogue_root_attestation(
+                None,
+                subject,
+                policy=policy,
+                verifier=verifier,
+            )
+        except CatalogueTrustError:
+            raise GitDataError(
+                "exact-root Catalogue attestation signature, signer or subject verification failed"
+            ) from None
+
+    def _commit_tree_sha(
+        self,
+        commit_sha: str,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> str:
+        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
+        cached = self._commit_tree_cache.get(commit_sha)
+        if cached is not None:
+            self._commit_tree_cache.move_to_end(commit_sha)
+            return cached
+        value = (
+            self._request("GET", f"{self._repo_api}/git/commits/{commit_sha}")
+            if request_budget is None
+            else self._request(
+                "GET",
+                f"{self._repo_api}/git/commits/{commit_sha}",
+                request_budget=request_budget,
+            )
+        )
+        tree_sha = value.get("tree", {}).get("sha")
+        if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+            raise GitDataError("GitHub commit has no valid tree identity")
+        self._commit_tree_cache[commit_sha] = tree_sha
+        while len(self._commit_tree_cache) > self._commit_tree_cache_limit:
+            self._commit_tree_cache.popitem(last=False)
+        return tree_sha
+
+    def _tree_index_from_subtrees(self, root_tree_sha: str) -> dict[str, dict[str, Any]]:
+        """Build the exact path index using bounded non-recursive tree reads."""
+        pending: list[tuple[str, str]] = [("", root_tree_sha)]
+        index: dict[str, dict[str, Any]] = {}
+
+        while pending:
+            prefix, tree_sha = pending.pop()
+            tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}")
+            if tree.get("truncated") is True:
+                raise GitDataError("memory subtree response was truncated")
+            entries = tree.get("tree")
+            if not isinstance(entries, list):
+                raise GitDataError("GitHub returned an invalid memory subtree")
+
+            for item in entries:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                    raise GitDataError("GitHub returned an invalid memory tree entry")
+                name = item["path"]
+                # A non-recursive Git tree contains direct child names only.
+                if (
+                    not name
+                    or "/" in name
+                    or "\\" in name
+                    or "\x00" in name
+                    or name in {".", ".."}
+                ):
+                    raise GitDataError("GitHub returned an unsafe memory tree entry path")
+
+                full_path = f"{prefix}/{name}" if prefix else name
+                if full_path in index:
+                    raise GitDataError("GitHub returned duplicate paths in a memory tree")
+
+                normalized = dict(item)
+                normalized["path"] = full_path
+                index[full_path] = normalized
+                if len(index) > MAX_TREE_ENTRIES:
+                    raise GitDataError("memory tree exceeded the configured entry limit")
+
+                if item.get("type") == "tree" and item.get("mode") == "040000":
+                    child_sha = item.get("sha")
+                    if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                        raise GitDataError("GitHub returned an invalid memory subtree identity")
+                    pending.append((full_path, child_sha))
+
+        return index
+
+    def _tree_index(self, commit_sha: str) -> dict[str, dict[str, Any]]:
+        cached = self._tree_cache.get(commit_sha)
+        if cached is not None:
+            self._tree_cache.move_to_end(commit_sha)
+            return cached
+
+        tree_sha = self._commit_tree_sha(commit_sha)
+        tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}?recursive=1")
+        if tree.get("truncated") is True:
+            # GitHub caps recursive tree responses. Rebuild the complete index from
+            # immutable child trees instead of using the partial recursive response.
+            index = self._tree_index_from_subtrees(tree_sha)
+        else:
+            entries = tree.get("tree")
+            if not isinstance(entries, list):
+                raise GitDataError("GitHub returned an invalid tree")
+            if len(entries) > MAX_TREE_ENTRIES:
+                raise GitDataError("memory tree exceeded the configured entry limit")
+
+            index = {}
+            for item in entries:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                    raise GitDataError("GitHub returned an invalid tree entry")
+                entry_path = item["path"]
+                if entry_path in index:
+                    raise GitDataError("GitHub returned duplicate paths in a memory tree")
+                index[entry_path] = item
+
+        self._tree_cache[commit_sha] = index
+        self._tree_cache.move_to_end(commit_sha)
+        while len(self._tree_cache) > self._tree_cache_limit:
+            self._tree_cache.popitem(last=False)
+        return index
+
+
+
+    def _tree_entries(
+        self,
+        tree_sha: str,
+        *,
+        tree_get_budget: _TreeGetBudget | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read and validate one complete non-recursive tree response."""
+        if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+            raise GitDataError("Git tree identity is invalid")
+        cached = self._tree_entry_cache.get(tree_sha)
+        if cached is not None:
+            self._tree_entry_cache.move_to_end(tree_sha)
+            return list(cached[0])
+        tree_route = f"{self._repo_api}/git/trees/{tree_sha}"
+        if tree_get_budget is None:
+            # Preserve the existing _request call contract for ordinary memory
+            # traversals and tests that replace it with the legacy three-arg shim.
+            tree = self._request("GET", tree_route)
+        else:
+            tree = self._request(
+                "GET",
+                tree_route,
+                tree_get_budget=tree_get_budget,
+            )
+        if tree.get("truncated") is True:
+            raise GitDataError("memory subtree response was truncated")
+        entries = tree.get("tree")
+        if not isinstance(entries, list):
+            raise GitDataError("GitHub returned an invalid memory subtree")
+        if len(entries) > MAX_TREE_ENTRIES:
+            raise GitDataError("one memory subtree exceeded the configured direct-entry limit")
+        seen_names: set[str] = set()
+        for item in entries:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                raise GitDataError("GitHub returned an invalid memory tree entry")
+            name = item["path"]
+            if (
+                not name
+                or "/" in name
+                or "\\" in name
+                or "\x00" in name
+                or name in {".", ".."}
+            ):
+                raise GitDataError("GitHub returned an unsafe memory tree entry path")
+            if name in seen_names:
+                raise GitDataError("GitHub returned duplicate names in a memory subtree")
+            seen_names.add(name)
+        response_size = len(
+            json.dumps(entries, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+        if response_size <= MAX_CACHEABLE_DIRECT_TREE_RESPONSE_BYTES:
+            frozen = tuple(entries)
+            while (
+                self._tree_entry_cache
+                and self._tree_entry_cache_bytes + response_size > MAX_CACHED_TREE_ENTRY_BYTES
+            ):
+                _evicted_sha, (_evicted_entries, evicted_bytes) = self._tree_entry_cache.popitem(last=False)
+                self._tree_entry_cache_bytes -= evicted_bytes
+            if response_size <= MAX_CACHED_TREE_ENTRY_BYTES:
+                self._tree_entry_cache[tree_sha] = (frozen, response_size)
+                self._tree_entry_cache_bytes += response_size
+        return entries
+
+
+    def compare_commit_tree_paths(
+        self,
+        parent_commit_sha: str,
+        child_commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+        max_compared_trees: int = MAX_COMMIT_TREE_DIFF_TREES,
+        max_changed_paths: int = MAX_COMMIT_TREE_DIFF_PATHS,
+    ) -> dict[str, str]:
+        """Return the exact bounded file delta beneath one memory/v1 directory.
+
+        The implementation compares immutable Git tree SHAs recursively and
+        skips every subtree whose SHA is unchanged. It never uses a recursive
+        Tree API response or inventories unchanged directories. Added/removed
+        directories are expanded only far enough to report their leaf files.
+
+        This is intended for small writer commits such as Catalogue B+ path
+        copies. A wide diff, excessive tree frontier or API/Tree budget
+        exhaustion fails closed before a successor attestation can be emitted.
+        """
+        parent_commit_sha = _builtin_text(
+            parent_commit_sha,
+            "parent commit SHA",
+            maximum_length=40,
+        )
+        child_commit_sha = _builtin_text(
+            child_commit_sha,
+            "child commit SHA",
+            maximum_length=40,
+        )
+        for value, label in (
+            (parent_commit_sha, "parent commit SHA"),
+            (child_commit_sha, "child commit SHA"),
+        ):
+            if not _SHA_RE.fullmatch(value):
+                raise ValueError(f"{label} must be a full Git SHA")
+        prefix = _builtin_text(
+            prefix,
+            "tree-diff prefix",
+            maximum_length=4_096,
+        )
+        if (
+            not prefix.startswith(MEMORY_ROOT)
+            or prefix.startswith("/")
+            or prefix.endswith("//")
+            or "\\" in prefix
+            or "\x00" in prefix
+            or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
+        ):
+            raise ValueError("tree-diff prefix is outside the safe memory/v1 namespace")
+
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
+            raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        if request_budget is not None:
+            if tree_get_budget is None:
+                raise ValueError(
+                    "request_budget requires tree_get_budget for commit tree diff traversal"
+                )
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise ValueError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
+        elif tree_get_budget is not None:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
+                ancestor = ancestor.parent
+            if ancestor is not None:
+                raise ValueError(
+                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+                )
+
+        network_backed = (
+            isinstance(self, GitHubGitDataPort)
+            or any(
+                getattr(self, marker, False) is True
+                for marker in ("network_backed", "is_network_backed")
+            )
+            or callable(getattr(self, "read_file_streaming_with_budget", None))
+        )
+        if network_backed and (tree_get_budget is None or request_budget is None):
+            raise ValueError(
+                "network-backed tree diff requires the exact linked Tree/API GET budget pair"
+            )
+        if type(max_compared_trees) is not int or not 1 <= max_compared_trees <= MAX_COMMIT_TREE_DIFF_TREES:
+            raise ValueError("tree-diff comparison count is outside its configured bound")
+        if type(max_changed_paths) is not int or not 1 <= max_changed_paths <= MAX_COMMIT_TREE_DIFF_PATHS:
+            raise ValueError("tree-diff changed-path count is outside its configured bound")
+
+        normalized_prefix = prefix.rstrip("/")
+        prefix_parts = normalized_prefix.split("/")
+
+        def subtree_for(commit_sha: str) -> str | None:
+            current_tree_sha = self._commit_tree_sha(
+                commit_sha,
+                request_budget=request_budget,
+            )
+            traversed = ""
+            for part in prefix_parts:
+                entries = self._tree_entries(
+                    current_tree_sha,
+                    tree_get_budget=tree_get_budget,
+                )
+                match = next(
+                    (item for item in entries if item.get("path") == part),
+                    None,
+                )
+                if match is None:
+                    return None
+                if (
+                    match.get("type") != "tree"
+                    or not _safe_isinstance(match.get("sha"), str)
+                    or not _SHA_RE.fullmatch(match["sha"])
+                    or match.get("mode") != "040000"
+                ):
+                    raise GitDataError("tree-diff prefix does not resolve to a directory")
+                current_tree_sha = match["sha"]
+                traversed = f"{traversed}/{part}" if traversed else part
+            if traversed != normalized_prefix:
+                raise GitDataError("tree-diff prefix resolution was incomplete")
+            return current_tree_sha
+
+        parent_tree_sha = subtree_for(parent_commit_sha)
+        child_tree_sha = subtree_for(child_commit_sha)
+        if parent_tree_sha is None and child_tree_sha is None:
+            return {}
+
+        changes: dict[str, str] = {}
+
+        def add_change(path: str, status: str) -> None:
+            changes[path] = status
+            if len(changes) > max_changed_paths:
+                raise GitDataError(
+                    "tree-diff traversal exceeded its changed-path bound"
+                )
+
+        pending: list[tuple[str, str | None, str | None]] = [
+            (normalized_prefix, parent_tree_sha, child_tree_sha)
+        ]
+        compared_trees = 0
+
+        while pending:
+            if len(pending) > MAX_PENDING_TREE_NODES:
+                raise GitDataError("tree-diff traversal exceeded its pending-directory bound")
+            directory_path, old_tree_sha, new_tree_sha = pending.pop()
+            if old_tree_sha == new_tree_sha:
+                continue
+            if compared_trees >= max_compared_trees:
+                raise GitDataError("tree-diff traversal exceeded its compared-directory bound")
+
+            old_entries = (
+                self._tree_entries(old_tree_sha, tree_get_budget=tree_get_budget)
+                if old_tree_sha is not None
+                else []
+            )
+            new_entries = (
+                self._tree_entries(new_tree_sha, tree_get_budget=tree_get_budget)
+                if new_tree_sha is not None
+                else []
+            )
+            compared_trees += 1
+
+            old_by_name = {item["path"]: item for item in old_entries}
+            new_by_name = {item["path"]: item for item in new_entries}
+            for name in sorted(set(old_by_name) | set(new_by_name)):
+                old_item = old_by_name.get(name)
+                new_item = new_by_name.get(name)
+                path = f"{directory_path}/{name}"
+
+                if old_item is not None and new_item is not None:
+                    old_type = old_item.get("type")
+                    new_type = new_item.get("type")
+                    if old_type == "tree" and new_type == "tree":
+                        old_sha = old_item.get("sha")
+                        new_sha = new_item.get("sha")
+                        if (
+                            not _safe_isinstance(old_sha, str)
+                            or not _SHA_RE.fullmatch(old_sha)
+                            or not _safe_isinstance(new_sha, str)
+                            or not _SHA_RE.fullmatch(new_sha)
+                            or old_item.get("mode") != "040000"
+                            or new_item.get("mode") != "040000"
+                        ):
+                            raise GitDataError("tree-diff encountered an invalid directory entry")
+                        if old_sha != new_sha:
+                            if len(pending) >= MAX_PENDING_TREE_NODES:
+                                raise GitDataError(
+                                    "tree-diff traversal exceeded its pending-directory bound"
+                                )
+                            pending.append((path, old_sha, new_sha))
+                        continue
+                    if old_type == "blob" and new_type == "blob":
+                        old_sha = old_item.get("sha")
+                        new_sha = new_item.get("sha")
+                        if (
+                            not _safe_isinstance(old_sha, str)
+                            or not _SHA_RE.fullmatch(old_sha)
+                            or not _safe_isinstance(new_sha, str)
+                            or not _SHA_RE.fullmatch(new_sha)
+                        ):
+                            raise GitDataError("tree-diff encountered an invalid blob entry")
+                        old_mode = old_item.get("mode")
+                        new_mode = new_item.get("mode")
+                        if old_mode not in {"100644", "100755"} or new_mode not in {"100644", "100755"}:
+                            add_change(path, "type_changed")
+                        elif old_sha != new_sha or old_mode != new_mode:
+                            add_change(path, "modified")
+                        continue
+                    add_change(path, "type_changed")
+                else:
+                    item = old_item if old_item is not None else new_item
+                    if item is None:
+                        continue
+                    item_type = item.get("type")
+                    item_sha = item.get("sha")
+                    if item_type == "tree":
+                        if (
+                            not _safe_isinstance(item_sha, str)
+                            or not _SHA_RE.fullmatch(item_sha)
+                            or item.get("mode") != "040000"
+                        ):
+                            raise GitDataError("tree-diff encountered an invalid added/removed directory")
+                        if len(pending) >= MAX_PENDING_TREE_NODES:
+                            raise GitDataError(
+                                "tree-diff traversal exceeded its pending-directory bound"
+                            )
+                        pending.append((
+                            path,
+                            item_sha if old_item is not None else None,
+                            item_sha if new_item is not None else None,
+                        ))
+                    elif item_type == "blob":
+                        if not _safe_isinstance(item_sha, str) or not _SHA_RE.fullmatch(item_sha):
+                            raise GitDataError("tree-diff encountered an invalid added/removed blob")
+                        if item.get("mode") not in {"100644", "100755"}:
+                            add_change(path, "type_changed")
+                        else:
+                            add_change(path, "removed" if old_item is not None else "added")
+                    else:
+                        add_change(path, "type_changed")
+
+        return dict(sorted(changes.items()))
 
 
 def is_network_backed_gitdata_port(port: object) -> bool:
