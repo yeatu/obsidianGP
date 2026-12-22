@@ -73,6 +73,7 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import (
+    GitBlobEntry,
     MEMORY_ROOT,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
@@ -1623,7 +1624,7 @@ class _CanonicalJsonObjectArrayStream:
         )
 
     def feed(self, chunk: bytes) -> None:
-        if self._finished or not isinstance(chunk, bytes):
+        if self._finished or type(chunk) is not bytes:
             raise self._invalid()
         try:
             self._consume(chunk)
@@ -1833,7 +1834,7 @@ def _verify_event_payload_chunks(
             )
         chunk = read_file(commit_sha, location.path)
         if (
-            not isinstance(chunk, bytes)
+            type(chunk) is not bytes
             or len(chunk) != part.byte_size
             or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
         ):
@@ -2383,6 +2384,8 @@ def audit_event_ledger_stream(
         else None
     )
     def read_exact_file(pinned_commit: str, path: str) -> bytes | None:
+        if type(pinned_commit) is not str or type(path) is not str:
+            raise EventLedgerStreamAuditError("exact-commit audit read identity is invalid")
         if callable(budgeted_exact_read):
             active_budget = bootstrap_tree_get_budget
             for namespace in ("interactions", "artifacts"):
@@ -2396,16 +2399,22 @@ def audit_event_ledger_stream(
                 read_kwargs = {"tree_get_budget": active_budget}
                 if api_request_budget is not None:
                     read_kwargs["request_budget"] = api_request_budget
-                return budgeted_exact_read(pinned_commit, path, **read_kwargs)
+                raw = budgeted_exact_read(pinned_commit, path, **read_kwargs)
             except Exception as exc:
                 raise EventLedgerStreamAuditError(
                     f"bounded exact-commit audit read failed: {exc}"
                 ) from exc
-        if network_backed:
+        else:
+            if network_backed:
+                raise EventLedgerStreamAuditError(
+                    "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+                )
+            raw = read_exact_file_legacy(pinned_commit, path)
+        if raw is not None and type(raw) is not bytes:
             raise EventLedgerStreamAuditError(
-                "network-backed EventLedger auditing requires read_file_streaming_with_budget()"
+                "exact-commit EventLedger read did not return exact bytes"
             )
-        return read_exact_file_legacy(pinned_commit, path)
+        return raw
 
     pair, payload_index = _open_event_ledger_audit_indexes(
         port,
@@ -2441,6 +2450,8 @@ def audit_event_ledger_stream(
     clear_audit_index_caches()
 
     def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
+        if type(pinned_commit) is not str or type(path) is not str:
+            raise EventLedgerStreamAuditError("exact-commit payload read identity is invalid")
         if payload_tree_get_budget is None:
             return read_exact_file(pinned_commit, path)
         bounded_reader = getattr(port, "read_file_streaming_with_budget", None)
@@ -2457,11 +2468,16 @@ def audit_event_ledger_stream(
             read_kwargs = {"tree_get_budget": active_budget}
             if api_request_budget is not None:
                 read_kwargs["request_budget"] = api_request_budget
-            return bounded_reader(pinned_commit, path, **read_kwargs)
+            raw = bounded_reader(pinned_commit, path, **read_kwargs)
         except Exception as exc:
             raise EventLedgerStreamAuditError(
                 f"bounded exact-commit payload read failed: {exc}"
             ) from exc
+        if raw is not None and type(raw) is not bytes:
+            raise EventLedgerStreamAuditError(
+                "exact-commit EventLedger payload read did not return exact bytes"
+            )
+        return raw
 
     inventory_items_scanned = 0
     v3_manifest_parts_scanned = 0
@@ -2513,9 +2529,13 @@ def audit_event_ledger_stream(
                         entry_kwargs["request_budget"] = api_request_budget
                     entries = entry_iterator(commit_sha, prefix, **entry_kwargs)
                     for entry in entries:
-                        entry_commit = getattr(entry, "commit_sha", None)
-                        entry_path = getattr(entry, "path", None)
-                        if entry_commit != commit_sha:
+                        if type(entry) is not GitBlobEntry:
+                            raise EventLedgerStreamAuditError(
+                                f"{phase} inventory returned a non-canonical blob entry descriptor"
+                            )
+                        entry_commit = entry.commit_sha
+                        entry_path = entry.path
+                        if type(entry_commit) is not str or entry_commit != commit_sha:
                             raise EventLedgerStreamAuditError(
                                 f"{phase} blob entry is not pinned to the audited commit"
                             )
@@ -3847,7 +3867,7 @@ def audit_event_ledger_stream(
                     path = next(phase_iterator)
                 except StopIteration:
                     break
-                if not isinstance(path, str) or not path.startswith(prefix):
+                if type(path) is not str or not path.startswith(prefix):
                     raise EventLedgerStreamAuditError(
                         "taxonomy path iterator returned a path outside its prefix"
                     )
@@ -4040,16 +4060,17 @@ def audit_event_ledger_stream(
                 except StopIteration:
                     break
                 entry = inventory_item if use_blob_entries else None
-                reference_path = (
-                    getattr(entry, "path", None)
-                    if use_blob_entries
-                    else inventory_item
-                )
                 if use_blob_entries:
-                    declared_size = getattr(entry, "size", None)
+                    if type(entry) is not GitBlobEntry:
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment inventory returned a non-canonical blob entry descriptor"
+                        )
+                    reference_path = entry.path
+                    declared_size = entry.size
                     if (
-                        getattr(entry, "commit_sha", None) != commit_sha
-                        or not isinstance(reference_path, str)
+                        type(entry.commit_sha) is not str
+                        or entry.commit_sha != commit_sha
+                        or type(reference_path) is not str
                         or (
                             declared_size is not None
                             and (
@@ -4062,7 +4083,7 @@ def audit_event_ledger_stream(
                             "facet-assignment blob entry is invalid or not pinned to the audited commit"
                         )
                 if (
-                    not isinstance(reference_path, str)
+                    type(reference_path) is not str
                     or not reference_path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
                 ):
                     raise EventLedgerStreamAuditError(
@@ -4088,7 +4109,7 @@ def audit_event_ledger_stream(
                             "facet-assignment reference blob entry could not be read"
                         ) from exc
                     if (
-                        not isinstance(raw_reference, bytes)
+                        type(raw_reference) is not bytes
                         or not raw_reference
                         or len(raw_reference) > MAX_BLOB_BYTES
                         or (
@@ -4258,7 +4279,7 @@ def audit_event_ledger_stream(
                     path = next(phase_iterator)
                 except StopIteration:
                     break
-                if not isinstance(path, str) or not path.startswith(EVENT_RECORD_PATH_PREFIX):
+                if type(path) is not str or not path.startswith(EVENT_RECORD_PATH_PREFIX):
                     raise EventLedgerStreamAuditError(
                         "event-record path iterator returned a path outside its prefix"
                     )
@@ -4612,10 +4633,15 @@ def audit_event_ledger_stream(
                 for item in inventory:
                     if use_blob_entries:
                         entry = item
-                        path = getattr(entry, "path", None)
+                        if type(entry) is not GitBlobEntry:
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk inventory returned a non-canonical blob entry descriptor"
+                            )
+                        path = entry.path
                         if (
-                            getattr(entry, "commit_sha", None) != commit_sha
-                            or not isinstance(path, str)
+                            type(entry.commit_sha) is not str
+                            or entry.commit_sha != commit_sha
+                            or type(path) is not str
                         ):
                             raise EventLedgerStreamAuditError(
                                 "payload chunk blob-entry descriptor is not pinned to the audited commit"
@@ -4691,7 +4717,7 @@ def audit_event_ledger_stream(
                         )
                     )
                     if (
-                        not isinstance(chunk, bytes)
+                        type(chunk) is not bytes
                         or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
                         or (
                             use_blob_entries
