@@ -5,8 +5,8 @@ from __future__ import annotations
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
-from importlib.resources import files as resource_files
 from functools import wraps
+from importlib.resources import files as resource_files
 import hashlib
 import json
 import re
@@ -1301,7 +1301,7 @@ class _BudgetedMemoryStorePort:
     network_backed = False
 
     def __init__(self, port: GitDataPort, max_api_gets: int) -> None:
-        self._port = port
+        self._port: Any = port
         self.request_budget = GitHubGetRequestBudget(
             max_api_gets,
             purpose="authoritative V1 MemoryStore write",
@@ -1366,10 +1366,10 @@ class _BudgetedMemoryStorePort:
             ) from None
 
 
-def _budget_v1_memory_store_operation(method):
+def _budget_v1_memory_store_operation(method: Any) -> Any:
     """Give each outer V1 write one budget; nested helpers/retries share it."""
     @wraps(method)
-    def wrapped(self, *args, **kwargs):
+    def wrapped(self: MemoryStore, *args: Any, **kwargs: Any) -> Any:
         if self._operation_port.get() is not None:
             return method(self, *args, **kwargs)
         if not is_network_backed_gitdata_port(self._base_port):
