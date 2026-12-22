@@ -519,7 +519,6 @@ class MemoryAuditor:
         return taxonomy, digest
 
     @staticmethod
-    @staticmethod
     def _validate_chunked_interaction_entries(
         raw: bytes,
         entry_validator: Any,
