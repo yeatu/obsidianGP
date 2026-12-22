@@ -78,7 +78,7 @@ from .github_gitdata import (
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
-    is_network_backed_gitdata_port,
+    capture_network_backed_gitdata_reader,
     _validate_tree_request_budget_chain,
 )
 from .payload_chunk_manifest import (
@@ -488,8 +488,7 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger linked Tree/API budgets require streaming persisted reads"
             )
-        network_backed = is_network_backed_gitdata_port(port)
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        budgeted_reader, network_backed = capture_network_backed_gitdata_reader(port)
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
@@ -1037,13 +1036,11 @@ def _prepare_payload_chunk_refs(
     request_budget = getattr(pair, "_sidecar_read_request_budget", None)
     if request_budget is None:
         request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
-    budgeted_reader = (
-        getattr(read_port, "read_file_streaming_with_budget", None)
-        if read_port is not None
-        else None
-    )
+    if read_port is not None:
+        budgeted_reader, network_backed = capture_network_backed_gitdata_reader(read_port)
+    else:
+        budgeted_reader, network_backed = None, False
     if tree_get_budget is not None:
-        network_backed = is_network_backed_gitdata_port(read_port)
         if (
             type(tree_get_budget) is not GitTreeRequestBudget
             or not callable(budgeted_reader)
@@ -1183,13 +1180,10 @@ def prepare_event_ledger_commit(
             sidecar_tree_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
             sidecar_api_budget = getattr(pair.ordered, "_read_api_request_budget", None)
         if exact_port is not None:
-            budgeted_sidecar_reader = getattr(
-                exact_port,
-                "read_file_streaming_with_budget",
-                None,
+            budgeted_sidecar_reader, network_backed = (
+                capture_network_backed_gitdata_reader(exact_port)
             )
             if sidecar_tree_budget is not None:
-                network_backed = is_network_backed_gitdata_port(exact_port)
                 if (
                     type(sidecar_tree_budget) is not GitTreeRequestBudget
                     or not callable(budgeted_sidecar_reader)
@@ -1215,7 +1209,6 @@ def prepare_event_ledger_commit(
                     **sidecar_kwargs,
                 )
             else:
-                network_backed = is_network_backed_gitdata_port(exact_port)
                 if sidecar_api_budget is not None or network_backed:
                     raise EventLedgerIndexError(
                         "network-backed facet-assignment sidecar reads require linked Tree/API GET budgets"
@@ -5225,8 +5218,7 @@ def empty_event_ledger_pair_for_commit(
         ) from None
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = is_network_backed_gitdata_port(port)
+    budgeted_reader, network_backed = capture_network_backed_gitdata_reader(port)
     if tree_get_budget is None:
         if request_budget is not None or network_backed:
             raise EventLedgerIndexError(
