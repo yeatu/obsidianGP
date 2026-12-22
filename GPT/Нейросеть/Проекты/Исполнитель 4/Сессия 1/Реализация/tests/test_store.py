@@ -1,5 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sqlite3
+from threading import Barrier, Lock, get_ident
 from types import MappingProxyType
 
 import pytest
@@ -4762,3 +4764,84 @@ def test_network_writer_normalizes_budgeted_capability_getter_failures_before_re
 
     assert "untrusted " not in str(exc.value)
     assert port.calls == []
+
+def test_v1_store_budget_context_isolated_between_concurrent_writes_on_one_store():
+    rendezvous = Barrier(2)
+    lock = Lock()
+
+    class ConcurrentBudgetProbePort:
+        network_backed = True
+
+        def __init__(self):
+            self.branch_budgets = []
+            self.read_budgets = []
+            self.commit_calls = 0
+
+        def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+            assert branch == BRANCH
+            with lock:
+                self.branch_budgets.append((get_ident(), request_budget))
+            rendezvous.wait(timeout=5)
+            request_budget.consume()
+            return HEAD_1
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == HEAD_1
+            with lock:
+                self.read_budgets.append(
+                    (get_ident(), request_budget, tree_get_budget)
+                )
+            raise RuntimeError("synthetic stop after concurrent budget capture")
+
+        def commit_files(self, *args, **kwargs):
+            with lock:
+                self.commit_calls += 1
+            raise AssertionError("budget-isolation probe must stop before commit")
+
+    port = ConcurrentBudgetProbePort()
+    store = MemoryStore(port, max_api_gets=16)
+
+    def append(event_id):
+        with pytest.raises(MemoryStoreError, match="exact-path read failed"):
+            store.append_record(
+                sample_interaction(),
+                record_kind="interaction_record",
+                event_id=event_id,
+                actor_type="user",
+                actor_id="owner",
+                created_at="2026-12-09T12:00:00Z",
+                target_type="interaction",
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(append, "session-concurrent-budget-a"),
+            executor.submit(append, "session-concurrent-budget-b"),
+        ]
+        for future in futures:
+            future.result(timeout=10)
+
+    assert len(port.branch_budgets) == 2
+    assert len(port.read_budgets) == 2
+    branch_by_thread = dict(port.branch_budgets)
+    assert len(branch_by_thread) == 2
+    observed_api_budgets = {
+        api_budget for _thread_id, api_budget, _tree_budget in port.read_budgets
+    }
+    assert len(observed_api_budgets) == 2
+    assert observed_api_budgets == set(branch_by_thread.values())
+    for thread_id, api_budget, tree_budget in port.read_budgets:
+        assert branch_by_thread[thread_id] is api_budget
+        assert tree_budget.parent is api_budget
+        assert api_budget.used == 1
+        assert tree_budget.used == 0
+    assert port.commit_calls == 0
+    assert store.port is port
+
