@@ -79,6 +79,7 @@ _MAX_CHUNKS = 50_000
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
 # A valid V1 snapshot has at most one taxonomy snapshot per event, plus core-v1,
 # two root files, and the complete fixed schema bundle.
+_MAX_MEMORY_AUDIT_PATH_BYTES = 32 * 1024 * 1024
 _MAX_MEMORY_AUDIT_PATHS = (
     _MAX_EVENTS
     + _MAX_OBJECTS
@@ -161,6 +162,7 @@ class _BudgetedMemoryAuditPort:
             )
 
         entries: dict[str, GitBlobEntry] = {}
+        total_path_bytes = 0
         try:
             for entry in iterator(
                 commit_sha,
@@ -195,10 +197,21 @@ class _BudgetedMemoryAuditPort:
                     raise MemoryAuditError(
                         "memory audit inventory contains an invalid or duplicate exact-commit entry"
                     )
+                try:
+                    path_size = len(path.encode("utf-8", errors="strict"))
+                except UnicodeEncodeError:
+                    raise MemoryAuditError(
+                        "memory audit inventory contains a non-UTF-8 path"
+                    ) from None
+                if path_size > _MAX_MEMORY_AUDIT_PATH_BYTES - total_path_bytes:
+                    raise MemoryAuditError(
+                        "network-backed memory audit exceeded the configured path-byte inventory limit"
+                    )
                 if len(entries) >= _MAX_MEMORY_AUDIT_PATHS:
                     raise MemoryAuditError(
                         "network-backed memory audit exceeded the configured path inventory limit"
                     )
+                total_path_bytes += path_size
                 entries[path] = entry
         except MemoryAuditError:
             raise
