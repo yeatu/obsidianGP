@@ -2665,7 +2665,7 @@ def test_persisted_bplus_rejects_unlinked_or_overridable_budgets_before_root_rea
         tree_budget = GitTreeRequestBudget(limit=64)
         # Bypass the constructor guard deliberately so the persisted factory,
         # not only the budget constructor, must reject this hostile parent.
-        tree_budget.parent = api_budget
+        object.__setattr__(tree_budget, "parent", api_budget)
     elif budget_factory == "missing_api":
         api_budget = None
         tree_budget = GitTreeRequestBudget(limit=64)
