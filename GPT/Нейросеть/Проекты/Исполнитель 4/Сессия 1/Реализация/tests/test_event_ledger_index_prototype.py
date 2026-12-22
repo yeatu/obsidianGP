@@ -80,6 +80,9 @@ def synthetic_id(number: int) -> str:
 
 
 class LedgerPort(CatalogueIndexReadPort):
+    # This fixture reads immutable in-memory bytes and never performs network I/O.
+    network_backed = False
+
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)
         self.calls: list[tuple[str, str]] = []
@@ -87,6 +90,15 @@ class LedgerPort(CatalogueIndexReadPort):
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self.calls.append((commit_sha, path))
         return self.files.get(path)
+
+
+
+
+
+def test_ledger_port_is_explicitly_classified_as_local() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    assert is_network_backed_gitdata_port(LedgerPort({})) is False
 
 
 def persist_all_nodes(pair: EventLedgerIndexPair) -> dict[str, bytes]:
