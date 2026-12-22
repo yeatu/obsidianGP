@@ -2487,7 +2487,13 @@ def test_v3_writer_appends_entity_revisions_and_relations_with_exact_registry_va
     current_ada = next(item for item in registry["entities"] if item["entity_id"] == ada_id)
     assert current_ada["record_id"] == ada_v2["record_id"]
     assert current_ada["entity"]["preferred_label"] == "Synthetic Ada Lovelace"
-    assert registry["relations"][0]["relation_id"] == relation["body"]["relation"]["relation_id"]
+    relation_edges = reader.list_entity_relations(
+        ada_id,
+        direction="outgoing",
+        commit_sha=linked.commit_sha,
+    )
+    assert relation_edges["match_count"] == 1
+    assert relation_edges["relations"][0]["relation_id"] == relation["body"]["relation"]["relation_id"]
 
     audited = audit_event_ledger_stream(
         port,
