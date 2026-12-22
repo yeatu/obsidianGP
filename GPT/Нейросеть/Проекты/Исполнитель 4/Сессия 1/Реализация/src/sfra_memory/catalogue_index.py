@@ -902,9 +902,13 @@ class PersistentBPlusTree:
                 "linked Tree/API GET budgets require streaming persisted reads"
             )
         if tree_get_budget is None:
-            if request_budget is not None or network_backed:
+            if request_budget is not None:
                 raise CatalogueIndexError(
-                    "network-backed persisted index reads require linked Tree/API GET budgets"
+                    "tree_get_budget must be an exact GitTreeRequestBudget"
+                )
+            if network_backed:
+                raise CatalogueIndexError(
+                    "persisted B+ tree lost its exact linked API/Tree GET budget pair"
                 )
         else:
             if type(tree_get_budget) is not GitTreeRequestBudget:
@@ -917,14 +921,19 @@ class PersistentBPlusTree:
                     ancestor, GitHubGetRequestBudget
                 ):
                     ancestor = ancestor.parent
-                if network_backed or ancestor is not None:
+                if ancestor is not None:
                     raise CatalogueIndexError(
-                        "network-backed persisted index reads require linked Tree/API GET budgets"
+                        "request_budget must be an exact GitHubGetRequestBudget"
                     )
-            elif (
-                type(request_budget) is not GitHubGetRequestBudget
-                or tree_get_budget.parent is not request_budget
-            ):
+                if network_backed:
+                    raise CatalogueIndexError(
+                        "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+                    )
+            elif type(request_budget) is not GitHubGetRequestBudget:
+                raise CatalogueIndexError(
+                    "request_budget must be an exact GitHubGetRequestBudget"
+                )
+            elif tree_get_budget.parent is not request_budget:
                 raise CatalogueIndexError(
                     "Tree GET budget must be parented to the same API GET budget"
                 )
