@@ -383,6 +383,7 @@ class FacetAssignmentLineageIndex:
             GitHubGetRequestBudget,
             GitHubGitDataPort,
             GitTreeRequestBudget,
+            _validate_tree_request_budget_chain,
             is_network_backed_gitdata_port,
         )
 
@@ -400,8 +401,6 @@ class FacetAssignmentLineageIndex:
                     "lineage reader Tree GET budget has an invalid type"
                 )
             try:
-                from .github_gitdata import _validate_tree_request_budget_chain
-
                 _validate_tree_request_budget_chain(tree_get_budget, request_budget)
             except ValueError:
                 raise FacetAssignmentLineageError(
