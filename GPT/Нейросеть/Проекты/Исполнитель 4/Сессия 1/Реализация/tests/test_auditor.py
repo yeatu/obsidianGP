@@ -1195,6 +1195,30 @@ def test_local_memory_audit_bounds_aggregate_path_bytes_before_file_reads(monkey
     assert yielded == 3
 
 
+@pytest.mark.parametrize(
+    "invalid_path",
+    [
+        "memory/v1/events/../catalogue/current.json",
+        "memory/v1/events\\\\entry.json",
+        "memory/v1/events/\\x00entry.json",
+        "memory/v1/events//entry.json",
+    ],
+)
+def test_local_memory_audit_rejects_noncanonical_inventory_paths_before_reads(
+    invalid_path: str,
+) -> None:
+    port = AuditPort()
+
+    def invalid_inventory(commit_sha, prefix="memory/v1/"):
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        yield invalid_path
+
+    port.list_paths = invalid_inventory
+    with pytest.raises(MemoryAuditError, match="memory tree returned an invalid path"):
+        MemoryAuditor(port).audit()
+
+
 def test_network_backed_audit_bounds_path_inventory_during_streaming(monkeypatch):
     from sfra_memory import auditor as auditor_module
 
