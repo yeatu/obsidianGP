@@ -2397,3 +2397,39 @@ def test_event_ledger_exact_read_rejects_bytes_subclasses_before_parser_methods(
         match="exact-commit EventLedger read did not return exact bytes",
     ):
         audit_event_ledger_stream(port, result.commit_sha, page_size=1)
+
+
+def test_v3_payload_inventory_rejects_bytes_subclasses_before_len_or_truthiness() -> None:
+    from sfra_memory.event_ledger_v3_payload_inventory import (
+        EventLedgerV3PayloadInventoryError,
+        _read_inventory_blob,
+    )
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+    class Port:
+        def read_blob_entry(self, _entry):
+            return HostileBytes(b"x")
+
+    entry = GitBlobEntry(
+        commit_sha="a" * 40,
+        path="memory/v1/ledger/v3/payload-chunk-locations/sha256/aa/" + ("b" * 62) + ".json",
+        size=1,
+        blob_sha="c" * 40,
+    )
+    with pytest.raises(
+        EventLedgerV3PayloadInventoryError,
+        match="missing, empty, oversized or inconsistent",
+    ):
+        _read_inventory_blob(
+            Port(),
+            entry,
+            1,
+            maximum_bytes=1024,
+            label="synthetic V3 payload inventory blob",
+        )
