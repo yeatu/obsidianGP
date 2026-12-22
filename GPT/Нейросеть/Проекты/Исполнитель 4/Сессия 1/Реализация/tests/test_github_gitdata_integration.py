@@ -889,7 +889,7 @@ def _seed_fake_memory_commit(fake, commit_sha, tree_sha, file_map):
 
 
 def _fake_git_blob_sha(content):
-    header = f"blob {len(content)}\\x00".encode("ascii")
+    header = f"blob {len(content)}\x00".encode("ascii")
     return hashlib.sha1(header + content).hexdigest()
 
 
