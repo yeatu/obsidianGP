@@ -2522,3 +2522,21 @@ def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_v
         )
     assert port.head == before_head
     assert port.commits == before_commits
+
+    # An idempotent event replay must still validate every current Registry
+    # member at the descendant commit, not just the immutable event/object pair.
+    corrupted_member = b'{"format":"sfra.knowledge-record.v1","record_kind":"entity"}'
+    corrupted_commit = port.commit_files(
+        {second.object_path: corrupted_member},
+        expected_head=third.commit_sha,
+        message="synthetic descendant with corrupt unrelated V3 Registry member",
+        branch=BRANCH,
+    )
+    before_replay_commits = port.commits
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate knowledge catalogue references a missing or corrupt object",
+    ):
+        append_knowledge(entity_a, "store-v3-knowledge-entity-a", "entity")
+    assert port.head == corrupted_commit
+    assert port.commits == before_replay_commits
