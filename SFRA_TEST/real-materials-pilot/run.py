@@ -844,6 +844,8 @@ def require_prior_unfiltered_non_task_hit(
     prior_case,
     observations,
     filtered_candidate_items,
+    filtered_b1_retrieval_items,
+    filtered_w1_retrieval_items,
 ):
     """Prove the exact prior non-task node disappears when task markers are required."""
     prior = observations.get(prior_case)
@@ -872,11 +874,23 @@ def require_prior_unfiltered_non_task_hit(
         raise PilotFailure(case_label + ": prior non-task node was not included in W1")
     if prior.get("selected_content_has_task_marker") is not False:
         raise PilotFailure(case_label + ": prior selected node was not proven free of task markers")
-    current_identities = _verified_content_identities(filtered_candidate_items)
-    if len(current_identities) != len(filtered_candidate_items):
-        raise PilotFailure(case_label + ": filtered SearchVault candidate identity could not be verified")
-    if any(item[:2] == identity[:2] for item in current_identities):
-        raise PilotFailure(case_label + ": literal task-marker filter retained the prior non-task Node ID")
+    filtered_surfaces = (
+        ("SearchVault", filtered_candidate_items),
+        ("B1 retrieval", filtered_b1_retrieval_items),
+        ("W1 retrieval", filtered_w1_retrieval_items),
+    )
+    for surface_label, items in filtered_surfaces:
+        current_identities = _verified_content_identities(items)
+        if len(current_identities) != len(items):
+            raise PilotFailure(
+                case_label + ": filtered " + surface_label
+                + " candidate identity could not be verified"
+            )
+        if any(item[1] == identity[1] for item in current_identities):
+            raise PilotFailure(
+                case_label + ": literal task-marker filter retained the prior non-task Node ID in "
+                + surface_label
+            )
     return identity[0]
 
 
@@ -1516,6 +1530,8 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                         prior_unfiltered_case,
                         unfiltered_observations,
                         candidate_items,
+                        b1_retrieval_items,
+                        w1_retrieval_items,
                     )
                 else:
                     prior_visible_path = require_prior_unfiltered_hit(
@@ -1573,6 +1589,15 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                         prior_marker_visible_path is not None
                     ),
                     "marker_filter_prior_non_task_node_path": prior_marker_visible_path,
+                    "marker_filter_prior_non_task_node_absent_from_search_candidates": (
+                        prior_marker_visible_path is not None
+                    ),
+                    "marker_filter_prior_non_task_node_absent_from_b1_retrieval_candidates": (
+                        prior_marker_visible_path is not None
+                    ),
+                    "marker_filter_prior_non_task_node_absent_from_w1_retrieval_candidates": (
+                        prior_marker_visible_path is not None
+                    ),
                     "b1_included_count": len(included_items),
                     "w1_projected_item_count": len(projected_items),
                     "b1_filter_checked_count": b1_filter_count,

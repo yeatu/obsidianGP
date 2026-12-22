@@ -2161,10 +2161,15 @@ def test_prior_task_marker_filter_requires_same_unfiltered_node_to_disappear() -
         "harry-profile",
         observations,
         [],
+        [],
+        [],
     ) == target
 
 
-def test_prior_task_marker_filter_rejects_same_node_remaining_in_candidates() -> None:
+@pytest.mark.parametrize("remaining_surface", ["SearchVault", "B1", "W1"])
+def test_prior_task_marker_filter_rejects_same_node_remaining_in_any_retrieval_surface(
+    remaining_surface: str,
+) -> None:
     require = _RUNNER_NAMESPACE["require_prior_unfiltered_non_task_hit"]
     target = "персонажи/ученики/Гарри Поттер.md"
     raw_text = "Harry profile without task markers"
@@ -2178,21 +2183,28 @@ def test_prior_task_marker_filter_rejects_same_node_remaining_in_candidates() ->
             "w1_content_status": "included",
         }
     }
-    filtered_candidate = {
+    retained_item = {
         "source_path": target,
         "node_id": identity[1],
         "content_hash": digest,
         "raw_text": raw_text,
     }
+    surfaces = {"SearchVault": [], "B1": [], "W1": []}
+    surfaces[remaining_surface] = [retained_item]
 
-    with pytest.raises(PilotFailure, match="filter retained the prior non-task Node ID"):
+    with pytest.raises(
+        PilotFailure,
+        match="filter retained the prior non-task Node ID in " + remaining_surface,
+    ):
         require(
             "task-marker-filter",
             "same query",
             (),
             "harry-profile",
             observations,
-            [filtered_candidate],
+            surfaces["SearchVault"],
+            surfaces["B1"],
+            surfaces["W1"],
         )
 
 
