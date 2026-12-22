@@ -3054,7 +3054,7 @@ def test_tree_budget_consume_rejects_parent_cycles_before_recursion() -> None:
     assert second.used == 0
 
 
-def test_tree_budget_consume_rejects_cyclic_api_ancestor_without_partial_charge() -> None:
+def test_tree_budget_consume_rejects_cyclic_api_ancestor() -> None:
     api_budget = GitHubGetRequestBudget(limit=4)
     api_budget.parent = api_budget
     tree_budget = GitTreeRequestBudget(limit=4, parent=api_budget)
