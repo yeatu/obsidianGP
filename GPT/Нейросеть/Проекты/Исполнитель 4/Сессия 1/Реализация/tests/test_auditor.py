@@ -1414,3 +1414,57 @@ def test_auditor_preflights_payload_chunk_reference_limit_before_blob_reads(
 
     assert port.reads == []
 
+def test_auditor_hashes_artifact_chunks_without_assembling_the_full_payload() -> None:
+    import tracemalloc
+
+    from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+
+    chunk_values = [
+        bytes([index]) * MAX_BLOB_BYTES
+        for index in range(12)
+    ]
+    content_digest_value = content_digest(b"".join(chunk_values))
+    descriptors = []
+    files = {}
+    for chunk in chunk_values:
+        digest = content_digest(chunk)
+        path = f"memory/v1/artifacts/chunks/{digest.split(':', 1)[1]}.bin"
+        descriptors.append({
+            "path": path,
+            "sha256": digest,
+            "byte_size": len(chunk),
+        })
+        files[path] = chunk
+    total_size = sum(len(chunk) for chunk in chunk_values)
+    del chunk_values
+
+    class LocalPayloadPort:
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            return files.get(path)
+
+    record = {
+        "payload": {
+            "media_type": "application/octet-stream",
+            "sha256": content_digest_value,
+            "byte_size": total_size,
+            "parts": descriptors,
+        }
+    }
+
+    tracemalloc.start()
+    try:
+        paths = MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=LocalPayloadPort(),
+            namespace="artifacts",
+        )
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert len(paths) == 12
+    # The 6 MiB fixture bytes are allocated before tracing. A whole-payload
+    # join would add another 6 MiB peak; incremental hashing stays far below it.
+    assert peak < 2 * 1024 * 1024
+
