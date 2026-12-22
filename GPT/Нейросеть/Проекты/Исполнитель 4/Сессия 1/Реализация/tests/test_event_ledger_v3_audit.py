@@ -2475,3 +2475,39 @@ def test_public_v3_local_audit_lazily_captures_budgeted_reader_after_bootstrap()
     assert report.event_count == 1
     assert port.budget_reader_getter_reads == 1
     assert port.budgeted_reads
+
+def test_public_v3_local_audit_does_not_resolve_missing_budget_reader_twice():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class ExplicitLocalV3PortWithoutBudgetedReader:
+        network_backed = False
+
+        def __init__(self):
+            self.budget_reader_getter_reads = 0
+
+        def read_file(self, commit_sha, path):
+            return delegate.read_file_streaming(commit_sha, path)
+
+        def read_file_streaming(self, commit_sha, path):
+            return delegate.read_file_streaming(commit_sha, path)
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budget_reader_getter_reads += 1
+            if self.budget_reader_getter_reads > 1:
+                raise AssertionError("V3 budget reader capability was resolved more than once")
+            return None
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalV3PortWithoutBudgetedReader()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="v3 EventLedger auditing requires read_file_streaming_with_budget",
+    ):
+        audit_event_ledger_stream(port, result.commit_sha, page_size=1)
+
+    assert port.budget_reader_getter_reads == 1
