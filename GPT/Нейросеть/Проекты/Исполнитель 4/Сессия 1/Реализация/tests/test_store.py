@@ -5236,6 +5236,55 @@ def test_v1_writer_explicit_network_marker_wins_over_local_marker() -> None:
     assert port.budgeted_reads
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v1_writer_malformed_network_markers_fail_closed_before_unbudgeted_io(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.unbudgeted_calls: list[str] = []
+
+        def branch_head(self, branch=BRANCH):
+            self.unbudgeted_calls.append("branch_head")
+            return "a" * 40
+
+        def read_file(self, commit_sha: str, path: str):
+            self.unbudgeted_calls.append(path)
+            return None
+
+        def commit_files(self, updates, **kwargs):
+            self.unbudgeted_calls.append("commit_files")
+            return "b" * 40
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed V1 writes require budget-aware branch-head and exact-path readers",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-malformed-network-marker",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T11:13:00Z",
+            target_type="interaction",
+        )
+
+    assert port.unbudgeted_calls == []
+
+
 def test_v1_writer_rejects_unmarked_blob_capability_without_shared_budget_before_reads() -> None:
     delegate = FakeGitDataPort()
 
