@@ -91,3 +91,31 @@ def test_worker_checkout_pins_event_sha_and_excludes_persisted_state():
     assert "git -c core.quotePath=false sparse-checkout list" in worker_job
     assert 'grep -Fxq "ГП"' in worker_job
     assert "W1_SOURCE_SHA_AND_STATE_GUARDS=PASSED" in worker_job
+
+
+def test_manual_source_pilot_checkout_is_anchored_to_exact_vault_scope():
+    workflow = (
+        _repo_root() / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
+    ).read_text(encoding="utf-8")
+    source_checkout = workflow.index(
+        "- name: Check out canonical source at the exact source SHA"
+    )
+    verify_checkout = workflow.index(
+        "- name: Verify pinned code and source checkouts",
+        source_checkout,
+    )
+    source_step = workflow[source_checkout:verify_checkout]
+    verify_step = workflow[verify_checkout:workflow.index(
+        "- name: Run real-materials pilot", verify_checkout
+    )]
+
+    assert "sparse-checkout: |\\n            /ГП/" in source_step
+    assert "sparse-checkout-cone-mode: false" in source_step
+    assert 'source_sparse_paths="$(git -C source-checkout sparse-checkout list)"' in verify_step
+    assert 'test "$source_sparse_paths" = "/ГП/"' in verify_step
+    assert (
+        "find source-checkout -mindepth 1 -maxdepth 1 ! -name .git ! -name ГП -print -quit"
+        in verify_step
+    )
+    assert 'test -z "$unexpected_source_entries"' in verify_step
+    assert 'test ! -e "source-checkout/sfra-state"' in verify_step
