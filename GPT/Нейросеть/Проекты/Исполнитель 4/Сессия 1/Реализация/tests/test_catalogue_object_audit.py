@@ -266,6 +266,31 @@ def test_audit_catalogue_objects_local_adapter_skips_unavailable_network_capabil
     assert len(port.reads) >= 1
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_catalogue_object_audit_malformed_network_markers_fail_closed_before_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = populated_fixture()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="network-backed catalogue object audit requires a linked API/Tree GET budget pair",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT, page_size=2)
+
+    assert port.reads == []
+
+
 def test_audit_catalogue_objects_reconciles_all_four_families_at_exact_commit() -> None:
     port = populated_fixture()
 
