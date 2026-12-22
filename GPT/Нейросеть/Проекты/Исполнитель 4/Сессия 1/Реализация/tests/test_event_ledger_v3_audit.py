@@ -10,7 +10,9 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.github_gitdata import GitBlobEntry
 from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexError,
+    EventLedgerIndexPair,
     EventLedgerStreamAuditError,
     _open_event_ledger_audit_indexes,
     _validate_payload_inventory_mode,
@@ -2551,3 +2553,111 @@ def test_event_ledger_stream_treats_unmarked_blob_capabilities_as_network_before
         )
 
     assert port.io_calls == []
+
+
+def test_event_ledger_pair_from_root_descriptor_snapshots_dynamic_reader_once() -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    snapshot = delegate.snapshots[result.commit_sha]
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    root_bytes = snapshot[head["root_path"]]
+
+    class DynamicBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.reader_getter_reads = 0
+            self.read_paths: list[str] = []
+
+        def __getattr__(self, name):
+            if name in {
+                "network_backed",
+                "is_network_backed",
+                "branch_head_with_budget",
+            }:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.reader_getter_reads += 1
+                if self.reader_getter_reads > 1:
+                    raise RuntimeError("budgeted reader descriptor was resolved twice")
+                return self._read_file_streaming_with_budget
+            return getattr(delegate, name)
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            assert commit_sha == result.commit_sha
+            tree_get_budget.consume()
+            self.read_paths.append(path)
+            return delegate.read_file_streaming(commit_sha, path)
+
+    port = DynamicBudgetedReaderPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=128,
+        purpose="direct EventLedger root reader snapshot regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="direct EventLedger root reader snapshot regression",
+        parent=api_budget,
+    )
+
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        result.commit_sha,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert pair.event_count == 1
+    assert port.reader_getter_reads == 1
+    assert port.read_paths
+    assert tree_budget.used == len(port.read_paths)
+    assert api_budget.used == tree_budget.used
+
+
+def test_event_ledger_pair_from_root_descriptor_explicit_local_port_skips_network_probes() -> None:
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    snapshot = delegate.snapshots[result.commit_sha]
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    root_bytes = snapshot[head["root_path"]]
+
+    class ExplicitLocalPort:
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def __getattr__(self, name):
+            if name in {
+                "read_file_streaming_with_budget",
+                "iter_file_entries",
+                "read_blob_entry",
+                "branch_head_with_budget",
+            }:
+                raise AssertionError("explicit local marker must skip network-only capability probes")
+            if name == "read_file":
+                def read_file(commit_sha: str, path: str):
+                    self.read_paths.append(path)
+                    return delegate.read_file(commit_sha, path)
+                return read_file
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPort()
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        result.commit_sha,
+        root_bytes,
+    )
+
+    assert pair.event_count == 1
+    assert port.read_paths
