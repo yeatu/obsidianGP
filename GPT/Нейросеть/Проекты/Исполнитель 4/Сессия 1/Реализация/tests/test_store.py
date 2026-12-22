@@ -5548,3 +5548,87 @@ def test_record_writers_avoid_caller_controlled_instance_class_hooks(
     assert hostile_record.lookups
     assert all(type(key) is str for key in hostile_record.lookups)
     assert port.commits == 1
+
+
+
+
+def test_v2_writer_treats_malformed_local_network_marker_as_network_capable() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    port.is_network_backed = 1
+    port.read_file_streaming_with_budget = None
+    port.branch_head_with_budget = None
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-malformed-network-marker",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T13:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+    assert port.budgeted_branch_head_reads == []
+
+
+def test_v2_writer_rejects_hostile_bytes_from_existing_payload_chunk_before_size_or_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    record = sample_interaction("transcript-" + ("x" * 600_000))
+    first = store.append_interaction_record_v2(
+        record,
+        event_id="v2-hostile-existing-chunk-first",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T12:00:00Z",
+    )
+    stored = json.loads(port.snapshots[first.commit_sha][first.object_path])
+    chunk_path = stored["transcript_payload"]["parts"][0]["path"]
+    original_reader = port.read_file
+
+    class HostileChunkBytes(bytes):
+        def __len__(self):
+            raise AssertionError("hostile V2 chunk __len__ executed")
+
+        def __bool__(self):
+            raise AssertionError("hostile V2 chunk __bool__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile V2 chunk decode executed")
+
+        def __eq__(self, other):
+            raise AssertionError("hostile V2 chunk __eq__ executed")
+
+    def hostile_reader(commit_sha, exact_path):
+        raw = original_reader(commit_sha, exact_path)
+        if exact_path == chunk_path and raw is not None:
+            return HostileChunkBytes(raw)
+        return raw
+
+    monkeypatch.setattr(port, "read_file", hostile_reader)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="GitData adapter read did not return exact bytes",
+    ):
+        store.append_interaction_record_v2(
+            record,
+            event_id="v2-hostile-existing-chunk-second",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:01:00Z",
+        )
+
+    assert port.commits == 1
+    assert port.head == first.commit_sha
