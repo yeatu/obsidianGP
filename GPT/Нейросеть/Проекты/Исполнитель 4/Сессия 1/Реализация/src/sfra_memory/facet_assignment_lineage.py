@@ -153,7 +153,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             if in_string:
                 if escaped:
                     escaped = False
-                elif character == "\\\\":
+                elif character == "\\":
                     escaped = True
                 elif character == '"':
                     in_string = False
