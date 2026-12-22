@@ -2399,6 +2399,58 @@ def test_event_ledger_exact_read_rejects_bytes_subclasses_before_parser_methods(
         audit_event_ledger_stream(port, result.commit_sha, page_size=1)
 
 
+@pytest.mark.parametrize("capability", ["iter_file_entries", "read_blob_entry"])
+def test_event_ledger_treats_unmarked_blob_capability_snapshot_as_network_before_reads(
+    capability: str,
+) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class UnmarkedBlobCapabilityPort:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.capability_lookups = 0
+
+        def __getattr__(self, name):
+            # No network marker and no budget-aware exact reader/branch head.
+            # The selected immutable Tree/blob capability is the only signal.
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name in {"read_file_streaming_with_budget", "branch_head_with_budget"}:
+                return None
+            if name == capability:
+                self.capability_lookups += 1
+                if self.capability_lookups > 1:
+                    raise RuntimeError("capability was queried more than once")
+                return lambda *_args, **_kwargs: None
+            if name in {"iter_file_entries", "read_blob_entry"}:
+                return None
+            value = getattr(delegate, name)
+            if callable(value):
+                def tracked(*args, **kwargs):
+                    self.calls.append(name)
+                    return value(*args, **kwargs)
+                return tracked
+            return value
+
+    port = UnmarkedBlobCapabilityPort()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed EventLedger auditing requires read_file_streaming_with_budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+        )
+
+    # The captured Tree/blob capability is enough to classify this unmarked
+    # adapter as network-backed. It is rejected before branch, path or blob IO.
+    assert port.capability_lookups == 1
+    assert port.calls == []
+
+
 @pytest.mark.parametrize(
     "capability",
     (
