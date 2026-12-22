@@ -396,3 +396,9 @@ The hidden-HTML false-acceptance finding on W1 pilot PR #1648 is implemented in 
 - The read-only manual pilot has not been evidenced on a current-main/source-SHA pair. `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain unverified. No production worker activation, live Issue processing, Vault write or memory migration is claimed.
 
 Queued checks are not passes. Only results attached to the exact HEAD named above may update its status.
+
+## Production IssueReader race closure — 22 December 2026
+
+[PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) advanced to exact HEAD `488349ea28a4067801d2faf2c0d584a017570b92`. A final GET-to-GET title race was identified after the outer execution-edge check: `IssueWorkerCore` performs its own `IssueReaderPort.read_issue()`. The production composition now passes `_GuardedProductionIssueReader` as that exact reader, revalidating the live Issue number and reserved synthetic-title exclusion on the response consumed by the core. On a forbidden title/identity it preserves the live body but supplies an inadmissible title, allowing the core's normal digest binding and terminal `REJECTED` status path to complete before SearchVault/ReadSource. A regression uses the real `IssueWorkerCore` and simulates a retitle on the third REST read; it expects `STARTED → REJECTED` and no application call.
+
+Exact-head fixture #51004280824 and synthetic round-trip #51004281118 are **PENDING**. Read-only pilot #51004280815 is **QUEUED**; its PR-event `real-materials-pilot` job is **SKIPPED**. This patch is not yet validated by CI and does not establish live-source acceptance or production activation.
