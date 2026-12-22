@@ -2988,6 +2988,8 @@ def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> 
 
 
 def test_v3_cardinality_one_releases_rejected_proposal_for_new_value() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
@@ -3065,8 +3067,21 @@ def test_v3_cardinality_one_releases_rejected_proposal_for_new_value() -> None:
     assert port.head == appended.commit_sha
     assert port.commits == 3
 
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.facet_assignment_events_verified == 3
+
 
 def test_v3_cardinality_one_allows_non_overlapping_windows_and_still_rejects_overlap() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
@@ -3100,6 +3115,17 @@ def test_v3_cardinality_one_allows_non_overlapping_windows_and_still_rejects_ove
 
     assert first_result.sequence == 1
     assert adjacent_result.sequence == 2
+
+    audited = audit_event_ledger_stream(
+        port,
+        adjacent_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.facet_assignment_events_verified == 2
 
     overlapping = _v3_assignment_with_taxonomy(
         taxonomy_sha,
