@@ -177,3 +177,11 @@ Current PR #1640 exact HEAD: `ba37d5ae9c22178b0065b895e12a98d5176ba9f9`.
 - `github_worker.py` has no reference to the synthetic parser or preparer; a contract test enforces this isolation.
 - Exact-head runs [#50987629947](https://github.com/yeatu/obsidianGP/actions/runs/50987629947) (synthetic round-trip) and [#50987629779](https://github.com/yeatu/obsidianGP/actions/runs/50987629779) (fixture suite) are **PENDING**; [#50987629818](https://github.com/yeatu/obsidianGP/actions/runs/50987629818) is **QUEUED** and correctly skips its actual real-materials job for a PR event.
 - The production worker remains dormant unless its existing gate is satisfied. No setting change, manual source read, Vault mutation or Gateway work has been performed.
+
+
+### Latest exact-head status — 22 December 2026
+
+- Current PR #1640 HEAD: `bf932e7a888b0027c486cc6fcb216b0168380246`.
+- Production parser rejection is now tested against a port that throws on both `list_comments()` and `create_comment()`, proving the reserved synthetic title is rejected before ledger read/write.
+- Exact-head synthetic round-trip #50988011148 and Web adapter fixture #50988011249 are **PENDING**. Read-only pilot harness #50988011304 is **QUEUED**; the actual real-materials job is skipped for this PR event.
+- No current exact-head pass, live-source acceptance, production worker execution or Gateway implementation is claimed.
