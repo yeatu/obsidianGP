@@ -1112,3 +1112,84 @@ def test_lineage_network_classification_does_not_read_untrusted_class_attribute(
             root_bytes,
         )
 
+
+
+def test_lineage_root_open_reuses_one_captured_budgeted_reader_across_all_trees() -> None:
+    index = make_index()
+    assignment_id = sha(b"snapshot-lineage-assignment-id")
+    event_sha = sha(b"snapshot-lineage-event")
+    assignment_sha = sha(b"snapshot-lineage-assignment")
+    group_key = facet_assignment_cardinality_group_key(
+        "entity",
+        "entity-snapshot",
+        "role",
+    )
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+        cardinality_group_key=group_key,
+    )
+    delegate = MemoryPort()
+    root_bytes, _root_sha = persist(index, delegate)
+
+    class OneShotBudgetedPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.lookups = 0
+            self.read_calls: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.lookups += 1
+            if self.lookups > 1:
+                raise AssertionError("budgeted reader descriptor was resolved twice")
+            return self._read_file_with_budget
+
+        def _read_file_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.read_calls.append(path)
+            tree_get_budget.consume()
+            request_budget.consume()
+            return delegate.read_file(commit_sha, path)
+
+        def read_file(self, commit_sha, path):
+            return delegate.read_file(commit_sha, path)
+
+        def read_file_streaming(self, commit_sha, path):
+            return delegate.read_file(commit_sha, path)
+
+    port = OneShotBudgetedPort()
+    api_budget = GitHubGetRequestBudget(40, purpose="lineage snapshot test")
+    tree_budget = GitTreeRequestBudget(
+        40,
+        purpose="lineage snapshot test",
+        parent=api_budget,
+    )
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    reference = reopened.verify_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+
+    assert reference.assignment_sha256 == assignment_sha
+    assert port.lookups == 1
+    assert port.read_calls
+    assert tree_budget.used == api_budget.used
+
