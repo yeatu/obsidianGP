@@ -190,3 +190,24 @@ Current PR #1640 exact HEAD: `ba37d5ae9c22178b0065b895e12a98d5176ba9f9`.
 ### Synthetic title drift guard — 22 December 2026
 
 PR #1640 exact HEAD is `89875c5c1b0f545a9712f6bc581763d0e7dd1629`. A static contract regression now ties the reserved title string across the workflow expression, parser constant and probe constant, and asserts the production worker does not reference the synthetic parser or preparer. Exact-head fixture #50988152714 and synthetic round-trip #50988152654 are **PENDING**; harness #50988152730 is **QUEUED**, with its real-materials job skipped for this PR event. No exact-head pass, live-source acceptance, worker activation or Gateway work is claimed.
+
+
+## Runtime integration order — 22 December 2026
+
+The current W1 pilot branch does not contain the two runtime dependency branches:
+
+| Surface | PR / exact HEAD | Current exact-head evidence |
+|---|---|---|
+| E2 canonical source paths | #1641 / `0bcc1dc665668856676bd58b1435157b2eee4474` | 7 applicable workflows successful; PR-event real-materials job skipped; independent review outstanding |
+| B1 required context and filters | #1637 / `f65a2ded29f4b51793e5ae1c6e897ab9e47f527d` | 7 applicable workflows successful; PR-event real-materials job skipped; independent review outstanding |
+| W1 full-corpus/semantic pilot | #1648 / `3c01098c0ac172d11db406f73f8faecc803ce147` | Draft; 78 commits ahead / 10 behind E2 and 78 ahead / 15 behind B1; exact-head harness queued; open hidden-HTML false-acceptance review comment |
+| Production synthetic-title isolation | #1640 / `89875c5c1b0f545a9712f6bc581763d0e7dd1629` | Exact-head fixture/synthetic runs pending; harness queued; PR open |
+
+Required order:
+1. Independently review and integrate E2 #1641 and B1 #1637 into canonical `main` (with the approved source-path and dependency semantics intact).
+2. Restack/rebase #1648 on the resulting `main`, then rerun the exact-head harness and resolve its open semantic visibility finding before acceptance.
+3. Integrate the production synthetic-title isolation only after its current exact-head CI is green and it has independent review. This is a dormant guard; do not activate the production variable as part of this sequence.
+4. Trigger the separate manual read-only pilot only against one explicit canonical `main` SHA after the above runtime tree is integrated. The pull-request event intentionally skips `real-materials-pilot`; its harness result is not live-source acceptance.
+5. Treat production activation as a separate, explicitly authorized change after review of the read-only pilot output.
+
+The individual green E2/B1 workflows validate their isolated PR heads. They do not prove that the divergent W1 pilot branch is tested against those runtime revisions. No Gateway implementation or live Vault write is in this plan.
