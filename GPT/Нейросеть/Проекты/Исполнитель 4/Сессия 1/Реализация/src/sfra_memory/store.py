@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
 from importlib.resources import files as resource_files
 import hashlib
 import json
