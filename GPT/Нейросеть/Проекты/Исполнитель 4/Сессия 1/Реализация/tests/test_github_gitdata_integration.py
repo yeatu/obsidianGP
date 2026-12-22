@@ -4003,7 +4003,7 @@ def test_capture_network_reader_respects_explicit_local_marker_without_extra_pro
 
     assert reader is None
     assert network_backed is False
-    assert port.budgeted_reader_lookups == 1
+    assert port.budgeted_reader_lookups == 0
     assert port.forbidden_lookups == 0
 
 
@@ -4214,3 +4214,31 @@ def test_gitdata_exact_path_reader_requires_api_budget_for_commit_tree_and_blob_
     # GETs. Reject the incomplete budget pair before any request is made.
     assert tree_budget.used == 0
     assert fake.calls == []
+
+
+def test_capture_network_reader_can_capture_local_budgeted_reader_when_tree_budgeted() -> None:
+    from sfra_memory.github_gitdata import capture_network_backed_gitdata_reader
+
+    class ExplicitLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            return self._budgeted_reader
+
+        def _budgeted_reader(self, *_args, **_kwargs):
+            return b"local"
+
+    port = ExplicitLocalPort()
+    reader, network_backed = capture_network_backed_gitdata_reader(
+        port,
+        require_budgeted_reader=True,
+    )
+
+    assert callable(reader)
+    assert network_backed is False
+    assert port.budgeted_reader_lookups == 1
