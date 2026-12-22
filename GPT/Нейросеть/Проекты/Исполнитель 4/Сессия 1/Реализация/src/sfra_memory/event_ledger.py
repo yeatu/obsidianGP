@@ -2173,10 +2173,43 @@ def audit_event_ledger_stream(
     )
 
     budgeted_exact_read = read_port_capability("read_file_streaming_with_budget")
+    branch_head_with_budget_capability = read_port_capability("branch_head_with_budget")
     entry_iterator_capability = read_port_capability("iter_file_entries")
     blob_reader_capability = read_port_capability("read_blob_entry")
     iter_paths_capability = read_port_capability("iter_paths")
-    network_backed = is_network_backed_gitdata_port(port)
+
+    # Classify network access from the same capability/marker snapshot used
+    # below. Re-querying adapter properties through the shared classifier
+    # could see a different value and accidentally turn an immutable blob
+    # interface into an unbudgeted local fallback.
+    if isinstance(port, GitHubGitDataPort):
+        network_backed = True
+    else:
+        try:
+            network_markers = (
+                getattr(port, "network_backed", None),
+                getattr(port, "is_network_backed", None),
+            )
+        except Exception:
+            # An unreadable marker cannot prove that an adapter is local.
+            network_backed = True
+        else:
+            if any(value is True for value in network_markers):
+                network_backed = True
+            elif any(value is False for value in network_markers):
+                # Explicit local adapters may expose the same iterator/blob
+                # methods for synthetic accounting without issuing REST GETs.
+                network_backed = False
+            else:
+                network_backed = any(
+                    capability is not None
+                    for capability in (
+                        budgeted_exact_read,
+                        branch_head_with_budget_capability,
+                        entry_iterator_capability,
+                        blob_reader_capability,
+                    )
+                )
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     # Only network-backed adapters issue GitHub REST GETs. A local adapter
