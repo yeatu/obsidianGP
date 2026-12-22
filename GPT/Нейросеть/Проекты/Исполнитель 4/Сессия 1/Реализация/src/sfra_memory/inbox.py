@@ -52,6 +52,108 @@ def _inbox_directory_signature(
     )
 
 
+def _verify_inbox_root_chain(
+    root_chain: tuple[int, ...],
+    root_components: tuple[str, ...],
+    root_chain_identities: tuple[tuple[int, int], ...],
+) -> os.stat_result:
+    """Verify every path component still names the directory opened beneath its parent FD."""
+    if (
+        len(root_chain) != len(root_components) + 1
+        or len(root_chain_identities) != len(root_components)
+    ):
+        raise InboxPlanError("inbox root path changed or is unsafe")
+
+    named_root: os.stat_result | None = None
+    for index, name in enumerate(root_components):
+        try:
+            opened = os.fstat(root_chain[index + 1])
+            named = os.stat(
+                name,
+                dir_fd=root_chain[index],
+                follow_symlinks=False,
+            )
+        except OSError:
+            raise InboxPlanError("inbox root path changed or is unsafe") from None
+        expected_identity = root_chain_identities[index]
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or not stat.S_ISDIR(named.st_mode)
+            or stat.S_ISLNK(named.st_mode)
+            or (opened.st_dev, opened.st_ino) != expected_identity
+            or (named.st_dev, named.st_ino) != expected_identity
+        ):
+            raise InboxPlanError("inbox root path changed or is unsafe")
+        named_root = named
+
+    if named_root is None:
+        try:
+            return os.fstat(root_chain[-1])
+        except OSError:
+            raise InboxPlanError("inbox root path changed or is unsafe") from None
+    return named_root
+
+
+def _open_inbox_root_chain(
+    root: Path,
+) -> tuple[int, tuple[int, ...], tuple[str, ...], tuple[tuple[int, int], ...]]:
+    """Open an absolute inbox path one no-follow directory component at a time."""
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_flags |= getattr(os, "O_NONBLOCK", 0)
+    anchor = root.anchor or os.path.sep
+    components = tuple(part for part in root.parts if part != root.anchor)
+    descriptors: list[int] = []
+    identities: list[tuple[int, int]] = []
+
+    try:
+        try:
+            descriptors.append(os.open(anchor, directory_flags))
+        except OSError:
+            raise InboxPlanError("inbox root is missing or unsafe") from None
+
+        for name in components:
+            try:
+                child_descriptor = os.open(
+                    name,
+                    directory_flags,
+                    dir_fd=descriptors[-1],
+                )
+            except OSError:
+                raise InboxPlanError("inbox root changed or is unavailable") from None
+            descriptors.append(child_descriptor)
+            try:
+                opened = os.fstat(child_descriptor)
+                named = os.stat(
+                    name,
+                    dir_fd=descriptors[-2],
+                    follow_symlinks=False,
+                )
+            except OSError:
+                raise InboxPlanError("inbox root changed or is unavailable") from None
+            identity = (opened.st_dev, opened.st_ino)
+            if (
+                not stat.S_ISDIR(opened.st_mode)
+                or not stat.S_ISDIR(named.st_mode)
+                or stat.S_ISLNK(named.st_mode)
+                or (named.st_dev, named.st_ino) != identity
+            ):
+                raise InboxPlanError("inbox root changed or is unavailable")
+            identities.append(identity)
+
+        chain = tuple(descriptors)
+        component_tuple = tuple(components)
+        identity_tuple = tuple(identities)
+        _verify_inbox_root_chain(chain, component_tuple, identity_tuple)
+        return descriptors[-1], chain, component_tuple, identity_tuple
+    except Exception:
+        for descriptor in reversed(descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        raise
+
+
 @dataclass(frozen=True, slots=True)
 class InboxPlan:
     """Bounded list of pending request paths and explicitly rejected IDs."""
@@ -146,11 +248,13 @@ def _iter_inbox_tree_entries(root_descriptor: int) -> Any:
 
 def _read_bounded_rejection_text(
     relative_path: str,
-    inbox_root: Path,
     expected_root_identity: tuple[int, int],
     expected_rejections_identity: tuple[int, int],
     expected_file_signature: tuple[int, int, int, int, int, int, int],
     root_descriptor: int,
+    root_chain: tuple[int, ...],
+    root_components: tuple[str, ...],
+    root_chain_identities: tuple[tuple[int, int], ...],
 ) -> str:
     """Read one rejection record beneath a pinned inbox-root directory."""
     def metadata_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
@@ -179,7 +283,11 @@ def _read_bounded_rejection_text(
 
     try:
         opened_root = os.fstat(root_descriptor)
-        named_root = inbox_root.lstat()
+        named_root = _verify_inbox_root_chain(
+            root_chain,
+            root_components,
+            root_chain_identities,
+        )
     except OSError:
         raise InboxPlanError(
             "inbox root changed or is unavailable during rejection read"
@@ -306,7 +414,11 @@ def _read_bounded_rejection_text(
                 follow_symlinks=False,
             )
             opened_root_after = os.fstat(root_descriptor)
-            root_named_after = inbox_root.lstat()
+            root_named_after = _verify_inbox_root_chain(
+                root_chain,
+                root_components,
+                root_chain_identities,
+            )
         except OSError:
             raise InboxPlanError(
                 "rejection record or inbox root changed during bounded read"
@@ -353,20 +465,24 @@ def _read_bounded_rejection_text(
 def _load_rejection(
     relative_path: str,
     expected_id: str,
-    inbox_root: Path,
     expected_root_identity: tuple[int, int],
     expected_rejections_identity: tuple[int, int],
     expected_file_signature: tuple[int, int, int, int, int, int, int],
     root_descriptor: int,
+    root_chain: tuple[int, ...],
+    root_components: tuple[str, ...],
+    root_chain_identities: tuple[tuple[int, int], ...],
 ) -> dict[str, Any]:
     try:
         raw = _read_bounded_rejection_text(
             relative_path,
-            inbox_root,
             expected_root_identity,
             expected_rejections_identity,
             expected_file_signature,
             root_descriptor,
+            root_chain,
+            root_components,
+            root_chain_identities,
         )
         value = json.loads(
             raw,
@@ -432,17 +548,6 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     request and a distinct replacement request that is present and not rejected.
     """
     root = Path(inbox_root).absolute()
-    for parent in (root, *root.parents):
-        if parent.is_symlink():
-            raise InboxPlanError("inbox root path must not contain symlinks")
-    try:
-        root_metadata = root.lstat()
-    except OSError:
-        raise InboxPlanError("inbox v1 root is missing or unsafe") from None
-    if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
-        raise InboxPlanError("inbox v1 root is missing or unsafe")
-    expected_root_identity = (root_metadata.st_dev, root_metadata.st_ino)
-    expected_root_signature = _inbox_directory_signature(root_metadata)
     if (
         not _OS_OPEN_SUPPORTS_DIR_FD
         or not _OS_STAT_SUPPORTS_DIR_FD
@@ -452,38 +557,43 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     ):
         raise InboxPlanError("safe descriptor-relative inbox traversal is unavailable")
 
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    directory_flags |= getattr(os, "O_NONBLOCK", 0)
-    try:
-        root_descriptor = os.open(root, directory_flags)
-    except OSError:
-        raise InboxPlanError("inbox root changed or is unavailable") from None
+    root_descriptor, root_chain, root_components, root_chain_identities = (
+        _open_inbox_root_chain(root)
+    )
     try:
         opened_root = os.fstat(root_descriptor)
-        named_root = root.lstat()
+        named_root = _verify_inbox_root_chain(
+            root_chain,
+            root_components,
+            root_chain_identities,
+        )
+        expected_root_identity = (opened_root.st_dev, opened_root.st_ino)
+        expected_root_signature = _inbox_directory_signature(opened_root)
         if (
             not stat.S_ISDIR(opened_root.st_mode)
-            or _inbox_directory_signature(opened_root) != expected_root_signature
-            or stat.S_ISLNK(named_root.st_mode)
-            or not stat.S_ISDIR(named_root.st_mode)
             or _inbox_directory_signature(named_root) != expected_root_signature
         ):
             raise InboxPlanError("inbox root changed or is unavailable")
         return _build_inbox_plan_from_root(
-            root,
             root_descriptor,
             expected_root_identity,
             expected_root_signature,
+            root_chain,
+            root_components,
+            root_chain_identities,
         )
     finally:
-        os.close(root_descriptor)
+        for descriptor in reversed(root_chain):
+            os.close(descriptor)
 
 
 def _build_inbox_plan_from_root(
-    root: Path,
     root_descriptor: int,
     expected_root_identity: tuple[int, int],
     expected_root_signature: tuple[int, int, int, int, int, int, int],
+    root_chain: tuple[int, ...],
+    root_components: tuple[str, ...],
+    root_chain_identities: tuple[tuple[int, int], ...],
 ) -> InboxPlan:
     requests: dict[str, str] = {}
     rejection_paths: dict[str, str] = {}
@@ -569,11 +679,13 @@ def _build_inbox_plan_from_root(
         rejection = _load_rejection(
             path,
             request_id,
-            root,
             expected_root_identity,
             directory_identities.get("rejections", (0, 0)),
             file_identities[path],
             root_descriptor,
+            root_chain,
+            root_components,
+            root_chain_identities,
         )
         rejections[request_id] = rejection
 
@@ -591,7 +703,11 @@ def _build_inbox_plan_from_root(
     )
     try:
         opened_root_before_return = os.fstat(root_descriptor)
-        root_before_return = root.lstat()
+        root_before_return = _verify_inbox_root_chain(
+            root_chain,
+            root_components,
+            root_chain_identities,
+        )
     except OSError:
         raise InboxPlanError("inbox root changed during plan construction") from None
     if (
@@ -683,7 +799,11 @@ def _build_inbox_plan_from_root(
         # The inventory check alone leaves a race while tombstones are opened.
         try:
             final_root_fd = os.fstat(root_descriptor)
-            final_root_named = root.lstat()
+            final_root_named = _verify_inbox_root_chain(
+                root_chain,
+                root_components,
+                root_chain_identities,
+            )
             if (
                 not stat.S_ISDIR(final_root_fd.st_mode)
                 or _inbox_directory_signature(final_root_fd) != expected_root_signature
@@ -715,9 +835,6 @@ def _build_inbox_plan_from_root(
     finally:
         for directory_descriptor in directory_descriptors.values():
             os.close(directory_descriptor)
-    for parent in (root, *root.parents):
-        if parent.is_symlink():
-            raise InboxPlanError("inbox root changed during plan construction")
     return InboxPlan(
         pending_requests=pending,
         rejected_request_ids=tuple(sorted(rejections)),
