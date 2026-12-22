@@ -32,6 +32,7 @@ from sfra_memory.github_gitdata import (
     BranchConflict,
     GitDataError,
     GitHubGetRequestBudget,
+    GitTreeRequestBudget,
     GitHubGitDataPort,
     MEMORY_BRANCH,
     MEMORY_ROOT,
