@@ -5128,6 +5128,80 @@ def test_v2_writer_treats_unmarked_blob_capability_as_network_before_local_reads
     assert delegate.budgeted_reads == []
 
 
+def test_v2_network_writer_skips_unused_legacy_and_inventory_capability_getters() -> None:
+    class BudgetedOnlyNetworkPort(_BudgetedNetworkFakeGitDataPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.unused_lookups = {
+                "read_file_streaming": 0,
+                "read_file": 0,
+                "iter_file_entries": 0,
+                "read_blob_entry": 0,
+            }
+
+        def _reject_unused(self, name: str):
+            self.unused_lookups[name] += 1
+            raise AssertionError(
+                f"unused network V2 capability was resolved: {name}"
+            )
+
+        @property
+        def read_file_streaming(self):
+            return self._reject_unused("read_file_streaming")
+
+        @property
+        def read_file(self):
+            return self._reject_unused("read_file")
+
+        @property
+        def iter_file_entries(self):
+            return self._reject_unused("iter_file_entries")
+
+        @property
+        def read_blob_entry(self):
+            return self._reject_unused("read_blob_entry")
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.api_budgets.append(request_budget)
+            self.tree_budgets.append(tree_get_budget)
+            self.budgeted_reads.append(
+                (commit_sha, path, tree_get_budget, request_budget)
+            )
+            tree_get_budget.consume()
+            request_budget.consume()
+            return FakeGitDataPort.read_file(self, commit_sha, path)
+
+    port = BudgetedOnlyNetworkPort()
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v2-budgeted-only-network-readers",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T13:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.head == result.commit_sha
+    assert port.commits == 1
+    assert port.budgeted_reads
+    assert port.budgeted_branch_head_reads
+    assert port.unused_lookups == {
+        "read_file_streaming": 0,
+        "read_file": 0,
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+    }
+
+
 def test_v2_writer_classifies_from_one_captured_network_capability_snapshot() -> None:
     delegate = make_v2_fake_port()
 
