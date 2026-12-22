@@ -1593,6 +1593,28 @@ def test_closed_details_only_exposes_a_direct_summary_child() -> None:
     assert "hidden details body token" not in visible
 
 
+def test_closed_outer_details_recovers_after_unclosed_nested_details_parent() -> None:
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    raw_text = (
+        "<details>\n"
+        "<div>\n"
+        "<details open>\n"
+        "<summary>Nested summary inherited hidden state</summary>\n"
+        "Nested body remains hidden\n"
+        "</div>\n"
+        "<summary>Outer summary after closed parent</summary>\n"
+        "Outer hidden body\n"
+        "</details>"
+    )
+
+    visible = project(raw_text).casefold()
+
+    assert "outer summary after closed parent" in visible
+    assert "nested summary inherited hidden state" not in visible
+    assert "nested body remains hidden" not in visible
+    assert "outer hidden body" not in visible
+
+
 def test_open_details_keeps_body_visible_semantically() -> None:
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     raw_text = (

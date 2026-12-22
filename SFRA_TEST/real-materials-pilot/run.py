@@ -1224,14 +1224,16 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                     state["summary_open"] = False
                     state["summary_element_depth"] = None
                     break
-        elif tag == "details" and matched_depth is not None:
+
+        if matched_depth is not None:
+            # Closing any ancestor removes details elements nested inside it,
+            # including malformed/unclosed descendants. Keep only details
+            # states whose opening tag is still an ancestor of the closing tag.
             self._details_stack = [
                 state
                 for state in self._details_stack
                 if state["element_depth"] < matched_depth
             ]
-
-        if matched_depth is not None:
             del self._element_stack[matched_depth:]
 
         for index in range(len(self._hidden_tags) - 1, -1, -1):
