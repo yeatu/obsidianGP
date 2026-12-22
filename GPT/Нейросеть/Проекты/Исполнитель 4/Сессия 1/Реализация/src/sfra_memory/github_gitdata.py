@@ -2216,36 +2216,56 @@ class GitHubGitDataPort:
         return dict(sorted(changes.items()))
 
 
-def is_network_backed_gitdata_port(port: object) -> bool:
+def is_network_backed_gitdata_port(
+    port: object,
+    *,
+    marker_values: tuple[object, ...] | None = None,
+    capability_values: tuple[object, ...] | None = None,
+    marker_lookup_failed: bool = False,
+    capability_lookup_failed: bool = False,
+) -> bool:
     """Fail closed for network-capable ports unless a local adapter opts out.
 
-    An explicit ``network_backed=False`` declaration is reserved for trusted
-    in-memory/test adapters. Real GitHub ports and explicit true markers always
-    win. Unmarked ports exposing budget-aware network capabilities are treated
-    as network-backed so callers cannot bypass shared request budgets merely
-    by omitting a marker.
+    Callers that already captured dynamic descriptors pass their snapshots here,
+    avoiding a second getter invocation during classification. Explicit local
+    markers are checked before network-only capabilities and remain a trusted
+    opt-out when no budgets are requested.
     """
     if issubclass(type(port), GitHubGitDataPort):
         return True
 
-    marker_values: list[object] = []
-    for marker in ("network_backed", "is_network_backed"):
-        try:
-            marker_values.append(getattr(port, marker, None))
-        except Exception:
-            # An unreadable marker cannot be used to claim a port is local.
-            return True
+    if marker_values is None:
+        captured_markers: list[object] = []
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                captured_markers.append(getattr(port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+        marker_values = tuple(captured_markers)
 
+    if marker_lookup_failed:
+        return True
     if any(value is True for value in marker_values):
         return True
     if any(value is False for value in marker_values):
         return False
 
-    for capability in ("read_file_streaming_with_budget", "branch_head_with_budget"):
-        try:
-            if callable(getattr(port, capability, None)):
-                return True
-        except Exception:
-            # An unreadable capability is ambiguous; retain the fail-closed rule.
-            return True
-    return False
+    if capability_values is None:
+        captured_capabilities: list[object] = []
+        for capability in (
+            "read_file_streaming_with_budget",
+            "branch_head_with_budget",
+            "iter_file_entries",
+            "read_blob_entry",
+        ):
+            try:
+                captured_capabilities.append(getattr(port, capability, None))
+            except Exception:
+                capability_lookup_failed = True
+                break
+        capability_values = tuple(captured_capabilities)
+
+    if capability_lookup_failed:
+        return True
+    return any(callable(capability) for capability in capability_values)
