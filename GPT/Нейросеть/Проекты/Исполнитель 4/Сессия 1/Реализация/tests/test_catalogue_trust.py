@@ -56,6 +56,7 @@ from sfra_memory.github_gitdata import (
 from sfra_memory.catalogue_index import (
     CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
+    PersistentBPlusTree,
     build_catalogue_indexes,
     catalogue_index_node_path,
 )
@@ -2518,6 +2519,7 @@ def make_event_ledger_append_delta_fixture(
     child_payload_object_bytes: bytes | None = None,
     chunk_refs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
     chunk_files: dict[str, bytes] | None = None,
+    tamper_child_event_node_bytes: bool = False,
 ):
     parent_sha = "e" * 40
     child_sha = "f" * 40
@@ -2600,8 +2602,30 @@ def make_event_ledger_append_delta_fixture(
     child_root_sha = content_digest(child_root_bytes)
     child_root_path = event_ledger_root_path(child_root_sha)
     child_files = dict(parent_files)
+    event_index_created_nodes: dict[str, bytes] = {}
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+        event_index_created_nodes.update(tree.created_nodes)
+    child_event_index_root_digests = {
+        pair.ordered.root.sha256,
+        pair.event_ids.root.sha256,
+        pair.event_digests.root.sha256,
+    }
+    tampered_event_node_path = None
+    tamperable_digests = [
+        digest
+        for digest in event_index_created_nodes
+        if digest not in child_event_index_root_digests
+    ]
+    if tamper_child_event_node_bytes:
+        assert tamperable_digests
+        tampered_event_node_path = event_ledger_node_path(tamperable_digests[0])
     for digest, raw in pair.created_nodes.items():
-        child_files[event_ledger_node_path(digest)] = raw
+        node_path = event_ledger_node_path(digest)
+        child_files[node_path] = (
+            raw + b"\\n"
+            if node_path == tampered_event_node_path
+            else raw
+        )
     child_files[child_root_path] = child_root_bytes
     child_files[event_record_path(child_event_head["event_sha256"])] = child_event_raw
     child_payload_raw = (
@@ -2634,6 +2658,7 @@ def make_event_ledger_append_delta_fixture(
         "child_event": child_event,
         "child_event_raw": child_event_raw,
         "child_event_sha256": child_event_head["event_sha256"],
+        "tampered_event_node_path": tampered_event_node_path,
     }
 
 
@@ -3232,6 +3257,115 @@ def test_event_ledger_delta_proves_root_split_for_all_event_indexes():
     assert proof["sha256"].startswith("sha256:")
     assert proof["node_reads"] < 100
     assert proof["unchanged_sibling_refs"] == 0
+
+
+def test_event_ledger_legacy_root_split_stops_at_the_shared_node_read_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=486,
+    )
+    parent_root = json.loads(fixture["parent_root_bytes"].decode("utf-8"))
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    event_tree_root_names = (
+        "ordered_root",
+        "event_id_index_root",
+        "event_digest_root",
+    )
+    for name in event_tree_root_names:
+        assert parent_root[name].get("height") is None
+        assert child_root[name].get("height") is None
+
+    parent_ordered_node = json.loads(
+        port.snapshots[fixture["parent_sha"]][
+            event_ledger_node_path(parent_root["ordered_root"]["sha256"])
+        ].decode("utf-8")
+    )
+    child_ordered_node = json.loads(
+        port.snapshots[fixture["child_sha"]][
+            event_ledger_node_path(child_root["ordered_root"]["sha256"])
+        ].decode("utf-8")
+    )
+    assert parent_ordered_node["leaf"] is False
+    assert len(parent_ordered_node["children"]) == 3
+    assert child_ordered_node["leaf"] is False
+    assert len(child_ordered_node["children"]) == 2
+
+    event_tree_roots = {
+        parent_root[name]["sha256"] for name in event_tree_root_names
+    } | {
+        child_root[name]["sha256"] for name in event_tree_root_names
+    }
+
+    observed_node_reads = 0
+    original_load = PersistentBPlusTree._load
+
+    def count_event_tree_node_reads(
+        tree: PersistentBPlusTree,
+        ref,
+        *,
+        is_root: bool | None = None,
+    ):
+        nonlocal observed_node_reads
+        tree_root = getattr(tree, "root", None)
+        if (
+            tree_root is not None
+            and tree_root.sha256 in event_tree_roots
+            and ref.sha256 not in tree.nodes
+        ):
+            observed_node_reads += 1
+        return original_load(tree, ref, is_root=is_root)
+
+    monkeypatch.setattr(
+        PersistentBPlusTree,
+        "_load",
+        count_event_tree_node_reads,
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="EventLedger append proof exceeded its B\\+ node-read ceiling",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+    assert observed_node_reads <= trust_module.MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
+
+
+def test_event_ledger_index_delta_rejects_tampered_new_path_copy_node_bytes() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=128,
+        tamper_child_event_node_bytes=True,
+    )
+    assert fixture["tampered_event_node_path"] is not None
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="child EventLedger append node differs from deterministic parent path-copy output",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
 
 
 def test_event_ledger_index_delta_rejects_unreferenced_added_node_blob():
@@ -4630,3 +4764,50 @@ def test_trusted_signer_policy_rejects_noncanonical_workflow_paths(
         )
 
 
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_catalogue_trust_malformed_network_markers_require_budgets_before_local_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.streaming_reads: list[tuple[str, str]] = []
+            self.exact_reads: list[tuple[str, str]] = []
+
+        def read_file_streaming(self, commit_sha: str, path: str):
+            self.streaming_reads.append((commit_sha, path))
+            return b"{}"
+
+        def read_file(self, commit_sha: str, path: str):
+            self.exact_reads.append((commit_sha, path))
+            return b"{}"
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        CatalogueTrustError,
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+    ):
+        trust_module._read_exact_commit_file(
+            port,
+            "6" * 40,
+            "memory/v1/events/local.json",
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+    assert port.streaming_reads == []
+    assert port.exact_reads == []
