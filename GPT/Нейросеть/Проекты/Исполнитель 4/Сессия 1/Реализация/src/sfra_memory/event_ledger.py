@@ -191,7 +191,7 @@ class DuplicateEventDigest(EventLedgerIndexError):
     """An immutable event digest is already assigned to another sequence."""
 
 
-def _strict_json_schema_object(raw: bytes, label: str) -> dict[str, Any]:
+def _parse_unambiguous_json_object(raw: bytes, label: str) -> dict[str, Any]:
     """Parse a persisted JSON schema without requiring canonical whitespace/key order."""
     if type(raw) is not bytes:
         raise EventLedgerIndexError(f"{label} is not exact built-in bytes")
@@ -3359,7 +3359,7 @@ def audit_event_ledger_stream(
                 f"required {record_kind} schema is missing or oversized"
             )
         try:
-            schema = _strict_json_schema_object(schema_bytes, f"{record_kind} schema")
+            schema = _parse_unambiguous_json_object(schema_bytes, f"{record_kind} schema")
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema, format_checker=FormatChecker())
         except (EventLedgerIndexError, SchemaError, TypeError, ValueError, RecursionError):
@@ -3409,7 +3409,7 @@ def audit_event_ledger_stream(
                     "facet-assignment schema is missing or oversized"
                 )
             try:
-                assignment_schema = _strict_json_schema_object(
+                assignment_schema = _parse_unambiguous_json_object(
                     schema_bytes,
                     "facet-assignment schema",
                 )
@@ -3441,7 +3441,7 @@ def audit_event_ledger_stream(
         if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
         try:
-            schema = _strict_json_schema_object(schema_bytes, "facet taxonomy schema")
+            schema = _parse_unambiguous_json_object(schema_bytes, "facet taxonomy schema")
             Draft202012Validator.check_schema(schema)
             taxonomy_schema_validator = Draft202012Validator(
                 schema,
@@ -3454,7 +3454,7 @@ def audit_event_ledger_stream(
         if initial_bytes is None or len(initial_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("initial facet taxonomy snapshot is missing or oversized")
         try:
-            initial = _strict_json_object(
+            initial = _parse_unambiguous_json_object(
                 initial_bytes,
                 "initial facet taxonomy snapshot",
             )
@@ -3506,7 +3506,7 @@ def audit_event_ledger_stream(
                 "taxonomy event payload snapshot is missing, oversized or corrupt"
             )
         try:
-            snapshot = _strict_json_object(raw, "taxonomy event snapshot")
+            snapshot = _parse_unambiguous_json_object(raw, "taxonomy event snapshot")
             assert taxonomy_schema_validator is not None
             taxonomy_schema_validator.validate(snapshot)
             validate_taxonomy(snapshot)
