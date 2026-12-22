@@ -2673,6 +2673,7 @@ def _v3_assignment_with_taxonomy(taxonomy_sha, **kwargs):
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     return assignment
 
+
 def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_anchor() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
@@ -2795,6 +2796,7 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
         "computation_artifacts": 0,
     }
 
+
 def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_history() -> None:
     port = _candidate_port()
     store = MemoryStore(port)
@@ -2902,15 +2904,6 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_hist
         "computation_artifacts": 0,
     }
 
-
-@pytest.mark.parametrize(
-    ("metadata", "event_type", "target_type"),
-    [
-        ({"record_kind": "facet_assignment"}, "ordinary_event", "artifact"),
-        ({}, "facet_assignment_proposed", "artifact"),
-        ({}, "ordinary_event", "facet_assignment"),
-    ],
-)
 
 def test_v3_store_refuses_missing_lineage_sidecar_after_assignment_history() -> None:
     port = _candidate_port()
