@@ -2133,3 +2133,91 @@ def test_historical_audit_rejects_zero_sized_node_descriptor_before_blob_read() 
 
     assert port.blob_reads == []
 
+
+
+def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_reads() -> None:
+    delegate = BudgetedBlobEntryPort(populated_fixture())
+    capability_names = {
+        "iter_file_entries",
+        "read_blob_entry",
+        "read_file_streaming_with_budget",
+        "iter_paths",
+        "read_file_streaming",
+        "read_file",
+        "network_backed",
+        "is_network_backed",
+    }
+
+    class OneShotCapabilityPort:
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+
+        def __getattr__(self, name: str):
+            if name not in capability_names:
+                raise AttributeError(name)
+            count = self.lookups.get(name, 0) + 1
+            self.lookups[name] = count
+            if count > 1:
+                raise RuntimeError("adapter capability was resolved more than once")
+            if name == "network_backed":
+                return True
+            if name == "is_network_backed":
+                return None
+            return getattr(delegate, name, None)
+
+    port = OneShotCapabilityPort()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert port.lookups == {
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+        "read_file_streaming_with_budget": 1,
+        "iter_paths": 1,
+        "read_file_streaming": 1,
+        "read_file": 1,
+        "network_backed": 1,
+        "is_network_backed": 1,
+    }
+    assert delegate.blob_reads
+    assert delegate.anchor_reads
+
+
+def test_historical_audit_classification_does_not_read_untrusted_class_attribute() -> None:
+    class HostilePort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def iter_file_entries(self, *args, **kwargs):
+            return iter(())
+
+        def read_blob_entry(self, *args, **kwargs):
+            raise AssertionError("classification must not read blobs")
+
+        def read_file_streaming_with_budget(self, *args, **kwargs):
+            raise AssertionError("classification must not read files")
+
+        def iter_paths(self, *args, **kwargs):
+            raise AssertionError("classification must not scan paths")
+
+        def read_file_streaming(self, *args, **kwargs):
+            raise AssertionError("classification must not stream files")
+
+        def read_file(self, *args, **kwargs):
+            raise AssertionError("classification must not read files")
+
+    capabilities = (
+        historical_index_audit._snapshot_historical_index_audit_capabilities(
+            HostilePort()
+        )
+    )
+    assert capabilities.network_backed is True
+    assert callable(capabilities.iter_file_entries)
+    assert callable(capabilities.read_blob_entry)
+    assert callable(capabilities.read_file_streaming_with_budget)
+
