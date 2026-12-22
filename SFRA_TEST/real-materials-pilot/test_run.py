@@ -1549,6 +1549,46 @@ def test_structural_inventory_does_not_promote_suffix_after_hidden_html(hidden_p
     assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](task_text) == ()
 
 
+def test_closed_details_keeps_summary_visible_and_hides_body_everywhere() -> None:
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "Before details.\n"
+        "<details>\n"
+        "<summary>Visible summary token</summary>\n"
+        "Hidden details body token\n"
+        "## Hidden details heading\n"
+        "- [ ] Hidden details task\n"
+        "</details>\n"
+        "## Visible heading\n"
+        "- [ ] Visible task"
+    )
+
+    visible = project(raw_text).casefold()
+
+    assert "visible summary token" in visible
+    assert "hidden details body token" not in visible
+    assert "hidden details heading" not in heading_inventory(raw_text)
+    assert heading_inventory(raw_text) == {"Visible heading"}
+    assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
+
+
+def test_open_details_keeps_body_visible_semantically() -> None:
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    raw_text = (
+        "<details open>\n"
+        "<summary>Open summary token</summary>\n"
+        "Open details body token\n"
+        "</details>"
+    )
+
+    visible = project(raw_text).casefold()
+
+    assert "open summary token" in visible
+    assert "open details body token" in visible
+
+
 def test_raw_html_block_prose_is_visible_but_not_markdown_structure() -> None:
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]

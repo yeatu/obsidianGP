@@ -1080,10 +1080,11 @@ class _VisibleSemanticHTMLParser(HTMLParser):
     """Collect Markdown prose while excluding non-visible raw HTML sections."""
 
     _BLOCK_TAGS = frozenset({
-        "address", "article", "aside", "blockquote", "br", "dd", "div", "dl",
-        "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
-        "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol",
-        "p", "section", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+        "address", "article", "aside", "blockquote", "br", "dd", "details",
+        "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+        "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main",
+        "nav", "ol", "p", "section", "summary", "table", "tbody", "td",
+        "tfoot", "th", "thead", "tr", "ul",
     })
     _HIDDEN_TAGS = frozenset({
         "head",
@@ -1102,10 +1103,20 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._hide_code = hide_code
         self._hidden_tags: list[str] = []
+        self._details_stack: list[dict[str, bool]] = []
         self._block_tags: list[str] = []
         self._structural_line_blocked = False
         self._structural_line_has_visible_text = False
         self._visible_parts: list[str] = []
+
+    def _is_content_hidden(self) -> bool:
+        if self._hidden_tags:
+            return True
+        return any(
+            state["inherited_hidden"]
+            or (not state["open"] and not state["summary_open"])
+            for state in self._details_stack
+        )
 
     def handle_starttag(self, tag: str, attrs) -> None:
         attribute_values = {
@@ -1135,6 +1146,27 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                 ):
                     hidden_style = True
                     break
+
+        if tag == "details":
+            inherited_hidden = self._is_content_hidden()
+            self._details_stack.append({
+                "open": "open" in attribute_values,
+                "summary_seen": False,
+                "summary_open": False,
+                "inherited_hidden": inherited_hidden,
+            })
+            if not self._hide_code and not inherited_hidden:
+                self._visible_parts.append("\n")
+        elif tag == "summary" and self._details_stack:
+            state = self._details_stack[-1]
+            if (
+                not state["open"]
+                and not state["summary_seen"]
+                and not state["inherited_hidden"]
+            ):
+                state["summary_seen"] = True
+                state["summary_open"] = True
+
         hidden_element = (
             "hidden" in attribute_values
             or hidden_style
@@ -1151,11 +1183,11 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         ):
             if self._hide_code and not self._structural_line_has_visible_text:
                 self._structural_line_blocked = True
-            if not self._hide_code and not self._hidden_tags:
+            if not self._hide_code and not self._hidden_tags and not self._is_content_hidden():
                 self._visible_parts.append("\n")
             self._hidden_tags.append(tag)
             return
-        if not self._hidden_tags and tag in self._BLOCK_TAGS:
+        if not self._is_content_hidden() and tag in self._BLOCK_TAGS:
             if self._hide_code:
                 if tag in {"br", "hr"}:
                     self._structural_line_blocked = True
@@ -1166,19 +1198,26 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                 self._structural_line_has_visible_text = False
 
     def handle_endtag(self, tag: str) -> None:
+        # Update closed-details visibility before deciding whether the closing
+        # element's remaining text is visible.
+        if tag == "summary" and self._details_stack:
+            state = self._details_stack[-1]
+            if state["summary_open"]:
+                state["summary_open"] = False
+        elif tag == "details" and self._details_stack:
+            self._details_stack.pop()
+
         for index in range(len(self._hidden_tags) - 1, -1, -1):
             if self._hidden_tags[index] == tag:
                 del self._hidden_tags[index:]
                 if self._hide_code:
-                    # A same-line suffix after an HTML-only prefix must not
-                    # become Markdown structure. If visible text already
-                    # started this line, retain the suffix in that same item.
                     if not self._structural_line_has_visible_text:
                         self._structural_line_blocked = True
-                else:
+                elif not self._is_content_hidden():
                     self._visible_parts.append("\n")
                 return
-        if not self._hidden_tags and tag in self._BLOCK_TAGS:
+
+        if tag in self._BLOCK_TAGS:
             if self._hide_code:
                 for index in range(len(self._block_tags) - 1, -1, -1):
                     if self._block_tags[index] == tag:
@@ -1186,13 +1225,12 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                         break
                 self._structural_line_blocked = True
                 self._structural_line_has_visible_text = False
-            else:
+            elif not self._is_content_hidden():
                 self._visible_parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if self._hidden_tags:
+        if self._is_content_hidden():
             if self._hide_code:
-                # Preserve physical line endings while omitting hidden bytes.
                 for part in re.findall(r"\r\n|\r|\n", data):
                     self._visible_parts.append(part)
                     self._structural_line_blocked = False
