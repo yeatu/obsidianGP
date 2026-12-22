@@ -1117,3 +1117,44 @@ def test_catalogue_object_audit_rejects_duplicate_keys_in_packaged_schema(
         match="packaged catalogue-v2 schema is unavailable or invalid",
     ):
         audit_module._load_catalogue_v2_validator()
+
+
+
+@pytest.mark.parametrize("partial_capability", ["iterator", "blob_reader"])
+def test_local_catalogue_object_audit_falls_back_when_blob_entry_pair_is_partial() -> None:
+    delegate = populated_fixture()
+
+    class PartialLocalBlobEntryPort(FixturePort):
+        network_backed = False
+        is_network_backed = False
+
+        @property
+        def iter_file_entries(self):
+            if partial_capability != "iterator":
+                return None
+
+            def unexpected_iterator(*_args, **_kwargs):
+                raise AssertionError("partial local blob-entry iterator must be ignored")
+                yield None
+
+            return unexpected_iterator
+
+        @property
+        def read_blob_entry(self):
+            if partial_capability != "blob_reader":
+                return None
+
+            def unexpected_blob_reader(*_args, **_kwargs):
+                raise AssertionError("partial local blob reader must be ignored")
+
+            return unexpected_blob_reader
+
+    port = PartialLocalBlobEntryPort(delegate.files)
+    report = audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.object_file_count > 0
+    assert report.complete is True
+    assert port.reads
+    assert {commit_sha for commit_sha, _path in port.reads} == {PINNED_COMMIT}
+
