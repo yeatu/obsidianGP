@@ -265,18 +265,35 @@ def _validate_facet_assignment_registry_target(
         raise EventLedgerStreamAuditError("facet assignment target is malformed")
     target_type = target.get("target_type")
     target_id = target.get("target_id")
+    content_hash = target.get("content_hash")
     if type(target_type) is not str or not target_type:
         raise EventLedgerStreamAuditError("facet assignment target type is malformed")
     if type(target_id) is not str or not target_id:
         raise EventLedgerStreamAuditError("facet assignment target identity is malformed")
-    if target_type == "entity" and not entity_registry.contains_entity(target_id):
-        raise EventLedgerStreamAuditError(
-            "facet assignment entity target is missing from prior Entity Registry events"
-        )
-    if target_type == "relation" and not entity_registry.contains_relation(target_id):
-        raise EventLedgerStreamAuditError(
-            "facet assignment relation target is missing from prior Entity Registry events"
-        )
+    if target_type == "entity":
+        if not entity_registry.contains_entity(target_id):
+            raise EventLedgerStreamAuditError(
+                "facet assignment entity target is missing from prior Entity Registry events"
+            )
+        if content_hash is not None:
+            if type(content_hash) is not str or not SHA256_REF_RE.fullmatch(content_hash):
+                raise EventLedgerStreamAuditError("facet assignment target content hash is malformed")
+            if not entity_registry.contains_entity_revision(target_id, content_hash):
+                raise EventLedgerStreamAuditError(
+                    "facet assignment entity target content hash does not match a prior immutable Entity revision"
+                )
+    if target_type == "relation":
+        if not entity_registry.contains_relation(target_id):
+            raise EventLedgerStreamAuditError(
+                "facet assignment relation target is missing from prior Entity Registry events"
+            )
+        if content_hash is not None:
+            if type(content_hash) is not str or not SHA256_REF_RE.fullmatch(content_hash):
+                raise EventLedgerStreamAuditError("facet assignment target content hash is malformed")
+            if not entity_registry.contains_relation_revision(target_id, content_hash):
+                raise EventLedgerStreamAuditError(
+                    "facet assignment relation target content hash does not match a prior immutable Relation revision"
+                )
 
 
 def event_id_key(event_id: str) -> str:
@@ -3064,7 +3081,10 @@ def audit_event_ledger_stream(
 
                 if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
                     try:
-                        entity_registry_audit.add_knowledge_record(payload_record)
+                        entity_registry_audit.add_knowledge_record(
+                            payload_record,
+                            object_sha256=payload_sha,
+                        )
                     except EntityRegistryStreamAuditError as exc:
                         raise EventLedgerStreamAuditError(
                             f"Entity Registry record failed identity/bounds validation: {exc}"
