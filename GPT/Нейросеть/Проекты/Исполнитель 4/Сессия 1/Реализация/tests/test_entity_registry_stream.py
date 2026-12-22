@@ -11,6 +11,7 @@ from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexPair,
     EventLedgerStreamAuditError,
+    _validate_facet_assignment_registry_target,
     audit_event_ledger_stream,
     build_event_ledger_indexes,
     event_ledger_root_path,
@@ -663,3 +664,71 @@ def test_stream_auditor_does_not_skip_duplicate_normalized_record_kind_keys() ->
 
     assert audit.entity_revision_count == 0
     assert audit.relation_revision_count == 0
+
+
+def test_entity_registry_stream_tracks_only_prior_typed_target_ids():
+    entity_a = entity_record("facet-target-a", "Synthetic A")
+    entity_b = entity_record("facet-target-b", "Synthetic B")
+    entity_a_id = entity_a["body"]["entity"]["entity_id"]
+    entity_b_id = entity_b["body"]["entity"]["entity_id"]
+    edge = relation_record(entity_a_id, entity_b_id)
+    relation_id = edge["body"]["relation"]["relation_id"]
+
+    audit = EntityRegistryStreamAudit()
+    assert not audit.contains_entity(entity_a_id)
+    assert not audit.contains_relation(relation_id)
+
+    audit.add_knowledge_record(entity_a)
+    assert audit.contains_entity(entity_a_id)
+    assert not audit.contains_entity(entity_b_id)
+    assert not audit.contains_relation(relation_id)
+
+    audit.add_knowledge_record(entity_b)
+    audit.add_knowledge_record(edge)
+    assert audit.contains_relation(relation_id)
+
+    _validate_facet_assignment_registry_target(
+        {"target_type": "entity", "target_id": entity_a_id},
+        audit,
+    )
+    _validate_facet_assignment_registry_target(
+        {"target_type": "relation", "target_id": relation_id},
+        audit,
+    )
+    _validate_facet_assignment_registry_target(
+        {"target_type": "artifact", "target_id": "sha256:" + "a" * 64},
+        audit,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="entity target is missing from prior Entity Registry events",
+    ):
+        _validate_facet_assignment_registry_target(
+            {"target_type": "entity", "target_id": "ent:" + "f" * 64},
+            audit,
+        )
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="relation target is missing from prior Entity Registry events",
+    ):
+        _validate_facet_assignment_registry_target(
+            {"target_type": "relation", "target_id": "rel:" + "f" * 64},
+            audit,
+        )
+
+
+def test_facet_assignment_registry_target_rejects_hostile_scalar_subclasses():
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+    audit = EntityRegistryStreamAudit()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="target identity is malformed",
+    ):
+        _validate_facet_assignment_registry_target(
+            {"target_type": "entity", "target_id": HostileString("ent:" + "f" * 64)},
+            audit,
+        )
