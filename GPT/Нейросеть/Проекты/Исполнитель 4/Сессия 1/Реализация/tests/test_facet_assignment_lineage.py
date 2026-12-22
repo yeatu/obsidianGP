@@ -6,10 +6,12 @@ import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+from sfra_memory.catalogue_index import PersistentBPlusTree
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_FORMAT,
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
     FacetAssignmentLineageConflict,
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
@@ -982,3 +984,42 @@ def test_lineage_sha_validator_rejects_str_subclasses_before_regex() -> None:
             HostileString(f"sha256:{'a' * 64}"),
             "lineage identity",
         )
+
+
+def test_lineage_snapshot_accepts_local_streaming_reads_without_rest_budgets() -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, root_sha = persist(index, port)
+
+    trees = [
+        PersistentBPlusTree.from_persisted_root(
+            "mapping",
+            tree.root,
+            leaf_capacity=tree.leaf_capacity,
+            fanout=tree.fanout,
+            port=port,
+            commit_sha=COMMIT,
+            node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+        )
+        for tree in (
+            index.assignment_sequences,
+            index.assignment_ids,
+            index.reviewed_successors,
+            index.cardinality_groups,
+        )
+    ]
+
+    reopened = FacetAssignmentLineageIndex(
+        *trees,
+        commit_sha=COMMIT,
+        root_sha=root_sha,
+    )
+    reopened._validate_snapshot_binding()
+
+    assert all(tree._read_path_streaming is True for tree in trees)
+    assert all(tree._read_tree_get_budget is None for tree in trees)
+    assert all(tree._read_api_request_budget is None for tree in trees)
+    assert port.read_calls
+    assert all(commit_sha == COMMIT for commit_sha, _path in port.read_calls)
