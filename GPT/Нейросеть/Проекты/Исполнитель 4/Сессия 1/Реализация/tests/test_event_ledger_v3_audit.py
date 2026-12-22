@@ -2252,3 +2252,46 @@ def _has_ancestor_budget(tree_budget, api_budget):
     while parent is not None and parent is not api_budget:
         parent = parent.parent
     return parent is api_budget
+
+
+
+def test_event_ledger_stream_preserves_historical_reachability_profile_option(
+    monkeypatch,
+) -> None:
+    from sfra_memory.audit_contract import AuditProfile
+
+    observed = {}
+
+    class ProfileRequestObserved(RuntimeError):
+        pass
+
+    def capture_profile_call(cls, **kwargs):
+        observed.update(kwargs)
+        raise ProfileRequestObserved
+
+    monkeypatch.setattr(
+        AuditProfile,
+        "for_event_ledger_stream",
+        classmethod(capture_profile_call),
+    )
+
+    with pytest.raises(ProfileRequestObserved):
+        event_ledger_module.audit_event_ledger_stream(
+            ExactCommitPort(),
+            COMMIT,
+            include_historical_index_reachability=True,
+        )
+
+    assert observed["include_historical_index_reachability"] is True
+
+
+def test_event_ledger_stream_rejects_non_boolean_historical_reachability_option() -> None:
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="historical reachability scan flag must be a boolean",
+    ):
+        event_ledger_module.audit_event_ledger_stream(
+            ExactCommitPort(),
+            COMMIT,
+            include_historical_index_reachability=1,
+        )
