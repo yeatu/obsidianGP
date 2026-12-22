@@ -2601,17 +2601,19 @@ def make_event_ledger_append_delta_fixture(
     child_root_sha = content_digest(child_root_bytes)
     child_root_path = event_ledger_root_path(child_root_sha)
     child_files = dict(parent_files)
-    child_root_digests = {
+    event_index_created_nodes: dict[str, bytes] = {}
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+        event_index_created_nodes.update(tree.created_nodes)
+    child_event_index_root_digests = {
         pair.ordered.root.sha256,
         pair.event_ids.root.sha256,
         pair.event_digests.root.sha256,
-        pair.payload_chunks.root.sha256,
     }
     tampered_event_node_path = None
     tamperable_digests = [
         digest
-        for digest in pair.created_nodes
-        if digest not in child_root_digests
+        for digest in event_index_created_nodes
+        if digest not in child_event_index_root_digests
     ]
     if tamper_child_event_node_bytes:
         assert tamperable_digests
