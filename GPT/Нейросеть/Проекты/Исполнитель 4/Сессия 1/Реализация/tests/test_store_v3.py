@@ -4122,3 +4122,37 @@ def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_reg
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
+
+@pytest.mark.parametrize(
+    "event_count",
+    [
+        pytest.param(True, id="boolean-is-not-an-integer-count"),
+        pytest.param(-1, id="negative-event-count"),
+        pytest.param(100_001, id="over-bootstrap-limit"),
+    ],
+)
+def test_v3_legacy_lineage_bootstrap_fails_before_scanning_unbounded_event_history(
+    event_count: int,
+) -> None:
+    store = MemoryStore(_candidate_port())
+    page_calls = []
+    read_calls = []
+
+    class EventPair:
+        def page(self, *_args, **_kwargs):
+            page_calls.append(True)
+            raise AssertionError("an invalid event count must fail before page traversal")
+
+    pair = EventPair()
+    pair.event_count = event_count
+    store._read_exact_candidate_file = lambda *_args: read_calls.append(_args)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="legacy candidate EventLedger history exceeds the 100000-event lineage bootstrap limit",
+    ):
+        store._candidate_event_history_has_facet_assignments("a" * 40, pair)
+
+    assert page_calls == []
+    assert read_calls == []
