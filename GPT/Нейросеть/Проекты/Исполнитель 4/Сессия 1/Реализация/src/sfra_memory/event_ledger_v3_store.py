@@ -174,6 +174,44 @@ def _validate_catalogue(catalogue: dict[str, Any]) -> None:
         ) from None
 
 
+def _is_empty_legacy_event_head(
+    store: Any,
+    head: str,
+    *,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
+) -> bool:
+    """Check that the exact pinned legacy V1 HEAD is present and empty."""
+    raw = _read_exact(
+        store,
+        head,
+        _LEGACY_HEAD_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    legacy = _parse_object(store, raw, "legacy event head") if raw is not None else None
+    return (
+        isinstance(legacy, Mapping)
+        and set(legacy) == {
+            "event_id",
+            "event_sha256",
+            "format",
+            "previous_event_sha256",
+            "schema_version",
+            "sequence",
+        }
+        and legacy.get("format") == "sfra.memory.event-head.v1"
+        and type(legacy.get("schema_version")) is int
+        and legacy.get("schema_version") == 1
+        and type(legacy.get("sequence")) is int
+        and legacy.get("sequence") == 0
+        and legacy.get("event_id") is None
+        and legacy.get("event_sha256") is None
+        and legacy.get("previous_event_sha256") is None
+        and canonical_json_bytes(legacy) == raw
+    )
+
+
 def _empty_legacy_head(
     store: Any,
     head: str,
@@ -184,34 +222,15 @@ def _empty_legacy_head(
 ) -> None:
     from .store import MemoryStoreError
 
-    raw = _read_exact(
-        store,
-        head,
-        _LEGACY_HEAD_PATH,
-        tree_get_budget=tree_get_budget,
-        request_budget=request_budget,
-    )
-    legacy = _parse_object(store, raw, "legacy event head") if raw is not None else None
     if (
         catalogue.get("generation") != 0
         or catalogue.get("event_head") is not None
-        or not isinstance(legacy, Mapping)
-        or set(legacy) != {
-            "event_id",
-            "event_sha256",
-            "format",
-            "previous_event_sha256",
-            "schema_version",
-            "sequence",
-        }
-        or legacy.get("format") != "sfra.memory.event-head.v1"
-        or type(legacy.get("schema_version")) is not int
-        or legacy.get("schema_version") != 1
-        or type(legacy.get("sequence")) is not int
-        or legacy.get("sequence") != 0
-        or legacy.get("event_id") is not None
-        or legacy.get("event_sha256") is not None
-        or legacy.get("previous_event_sha256") is not None
+        or not _is_empty_legacy_event_head(
+            store,
+            head,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
     ):
         raise MemoryStoreError(
             "v3 bootstrap requires a verified empty candidate catalogue and legacy event head"
@@ -513,6 +532,12 @@ def _load_v3_writer(
             raise MemoryStoreError(f"empty candidate v3 EventLedger bootstrap failed: {exc}") from None
 
     ledger_head = _parse_object(store, raw_head, "candidate EventLedger HEAD")
+    try:
+        canonical_ledger_head = canonical_json_bytes(ledger_head)
+    except (TypeError, ValueError):
+        raise MemoryStoreError("candidate EventLedger HEAD is not canonical JSON") from None
+    if canonical_ledger_head != raw_head:
+        raise MemoryStoreError("candidate EventLedger HEAD is not canonical JSON")
     if ledger_head.get("event_count") == 0:
         return _load_empty_v2_ledger_for_v3_bootstrap(
             store,
@@ -1236,6 +1261,21 @@ def append_record_v3(
         ):
             raise MemoryStoreError("candidate v3 writer requires an exact canonical v2 catalogue")
         _validate_catalogue(catalogue)
+
+        # V3 must never take over a non-empty legacy V1 event history. Recheck
+        # the same pinned snapshot on every append, not only during bootstrap:
+        # otherwise a V1 history introduced after the first V3 commit could be
+        # silently ignored while the V3 HEAD already exists.
+        if not _is_empty_legacy_event_head(
+            store,
+            head,
+            tree_get_budget=tree_get_budget,
+            request_budget=api_get_budget,
+        ):
+            raise MemoryStoreError(
+                "candidate v3 EventLedger append requires the exact pinned legacy V1 event head to remain empty"
+            )
+
         if read_exact(head, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) is not None:
             raise MemoryStoreError(
                 "candidate v3 Store slice does not yet update the facet-assignment lineage sidecar"
