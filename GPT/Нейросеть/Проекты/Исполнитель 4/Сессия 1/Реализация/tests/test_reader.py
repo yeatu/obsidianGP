@@ -6,6 +6,43 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_
 from sfra_memory.reader import MemoryReadError, MemoryReader
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_reader_malformed_network_markers_fail_closed_before_unbudgeted_io(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.unbudgeted_calls: list[str] = []
+
+        def branch_head(self, branch: str = BRANCH) -> str:
+            self.unbudgeted_calls.append("branch_head")
+            return HEAD
+
+        def read_file(self, commit_sha: str, path: str):
+            self.unbudgeted_calls.append(path)
+            return None
+
+    port = InvalidMarkerPort()
+    reader = MemoryReader(port)
+
+    assert reader._network_backed is True
+    with pytest.raises(MemoryReadError):
+        reader._snapshot()
+
+    assert port.unbudgeted_calls == []
+
+
 BRANCH = "sfra-memory"
 HEAD = "1" * 40
 CATALOGUE = "memory/v1/catalogue/current.json"
