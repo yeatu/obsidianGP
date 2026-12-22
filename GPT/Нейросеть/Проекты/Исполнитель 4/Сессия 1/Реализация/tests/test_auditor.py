@@ -1004,24 +1004,24 @@ def test_network_backed_audit_uses_one_shared_api_and_tree_get_budget():
     assert all(budget is port.api_budget for budget in port.blob_api_budgets)
 
 
-def test_network_backed_audit_fails_closed_when_shared_get_budget_is_exhausted():
+def _network_inventory_port(paths):
     from sfra_memory.github_gitdata import GitBlobEntry
 
     delegate = AuditPort()
 
-    class BudgetedNetworkPort:
+    class NetworkInventoryPort:
         network_backed = True
 
-        def __init__(self, snapshot_port):
-            self.snapshot_port = snapshot_port
+        def __init__(self):
             self.api_budget = None
             self.tree_budget = None
-            self.blob_api_budgets = []
+            self.yielded_entries = 0
+            self.blob_reads = 0
 
         def branch_head_with_budget(self, branch, *, request_budget):
             self.api_budget = request_budget
             request_budget.consume()
-            return self.snapshot_port.branch_head(branch)
+            return delegate.branch_head(branch)
 
         def iter_file_entries(
             self,
@@ -1034,29 +1034,77 @@ def test_network_backed_audit_fails_closed_when_shared_get_budget_is_exhausted()
             self.api_budget = request_budget
             self.tree_budget = tree_get_budget
             tree_get_budget.consume()
-            for path, raw in sorted(self.snapshot_port.snapshots[commit_sha].items()):
-                if path.startswith(prefix):
-                    yield GitBlobEntry(
-                        commit_sha=commit_sha,
-                        path=path,
-                        blob_sha="a" * 40,
-                        size=len(raw),
-                    )
+            for index, path in enumerate(paths):
+                self.yielded_entries += 1
+                yield GitBlobEntry(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha=f"{index + 1:040x}",
+                    size=1,
+                )
 
         def read_blob_entry(self, entry, *, request_budget):
-            self.blob_api_budgets.append(request_budget)
-            request_budget.consume()
-            return self.snapshot_port.read_file(entry.commit_sha, entry.path)
+            self.blob_reads += 1
+            raise AssertionError("inventory limits must reject before blob reads")
 
-    port = BudgetedNetworkPort(delegate)
-    with pytest.raises(MemoryAuditError, match="within its shared GET budget"):
-        MemoryAuditor(port).audit(max_api_gets=1)
+    return NetworkInventoryPort()
 
-    assert port.api_budget is not None
-    assert port.tree_budget is not None
-    assert port.api_budget.used == 1
-    assert port.tree_budget.used == 0
-    assert port.blob_api_budgets == []
+
+def test_network_backed_audit_bounds_total_snapshot_file_inventory(monkeypatch):
+    import sfra_memory.auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "MAX_MEMORY_AUDIT_SNAPSHOT_FILES", 2)
+    monkeypatch.setattr(
+        auditor_module,
+        "MAX_MEMORY_AUDIT_SNAPSHOT_PATH_BYTES",
+        1024,
+    )
+    port = _network_inventory_port([
+        "memory/v1/unexpected/one",
+        "memory/v1/unexpected/two",
+        "memory/v1/unexpected/three",
+    ])
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="snapshot exceeds the configured file inventory limit",
+    ):
+        MemoryAuditor(port).audit(max_api_gets=64)
+
+    assert port.yielded_entries == 3
+    assert port.blob_reads == 0
+    assert port.api_budget.used == 2
+    assert port.tree_budget.used == 1
+
+
+def test_network_backed_audit_bounds_aggregate_snapshot_path_bytes(monkeypatch):
+    import sfra_memory.auditor as auditor_module
+
+    monkeypatch.setattr(
+        auditor_module,
+        "MAX_MEMORY_AUDIT_SNAPSHOT_FILES",
+        10,
+    )
+    monkeypatch.setattr(
+        auditor_module,
+        "MAX_MEMORY_AUDIT_SNAPSHOT_PATH_BYTES",
+        24,
+    )
+    port = _network_inventory_port([
+        "memory/v1/unexpected/one",
+        "memory/v1/unexpected/two",
+    ])
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="snapshot exceeds the configured path-byte inventory limit",
+    ):
+        MemoryAuditor(port).audit(max_api_gets=64)
+
+    assert port.yielded_entries == 2
+    assert port.blob_reads == 0
+    assert port.api_budget.used == 2
+    assert port.tree_budget.used == 1
 
 
 @pytest.mark.parametrize("invalid_limit", [True, 0, -1, 4097, 1.5, "10"])
