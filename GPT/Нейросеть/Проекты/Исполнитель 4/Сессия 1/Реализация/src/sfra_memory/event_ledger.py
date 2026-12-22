@@ -1128,7 +1128,10 @@ def _prepare_payload_chunk_refs(
     if request_budget is None:
         request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
     budgeted_reader, network_backed = (
-        capture_network_backed_gitdata_reader(read_port)
+        capture_network_backed_gitdata_reader(
+            read_port,
+            require_budgeted_reader=tree_get_budget is not None,
+        )
         if read_port is not None
         else (None, False)
     )
@@ -1278,7 +1281,10 @@ def prepare_event_ledger_commit(
             sidecar_api_budget = getattr(pair.ordered, "_read_api_request_budget", None)
         if exact_port is not None:
             budgeted_sidecar_reader, network_backed_sidecar = (
-                capture_network_backed_gitdata_reader(exact_port)
+                capture_network_backed_gitdata_reader(
+                    exact_port,
+                    require_budgeted_reader=sidecar_tree_budget is not None,
+                )
             )
             if sidecar_tree_budget is not None:
                 if (
@@ -2252,7 +2258,13 @@ def audit_event_ledger_stream(
     )
 
     budgeted_exact_read, network_backed = (
-        capture_network_backed_gitdata_reader(port)
+        capture_network_backed_gitdata_reader(
+            port,
+            # The audit may discover a V3 root only after reading its descriptor.
+            # Capture a local budgeted reader up front so V3 can still enforce
+            # the invocation Tree budget; V2 local audits retain their fallback.
+            require_budgeted_reader=True,
+        )
     )
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
@@ -5224,7 +5236,10 @@ def empty_event_ledger_pair_for_commit(
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
     budgeted_reader, network_backed = (
-        capture_network_backed_gitdata_reader(port)
+        capture_network_backed_gitdata_reader(
+            port,
+            require_budgeted_reader=tree_get_budget is not None,
+        )
     )
     if tree_get_budget is None:
         if request_budget is not None or network_backed:
