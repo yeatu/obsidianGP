@@ -2384,6 +2384,12 @@ class MemoryStore:
 
         existing: list[dict[str, Any]] = []
         record_positions: dict[str, int] = {}
+        # Reader binds typed Entity/Relation assignments to the immutable
+        # Knowledge object digest when target.content_hash is present. Keep
+        # the matching revision identities from this same exact catalogue
+        # snapshot so Writer cannot append an assignment that Reader cannot
+        # later attach to a record.
+        typed_record_digests: set[tuple[str, str, str]] = set()
         page_size = min(MAX_PAGE_ENTRIES, 128)
         for start in range(0, existing_count, page_size):
             expected_count = min(page_size, existing_count - start)
@@ -2453,6 +2459,23 @@ class MemoryStore:
                     )
                 record_positions[record_id] = sequence
                 existing.append(previous)
+                previous_kind = previous.get("record_kind")
+                if previous_kind in {"entity", "relation"}:
+                    previous_body = previous.get("body")
+                    typed_payload = (
+                        previous_body.get(previous_kind)
+                        if isinstance(previous_body, Mapping)
+                        else None
+                    )
+                    stable_target_id = (
+                        typed_payload.get(f"{previous_kind}_id")
+                        if isinstance(typed_payload, Mapping)
+                        else None
+                    )
+                    if type(stable_target_id) is str and stable_target_id:
+                        typed_record_digests.add(
+                            (previous_kind, stable_target_id, digest)
+                        )
 
             for tree in (index_pair.ordered, index_pair.membership):
                 tree.nodes.clear()
@@ -2497,6 +2520,24 @@ class MemoryStore:
                 raise MemorySchemaError(
                     f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
                 )
+
+            target_content_hash = expected_target.get("content_hash")
+            if target_content_hash is not None:
+                if (
+                    type(target_content_hash) is not str
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
+                ):
+                    raise MemorySchemaError(
+                        "candidate facet assignment typed Registry content hash is malformed"
+                    )
+                if (
+                    target_type,
+                    target_id,
+                    target_content_hash,
+                ) not in typed_record_digests:
+                    raise MemorySchemaError(
+                        "candidate facet assignment typed Registry content hash does not resolve to the exact target revision"
+                    )
 
         if incoming is None:
             return
