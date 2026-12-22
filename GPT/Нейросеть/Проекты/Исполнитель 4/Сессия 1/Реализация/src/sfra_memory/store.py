@@ -45,6 +45,7 @@ from .facet_assignment_lineage import (
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
+    validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -1499,10 +1500,6 @@ class MemoryStore:
         """Validate one candidate assignment using bounded sidecar and Registry reads."""
         try:
             state = assignment.get("state")
-            if candidate_v3 and state == "superseded":
-                raise FacetValidationError(
-                    "candidate lineage does not yet support superseded assignment transitions"
-                )
             if candidate_v3 and state == "proposed" and assignment.get("supersedes") is not None:
                 raise FacetValidationError(
                     "proposed assignments cannot carry a predecessor edge"
@@ -1558,8 +1555,12 @@ class MemoryStore:
                     ),
                     candidate_v3=candidate_v3,
                 )
+                if candidate_v3 and state in {"rejected", "superseded"}:
+                    # Keep the last active representative. A terminal decision
+                    # consumes its predecessor but is not itself an active slot.
+                    replace_cardinality_group = False
 
-            if state in {"confirmed", "rejected", "disputed"}:
+            if state in {"confirmed", "rejected", "disputed", "superseded"}:
                 predecessor_id = assignment.get("supersedes")
                 predecessor_ref = lineage.get_assignment_reference(predecessor_id)
                 if predecessor_ref is None or predecessor_ref.sequence >= next_sequence:
@@ -1583,7 +1584,12 @@ class MemoryStore:
                     raise FacetValidationError(
                         "a proposed assignment can have only one reviewed successor"
                     )
-                validate_assignment_review_transition(
+                transition_validator = (
+                    validate_assignment_supersession_transition
+                    if state == "superseded"
+                    else validate_assignment_review_transition
+                )
+                transition_validator(
                     assignment,
                     [predecessor],
                     actor_type=actor_type,
