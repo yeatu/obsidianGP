@@ -2339,7 +2339,11 @@ def audit_event_ledger_stream(
         commit_sha,
         root_bytes,
         tree_get_budget=payload_tree_get_budget,
-        request_budget=api_request_budget,
+        request_budget=(
+            api_request_budget
+            if payload_tree_get_budget is not None
+            else None
+        ),
     )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
