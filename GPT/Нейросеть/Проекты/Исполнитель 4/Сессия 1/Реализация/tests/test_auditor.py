@@ -1851,3 +1851,35 @@ def test_memory_auditor_record_validator_normalizes_recursive_schema_walker_fail
 
     with pytest.raises(MemoryAuditError, match="synthetic record failed its versioned schema"):
         MemoryAuditor._validate(RecursiveValidator(), {}, "synthetic record")
+
+
+
+def test_local_memory_audit_rejects_nul_path_before_namespace_inventory_validation(
+    monkeypatch,
+) -> None:
+    from sfra_memory import auditor as auditor_module
+
+    port = AuditPort()
+    nul_path = "memory/v1/events/" + chr(0) + "entry.json"
+
+    def invalid_inventory(commit_sha, prefix="memory/v1/"):
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        yield nul_path
+
+    port.list_paths = invalid_inventory
+
+    def unexpected_namespace_validation(_paths):
+        pytest.fail("NUL path must be rejected before the general namespace pass")
+
+    monkeypatch.setattr(
+        auditor_module.MemoryAuditor,
+        "_validate_snapshot_path_inventory",
+        staticmethod(unexpected_namespace_validation),
+    )
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="memory tree returned an invalid path",
+    ):
+        MemoryAuditor(port).audit()
