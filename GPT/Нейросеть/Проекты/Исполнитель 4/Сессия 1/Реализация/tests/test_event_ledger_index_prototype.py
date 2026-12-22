@@ -8053,14 +8053,19 @@ def test_payload_chunk_reuse_rejects_hostile_bytes_before_len_or_hash() -> None:
 
 
 
-def test_event_ledger_captures_budgeted_reader_once_for_network_classification() -> None:
-    from sfra_memory.event_ledger import (
-        _capture_budgeted_reader_and_network_classification,
-    )
+def test_payload_chunk_reuse_classifies_from_the_captured_budgeted_reader() -> None:
+    from sfra_memory.event_ledger import _prepare_payload_chunk_refs
+
+    delegate, _root = make_empty_atomic_ledger_port()
+    pair = load_pair_from_atomic_port(delegate)
+    record, chunk_path, _chunk_bytes = interaction_chunk_record(1)
+    digest = record["transcript_payload"]["parts"][0]["sha256"]
+    pair.payload_chunks.insert(payload_chunk_key("interactions", digest), digest)
 
     class OneShotBudgetedReaderPort:
         def __init__(self) -> None:
             self.budgeted_reader_lookups = 0
+            self.read_calls = 0
 
         def __getattr__(self, name):
             if name in {"network_backed", "is_network_backed"}:
@@ -8068,18 +8073,45 @@ def test_event_ledger_captures_budgeted_reader_once_for_network_classification()
             if name == "read_file_streaming_with_budget":
                 self.budgeted_reader_lookups += 1
                 if self.budgeted_reader_lookups == 1:
-                    return lambda *_args, **_kwargs: None
+                    def captured_reader(
+                        commit_sha,
+                        path,
+                        *,
+                        tree_get_budget,
+                        request_budget=None,
+                    ):
+                        self.read_calls += 1
+                        raise AssertionError(
+                            "network-backed payload reuse must not read without an API GET budget"
+                        )
+                    return captured_reader
                 return None
             if name in {"branch_head_with_budget", "iter_file_entries", "read_blob_entry"}:
                 return None
-            raise AttributeError(name)
+            return getattr(delegate, name)
 
     port = OneShotBudgetedReaderPort()
-    reader, network_backed = _capture_budgeted_reader_and_network_classification(port)
+    pair._sidecar_read_port = port
+    pair._sidecar_read_tree_get_budget = GitTreeRequestBudget(
+        10,
+        purpose="one-shot EventLedger payload reuse",
+    )
+    pair._sidecar_read_request_budget = None
 
-    assert callable(reader)
-    assert network_backed is True
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk reuse requires the exact linked Tree/API GET budget pair",
+    ):
+        _prepare_payload_chunk_refs(
+            record,
+            record_kind="interaction_record",
+            pair=pair,
+            expected_head_sha=pair.commit_sha,
+            additional_blobs={},
+        )
+
     assert port.budgeted_reader_lookups == 1
+    assert port.read_calls == 0
 
 
 
