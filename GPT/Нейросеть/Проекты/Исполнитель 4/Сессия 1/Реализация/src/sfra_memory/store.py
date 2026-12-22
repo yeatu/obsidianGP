@@ -2400,12 +2400,12 @@ class MemoryStore:
                 or not target_id
             ):
                 raise MemorySchemaError(
-                    "candidate facet assignment knowledge target identity is malformed"
+                    "candidate Knowledge target identity is malformed"
                 )
             target_registry = current["entities"] if target_type == "entity" else current["relations"]
             if target_id not in target_registry:
                 raise MemorySchemaError(
-                    f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
+                    f"candidate Knowledge {target_type} target is missing from the exact Entity Registry"
                 )
 
         if incoming is None:
