@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -12,6 +13,7 @@ from sfra_memory.facet_assignment_lineage import (
     FacetAssignmentLineageConflict,
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
+    _strict_json_object,
     FacetAssignmentLineageReference,
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
@@ -92,6 +94,60 @@ def test_domain_separated_keys_and_target_facet_grouping() -> None:
         facet_assignment_sequence_key(True)
     with pytest.raises(FacetAssignmentLineageError):
         facet_assignment_cardinality_group_key("", "one", "role")
+
+
+def test_lineage_strict_json_parser_enforces_stable_integer_and_depth_bounds() -> None:
+    previous_digit_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(0)
+        accepted_positive = b'{"value":' + b"9" * 4300 + b"}"
+        accepted_negative = b'{"value":-' + b"9" * 4300 + b"}"
+        assert _strict_json_object(accepted_positive, "synthetic lineage")["value"] > 0
+        assert _strict_json_object(accepted_negative, "synthetic lineage")["value"] < 0
+
+        for token in (
+            b"9" * 4301,
+            b"-" + b"9" * 4301,
+            b"9" * 5000,
+        ):
+            with pytest.raises(
+                FacetAssignmentLineageError,
+                match="exceeds parser bounds",
+            ):
+                _strict_json_object(b'{"value":' + token + b"}", "synthetic lineage")
+    finally:
+        sys.set_int_max_str_digits(previous_digit_limit)
+
+    depth_64 = b'{"value":' + b"[" * 63 + b"0" + b"]" * 63 + b"}"
+    depth_65 = b'{"value":' + b"[" * 64 + b"0" + b"]" * 64 + b"}"
+    assert isinstance(_strict_json_object(depth_64, "synthetic lineage"), dict)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="exceeds parser bounds",
+    ):
+        _strict_json_object(depth_65, "synthetic lineage")
+
+    string_with_delimiters = canonical_json_bytes({
+        "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
+    })
+    assert _strict_json_object(string_with_delimiters, "synthetic lineage") == {
+        "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+        pytest.param(b'{"value":1,"value":2}', id="duplicate-key"),
+    ],
+)
+def test_lineage_strict_json_parser_rejects_non_json_values(raw: bytes) -> None:
+    with pytest.raises(FacetAssignmentLineageError):
+        _strict_json_object(raw, "synthetic lineage")
 
 
 def test_reference_descriptor_is_canonical_and_strict() -> None:
