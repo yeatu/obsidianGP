@@ -2046,8 +2046,163 @@ def _verify_event_ledger_index_append_delta(
 
         old_root_sha256 = old_tree.root.sha256
         old_count = old_tree.root.count
+
+        def current_node_read_count() -> int:
+            return (
+                len(old_tree.nodes) - len(old_tree.created_nodes)
+                + len(new_tree.nodes) - len(new_tree.created_nodes)
+            )
+
+        def load_parent_node(ref: NodeRef, *, is_root: bool) -> dict[str, Any]:
+            # Enforce the proof ceiling before each uncached parent-node read.
+            # The child root was already loaded when its exact snapshot opened.
+            if ref.sha256 not in old_tree.nodes and current_node_read_count() >= max_node_reads:
+                raise CatalogueTrustError(
+                    "EventLedger append proof exceeded its B+ node-read ceiling"
+                )
+            return old_tree._load(ref, is_root=is_root)
+
+        path_parent_node_shas: list[str] = []
+        path_parent_child_counts: list[int] = []
+        ref = old_tree.root
+        is_root = True
         try:
+            # First inspect only the actual insertion path. A legacy root needs
+            # a whole-tree height scan only when this particular insert splits
+            # every full ancestor and therefore splits the root.
+            while True:
+                node = load_parent_node(ref, is_root=is_root)
+                if node["leaf"] is True:
+                    entries = node["entries"]
+                    keys = (
+                        entries
+                        if old_tree.kind == "membership"
+                        else [entry[0] for entry in entries]
+                    )
+                    low = 0
+                    high = len(keys)
+                    while low < high:
+                        middle = (low + high) // 2
+                        if keys[middle] < expected_key:
+                            low = middle + 1
+                        else:
+                            high = middle
+                    key_exists = low < len(keys) and keys[low] == expected_key
+                    leaf_would_split = (
+                        not key_exists
+                        and len(entries) + 1 > old_tree.leaf_capacity
+                    )
+                    break
+
+                children = node["children"]
+                path_parent_node_shas.append(ref.sha256)
+                path_parent_child_counts.append(len(children))
+                low = 0
+                high = len(children)
+                while low < high:
+                    middle = (low + high) // 2
+                    if children[middle]["max"] < expected_key:
+                        low = middle + 1
+                    else:
+                        high = middle
+                child_index = low if low < len(children) else len(children) - 1
+                ref = parse_child_ref(children[child_index])
+                is_root = False
+                if len(path_parent_node_shas) > MAX_INDEX_TREE_HEIGHT:
+                    raise CatalogueTrustError(
+                        "EventLedger append insertion path exceeds the configured height limit"
+                    )
+
+            root_would_split = leaf_would_split and all(
+                child_count == old_tree.fanout
+                for child_count in path_parent_child_counts
+            )
+            cached_height = getattr(old_tree, "_maximum_height_cache", None)
+            height_cache_is_current = (
+                type(cached_height) is tuple
+                and len(cached_height) == 2
+                and cached_height[0] == old_tree.root
+            )
+
+            if (
+                root_would_split
+                and old_tree.root.height is None
+                and not height_cache_is_current
+            ):
+                # Legacy v2 roots do not authenticate their height. Bound the
+                # only full-tree scan before it starts, then seed the cache so
+                # _planned_root() cannot repeat an unmetered 8,192-node scan.
+                root = old_tree.root
+                pending: list[tuple[NodeRef, bool, int]] = [(root, True, 0)]
+                pending_hashes = {root.sha256}
+                visited: set[str] = set()
+                leaf_depth: int | None = None
+                maximum_depth = 0
+                child_node_reads = (
+                    len(new_tree.nodes) - len(new_tree.created_nodes)
+                )
+
+                while pending:
+                    current_ref, current_is_root, depth = pending.pop()
+                    pending_hashes.discard(current_ref.sha256)
+                    if current_ref.sha256 in visited:
+                        continue
+                    if depth > MAX_INDEX_TREE_HEIGHT:
+                        raise CatalogueTrustError(
+                            "parent EventLedger append tree exceeds the configured height limit"
+                        )
+                    current_node = load_parent_node(
+                        current_ref,
+                        is_root=current_is_root,
+                    )
+                    visited.add(current_ref.sha256)
+                    if current_node["leaf"] is True:
+                        if leaf_depth is None:
+                            leaf_depth = depth
+                        elif depth != leaf_depth:
+                            raise CatalogueTrustError(
+                                "parent EventLedger append tree leaves are not at a uniform depth"
+                            )
+                        maximum_depth = max(maximum_depth, depth)
+                        continue
+
+                    child_descriptors = current_node["children"]
+                    next_refs = [
+                        parse_child_ref(child)
+                        for child in child_descriptors
+                    ]
+                    loaded_parent_hashes = (
+                        set(old_tree.nodes) - set(old_tree.created_nodes)
+                    )
+                    for child_ref in reversed(next_refs):
+                        if (
+                            child_ref.sha256 in visited
+                            or child_ref.sha256 in pending_hashes
+                        ):
+                            continue
+                        pending.append((child_ref, False, depth + 1))
+                        pending_hashes.add(child_ref.sha256)
+                        # Bound the traversal frontier as well as actual reads.
+                        # Every queued distinct child must be visited before
+                        # the maximum height can be authenticated.
+                        if (
+                            len(loaded_parent_hashes | pending_hashes)
+                            + child_node_reads
+                            > max_node_reads
+                        ):
+                            raise CatalogueTrustError(
+                                "EventLedger append proof exceeded its B+ node-read ceiling"
+                            )
+
+                if old_tree.root != root or leaf_depth is None:
+                    raise CatalogueTrustError(
+                        "parent EventLedger append root changed during bounded height verification"
+                    )
+                old_tree._maximum_height_cache = (root, maximum_depth)
+
             inserted = old_tree.insert(expected_key, expected_value)
+        except CatalogueTrustError:
+            raise
         except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError, KeyError):
             raise CatalogueTrustError(
                 "EventLedger append path-copy replay failed strict node validation"
@@ -2057,32 +2212,35 @@ def _verify_event_ledger_index_append_delta(
                 "EventLedger append child root is not the deterministic one-insert path-copy result"
             )
 
-        # The node cache retains both lazy reads and path-copy outputs.
-        # Only nodes not created by this replay were read from the pinned parent.
+        # Only internal nodes on the insertion path contribute unchanged
+        # sibling references. The bounded legacy-height scan may have loaded
+        # the rest of the tree, but those unrelated edges are not path siblings.
         parent_snapshot_node_reads = len(old_tree.nodes) - len(old_tree.created_nodes)
-        node_reads = parent_snapshot_node_reads + len(new_tree.nodes)
+        node_reads = parent_snapshot_node_reads + len(new_tree.nodes) - len(new_tree.created_nodes)
         if node_reads > max_node_reads:
             raise CatalogueTrustError(
                 "EventLedger append proof exceeded its B+ node-read ceiling"
             )
 
         unchanged_sibling_refs = 0
-        for digest, raw in old_tree.nodes.items():
-            if digest in old_tree.created_nodes:
-                continue
+        for digest in path_parent_node_shas:
+            raw = old_tree.nodes.get(digest)
+            if raw is None:
+                raise CatalogueTrustError(
+                    "parent EventLedger append path node is missing from its exact snapshot cache"
+                )
             try:
                 node = _strict_json_object(raw, "parent EventLedger append path node")
             except CatalogueTrustError:
                 raise CatalogueTrustError(
                     "parent EventLedger append path node is not canonical"
                 ) from None
-            if node.get("leaf") is False:
-                children = node.get("children")
-                if type(children) is not list or not children:
-                    raise CatalogueTrustError(
-                        "parent EventLedger append path node has malformed children"
-                    )
-                unchanged_sibling_refs += len(children) - 1
+            children = node.get("children")
+            if type(children) is not list or not children:
+                raise CatalogueTrustError(
+                    "parent EventLedger append path node has malformed children"
+                )
+            unchanged_sibling_refs += len(children) - 1
 
         added_node_candidates = sorted(
             event_ledger_node_path(digest)
