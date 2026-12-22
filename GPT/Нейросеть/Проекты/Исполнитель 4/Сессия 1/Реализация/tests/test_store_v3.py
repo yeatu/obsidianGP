@@ -3861,3 +3861,64 @@ def test_v3_empty_ledger_inventory_rejects_hostile_descriptor_before_field_acces
     assert delegate.read_paths == []
     assert delegate.budgeted_reads == []
     assert delegate.commits == 0
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v3_append_rejects_malformed_network_markers_before_any_io(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    delegate = _candidate_port()
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.branch_head_reads = 0
+            self.file_reads = 0
+            self.commit_calls = 0
+
+        def branch_head(self, branch=BRANCH):
+            self.branch_head_reads += 1
+            return delegate.branch_head(branch)
+
+        def read_file(self, commit_sha, exact_path):
+            self.file_reads += 1
+            return delegate.read_file(commit_sha, exact_path)
+
+        def commit_files(self, *args, **kwargs):
+            self.commit_calls += 1
+            return delegate.commit_files(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = InvalidMarkerPort()
+    record, chunks = _chunked_interaction()
+    from test_store import _append_args
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 writes require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-malformed-network-marker",
+                record,
+                chunks,
+            )
+        )
+
+    assert port.branch_head_reads == 0
+    assert port.file_reads == 0
+    assert port.commit_calls == 0
+    assert delegate.commits == 0
+
