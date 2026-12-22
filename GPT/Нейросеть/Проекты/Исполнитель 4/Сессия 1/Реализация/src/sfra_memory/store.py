@@ -436,6 +436,15 @@ def _copy_bounded_json_value(
                 raise ValueError(
                     f"{label} exceeds the configured JSON nesting limit"
                 )
+            # Reject an invalid boundary container before enumerating its
+            # children. The bounded copy runs after this graph snapshot.
+            if (
+                current_depth >= _MAX_WRITE_JSON_DEPTH
+                and isinstance(current, (dict, list, tuple))
+            ):
+                raise ValueError(
+                    f"{label} exceeds the configured JSON nesting limit"
+                )
             if current_depth > _MAX_WRITE_JSON_DEPTH:
                 continue
             if not isinstance(current, (dict, list, tuple)):
@@ -3067,10 +3076,6 @@ class MemoryStore:
                         self.port,
                         head,
                         root_bytes,
-                        read_path_streaming=(
-                            callable(getattr(self.port, "read_file_streaming", None))
-                            or callable(getattr(self.port, "read_file_streaming_with_budget", None))
-                        ),
                         tree_get_budget=index_tree_get_budget,
                         request_budget=index_api_get_budget,
                     )

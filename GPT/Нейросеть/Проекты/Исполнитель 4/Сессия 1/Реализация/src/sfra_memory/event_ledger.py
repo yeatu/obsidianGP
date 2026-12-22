@@ -56,6 +56,7 @@ from .entity_registry_stream import (
 )
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
     FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
@@ -404,10 +405,9 @@ class EventLedgerIndexPair:
                     ordered._read_tree_get_budget is not None,
                 ),
             )
-        except CatalogueIndexError as exc:
+        except CatalogueIndexError:
             raise EventLedgerIndexError(
-                "event-ledger indexes are not pinned to one exact shared memory snapshot: "
-                f"{exc}"
+                "event-ledger indexes are not pinned to one exact shared memory snapshot"
             ) from None
         if root_sha is not None and (
             not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha)
@@ -435,10 +435,9 @@ class EventLedgerIndexPair:
                     self.ordered._read_tree_get_budget is not None,
                 ),
             )
-        except CatalogueIndexError as exc:
+        except CatalogueIndexError:
             raise EventLedgerIndexError(
-                "event-ledger indexes are not pinned to one exact shared memory snapshot: "
-                f"{exc}"
+                "event-ledger indexes are not pinned to one exact shared memory snapshot"
             ) from None
 
     @classmethod
@@ -448,7 +447,6 @@ class EventLedgerIndexPair:
         commit_sha: str,
         root_bytes: bytes,
         *,
-        read_path_streaming: bool | None = None,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> "EventLedgerIndexPair":
@@ -461,14 +459,6 @@ class EventLedgerIndexPair:
             ) from None
         from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 
-        if read_path_streaming is None:
-            read_path_streaming = tree_get_budget is not None
-        elif type(read_path_streaming) is not bool:
-            raise EventLedgerIndexError("event-ledger streaming-read flag must be boolean")
-        if tree_get_budget is not None and not read_path_streaming:
-            raise EventLedgerIndexError(
-                "event-ledger linked Tree/API budgets require streaming persisted reads"
-            )
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
@@ -548,7 +538,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=read_path_streaming,
+                read_path_streaming=tree_get_budget is not None,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -561,7 +551,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=read_path_streaming,
+                read_path_streaming=tree_get_budget is not None,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -574,7 +564,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=read_path_streaming,
+                read_path_streaming=tree_get_budget is not None,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -587,7 +577,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=read_path_streaming,
+                read_path_streaming=tree_get_budget is not None,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -995,54 +985,15 @@ def _prepare_payload_chunk_refs(
             "atomic chunk update set must contain exactly the newly referenced payload chunks"
         )
 
-    read_port = getattr(pair, "_sidecar_read_port", None)
-    if read_port is None:
-        read_port = pair.payload_chunks._read_port
-    if read_port is None or pair.commit_sha != expected_head_sha:
+    if pair.payload_chunks._read_port is None or pair.commit_sha != expected_head_sha:
         if parts:
             raise EventLedgerIndexError("payload chunk reuse requires a persisted exact-commit reader")
 
-    tree_get_budget = getattr(pair, "_sidecar_read_tree_get_budget", None)
-    if tree_get_budget is None:
-        tree_get_budget = getattr(pair.payload_chunks, "_read_tree_get_budget", None)
-    request_budget = getattr(pair, "_sidecar_read_request_budget", None)
-    if request_budget is None:
-        request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
-    budgeted_reader = (
-        getattr(read_port, "read_file_streaming_with_budget", None)
-        if read_port is not None
-        else None
+    read_port = pair.payload_chunks._read_port
+    streaming_reader = getattr(read_port, "read_file_streaming", None) if read_port is not None else None
+    read_exact = streaming_reader if callable(streaming_reader) else (
+        read_port.read_file if read_port is not None else None
     )
-    if tree_get_budget is not None:
-        if (
-            type(tree_get_budget) is not GitTreeRequestBudget
-            or type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
-            or not callable(budgeted_reader)
-        ):
-            raise EventLedgerIndexError(
-                "payload chunk reuse requires the exact linked Tree/API GET budget pair and budgeted reader"
-            )
-        def read_exact(exact_commit_sha: str, exact_path: str) -> bytes | None:
-            if exact_commit_sha != expected_head_sha:
-                raise EventLedgerIndexError(
-                    "payload chunk reuse attempted to leave the exact EventLedger commit"
-                )
-            return budgeted_reader(
-                exact_commit_sha,
-                exact_path,
-                tree_get_budget=tree_get_budget,
-                request_budget=request_budget,
-            )
-    else:
-        streaming_reader = (
-            getattr(read_port, "read_file_streaming", None)
-            if read_port is not None
-            else None
-        )
-        read_exact = streaming_reader if callable(streaming_reader) else (
-            read_port.read_file if read_port is not None else None
-        )
     running_hash = hashlib.sha256()
     transcript_bytes = bytearray() if namespace == "interactions" else None
     observed_total = 0
@@ -1932,6 +1883,7 @@ def audit_event_ledger_stream(
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
     scan_catalogue_objects: bool = False,
+    include_historical_index_reachability: bool = False,
     resume_cursor: str | None = None,
     phase_resume_cursor: str | None = None,
     max_pages: int | None = None,
@@ -1996,10 +1948,19 @@ def audit_event_ledger_stream(
     all four exact-commit catalogue membership roots with the object directory.
     Its content-free result fields remain None when this optional pass is not
     requested. This is not the production v1 MemoryAuditor.
+
+    When include_historical_index_reachability is enabled, the canonical profile
+    additionally requires historical_node_reachability. This EventLedger scan
+    intentionally leaves that phase incomplete; a separate Historical Index
+    Auditor must complete it against the same immutable commit snapshot.
     """
     if type(scan_catalogue_objects) is not bool:
         raise EventLedgerStreamAuditError(
             "catalogue object scan flag must be a boolean"
+        )
+    if type(include_historical_index_reachability) is not bool:
+        raise EventLedgerStreamAuditError(
+            "historical reachability scan flag must be a boolean"
         )
     try:
         commit_sha = _normalize_commit_sha(commit_sha)
@@ -2052,6 +2013,7 @@ def audit_event_ledger_stream(
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
             scan_orphan_facet_assignment_references=scan_orphan_facet_assignment_references,
             scan_catalogue_objects=scan_catalogue_objects,
+            include_historical_index_reachability=include_historical_index_reachability,
         )
     except AuditContractError as exc:
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
@@ -4811,7 +4773,11 @@ def audit_event_ledger_stream(
                     catalogue_object_bytes_verified=None,
                     catalogue_object_family_counts=None,
                     audit_profile_sha256=audit_profile_sha256,
-                    audit_report=build_report(audit_profile.required_phases[:-1]),
+                    audit_report=build_report(
+                        audit_profile.required_phases[:-2]
+                        if include_historical_index_reachability
+                        else audit_profile.required_phases[:-1]
+                    ),
                     inventory_items_scanned=inventory_items_scanned,
                     resume_phase="catalogue_objects",
                     verified_phase_items=catalogue_object_summary.next_position,
@@ -4882,7 +4848,15 @@ def audit_event_ledger_stream(
                 for family, count in catalogue_object_summary.family_counts
             },
         }
-    audit_report = build_report(audit_profile.required_phases, phase_counts)
+    event_completed_phases = (
+        tuple(
+            phase for phase in audit_profile.required_phases
+            if phase != "historical_node_reachability"
+        )
+        if include_historical_index_reachability
+        else audit_profile.required_phases
+    )
+    audit_report = build_report(event_completed_phases, phase_counts)
 
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
@@ -5048,7 +5022,4 @@ def empty_event_ledger_pair_for_commit(
     pair._sidecar_read_port = port
     pair._sidecar_read_tree_get_budget = tree_get_budget
     pair._sidecar_read_request_budget = request_budget
-    # Keep an empty bootstrap pair purely in-memory until publication. The
-    # exact read port belongs only to the sidecar reuse path, not to the four
-    # unpublished B+ trees.
     return pair
