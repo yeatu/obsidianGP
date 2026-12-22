@@ -1525,7 +1525,10 @@ class PersistentBPlusTree:
             if _digest(raw) != sha:
                 raise CatalogueIndexError("historical root references a missing or corrupt node")
             reachable.add(sha)
-            node = json.loads(raw.decode("utf-8"))
+            node = _strict_json_object(
+                raw,
+                "historical catalogue index node",
+            )
             if node.get("leaf") is False:
                 pending.extend(
                     (item["sha256"], depth + 1)
