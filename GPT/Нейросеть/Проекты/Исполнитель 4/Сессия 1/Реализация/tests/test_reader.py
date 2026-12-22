@@ -740,5 +740,7 @@ def test_reader_network_classification_does_not_read_caller_controlled_instance_
     port = HostileLocalPort()
     reader = MemoryReader(port)
     assert reader.port is port
-    result = reader.list_interactions(commit_sha=HEAD)
-    assert result[0]["session_id"] == "session-restored"
+    restored = reader.restore_session("session-restored")
+    assert restored["records"][0]["entries"][0]["content"].startswith(
+        "We decided"
+    )
