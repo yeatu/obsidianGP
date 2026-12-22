@@ -1372,6 +1372,64 @@ class _BudgetedMemoryStorePort:
             ) from None
 
 
+_CANDIDATE_MEMORY_STORE_CAPABILITIES = frozenset({
+    "network_backed",
+    "is_network_backed",
+    "branch_head_with_budget",
+    "read_file_streaming_with_budget",
+    "read_file_streaming",
+    "read_file",
+    "iter_file_entries",
+    "read_blob_entry",
+})
+_CANDIDATE_CAPABILITY_LOOKUP_FAILED = object()
+
+
+class _CandidateMemoryStorePort:
+    """Lazily snapshot capability descriptors for one candidate V2 append."""
+
+    __slots__ = ("_port", "_capabilities", "_is_github")
+
+    def __init__(self, port: Any) -> None:
+        self._port = port
+        self._capabilities: dict[str, Any] = {}
+        self._is_github = isinstance(port, GitHubGitDataPort)
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in _CANDIDATE_MEMORY_STORE_CAPABILITIES:
+            return getattr(self._port, name)
+        if name == "network_backed" and self._is_github:
+            return True
+        if name not in self._capabilities:
+            try:
+                value = getattr(self._port, name, None)
+            except Exception:
+                value = _CANDIDATE_CAPABILITY_LOOKUP_FAILED
+            self._capabilities[name] = value
+        value = self._capabilities[name]
+        if value is _CANDIDATE_CAPABILITY_LOOKUP_FAILED:
+            raise MemoryStoreError(
+                f"candidate memory adapter capability lookup failed: {name}"
+            ) from None
+        return value
+
+
+def _snapshot_candidate_memory_store_port(method: Any) -> Any:
+    """Pin dynamic adapter capabilities to one V2 append/retry transaction."""
+    @wraps(method)
+    def wrapped(self: MemoryStore, *args: Any, **kwargs: Any) -> Any:
+        current_port = self.port
+        if isinstance(current_port, _CandidateMemoryStorePort):
+            return method(self, *args, **kwargs)
+        snapshot_port = _CandidateMemoryStorePort(current_port)
+        token = self._operation_port.set(snapshot_port)
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._operation_port.reset(token)
+    return wrapped
+
+
 def _budget_v1_memory_store_operation(method: Any) -> Any:
     """Give each outer V1 write one budget; nested helpers/retries share it."""
     @wraps(method)
@@ -2991,6 +3049,7 @@ class MemoryStore:
         raise BranchConflict("memory branch changed during each bounded write attempt")
 
 
+    @_snapshot_candidate_memory_store_port
     def append_record_v2(
         self,
         record: Mapping[str, Any],
@@ -3262,6 +3321,8 @@ class MemoryStore:
                 for marker in ("network_backed", "is_network_backed")
             )
             or callable(getattr(self.port, "branch_head_with_budget", None))
+            or callable(getattr(self.port, "iter_file_entries", None))
+            or callable(getattr(self.port, "read_blob_entry", None))
         )
         if network_backed and not callable(budgeted_file_reader):
             raise MemoryStoreError(
