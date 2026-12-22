@@ -1378,6 +1378,58 @@ def test_find_candidate_selects_expected_heading_and_content_within_expected_pat
     assert count == 2
 
 
+@pytest.mark.parametrize(
+    "hidden_markup",
+    [
+        "<script>hidden-evidence-token</script>",
+        "<style>hidden-evidence-token { display: none; }</style>",
+        "<!-- hidden-evidence-token -->",
+        "```text\nhidden-evidence-token\n```",
+        "[visible label](https://example.test/hidden-evidence-token)",
+        "Visible alpha.\n<div>Visible beta.</div>\nVisible gamma.",
+    ],
+    ids=("script", "style", "comment", "fenced-code", "link-destination", "block-separators"),
+)
+def test_find_candidate_uses_visible_semantic_projection_for_expected_terms(
+    hidden_markup: str,
+) -> None:
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    candidate = SimpleNamespace(
+        source_path="source/note.md",
+        heading_path=("Expected heading",),
+        raw_text=hidden_markup,
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[candidate]))
+
+    expected_term = "hidden-evidence-token" if hidden_markup != "Visible alpha.\n<div>Visible beta.</div>\nVisible gamma." else "alphabetagamma"
+    with pytest.raises(PilotFailure, match="expected path and heading and expected content not retrieved"):
+        find(
+            result,
+            "source/note.md",
+            expected_heading="Expected heading",
+            expected_content_terms=(expected_term,),
+        )
+
+
+def test_find_candidate_keeps_inline_code_as_visible_text_without_parsing_its_html() -> None:
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    raw_text = "The literal example is `<script>shown as code</script>`."
+    candidate = SimpleNamespace(
+        source_path="source/note.md",
+        heading_path=("Expected heading",),
+        raw_text=raw_text,
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[candidate]))
+
+    selected, _count = find(
+        result,
+        "source/note.md",
+        expected_heading="Expected heading",
+        expected_content_terms=("shown as code",),
+    )
+    assert selected is candidate
+
+
 def test_find_candidate_rejects_same_path_when_expected_heading_is_absent() -> None:
     find = _RUNNER_NAMESPACE["find_candidate"]
     unrelated = SimpleNamespace(
