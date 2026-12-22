@@ -387,26 +387,33 @@ class FacetAssignmentLineageIndex:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
         network_backed = network_backed or is_network_backed_gitdata_port(port)
         if tree_get_budget is None:
-            if request_budget is not None:
+            if request_budget is not None or network_backed:
                 raise FacetAssignmentLineageError(
-                    "lineage reader request budget requires its exact linked Tree GET budget"
+                    "lineage reader requires its exact linked Tree/API GET budget pair"
                 )
-        elif (
-            type(tree_get_budget) is not GitTreeRequestBudget
-            or type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
+        else:
+            if type(tree_get_budget) is not GitTreeRequestBudget:
+                raise FacetAssignmentLineageError(
+                    "lineage reader Tree GET budget has an invalid type"
+                )
+            try:
+                from .github_gitdata import _validate_tree_request_budget_chain
+
+                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+            except ValueError:
+                raise FacetAssignmentLineageError(
+                    "lineage reader requires an exact linked Tree/API GET budget pair"
+                ) from None
+            if network_backed and request_budget is None:
+                raise FacetAssignmentLineageError(
+                    "lineage reader requires an exact linked Tree/API GET budget pair"
+                )
+        if network_backed and not callable(
+            getattr(port, "read_file_streaming_with_budget", None)
         ):
             raise FacetAssignmentLineageError(
-                "lineage reader requires an exact linked Tree/API GET budget pair"
-            )
-        if network_backed and (
-            tree_get_budget is None
-            or request_budget is None
-            or not callable(getattr(port, "read_file_streaming_with_budget", None))
-        ):
-            raise FacetAssignmentLineageError(
-                "network-backed facet-assignment lineage requires an invocation Tree GET budget "
-                "and aggregate GitHub API GET budget plus read_file_streaming_with_budget()"
+                "network-backed facet-assignment lineage requires "
+                "read_file_streaming_with_budget()"
             )
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise FacetAssignmentLineageError("lineage root is empty or oversized")
