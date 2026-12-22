@@ -2617,12 +2617,16 @@ def test_public_v3_local_audit_lazily_captures_budgeted_reader_after_bootstrap()
         def read_file_streaming(self, commit_sha, path):
             return delegate.read_file_streaming(commit_sha, path)
 
+        def _read_file_streaming_with_budget(self, *args, **kwargs):
+            self.budgeted_reads.append((args[0], args[1]))
+            return original_budgeted_reader(*args, **kwargs)
+
         @property
         def read_file_streaming_with_budget(self):
             self.budget_reader_getter_reads += 1
             if self.budget_reader_getter_reads != 1:
                 raise AssertionError("V3 budget reader capability must be captured once")
-            return original_budgeted_reader
+            return self._read_file_streaming_with_budget
 
         def __getattr__(self, name):
             return getattr(delegate, name)
@@ -2633,4 +2637,5 @@ def test_public_v3_local_audit_lazily_captures_budgeted_reader_after_bootstrap()
     assert report.commit_sha == result.commit_sha
     assert report.event_count == 1
     assert port.budget_reader_getter_reads == 1
+    assert port.budgeted_reads
 
