@@ -173,7 +173,14 @@ def _schema() -> dict[str, Any]:
     try:
         value = json.loads(schema_path.read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(value)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        SchemaError,
+        RecursionError,
+        ValueError,
+    ):
         raise MemoryWriteRequestError("write request schema is missing or invalid") from None
     if not isinstance(value, dict):
         raise MemoryWriteRequestError("write request schema must be an object")
