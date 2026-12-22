@@ -908,6 +908,33 @@ def test_gitdata_tree_read_supports_api_budget_without_tree_budget(monkeypatch):
     assert api_budget.used == 1
 
 
+def test_gitdata_tree_cache_hit_rejects_mutated_api_budget_cycle(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    # Prime the per-port cache without an invocation budget.
+    assert port._tree_entries(fake.initial_tree) == []
+    calls_after_cache_fill = len(fake.calls)
+    assert calls_after_cache_fill == 1
+
+    api_budget = GitHubGetRequestBudget(limit=8)
+    object.__setattr__(api_budget, "_parent", api_budget)
+
+    with pytest.raises(
+        GitDataError,
+        match="GitHub GET budget chain contains a cycle",
+    ):
+        port._tree_entries(
+            fake.initial_tree,
+            request_budget=api_budget,
+        )
+
+    # Reject the malformed chain before returning cached data or consuming a
+    # budget slot. A cache hit must not bypass invocation-level validation.
+    assert len(fake.calls) == calls_after_cache_fill
+    assert api_budget.used == 0
+
+
 def test_gitdata_tree_cache_hit_still_requires_exact_api_budget_binding(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
