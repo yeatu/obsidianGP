@@ -11,6 +11,7 @@ The live v1 Store/Auditor contract remains authoritative. No migration is perfor
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -176,11 +177,15 @@ def _reject_facet_lineage_json_constant(token: str) -> None:
     raise ValueError(f"facet-assignment lineage JSON contains a non-standard constant: {token}")
 
 
-def _reject_duplicate_facet_lineage_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def _reject_duplicate_facet_lineage_pairs(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("facet-assignment lineage JSON contains duplicate object keys")
+            raise ValueError(
+                "facet-assignment lineage JSON contains duplicate object keys"
+            )
         result[key] = value
     return result
 
