@@ -26,8 +26,6 @@ from test_event_ledger_v3_payload_index import COMMIT_SHA, make_v3_snapshot
 class StreamingInventoryPort:
     """Pre-indexed exact-commit fixture with scalar-only runtime instrumentation.
 
-    network_backed = False
-
     The snapshot and sorted path tuple are prepared before tracemalloc starts.
     This adapter resolves reads from memory, so it deliberately consumes no
     synthetic Git Tree GET budget slots. Its iterator yields one blob entry at
