@@ -170,7 +170,7 @@ def test_assignment_review_transition_snapshots_nested_target_and_review_mapping
             "reviewed_at": HostileString(event_created_at),
             "outcome": HostileString("confirmed"),
         }),
-        "target": HostileMapping(candidate_target := dict(candidate["target"])),
+        "target": HostileMapping(dict(candidate["target"])),
     })
 
     validate_assignment_review_transition(
