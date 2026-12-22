@@ -20,6 +20,8 @@ _MAX_SENSITIVE_SCAN_DEPTH = 64
 _MAX_SENSITIVE_SCAN_ITEMS = 100_000
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
+_OS_OPEN_SUPPORTS_DIR_FD = os.open in getattr(os, "supports_dir_fd", set())
+_OS_STAT_SUPPORTS_DIR_FD = os.stat in getattr(os, "supports_dir_fd", set())
 
 
 _DUPLICATE_KEY_ERROR = "JSON object contains duplicate keys"
@@ -97,42 +99,146 @@ class MemoryWriteRequestError(ValueError):
 
 
 def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
+    """Read one bounded inbox file through pinned, no-follow directory descriptors.
+
+    Every path component is opened relative to its already-open parent. This is
+    deliberately stricter than checking Path.is_symlink() and then opening an
+    absolute path: O_NOFOLLOW protects only the final component of an absolute
+    open, not replaceable intermediate directories.
+    """
+    if (
+        not _OS_OPEN_SUPPORTS_DIR_FD
+        or not _OS_STAT_SUPPORTS_DIR_FD
+        or not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_DIRECTORY")
+    ):
+        raise MemoryWriteRequestError(
+            "safe descriptor-relative inbox reads are unavailable on this platform"
+        )
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise MemoryWriteRequestError("inbox input size limit is invalid")
+
     root_abs = root.absolute()
-    root_resolved = root.resolve(strict=True)
-    for parent in (root_abs, *root_abs.parents):
-        if parent.exists() and parent.is_symlink():
-            raise MemoryWriteRequestError("inbox root path must not contain symlinks")
     candidate = path if path.is_absolute() else Path.cwd() / path
+    candidate_abs = candidate.absolute()
     try:
-        relative = candidate.absolute().relative_to(root_abs)
+        relative = candidate_abs.relative_to(root_abs)
     except ValueError:
         raise MemoryWriteRequestError("inbox input is outside the configured root") from None
-    current = root_abs
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            raise MemoryWriteRequestError("inbox input must not traverse symlinks")
-    resolved = current.resolve(strict=True)
-    try:
-        resolved.relative_to(root_resolved)
-    except ValueError:
-        raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
-    if not resolved.is_file():
+    if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
         raise MemoryWriteRequestError("inbox input is not a regular file")
-    flags = (
+    if root_abs.anchor != os.path.sep:
+        raise MemoryWriteRequestError(
+            "safe descriptor-relative inbox reads are unavailable for this path anchor"
+        )
+
+    root_parts = root_abs.parts[1:]
+    relative_parts = relative.parts
+    directory_parts = (*root_parts, *relative_parts[:-1])
+    file_name = relative_parts[-1]
+    directory_flags = (
         os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
         | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
     )
+    file_flags = (
+        os.O_RDONLY
+        | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+
+    directory_descriptors: list[int] = []
+    verification_descriptors: list[int] = []
+    file_descriptor: int | None = None
+
+    def open_directory_chain(
+        components: tuple[str, ...],
+        *,
+        failure_message: str,
+    ) -> tuple[list[int], list[tuple[int, int]]]:
+        descriptors: list[int] = []
+        identities: list[tuple[int, int]] = []
+        try:
+            try:
+                current = os.open(os.path.sep, directory_flags)
+            except OSError:
+                raise MemoryWriteRequestError(failure_message) from None
+            descriptors.append(current)
+            for component in components:
+                try:
+                    child = os.open(
+                        component,
+                        directory_flags,
+                        dir_fd=current,
+                    )
+                except OSError:
+                    raise MemoryWriteRequestError(failure_message) from None
+                descriptors.append(child)
+                try:
+                    opened = os.fstat(child)
+                    named = os.stat(
+                        component,
+                        dir_fd=current,
+                        follow_symlinks=False,
+                    )
+                except OSError:
+                    raise MemoryWriteRequestError(failure_message) from None
+                if (
+                    not stat.S_ISDIR(opened.st_mode)
+                    or stat.S_ISLNK(named.st_mode)
+                    or not stat.S_ISDIR(named.st_mode)
+                    or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+                ):
+                    raise MemoryWriteRequestError(failure_message)
+                identities.append((opened.st_dev, opened.st_ino))
+                current = child
+            return descriptors, identities
+        except Exception:
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
+            raise
+
     try:
-        descriptor = os.open(resolved, flags)
-    except OSError:
-        raise MemoryWriteRequestError("inbox input could not be opened safely") from None
-    try:
-        before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            raise MemoryWriteRequestError("inbox input is not a regular file")
+        # Open the configured root and the relative parent chain from "/".
+        directory_descriptors, directory_identities = open_directory_chain(
+            directory_parts,
+            failure_message="inbox input must not traverse symlinks or replaced directories",
+        )
+        parent_descriptor = directory_descriptors[-1]
+        root_component_count = len(root_parts)
+        root_descriptor = directory_descriptors[root_component_count]
+        root_metadata = os.fstat(root_descriptor)
+        expected_root_identity = (root_metadata.st_dev, root_metadata.st_ino)
+
+        try:
+            file_descriptor = os.open(
+                file_name,
+                file_flags,
+                dir_fd=parent_descriptor,
+            )
+            before = os.fstat(file_descriptor)
+            named_before = os.stat(
+                file_name,
+                dir_fd=parent_descriptor,
+                follow_symlinks=False,
+            )
+        except OSError:
+            raise MemoryWriteRequestError(
+                "inbox input could not be opened safely"
+            ) from None
+
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or stat.S_ISLNK(named_before.st_mode)
+            or not stat.S_ISREG(named_before.st_mode)
+            or before.st_nlink != 1
+            or named_before.st_nlink != 1
+            or (before.st_dev, before.st_ino) != (named_before.st_dev, named_before.st_ino)
+        ):
+            raise MemoryWriteRequestError("inbox input is not a stable regular file")
         if before.st_size <= 0 or before.st_size > max_bytes:
             raise MemoryWriteRequestError("inbox input size is outside the configured limit")
 
@@ -140,7 +246,12 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         total_bytes = 0
         while total_bytes <= max_bytes:
             requested = min(64 * 1024, max_bytes + 1 - total_bytes)
-            chunk = os.read(descriptor, requested)
+            try:
+                chunk = os.read(file_descriptor, requested)
+            except OSError:
+                raise MemoryWriteRequestError(
+                    "inbox input could not be read safely"
+                ) from None
             if not chunk:
                 break
             chunks.append(chunk)
@@ -150,22 +261,81 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
                     "inbox input size is outside the configured limit"
                 )
 
-        after = os.fstat(descriptor)
+        try:
+            after = os.fstat(file_descriptor)
+            named_after = os.stat(
+                file_name,
+                dir_fd=parent_descriptor,
+                follow_symlinks=False,
+            )
+        except OSError:
+            raise MemoryWriteRequestError(
+                "inbox input changed while it was being read"
+            ) from None
+
+        def file_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
+            return (
+                value.st_dev,
+                value.st_ino,
+                value.st_mode,
+                value.st_nlink,
+                value.st_size,
+                value.st_mtime_ns,
+                value.st_ctime_ns,
+            )
+
         if (
             total_bytes <= 0
             or total_bytes != after.st_size
-            or before.st_dev != after.st_dev
-            or before.st_ino != after.st_ino
-            or before.st_size != after.st_size
-            or before.st_mtime_ns != after.st_mtime_ns
-            or before.st_ctime_ns != after.st_ctime_ns
+            or after.st_nlink != 1
+            or named_after.st_nlink != 1
+            or file_signature(after) != file_signature(before)
+            or file_signature(named_after) != file_signature(before)
         ):
             raise MemoryWriteRequestError("inbox input changed while it was being read")
+
+        # Re-open the whole directory chain from "/" after the read. This
+        # detects a root/ancestor rename or replacement while the file FD was
+        # held, rather than trusting only names relative to old parent FDs.
+        verification_descriptors, verification_identities = open_directory_chain(
+            directory_parts,
+            failure_message="inbox input changed while it was being read",
+        )
+        if verification_identities != directory_identities:
+            raise MemoryWriteRequestError("inbox input changed while it was being read")
+        verified_parent = verification_descriptors[-1]
+        verified_root = verification_descriptors[root_component_count]
+        verified_root_metadata = os.fstat(verified_root)
+        if (
+            (verified_root_metadata.st_dev, verified_root_metadata.st_ino)
+            != expected_root_identity
+        ):
+            raise MemoryWriteRequestError("inbox input changed while it was being read")
+        try:
+            verified_name = os.stat(
+                file_name,
+                dir_fd=verified_parent,
+                follow_symlinks=False,
+            )
+        except OSError:
+            raise MemoryWriteRequestError(
+                "inbox input changed while it was being read"
+            ) from None
+        if (
+            stat.S_ISLNK(verified_name.st_mode)
+            or not stat.S_ISREG(verified_name.st_mode)
+            or file_signature(verified_name) != file_signature(before)
+        ):
+            raise MemoryWriteRequestError("inbox input changed while it was being read")
+
         return b"".join(chunks)
-    except OSError:
-        raise MemoryWriteRequestError("inbox input could not be read safely") from None
     finally:
-        os.close(descriptor)
+        if file_descriptor is not None:
+            os.close(file_descriptor)
+        for descriptor in reversed(verification_descriptors):
+            os.close(descriptor)
+        for descriptor in reversed(directory_descriptors):
+            os.close(descriptor)
 
 
 def _schema() -> dict[str, Any]:
