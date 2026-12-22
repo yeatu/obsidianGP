@@ -5095,6 +5095,46 @@ class _BudgetedNetworkFakeGitDataPort(FakeGitDataPort):
     assert is_network_backed_gitdata_port(UnmarkedBlobReaderPort()) is True
     assert is_network_backed_gitdata_port(HostileClassLocalPort()) is False
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_authoritative_v1_writer_rejects_malformed_network_markers_before_local_io(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = make_v2_fake_port()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+    port.branch_head_with_budget = None
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed V1 writes require budget-aware branch-head, exact-path and commit capabilities",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-malformed-network-marker",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T13:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_branch_head_reads == []
+    assert port.budgeted_reads == []
+
+
 def test_authoritative_v1_writer_shares_one_get_budget_per_nested_write_and_retry_scope():
     port = _BudgetedNetworkFakeGitDataPort()
     store = MemoryStore(port, max_api_gets=64)
