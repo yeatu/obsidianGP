@@ -1211,3 +1211,45 @@ def test_memory_reader_exact_commit_does_not_resolve_local_branch_head() -> None
 
     assert head == HEAD
     assert catalogue["branch"] == BRANCH
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_memory_reader_malformed_network_markers_cannot_opt_out_of_get_budget(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.branch_head_calls = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        def branch_head(self, branch: str = BRANCH) -> str:
+            self.branch_head_calls += 1
+            return HEAD
+
+        def read_file(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return None
+
+    port = InvalidMarkerPort()
+    reader = MemoryReader(port)
+
+    assert reader._network_backed is True
+    with pytest.raises(
+        MemoryReadError,
+        match="network-backed MemoryReader requires a budget-aware branch-head reader",
+    ):
+        reader._snapshot(None)
+
+    assert port.branch_head_calls == 0
+    assert port.read_calls == []
