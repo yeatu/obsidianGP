@@ -257,6 +257,126 @@ def _mapping_node_ref(value: Any, label: str, total: int) -> NodeRef:
     return ref
 
 
+class _LineageCapturedReadPort:
+    """Stable read-only adapter view shared by all four persisted lineage roots."""
+
+    def __init__(
+        self,
+        *,
+        network_backed: bool,
+        budgeted_reader: Any | None,
+        streaming_reader: Any | None,
+        exact_reader: Any | None,
+    ) -> None:
+        self.network_backed = network_backed
+        self._budgeted_reader = budgeted_reader
+        self._streaming_reader = streaming_reader
+        self._exact_reader = exact_reader
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if not callable(self._exact_reader):
+            raise FacetAssignmentLineageError(
+                "lineage exact-commit reader is unavailable"
+            )
+        return self._exact_reader(commit_sha, path)
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        reader = (
+            self._streaming_reader
+            if callable(self._streaming_reader)
+            else self._exact_reader
+        )
+        if not callable(reader):
+            raise FacetAssignmentLineageError(
+                "lineage streaming exact-commit reader is unavailable"
+            )
+        return reader(commit_sha, path)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: Any,
+        request_budget: Any | None = None,
+    ) -> bytes | None:
+        if not callable(self._budgeted_reader):
+            raise FacetAssignmentLineageError(
+                "lineage budget-aware exact-commit reader is unavailable"
+            )
+        kwargs = {"tree_get_budget": tree_get_budget}
+        if request_budget is not None:
+            kwargs["request_budget"] = request_budget
+        return self._budgeted_reader(commit_sha, path, **kwargs)
+
+
+def _capture_lineage_read_port(
+    port: CatalogueIndexReadPort,
+    *,
+    tree_get_budget: Any | None,
+    network_backed: bool,
+) -> tuple[_LineageCapturedReadPort, bool]:
+    """Capture original adapter descriptors once before opening four B+ roots."""
+    from .github_gitdata import capture_network_backed_gitdata_reader
+
+    try:
+        budgeted_reader, detected_network = capture_network_backed_gitdata_reader(
+            port,
+            require_budgeted_reader=(
+                tree_get_budget is not None or network_backed
+            ),
+        )
+    except Exception:
+        raise FacetAssignmentLineageError(
+            "lineage adapter capability lookup failed"
+        ) from None
+
+    actual_network_backed = network_backed or detected_network
+    if tree_get_budget is not None or actual_network_backed:
+        if not callable(budgeted_reader):
+            raise FacetAssignmentLineageError(
+                "lineage budgeted reads require read_file_streaming_with_budget()"
+            )
+        return (
+            _LineageCapturedReadPort(
+                network_backed=actual_network_backed,
+                budgeted_reader=budgeted_reader,
+                streaming_reader=None,
+                exact_reader=None,
+            ),
+            actual_network_backed,
+        )
+
+    # Local no-budget reads do not need a budgeted-reader property. Capture
+    # streaming and direct readers once; an unavailable optional streaming
+    # descriptor falls back to the exact direct reader.
+    try:
+        streaming_reader = getattr(port, "read_file_streaming", None)
+    except Exception:
+        streaming_reader = None
+    streaming_reader = streaming_reader if callable(streaming_reader) else None
+
+    try:
+        exact_reader = getattr(port, "read_file", None)
+    except Exception:
+        exact_reader = None
+    exact_reader = exact_reader if callable(exact_reader) else None
+
+    if not callable(streaming_reader) and not callable(exact_reader):
+        raise FacetAssignmentLineageError(
+            "local lineage adapter has no callable exact-commit reader"
+        )
+    return (
+        _LineageCapturedReadPort(
+            network_backed=False,
+            budgeted_reader=None,
+            streaming_reader=streaming_reader,
+            exact_reader=exact_reader,
+        ),
+        False,
+    )
+
+
 class FacetAssignmentLineageIndex:
     """Atomic draft append over four bounded assignment-lineage mapping roots."""
 
@@ -381,15 +501,12 @@ class FacetAssignmentLineageIndex:
             ) from None
         from .github_gitdata import (
             GitHubGetRequestBudget,
-            GitHubGitDataPort,
             GitTreeRequestBudget,
             _validate_tree_request_budget_chain,
-            is_network_backed_gitdata_port,
         )
 
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
-        network_backed = network_backed or is_network_backed_gitdata_port(port)
         if tree_get_budget is None:
             if request_budget is not None or network_backed:
                 raise FacetAssignmentLineageError(
@@ -410,13 +527,6 @@ class FacetAssignmentLineageIndex:
                 raise FacetAssignmentLineageError(
                     "lineage reader requires an exact linked Tree/API GET budget pair"
                 )
-        if network_backed and not callable(
-            getattr(port, "read_file_streaming_with_budget", None)
-        ):
-            raise FacetAssignmentLineageError(
-                "network-backed facet-assignment lineage requires "
-                "read_file_streaming_with_budget()"
-            )
         if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise FacetAssignmentLineageError("lineage root is empty or oversized")
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
@@ -485,6 +595,11 @@ class FacetAssignmentLineageIndex:
             _mapping_node_ref(root["reviewed_successor_root"], "reviewed successor", successor_count),
             _mapping_node_ref(root["cardinality_group_root"], "cardinality group", group_count),
         )
+        captured_port, network_backed = _capture_lineage_read_port(
+            port,
+            tree_get_budget=tree_get_budget,
+            network_backed=network_backed,
+        )
         try:
             trees = [
                 PersistentBPlusTree.from_persisted_root(
@@ -492,7 +607,7 @@ class FacetAssignmentLineageIndex:
                     node_ref,
                     leaf_capacity=leaf_capacity,
                     fanout=fanout,
-                    port=port,
+                    port=captured_port,
                     commit_sha=commit_sha,
                     node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                     node_path_sharded=True,
@@ -617,43 +732,54 @@ class FacetAssignmentLineageIndex:
                     "lineage reference is not in the draft and no exact-commit reader is available"
                 )
             path = facet_assignment_lineage_reference_path(digest)
-            port = self.assignment_sequences._read_port
-            if port is None:
-                raise FacetAssignmentLineageError("lineage reference reader is unavailable")
-            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+            tree = self.assignment_sequences
             if self._tree_get_budget is not None:
+                budgeted_reader = tree._read_budgeted_reader
                 if not callable(budgeted_reader):
                     raise FacetAssignmentLineageError(
                         "budgeted facet-assignment reference reads require "
                         "read_file_streaming_with_budget()"
                     )
                 try:
-                    raw = budgeted_reader(
-                        self.commit_sha,
-                        path,
-                        tree_get_budget=self._tree_get_budget,
-                        **(
-                            {"request_budget": self._request_budget}
-                            if self._request_budget is not None
-                            else {}
-                        ),
-                    )
-                except Exception as exc:
+                    kwargs = {"tree_get_budget": self._tree_get_budget}
+                    if self._request_budget is not None:
+                        kwargs["request_budget"] = self._request_budget
+                    raw = budgeted_reader(self.commit_sha, path, **kwargs)
+                except Exception:
                     raise FacetAssignmentLineageError(
                         "budgeted facet-assignment reference read failed"
-                    ) from exc
+                    ) from None
             elif self._network_backed:
                 raise FacetAssignmentLineageError(
                     "network-backed facet-assignment reference reads require "
                     "the invocation Tree GET budget"
                 )
             else:
-                streaming_reader = getattr(port, "read_file_streaming", None)
-                raw = (
-                    streaming_reader(self.commit_sha, path)
-                    if callable(streaming_reader)
-                    else port.read_file(self.commit_sha, path)
+                streaming_reader = (
+                    tree._read_streaming_reader
+                    if tree._read_path_streaming
+                    else None
                 )
+                exact_reader = tree._read_file_reader
+                selected_reader = (
+                    streaming_reader
+                    if callable(streaming_reader)
+                    else exact_reader
+                )
+                if not callable(selected_reader):
+                    raise FacetAssignmentLineageError(
+                        "lineage reference exact-commit reader is unavailable"
+                    )
+                try:
+                    raw = selected_reader(self.commit_sha, path)
+                except Exception:
+                    raise FacetAssignmentLineageError(
+                        "lineage reference exact-commit read failed"
+                    ) from None
+        if raw is not None and type(raw) is not bytes:
+            raise FacetAssignmentLineageError(
+                "lineage reference read did not return exact bytes"
+            )
         if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
             raise FacetAssignmentLineageError("lineage reference object is missing or corrupt")
         return FacetAssignmentLineageReference.from_bytes(raw)
