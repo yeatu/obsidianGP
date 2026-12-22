@@ -296,7 +296,7 @@ def _iter_exact_files(
                         size is not None
                         and (
                             type(size) is not int
-                            or size < 0
+                            or size < 1
                             or size > MAX_BLOB_BYTES
                         )
                     )
