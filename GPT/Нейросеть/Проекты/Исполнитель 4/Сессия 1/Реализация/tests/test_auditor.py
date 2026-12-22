@@ -1318,3 +1318,53 @@ def test_auditor_rejects_noncanonical_schema_bytes_before_schema_validation() ->
     ):
         MemoryAuditor(port).audit()
 
+@pytest.mark.parametrize(
+    ("total_size", "part_sizes", "expected_error"),
+    [
+        (1, (1, 1), "payload manifest chunk sizes exceed its declared total size"),
+        (2, (1,), "payload manifest chunk sizes do not equal its declared total size"),
+    ],
+    ids=("declared-size-overrun", "declared-size-underrun"),
+)
+def test_auditor_preflights_all_payload_chunk_sizes_before_blob_reads(
+    total_size: int,
+    part_sizes: tuple[int, ...],
+    expected_error: str,
+) -> None:
+    class TrackingPort:
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.reads.append(path)
+            return b"x"
+
+    digests = [f"sha256:{letter * 64}" for letter in ("a", "b", "c")]
+    parts = [
+        {
+            "path": f"memory/v1/artifacts/chunks/{digest.split(':', 1)[1]}.bin",
+            "sha256": digest,
+            "byte_size": byte_size,
+        }
+        for digest, byte_size in zip(digests, part_sizes)
+    ]
+    record = {
+        "payload": {
+            "media_type": "application/octet-stream",
+            "sha256": "sha256:" + "d" * 64,
+            "byte_size": total_size,
+            "parts": parts,
+        }
+    }
+    port = TrackingPort()
+
+    with pytest.raises(MemoryAuditError, match=expected_error):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=port,
+            namespace="artifacts",
+        )
+
+    assert port.reads == []
+
