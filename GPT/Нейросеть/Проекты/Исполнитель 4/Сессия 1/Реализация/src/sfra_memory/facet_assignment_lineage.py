@@ -1024,6 +1024,7 @@ def validate_cardinality_one_assignment(
     def require_review_successor(
         predecessor_id: str,
         predecessor: FacetAssignmentLineageReference,
+        predecessor_assignment: Mapping[str, Any],
         successor: FacetAssignmentLineageReference,
     ) -> None:
         if successor.sequence <= predecessor.sequence:
@@ -1037,9 +1038,12 @@ def validate_cardinality_one_assignment(
             )
         _require_sha256(child.get("assignment_id"), "cardinality successor assignment ID")
         if (
-            child.get("supersedes") != predecessor_id
+            predecessor_assignment.get("state") != "proposed"
+            or child.get("supersedes") != predecessor_id
             or child.get("state") not in _REVIEWED_STATES
             or _assignment_cardinality_group_key(child) != group_key
+            or child.get("taxonomy") != predecessor_assignment.get("taxonomy")
+            or child.get("value") != predecessor_assignment.get("value")
         ):
             raise FacetAssignmentLineageError(
                 "cardinality review successor does not preserve its predecessor group"
@@ -1067,7 +1071,7 @@ def validate_cardinality_one_assignment(
         if successor is None:
             terminal = prior
             break
-        require_review_successor(prior_id, cursor, successor)
+        require_review_successor(prior_id, cursor, prior, successor)
         cursor = successor
 
     if terminal is None:
@@ -1117,7 +1121,7 @@ def validate_cardinality_one_assignment(
         prior_id = prior["assignment_id"]
         successor = index.get_reviewed_successor_reference(prior_id)
         if successor is not None:
-            require_review_successor(prior_id, reference, successor)
+            require_review_successor(prior_id, reference, prior, successor)
             continue
         state = prior.get("state")
         if state in _ACTIVE_CARDINALITY_STATES:
