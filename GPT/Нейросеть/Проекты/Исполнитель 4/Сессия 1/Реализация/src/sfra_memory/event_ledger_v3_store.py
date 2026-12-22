@@ -144,7 +144,33 @@ def _read_exact(
             raise MemoryStoreError(
                 "candidate v3 exact-path read exceeded the shared GET budget or could not be read"
             ) from None
-    network_backed = is_network_backed_gitdata_port(store.port)
+    marker_lookup_failed = False
+    try:
+        marker_values = (
+            getattr(store.port, "network_backed", None),
+            getattr(store.port, "is_network_backed", None),
+        )
+    except Exception:
+        marker_values = (None, None)
+        marker_lookup_failed = True
+    capability_lookup_failed = False
+    try:
+        capability_values = (
+            budgeted_reader,
+            getattr(store.port, "branch_head_with_budget", None),
+            getattr(store.port, "iter_file_entries", None),
+            getattr(store.port, "read_blob_entry", None),
+        )
+    except Exception:
+        capability_values = (None, None, None, None)
+        capability_lookup_failed = True
+    network_backed = is_network_backed_gitdata_port(
+        store.port,
+        marker_values=marker_values,
+        capability_values=capability_values,
+        marker_lookup_failed=marker_lookup_failed,
+        capability_lookup_failed=capability_lookup_failed,
+    )
     if network_backed:
         raise MemoryStoreError(
             "network-backed candidate v3 exact-path reads require the shared Tree/API GET budget pair"
@@ -251,7 +277,33 @@ def _verify_empty_ledger_namespace_inventory(
         raise MemoryStoreError(
             "candidate v3 adapter capability lookup failed"
         ) from None
-    network_backed = is_network_backed_gitdata_port(store.port)
+    marker_lookup_failed = False
+    try:
+        marker_values = (
+            getattr(store.port, "network_backed", None),
+            getattr(store.port, "is_network_backed", None),
+        )
+    except Exception:
+        marker_values = (None, None)
+        marker_lookup_failed = True
+    capability_lookup_failed = False
+    try:
+        capability_values = (
+            getattr(store.port, "read_file_streaming_with_budget", None),
+            getattr(store.port, "branch_head_with_budget", None),
+            iter_entries,
+            getattr(store.port, "read_blob_entry", None),
+        )
+    except Exception:
+        capability_values = (None, None, None, None)
+        capability_lookup_failed = True
+    network_backed = is_network_backed_gitdata_port(
+        store.port,
+        marker_values=marker_values,
+        capability_values=capability_values,
+        marker_lookup_failed=marker_lookup_failed,
+        capability_lookup_failed=capability_lookup_failed,
+    )
     if not callable(iter_entries):
         raise MemoryStoreError(
             "empty candidate EventLedger bootstrap requires exact-commit namespace inventory"
@@ -1170,7 +1222,33 @@ def append_record_v3(
         raise MemoryStoreError(
             "candidate v3 adapter capability lookup failed"
         ) from None
-    network_backed = is_network_backed_gitdata_port(store.port)
+    marker_lookup_failed = False
+    try:
+        marker_values = (
+            getattr(store.port, "network_backed", None),
+            getattr(store.port, "is_network_backed", None),
+        )
+    except Exception:
+        marker_values = (None, None)
+        marker_lookup_failed = True
+    capability_lookup_failed = False
+    try:
+        capability_values = (
+            budgeted_reader,
+            branch_head_reader,
+            getattr(store.port, "iter_file_entries", None),
+            getattr(store.port, "read_blob_entry", None),
+        )
+    except Exception:
+        capability_values = (None, None, None, None)
+        capability_lookup_failed = True
+    network_backed = is_network_backed_gitdata_port(
+        store.port,
+        marker_values=marker_values,
+        capability_values=capability_values,
+        marker_lookup_failed=marker_lookup_failed,
+        capability_lookup_failed=capability_lookup_failed,
+    )
     if network_backed and not callable(budgeted_reader):
         raise MemoryStoreError(
             "network-backed candidate v3 writes require read_file_streaming_with_budget()"
