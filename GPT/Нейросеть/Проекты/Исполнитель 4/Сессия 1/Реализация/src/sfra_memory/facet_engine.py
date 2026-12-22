@@ -524,7 +524,11 @@ def validate_facet_taxonomy_continuity(
             None,
         )
         new_value = new_by_id.get(assignment_value)
-        if not issubclass(type(old_value), Mapping) or not issubclass(type(new_value), Mapping) or dict(old_value) != dict(new_value):
+        if not issubclass(type(old_value), Mapping) or not issubclass(type(new_value), Mapping) or not _canonical_json_values_equal(
+            old_value,
+            new_value,
+            label="controlled facet value continuity",
+        ):
             raise FacetValidationError("assignment controlled value is not preserved across taxonomy versions")
 
 
