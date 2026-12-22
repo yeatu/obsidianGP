@@ -1702,20 +1702,21 @@ class GitHubGitDataPort:
             raise GitDataError(
                 "online Catalogue attestation verification requires a shared GET request budget"
             )
-        if not _safe_isinstance(request_budget, GitHubGetRequestBudget):
+        if type(request_budget) is not GitHubGetRequestBudget:
             raise GitDataError("Catalogue attestation request budget is invalid")
-        from .catalogue_trust import MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
-
-        for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
-            request_budget.consume()
         from .catalogue_trust import (
+            MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
             CatalogueTrustError,
             ExactCatalogueSubject,
             verify_catalogue_root_attestation,
         )
 
+        # Reject malformed subjects before charging the full worst-case lookup
+        # budget. The immutable descriptor is the only supported verifier input.
         if type(subject) is not ExactCatalogueSubject:
             raise GitDataError("Catalogue trust subject is not an exact captured descriptor")
+        for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+            request_budget.consume()
         try:
             return verify_catalogue_root_attestation(
                 None,
