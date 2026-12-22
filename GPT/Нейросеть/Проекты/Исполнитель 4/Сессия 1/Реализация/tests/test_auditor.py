@@ -2222,3 +2222,34 @@ def test_auditor_applies_explicit_chunked_interaction_json_depth_limit():
         validator,
     )
     assert validator.count == 2
+
+
+def test_auditor_preflights_nested_item_budget_before_json_decoder_materializes_entry(
+    monkeypatch,
+):
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_INTERACTION_JSON_ITEMS", 8)
+    decoder_calls = []
+
+    def unexpected_raw_decode(self, text, index=0):
+        decoder_calls.append(index)
+        pytest.fail("raw_decode must not materialize an entry above the item budget")
+
+    monkeypatch.setattr(
+        auditor_module.json.JSONDecoder,
+        "raw_decode",
+        unexpected_raw_decode,
+    )
+    raw = b'[{"entry_id":"oversized","nested":[' + (b"0," * 20) + b"0]}]'
+
+    class NeverValidate:
+        def validate(self, _entry):
+            pytest.fail("schema validation must not run for an over-budget entry")
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured JSON item-count limit",
+    ):
+        MemoryAuditor._validate_chunked_interaction_entries(raw, NeverValidate())
+    assert decoder_calls == []

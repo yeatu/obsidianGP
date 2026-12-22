@@ -522,34 +522,163 @@ class MemoryAuditor:
         return taxonomy, digest
 
     @staticmethod
-    def _preflight_chunked_interaction_json_depth(text: str) -> None:
-        """Bound JSON container nesting before the recursive stdlib decoder runs."""
-        if type(text) is not str:
+    def _preflight_chunked_interaction_json(
+        text: str,
+        *,
+        initial_item_count: int,
+    ) -> None:
+        """Count JSON value edges and bound nesting before object materialization."""
+        if type(text) is not str or not text.startswith("["):
             raise MemoryAuditError(
-                "chunked interaction transcript JSON text is not exact built-in text"
+                "chunked interaction transcript is not a canonical array of entry objects"
             )
-        depth = 0
-        in_string = False
-        escaped = False
-        for character in text:
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif character == "\\":
-                    escaped = True
-                elif character == '"':
-                    in_string = False
-                continue
-            if character == '"':
-                in_string = True
-            elif character == "{" or character == "[":
-                depth += 1
-                if depth > _MAX_INTERACTION_JSON_DEPTH:
+        if (
+            type(initial_item_count) is not int
+            or not 0 <= initial_item_count <= _MAX_INTERACTION_JSON_ITEMS
+        ):
+            raise MemoryAuditError(
+                "interaction transcript exceeds the configured JSON item-count limit"
+            )
+
+        text_length = len(text)
+        position = 1
+        item_count = initial_item_count
+        # The outer entries array is already counted as the record's `entries` value.
+        frames: list[tuple[str, str, int]] = [("array", "value_or_end", 1)]
+
+        def skip_whitespace(index: int) -> int:
+            while index < text_length and text[index] in " \t\r\n":
+                index += 1
+            return index
+
+        def skip_string(index: int) -> int:
+            if index >= text_length or text[index] != chr(34):
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                )
+            index += 1
+            while index < text_length:
+                character = text[index]
+                if character == chr(92):
+                    index += 2
+                elif character == chr(34):
+                    return index + 1
+                else:
+                    index += 1
+            raise MemoryAuditError(
+                "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+            )
+
+        def consume_value(index: int, value_depth: int) -> int:
+            if index >= text_length:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                )
+            character = text[index]
+            if character in ("{", "["):
+                if value_depth > _MAX_INTERACTION_JSON_DEPTH:
                     raise MemoryAuditError(
                         "chunked interaction transcript exceeds the configured JSON nesting limit"
                     )
-            elif character == "}" or character == "]":
-                depth -= 1
+                if character == "{":
+                    frames.append(("object", "key_or_end", value_depth))
+                else:
+                    frames.append(("array", "value_or_end", value_depth))
+                return index + 1
+            if character == chr(34):
+                return skip_string(index)
+            start = index
+            while index < text_length and text[index] not in ",]} \t\r\n":
+                index += 1
+            if index == start:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                )
+            return index
+
+        while frames:
+            position = skip_whitespace(position)
+            if position >= text_length:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                )
+            kind, state, depth = frames[-1]
+            character = text[position]
+
+            if kind == "array":
+                if state == "value_or_end":
+                    if character == "]":
+                        frames.pop()
+                        position += 1
+                        continue
+                    if item_count >= _MAX_INTERACTION_JSON_ITEMS:
+                        raise MemoryAuditError(
+                            "chunked interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    item_count += 1
+                    frames[-1] = ("array", "comma_or_end", depth)
+                    position = consume_value(position, depth + 1)
+                    continue
+                if state == "comma_or_end":
+                    if character == ",":
+                        frames[-1] = ("array", "value_or_end", depth)
+                        position += 1
+                        continue
+                    if character == "]":
+                        frames.pop()
+                        position += 1
+                        continue
+                    raise MemoryAuditError(
+                        "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                    )
+
+            if kind == "object":
+                if state == "key_or_end":
+                    if character == "}":
+                        frames.pop()
+                        position += 1
+                        continue
+                    if character != chr(34):
+                        raise MemoryAuditError(
+                            "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                        )
+                    position = skip_string(position)
+                    frames[-1] = ("object", "colon", depth)
+                    continue
+                if state == "colon":
+                    if character != ":":
+                        raise MemoryAuditError(
+                            "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                        )
+                    frames[-1] = ("object", "value", depth)
+                    position += 1
+                    continue
+                if state == "value":
+                    if item_count >= _MAX_INTERACTION_JSON_ITEMS:
+                        raise MemoryAuditError(
+                            "chunked interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    item_count += 1
+                    frames[-1] = ("object", "comma_or_end", depth)
+                    position = consume_value(position, depth + 1)
+                    continue
+                if state == "comma_or_end":
+                    if character == ",":
+                        frames[-1] = ("object", "key_or_end", depth)
+                        position += 1
+                        continue
+                    if character == "}":
+                        frames.pop()
+                        position += 1
+                        continue
+                    raise MemoryAuditError(
+                        "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                    )
+
+        if skip_whitespace(position) != text_length:
+            raise MemoryAuditError(
+                "chunked interaction transcript is not a canonical array of entry objects"
+            )
 
     @staticmethod
     def _validate_chunked_interaction_entries(
@@ -575,7 +704,10 @@ class MemoryAuditor:
             raise MemoryAuditError(
                 "chunked interaction transcript is not a canonical array of entry objects"
             )
-        MemoryAuditor._preflight_chunked_interaction_json_depth(text)
+        MemoryAuditor._preflight_chunked_interaction_json(
+            text,
+            initial_item_count=initial_item_count,
+        )
 
         if (
             type(initial_item_count) is not int
