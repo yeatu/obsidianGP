@@ -18,7 +18,13 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
-from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .canonical import (
+    CanonicalizationError,
+    _canonical_json_string_size,
+    canonical_json_bytes,
+    content_digest,
+    logical_record_id,
+)
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
@@ -745,6 +751,35 @@ def append_record_v3(
         or len(actor_id) == 0
     ):
         raise ValueError("actor identity is invalid")
+    if type(target_type) is not str or len(target_type) == 0:
+        raise ValueError("target_type is required")
+    if type(created_at) is not str:
+        raise ValueError("created_at must be an ISO-8601 string")
+
+    # Bound every caller-controlled string embedded in the EventRecord before
+    # copying the payload or reading the candidate branch. The remaining 1 KiB
+    # is reserved for its fixed keys, enums, digest and sequence envelope.
+    remaining_event_bytes = MAX_BLOB_BYTES - 1024
+    for label, value in (
+        ("event_id", event_id),
+        ("created_at", created_at),
+        ("actor.actor_id", actor_id),
+        ("target.target_type", target_type),
+    ):
+        try:
+            encoded_size = _canonical_json_string_size(
+                value,
+                f"$.{label}",
+                remaining_event_bytes,
+            )
+        except CanonicalizationError:
+            raise ValueError(
+                "candidate v3 EventRecord text fields exceed the configured size budget"
+            ) from None
+        remaining_event_bytes -= encoded_size
+
+    store._parse_time(created_at)
+
     if not isinstance(record, Mapping):
         raise ValueError("record must be a mapping")
     try:
@@ -759,8 +794,6 @@ def append_record_v3(
         raise MemoryStoreError(str(exc)) from None
 
     expected_target = _KIND_METADATA[record_kind][4]
-    if type(target_type) is not str or len(target_type) == 0:
-        raise ValueError("target_type is required")
     if expected_target is not None and target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
     if (
@@ -769,10 +802,6 @@ def append_record_v3(
         and target_type != record.get("record_kind")
     ):
         raise ValueError("entity/relation knowledge events require a matching target_type")
-    if type(created_at) is not str:
-        raise ValueError("created_at must be an ISO-8601 string")
-    store._parse_time(created_at)
-
     id_field, schema_name, catalogue_key, default_event_type, _target, _namespace = _KIND_METADATA[record_kind]
     supplied, computed_id, object_bytes = _prepare_bounded_record_payload(
         dict(record),
