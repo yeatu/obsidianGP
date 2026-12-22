@@ -20,7 +20,7 @@ class FacetValidationError(ValueError):
 
 
 def _mapping(value: Any, label: str) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
+    if not issubclass(type(value), Mapping):
         raise FacetValidationError(f"{label} must be an object")
     return value
 
@@ -38,7 +38,7 @@ _MAX_FACET_DATETIME_CHARS = 512
 
 def _parse_facet_datetime(value: Any, label: str) -> datetime:
     """Parse one bounded RFC3339 instant and normalize it to UTC."""
-    if not isinstance(value, str):
+    if not issubclass(type(value), str):
         raise FacetValidationError(f"{label} must be a timezone-aware RFC3339 date-time")
     # Bound the caller-owned string before a builtin copy or regex scan.
     if str.__len__(value) > _MAX_FACET_DATETIME_CHARS:
@@ -149,40 +149,40 @@ def _validate_taxonomy_and_build_index(
         or taxonomy.get("schema_version") != 1
     ):
         raise FacetValidationError("unsupported taxonomy format")
-    if not isinstance(taxonomy.get("taxonomy_id"), str) or not taxonomy["taxonomy_id"]:
+    if not issubclass(type(taxonomy.get("taxonomy_id")), str) or not taxonomy["taxonomy_id"]:
         raise FacetValidationError("taxonomy_id is required")
     if type(taxonomy.get("version")) is not int or taxonomy["version"] < 1:
         raise FacetValidationError("taxonomy version must be a positive integer")
     status = taxonomy.get("status")
-    if not isinstance(status, str) or status not in {"draft", "review", "active", "retired"}:
+    if not issubclass(type(status), str) or status not in {"draft", "review", "active", "retired"}:
         raise FacetValidationError("taxonomy status is invalid")
 
     raw_facets = taxonomy.get("facets")
-    if not isinstance(raw_facets, list) or not raw_facets:
+    if not issubclass(type(raw_facets), list) or not raw_facets:
         raise FacetValidationError("taxonomy facets must be a non-empty array")
     facets: dict[str, Mapping[str, Any]] = {}
     global_values: set[str] = set()
     for index, raw in enumerate(raw_facets):
         facet = _mapping(raw, f"facets[{index}]")
         facet_id = facet.get("facet_id")
-        if not isinstance(facet_id, str) or not facet_id or facet_id in facets:
+        if not issubclass(type(facet_id), str) or not facet_id or facet_id in facets:
             raise FacetValidationError("facet IDs must be non-empty and unique")
         facets[facet_id] = facet
-        if not isinstance(facet.get("label"), str) or not facet["label"].strip():
+        if not issubclass(type(facet.get("label")), str) or not facet["label"].strip():
             raise FacetValidationError(f"facet {facet_id} has no label")
-        if not isinstance(facet.get("definition"), str) or not facet["definition"].strip():
+        if not issubclass(type(facet.get("definition")), str) or not facet["definition"].strip():
             raise FacetValidationError(f"facet {facet_id} has no definition")
         kind = facet.get("kind")
-        if not isinstance(kind, str) or kind not in {"classification", "attribute", "relation", "lifecycle"}:
+        if not issubclass(type(kind), str) or kind not in {"classification", "attribute", "relation", "lifecycle"}:
             raise FacetValidationError(f"facet {facet_id} has invalid kind")
         value_type = facet.get("value_type")
-        if not isinstance(value_type, str) or value_type not in {"controlled", "string", "number", "boolean", "date", "datetime", "interval", "entity_ref"}:
+        if not issubclass(type(value_type), str) or value_type not in {"controlled", "string", "number", "boolean", "date", "datetime", "interval", "entity_ref"}:
             raise FacetValidationError(f"facet {facet_id} has invalid value_type")
         cardinality = facet.get("cardinality")
-        if not isinstance(cardinality, str) or cardinality not in {"one", "many"}:
+        if not issubclass(type(cardinality), str) or cardinality not in {"one", "many"}:
             raise FacetValidationError(f"facet {facet_id} has invalid cardinality")
         applies_to = facet.get("applies_to")
-        if not isinstance(applies_to, list) or not applies_to:
+        if not issubclass(type(applies_to), list) or not applies_to:
             raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
         # This is the common validator used by query, assignment and full
         # continuity/activation snapshots. Keep the applies_to contract aligned
@@ -192,16 +192,16 @@ def _validate_taxonomy_and_build_index(
             raise FacetValidationError(
                 f"facet {facet_id} applies_to exceeds the configured item-count limit"
             )
-        if any(not isinstance(scope, str) or not scope for scope in applies_to):
+        if any(not issubclass(type(scope), str) or not scope for scope in applies_to):
             raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
         values = facet.get("values")
-        if not isinstance(values, list):
+        if not issubclass(type(values), list):
             raise FacetValidationError(f"facet {facet_id} values must be an array")
         local_values: dict[str, Mapping[str, Any]] = {}
         for raw_value in values:
             item = _mapping(raw_value, f"facet {facet_id} value")
             value_id = item.get("value_id")
-            if not isinstance(value_id, str) or not value_id:
+            if not issubclass(type(value_id), str) or not value_id:
                 raise FacetValidationError(f"facet {facet_id} contains an invalid value ID")
             if value_id in global_values:
                 raise FacetValidationError("value IDs must be globally unique")
@@ -212,7 +212,7 @@ def _validate_taxonomy_and_build_index(
         for value_id, item in local_values.items():
             parent_value = item.get("parent_value_id")
             if parent_value is not None and (
-                not isinstance(parent_value, str) or parent_value not in local_values
+                not issubclass(type(parent_value), str) or parent_value not in local_values
             ):
                 raise FacetValidationError(f"value {value_id} references an unknown parent value")
         _assert_acyclic(
@@ -227,7 +227,7 @@ def _validate_taxonomy_and_build_index(
         # describe the same observed taxonomy state, even for custom Mappings.
         parent = facet.get("parent_id")
         if parent is not None:
-            if not isinstance(parent, str) or parent not in facets:
+            if not issubclass(type(parent), str) or parent not in facets:
                 raise FacetValidationError(f"facet {facet_id} references an unknown parent")
             children_by_parent.setdefault(parent, []).append(facet_id)
         parent_by_facet[facet_id] = parent
@@ -292,8 +292,8 @@ def validate_taxonomy_activation_preserves_review_snapshot(
     proposal_created_at = reviewed.get("created_at")
     decision_reviewed_at = decision.get("reviewed_at")
     try:
-        if not isinstance(proposal_created_at, str) or not isinstance(
-            decision_reviewed_at, str
+        if not issubclass(type(proposal_created_at), str) or not issubclass(type(
+            decision_reviewed_at), str
         ):
             raise ValueError
         proposal_time = _parse_facet_datetime(
@@ -450,7 +450,7 @@ def validate_facet_taxonomy_continuity(
         raise FacetValidationError("assignment taxonomy continuity must follow every intermediate version")
     parent = current.get("parent_taxonomy")
     if (
-        not isinstance(parent, Mapping)
+        not issubclass(type(parent), Mapping)
         or set(parent) != {"taxonomy_id", "version", "sha256"}
         or parent.get("taxonomy_id") != previous.get("taxonomy_id")
         or type(parent.get("version")) is not int
@@ -463,15 +463,15 @@ def validate_facet_taxonomy_continuity(
 
     old_facets = {
         item.get("facet_id"): item for item in previous.get("facets", [])
-        if isinstance(item, Mapping)
+        if issubclass(type(item), Mapping)
     }
     new_facets = {
         item.get("facet_id"): item for item in current.get("facets", [])
-        if isinstance(item, Mapping)
+        if issubclass(type(item), Mapping)
     }
     old_facet = old_facets.get(facet_id)
     new_facet = new_facets.get(facet_id)
-    if not isinstance(old_facet, Mapping) or not isinstance(new_facet, Mapping):
+    if not issubclass(type(old_facet), Mapping) or not issubclass(type(new_facet), Mapping):
         raise FacetValidationError("assignment facet is absent from one taxonomy version")
     old_core = {key: value for key, value in old_facet.items() if key != "values"}
     new_core = {key: value for key, value in new_facet.items() if key != "values"}
@@ -481,14 +481,14 @@ def validate_facet_taxonomy_continuity(
         )
     old_values = old_facet.get("values", [])
     new_values = new_facet.get("values", [])
-    if not isinstance(old_values, list) or not isinstance(new_values, list):
+    if not issubclass(type(old_values), list) or not issubclass(type(new_values), list):
         raise FacetValidationError("assignment facet value catalogues are malformed")
     new_by_id = {
-        item.get("value_id"): item for item in new_values if isinstance(item, Mapping)
+        item.get("value_id"): item for item in new_values if issubclass(type(item), Mapping)
     }
     for old_value in old_values:
-        value_id = old_value.get("value_id") if isinstance(old_value, Mapping) else None
-        if not isinstance(value_id, str) or dict(new_by_id.get(value_id, {})) != dict(old_value):
+        value_id = old_value.get("value_id") if issubclass(type(old_value), Mapping) else None
+        if not issubclass(type(value_id), str) or dict(new_by_id.get(value_id, {})) != dict(old_value):
             raise FacetValidationError(
                 "assignment facet removed or changed a value; an owner-reviewed migration/reset is required"
             )
@@ -498,11 +498,11 @@ def validate_facet_taxonomy_continuity(
                 "assignment controlled value must be a builtin string"
             )
         old_value = next(
-            (item for item in old_values if isinstance(item, Mapping) and item.get("value_id") == assignment_value),
+            (item for item in old_values if issubclass(type(item), Mapping) and item.get("value_id") == assignment_value),
             None,
         )
         new_value = new_by_id.get(assignment_value)
-        if not isinstance(old_value, Mapping) or not isinstance(new_value, Mapping) or dict(old_value) != dict(new_value):
+        if not issubclass(type(old_value), Mapping) or not issubclass(type(new_value), Mapping) or dict(old_value) != dict(new_value):
             raise FacetValidationError("assignment controlled value is not preserved across taxonomy versions")
 
 
@@ -631,7 +631,7 @@ def validate_assignment_taxonomy_lineage(
             raise FacetValidationError("assignment taxonomy parent chain skipped its predecessor")
         parent = cursor.get("parent_taxonomy")
         if (
-            not isinstance(parent, Mapping)
+            not issubclass(type(parent), Mapping)
             or set(parent) != {"taxonomy_id", "version", "sha256"}
             or parent.get("taxonomy_id") != taxonomy_id
             or type(parent.get("version")) is not int
@@ -686,7 +686,7 @@ def validate_facet_assignment(
         # This is especially important for numeric subclasses whose equality
         # hooks must not execute in the cardinality-one scan.
         assignment = _snapshot_effective_facet_assignments((assignment,))[0]
-        if isinstance(existing_assignments, Sequence):
+        if issubclass(type(existing_assignments), Sequence):
             existing_assignments = _snapshot_effective_facet_assignments(
                 existing_assignments
             )
@@ -702,7 +702,7 @@ def validate_facet_assignment(
                     raise ValueError(
                         "existing facet assignments exceed the configured item-count limit"
                     )
-                if not isinstance(item, Mapping):
+                if not issubclass(type(item), Mapping):
                     raise ValueError("existing facet assignments must contain mapping objects")
                 raw_existing.append(item)
             existing_assignments = _snapshot_effective_facet_assignments(
@@ -742,12 +742,12 @@ def validate_facet_assignment(
             raise FacetValidationError("only an active taxonomy can have confirmed assignments")
         if origin not in {"user", "reviewer", "rule"}:
             raise FacetValidationError("confirmed assignments require a user, reviewer or rule origin")
-        if not isinstance(review, Mapping) or review.get("outcome") != "confirmed":
+        if not issubclass(type(review), Mapping) or review.get("outcome") != "confirmed":
             raise FacetValidationError("confirmed assignments require an explicit matching review")
     elif state in {"rejected", "disputed"}:
         if origin not in {"user", "reviewer", "rule"}:
             raise FacetValidationError("review outcomes require a user, reviewer or rule origin")
-        if not isinstance(review, Mapping) or review.get("outcome") != state:
+        if not issubclass(type(review), Mapping) or review.get("outcome") != state:
             raise FacetValidationError("review outcome must match the assignment state")
     elif state == "proposed" and review is not None:
         raise FacetValidationError("proposed assignments must not carry a review decision")
@@ -766,31 +766,31 @@ def validate_facet_assignment(
     value = assignment.get("value")
     if value_type == "controlled":
         allowed = {item.get("value_id") for item in facet.get("values", [])}
-        if not isinstance(value, str) or value not in allowed:
+        if not issubclass(type(value), str) or value not in allowed:
             raise FacetValidationError("assignment value is not in the controlled vocabulary")
-    elif value_type == "string" and not isinstance(value, str):
+    elif value_type == "string" and not issubclass(type(value), str):
         raise FacetValidationError("facet value must be a string")
     elif value_type == "number":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if issubclass(type(value), bool) or not issubclass(type(value), (int, float)):
             raise FacetValidationError("facet value must be a number")
-        if isinstance(value, float):
+        if issubclass(type(value), float):
             normalized_number = float.__float__(value)
             if not math.isfinite(normalized_number):
                 raise FacetValidationError("facet value must be a finite number")
     elif value_type == "boolean" and type(value) is not bool:
         raise FacetValidationError("facet value must be boolean")
-    elif value_type in {"date", "datetime"} and not isinstance(value, str):
+    elif value_type in {"date", "datetime"} and not issubclass(type(value), str):
         raise FacetValidationError("facet date value must be a string")
     elif value_type == "interval":
         interval = _mapping(value, "interval value")
         if set(interval) != {"start", "end"}:
             raise FacetValidationError("interval value must contain only start and end")
-    elif value_type == "entity_ref" and not isinstance(value, str):
+    elif value_type == "entity_ref" and not issubclass(type(value), str):
         raise FacetValidationError("entity_ref value must be a string")
 
     if facet.get("cardinality") == "one":
         for previous in existing_assignments:
-            old_target = previous.get("target", {}) if isinstance(previous, Mapping) else {}
+            old_target = previous.get("target", {}) if issubclass(type(previous), Mapping) else {}
             if (
                 previous.get("facet_id") == facet_id
                 and old_target.get("target_type") == target_type
@@ -835,12 +835,12 @@ def validate_assignment_review_transition(
     reviewer = review.get("reviewer")
     reviewed_at = review.get("reviewed_at")
     if (
-        not isinstance(predecessor_id, str)
+        not issubclass(type(predecessor_id), str)
         or not predecessor_id.startswith("sha256:")
         or len(predecessor_id) != 71
         or any(ch not in "0123456789abcdef" for ch in predecessor_id[7:])
         or actor_type != "user"
-        or not isinstance(actor_id, str)
+        or not issubclass(type(actor_id), str)
         or not actor_id
         or reviewer != actor_id
         or reviewed_at != event_created_at
@@ -852,7 +852,7 @@ def validate_assignment_review_transition(
 
     prior = [
         item for item in existing_assignments
-        if isinstance(item, Mapping)
+        if issubclass(type(item), Mapping)
     ]
     parent = next(
         (item for item in prior if item.get("assignment_id") == predecessor_id),
@@ -865,8 +865,8 @@ def validate_assignment_review_transition(
     if (
         parent.get("state") != "proposed"
         or parent.get("review") is not None
-        or not isinstance(parent_target, Mapping)
-        or not isinstance(current_target, Mapping)
+        or not issubclass(type(parent_target), Mapping)
+        or not issubclass(type(current_target), Mapping)
         or dict(parent_target) != dict(current_target)
         or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
         or parent.get("facet_id") != assignment.get("facet_id")
@@ -910,12 +910,12 @@ def validate_assignment_supersession_transition(
     reviewer = review.get("reviewer")
     reviewed_at = review.get("reviewed_at")
     if (
-        not isinstance(predecessor_id, str)
+        not issubclass(type(predecessor_id), str)
         or not predecessor_id.startswith("sha256:")
         or len(predecessor_id) != 71
         or any(ch not in "0123456789abcdef" for ch in predecessor_id[7:])
         or actor_type != "user"
-        or not isinstance(actor_id, str)
+        or not issubclass(type(actor_id), str)
         or not actor_id
         or reviewer != actor_id
         or reviewed_at != event_created_at
@@ -932,7 +932,7 @@ def validate_assignment_supersession_transition(
 
     prior = [
         item for item in existing_assignments
-        if isinstance(item, Mapping)
+        if issubclass(type(item), Mapping)
     ]
     parent = next(
         (item for item in prior if item.get("assignment_id") == predecessor_id),
@@ -946,8 +946,8 @@ def validate_assignment_supersession_transition(
     current_target = assignment.get("target")
     if (
         parent.get("state") not in {"proposed", "confirmed", "disputed"}
-        or not isinstance(parent_target, Mapping)
-        or not isinstance(current_target, Mapping)
+        or not issubclass(type(parent_target), Mapping)
+        or not issubclass(type(current_target), Mapping)
         or dict(parent_target) != dict(current_target)
         or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
         or parent.get("facet_id") != assignment.get("facet_id")
@@ -989,12 +989,12 @@ def validate_assignment_reopen_transition(
 
     predecessor_id = assignment.get("supersedes")
     if (
-        not isinstance(predecessor_id, str)
+        not issubclass(type(predecessor_id), str)
         or not predecessor_id.startswith("sha256:")
         or len(predecessor_id) != 71
         or any(ch not in "0123456789abcdef" for ch in predecessor_id[7:])
         or actor_type not in {"user", "assistant", "system", "tool"}
-        or not isinstance(actor_id, str)
+        or not issubclass(type(actor_id), str)
         or not actor_id
         or assignment.get("created_at") != event_created_at
         or assignment.get("origin") not in {"user", "model", "rule", "importer"}
@@ -1006,7 +1006,7 @@ def validate_assignment_reopen_transition(
 
     prior = [
         item for item in existing_assignments
-        if isinstance(item, Mapping)
+        if issubclass(type(item), Mapping)
     ]
     parent = next(
         (item for item in prior if item.get("assignment_id") == predecessor_id),
@@ -1058,7 +1058,7 @@ def _facet_descendants_from_index(
     *,
     include_self: bool = True,
 ) -> frozenset[str]:
-    if not isinstance(facet_id, str) or str.__len__(facet_id) > _MAX_FACET_QUERY_SCALAR_CHARS:
+    if not issubclass(type(facet_id), str) or str.__len__(facet_id) > _MAX_FACET_QUERY_SCALAR_CHARS:
         raise FacetValidationError("unknown facet ID")
     facet_id = str.__str__(facet_id)
     if facet_id not in facets:
@@ -1089,7 +1089,7 @@ def facet_descendants(
             normalized_taxonomy
         )
     except ValueError as exc:
-        if isinstance(exc, FacetValidationError):
+        if issubclass(type(exc), FacetValidationError):
             raise
         raise FacetValidationError(str(exc)) from exc
     return _facet_descendants_from_index(
@@ -1126,7 +1126,7 @@ def _snapshot_opaque_facet_filter_mapping(value: Any) -> Any:
     Invalid shapes become a private sentinel and are rejected only if a query
     actually compares this value.
     """
-    if not isinstance(value, Mapping):
+    if not issubclass(type(value), Mapping):
         return value
 
     allowed = frozenset({"start", "end"})
@@ -1136,15 +1136,15 @@ def _snapshot_opaque_facet_filter_mapping(value: Any) -> Any:
     def snapshot_scalar(item: Any) -> Any:
         if item is None or type(item) is bool:
             return item
-        if isinstance(item, str):
+        if issubclass(type(item), str):
             if str.__len__(item) > _MAX_FACET_QUERY_SCALAR_CHARS:
                 return _DEFERRED_INVALID_FACET_FILTER_VALUE
             return str.__str__(item)
-        if isinstance(item, int):
+        if issubclass(type(item), int):
             if int.bit_length(item) > _MAX_FACET_QUERY_INTEGER_BIT_LENGTH:
                 return _DEFERRED_INVALID_FACET_FILTER_VALUE
             return int.__int__(item)
-        if isinstance(item, float):
+        if issubclass(type(item), float):
             normalized = float.__float__(item)
             if not math.isfinite(normalized):
                 return _DEFERRED_INVALID_FACET_FILTER_VALUE
@@ -1152,7 +1152,7 @@ def _snapshot_opaque_facet_filter_mapping(value: Any) -> Any:
         return _DEFERRED_INVALID_FACET_FILTER_VALUE
 
     try:
-        if isinstance(value, dict):
+        if issubclass(type(value), dict):
             iterator = iter(dict.items(value))
             while True:
                 try:
@@ -1161,7 +1161,7 @@ def _snapshot_opaque_facet_filter_mapping(value: Any) -> Any:
                     break
                 if len(raw_entries) >= len(allowed):
                     return _DEFERRED_INVALID_FACET_FILTER_VALUE
-                if not isinstance(key, str):
+                if not issubclass(type(key), str):
                     return _DEFERRED_INVALID_FACET_FILTER_VALUE
                 if str.__len__(key) > 5:
                     return _DEFERRED_INVALID_FACET_FILTER_VALUE
@@ -1181,7 +1181,7 @@ def _snapshot_opaque_facet_filter_mapping(value: Any) -> Any:
                     break
                 if len(keys) >= len(allowed):
                     return _DEFERRED_INVALID_FACET_FILTER_VALUE
-                if not isinstance(key, str) or str.__len__(key) > 5:
+                if not issubclass(type(key), str) or str.__len__(key) > 5:
                     return _DEFERRED_INVALID_FACET_FILTER_VALUE
                 normalized_key = str.__str__(key)
                 if normalized_key not in allowed or normalized_key in keys:
@@ -1222,7 +1222,7 @@ def _snapshot_opaque_facet_filter_mapping(value: Any) -> Any:
                     break
                 if len(current_keys) >= len(allowed):
                     return _DEFERRED_INVALID_FACET_FILTER_VALUE
-                if not isinstance(key, str) or str.__len__(key) > 5:
+                if not issubclass(type(key), str) or str.__len__(key) > 5:
                     return _DEFERRED_INVALID_FACET_FILTER_VALUE
                 normalized_key = str.__str__(key)
                 if normalized_key not in allowed or normalized_key in current_key_set:
@@ -1257,7 +1257,7 @@ def _snapshot_effective_facet_assignment(
 ]:
     """Copy one assignment Mapping once, retaining a post-read dict guard when possible."""
     label = f"facet assignments[{index}]"
-    is_builtin_dict = isinstance(value, dict)
+    is_builtin_dict = issubclass(type(value), dict)
     try:
         iterator = iter(dict.items(value) if is_builtin_dict else value)
     except Exception:
@@ -1281,7 +1281,7 @@ def _snapshot_effective_facet_assignment(
             expected_entries.append((key, item_value))
         else:
             key, item_value = entry, None
-        if not isinstance(key, str):
+        if not issubclass(type(key), str):
             raise ValueError(f"{label} contains a non-string key")
         if str.__len__(key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS:
             raise ValueError(f"{label} contains an invalid key")
@@ -1299,11 +1299,11 @@ def _snapshot_effective_facet_assignment(
                 raise ValueError(f"{label} mapping lookup failed safely") from None
         if canonical_key in _EFFECTIVE_ASSIGNMENT_STRING_FIELDS:
             if canonical_key == "facet_id":
-                if not isinstance(item_value, str):
+                if not issubclass(type(item_value), str):
                     raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
-            elif item_value is not None and not isinstance(item_value, str):
+            elif item_value is not None and not issubclass(type(item_value), str):
                 raise ValueError(f"{label} field {canonical_key!r} must be a string or null")
-            if isinstance(item_value, str):
+            if issubclass(type(item_value), str):
                 if str.__len__(item_value) > _MAX_FACET_QUERY_SCALAR_CHARS:
                     raise ValueError(
                         f"{label} field {canonical_key!r} exceeds the configured length limit"
@@ -1311,7 +1311,7 @@ def _snapshot_effective_facet_assignment(
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
-        elif canonical_key == "value" and isinstance(item_value, Mapping):
+        elif canonical_key == "value" and issubclass(type(item_value), Mapping):
             # Interval assignments are structured values, not JSON scalars.
             # Snapshot their bounded start/end shape when normalization is
             # requested so the deferred source guard still detects mutation.
@@ -1326,7 +1326,7 @@ def _snapshot_effective_facet_assignment(
             normalize_values
             or item_value is None
             or type(item_value) is bool
-            or isinstance(item_value, (int, float))
+            or issubclass(type(item_value), (int, float))
         ):
             # Unrequested strings stay opaque for facet-only retrieval, while
             # numeric/null/bool scalars still pass JSON scalar validation
@@ -1345,7 +1345,7 @@ def _snapshot_effective_facet_assignment(
                     raise ValueError("facet value must be a finite number") from None
                 raise
         elif canonical_key == "taxonomy":
-            if not isinstance(item_value, Mapping):
+            if not issubclass(type(item_value), Mapping):
                 raise ValueError(f"{label}.taxonomy must be an object")
             item_value = _copy_facet_filter_mapping(
                 item_value,
@@ -1355,7 +1355,7 @@ def _snapshot_effective_facet_assignment(
             )
             taxonomy_id = item_value["taxonomy_id"]
             version = item_value["version"]
-            if not isinstance(taxonomy_id, str):
+            if not issubclass(type(taxonomy_id), str):
                 raise ValueError(f"{label}.taxonomy.taxonomy_id must be a non-empty string")
             if str.__len__(taxonomy_id) > _MAX_FACET_QUERY_SCALAR_CHARS:
                 raise ValueError(f"{label}.taxonomy.taxonomy_id exceeds the configured length limit")
@@ -1367,9 +1367,9 @@ def _snapshot_effective_facet_assignment(
             item_value["taxonomy_id"] = taxonomy_id
             if "taxonomy_sha256" in item_value:
                 digest = item_value["taxonomy_sha256"]
-                if digest is not None and not isinstance(digest, str):
+                if digest is not None and not issubclass(type(digest), str):
                     raise ValueError(f"{label}.taxonomy.taxonomy_sha256 must be a string or null")
-                if isinstance(digest, str):
+                if issubclass(type(digest), str):
                     if str.__len__(digest) > _MAX_FACET_QUERY_SCALAR_CHARS:
                         raise ValueError(f"{label}.taxonomy.taxonomy_sha256 exceeds the configured length limit")
                     item_value["taxonomy_sha256"] = str.__str__(digest)
@@ -1451,7 +1451,7 @@ def _snapshot_facet_taxonomy_for_continuity(
 
     def copy_text(value: Any, path: str) -> str:
         nonlocal text_chars
-        if not isinstance(value, str):
+        if not issubclass(type(value), str):
             raise ValueError(f"{path} must be a string")
         length = str.__len__(value)
         if length > _MAX_FACET_QUERY_TAXONOMY_TEXT_CHARS:
@@ -1468,7 +1468,7 @@ def _snapshot_facet_taxonomy_for_continuity(
         active.add(identity)
         try:
             expected_entries: list[tuple[str, Any]] = []
-            if isinstance(value, dict):
+            if issubclass(type(value), dict):
                 size = dict.__len__(value)
                 if size > _MAX_FACET_CONTINUITY_MAPPING_FIELDS:
                     raise ValueError(f"{path} exceeds the configured mapping field-count limit")
@@ -1549,7 +1549,7 @@ def _snapshot_facet_taxonomy_for_continuity(
             raise ValueError(f"{path} contains a circular array")
         active.add(identity)
         try:
-            if not isinstance(value, list):
+            if not issubclass(type(value), list):
                 raise ValueError(f"{path} must be an array")
             size = list.__len__(value)
             if path.endswith(".applies_to") and size > _MAX_FACET_APPLIES_TO_SCOPES:
@@ -1578,21 +1578,21 @@ def _snapshot_facet_taxonomy_for_continuity(
             return None
         if type(value) is bool:
             return value
-        if isinstance(value, str):
+        if issubclass(type(value), str):
             return copy_text(value, path)
-        if isinstance(value, int):
+        if issubclass(type(value), int):
             bit_length = int.bit_length(value)
             if bit_length > 64:
                 raise ValueError(f"{path} exceeds the configured integer range")
             return int.__int__(value)
-        if isinstance(value, float):
+        if issubclass(type(value), float):
             normalized = float.__float__(value)
             if not math.isfinite(normalized):
                 raise ValueError(f"{path} must be a finite JSON number")
             return normalized
-        if isinstance(value, Mapping):
+        if issubclass(type(value), Mapping):
             return copy_mapping(value, path, depth)
-        if isinstance(value, list):
+        if issubclass(type(value), list):
             return copy_list(value, path, depth)
         raise ValueError(f"{path} contains a value that is not JSON-compatible")
 
@@ -1671,8 +1671,8 @@ def _snapshot_effective_facet_assignments(
 ) -> list[Mapping[str, Any]]:
     """Take one bounded snapshot of caller-owned assignment sequences."""
     if (
-        isinstance(assignments, (str, bytes, bytearray))
-        or not isinstance(assignments, Sequence)
+        issubclass(type(assignments), (str, bytes, bytearray))
+        or not issubclass(type(assignments), Sequence)
     ):
         raise ValueError("facet assignments must be a finite sequence")
 
@@ -1681,7 +1681,7 @@ def _snapshot_effective_facet_assignments(
     nested_mapping_size_guards: list[tuple[dict[str, Any], int, int]] = []
 
     def preserve_builtin_mapping_guard(item: Any, index: int) -> None:
-        if not isinstance(item, dict):
+        if not issubclass(type(item), dict):
             return
         label = f"facet assignments[{index}]"
         if dict.__len__(item) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
@@ -1696,16 +1696,16 @@ def _snapshot_effective_facet_assignments(
         # copied; a size-only guard ensures they cannot become a smaller,
         # newly-valid interval between yield and normalization.
         for key, nested in entries:
-            if not isinstance(key, str):
+            if not issubclass(type(key), str):
                 continue
             canonical_key = str.__str__(key)
-            if canonical_key == "taxonomy" and isinstance(nested, dict):
+            if canonical_key == "taxonomy" and issubclass(type(nested), dict):
                 nested_size = dict.__len__(nested)
                 if nested_size <= 3:
                     mapping_guards.append((nested, tuple(dict.items(nested)), index))
                 else:
                     nested_mapping_size_guards.append((nested, nested_size, index))
-            elif canonical_key == "value" and isinstance(nested, dict):
+            elif canonical_key == "value" and issubclass(type(nested), dict):
                 nested_size = dict.__len__(nested)
                 if nested_size <= 2:
                     mapping_guards.append((nested, tuple(dict.items(nested)), index))
@@ -1720,7 +1720,7 @@ def _snapshot_effective_facet_assignments(
             preserve_builtin_mapping_guard(item, index)
 
     def snapshot_item(item: Any, index: int) -> None:
-        if not isinstance(item, Mapping):
+        if not issubclass(type(item), Mapping):
             raise ValueError("facet assignments must contain mapping objects")
         normalized, _guard = _snapshot_effective_facet_assignment(
             item,
@@ -1749,7 +1749,7 @@ def _snapshot_effective_facet_assignments(
     # the complete list only after every nested Mapping has been normalized.
     # The final check must happen after Mapping reads, not immediately after
     # list enumeration, because those reads execute caller-controlled code.
-    if isinstance(assignments, list):
+    if issubclass(type(assignments), list):
         try:
             size = list.__len__(assignments)
             if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
@@ -1781,7 +1781,7 @@ def _snapshot_effective_facet_assignments(
     # override iteration, length and indexing. Use the immutable tuple storage
     # directly so its contents, rather than user-defined hooks, define the
     # snapshot. As with lists, reject oversized input before reading elements.
-    if isinstance(assignments, tuple):
+    if issubclass(type(assignments), tuple):
         try:
             size = tuple.__len__(assignments)
             if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
@@ -1840,8 +1840,8 @@ def effective_facet_assignments(
     resolved_as_of = normalize_facet_as_of(as_of)
     as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
     if (
-        isinstance(validated_successor_assignment_ids, (str, bytes, bytearray))
-        or not isinstance(validated_successor_assignment_ids, Iterable)
+        issubclass(type(validated_successor_assignment_ids), (str, bytes, bytearray))
+        or not issubclass(type(validated_successor_assignment_ids), Iterable)
     ):
         raise ValueError("validated successor assignment IDs must be an iterable")
     validated_successors = _normalize_facet_filter_string_set(
@@ -1853,7 +1853,7 @@ def effective_facet_assignments(
     assignment_by_id = {
         item.get("assignment_id"): item
         for item in assignments
-        if isinstance(item.get("assignment_id"), str)
+        if issubclass(type(item.get("assignment_id")), str)
     }
     consumed_assignment_ids: set[str] = set()
     for successor in assignments:
@@ -1863,13 +1863,13 @@ def effective_facet_assignments(
         predecessor_id = successor.get("supersedes")
         if (
             successor_id not in validated_successors
-            or not isinstance(predecessor_id, str)
+            or not issubclass(type(predecessor_id), str)
         ):
             continue
         predecessor = assignment_by_id.get(predecessor_id)
         predecessor_state = (
             predecessor.get("state")
-            if isinstance(predecessor, Mapping)
+            if issubclass(type(predecessor), Mapping)
             else None
         )
         if (
@@ -1884,9 +1884,9 @@ def effective_facet_assignments(
 
         ancestor = predecessor
         visited_ancestors: set[str] = set()
-        while isinstance(ancestor, Mapping):
+        while issubclass(type(ancestor), Mapping):
             ancestor_id = ancestor.get("assignment_id")
-            if not isinstance(ancestor_id, str) or ancestor_id in visited_ancestors:
+            if not issubclass(type(ancestor_id), str) or ancestor_id in visited_ancestors:
                 break
             visited_ancestors.add(ancestor_id)
             ancestor_state = ancestor.get("state")
@@ -1899,7 +1899,7 @@ def effective_facet_assignments(
             ):
                 break
             next_predecessor_id = ancestor.get("supersedes")
-            if not isinstance(next_predecessor_id, str):
+            if not issubclass(type(next_predecessor_id), str):
                 break
             ancestor = assignment_by_id.get(next_predecessor_id)
 
@@ -1924,10 +1924,10 @@ def _copy_facet_filter_mapping(
     required_keys: frozenset[str],
 ) -> dict[str, Any]:
     """Copy a tiny query Mapping using normalized builtin keys only."""
-    if not isinstance(value, Mapping):
+    if not issubclass(type(value), Mapping):
         raise ValueError(f"{label} must be an object")
 
-    is_builtin_dict = isinstance(value, dict)
+    is_builtin_dict = issubclass(type(value), dict)
     try:
         iterator = iter(dict.items(value) if is_builtin_dict else value)
     except Exception:
@@ -1946,7 +1946,7 @@ def _copy_facet_filter_mapping(
             key, item_value = entry
         else:
             key, item_value = entry, None
-        if not isinstance(key, str):
+        if not issubclass(type(key), str):
             raise ValueError(f"{label} contains a non-string key")
         if str.__len__(key) > max(len(item) for item in allowed_keys):
             raise ValueError(f"{label} contains an unknown or duplicate key")
@@ -1973,11 +1973,11 @@ def _normalize_facet_filter_scalar(value: Any, label: str) -> Any:
     """Convert bounded supported query scalars to builtin immutable JSON values."""
     if value is None or type(value) is bool:
         return value
-    if isinstance(value, str):
+    if issubclass(type(value), str):
         if str.__len__(value) > _MAX_FACET_QUERY_SCALAR_CHARS:
             raise ValueError(f"{label} exceeds the configured scalar length limit")
         return str.__str__(value)
-    if isinstance(value, int):
+    if issubclass(type(value), int):
         bit_length = int.bit_length(value)
         if bit_length > _MAX_FACET_QUERY_INTEGER_BIT_LENGTH:
             raise ValueError(f"{label} exceeds the configured integer digit limit")
@@ -1989,7 +1989,7 @@ def _normalize_facet_filter_scalar(value: Any, label: str) -> Any:
         if len(decimal_text.lstrip("-")) > _MAX_FACET_QUERY_INTEGER_DECIMAL_DIGITS:
             raise ValueError(f"{label} exceeds the configured integer digit limit")
         return normalized
-    if isinstance(value, float):
+    if issubclass(type(value), float):
         normalized = float.__float__(value)
         if not math.isfinite(normalized):
             raise ValueError(f"{label} must be a finite JSON number")
@@ -1998,7 +1998,7 @@ def _normalize_facet_filter_scalar(value: Any, label: str) -> Any:
 
 
 def _normalize_facet_filter_value(value: Any, label: str) -> Any:
-    if isinstance(value, Mapping):
+    if issubclass(type(value), Mapping):
         interval = _copy_facet_filter_mapping(
             value,
             label=label,
@@ -2020,7 +2020,7 @@ def _normalize_facet_filter_query(query: Any, label: str) -> dict[str, Any]:
         required_keys=frozenset({"facet_id"}),
     )
     facet_id = copied["facet_id"]
-    if not isinstance(facet_id, str):
+    if not issubclass(type(facet_id), str):
         raise ValueError(f"{label}.facet_id must be a non-empty string")
     facet_id = _normalize_facet_filter_scalar(facet_id, f"{label}.facet_id")
     if not facet_id:
@@ -2035,7 +2035,7 @@ def _normalize_facet_filter_query(query: Any, label: str) -> dict[str, Any]:
 
 
 def _normalize_facet_filter_queries(values: Any, label: str) -> list[dict[str, Any]]:
-    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+    if issubclass(type(values), (str, bytes)) or not issubclass(type(values), Sequence):
         raise ValueError(f"{label} must be a sequence")
     try:
         iterator = iter(values)
@@ -2072,8 +2072,8 @@ def _normalize_facet_filter_string_set(
 ) -> frozenset[str]:
     """Normalize a bounded iterable before any set hashing of caller strings."""
     if (
-        isinstance(values, (str, bytes, bytearray))
-        or not isinstance(values, Iterable)
+        issubclass(type(values), (str, bytes, bytearray))
+        or not issubclass(type(values), Iterable)
     ):
         raise ValueError(f"{label} must be an iterable of strings")
     try:
@@ -2094,7 +2094,7 @@ def _normalize_facet_filter_string_set(
         item_count += 1
         if item_count > max_items:
             raise ValueError(f"{label} exceeds the configured item-count limit")
-        if not isinstance(item, str):
+        if not issubclass(type(item), str):
             raise ValueError(f"{label} contains a non-string value")
         if str.__len__(item) > _MAX_FACET_QUERY_SCALAR_CHARS:
             raise ValueError(f"{label} contains an oversized string")
@@ -2118,11 +2118,11 @@ def _snapshot_facet_query_taxonomy_identity(
     taxonomy: Any,
 ) -> dict[str, Any]:
     """Copy the two taxonomy identity fields without invoking Mapping.get."""
-    if not isinstance(taxonomy, Mapping):
+    if not issubclass(type(taxonomy), Mapping):
         raise ValueError("taxonomy must be an object")
 
     missing = object()
-    if isinstance(taxonomy, dict):
+    if issubclass(type(taxonomy), dict):
         # Read builtin storage only, but apply the same bounded canonical-key
         # inventory as a custom Mapping. dict.get() alone would silently ignore
         # a str-subclass key with a distinct hash that normalizes to one of the
@@ -2142,7 +2142,7 @@ def _snapshot_facet_query_taxonomy_identity(
                     break
                 if len(expected_entries) >= size:
                     raise ValueError("taxonomy mapping changed during identity snapshot")
-                if not isinstance(key, str) or str.__len__(key) > 128:
+                if not issubclass(type(key), str) or str.__len__(key) > 128:
                     raise ValueError("taxonomy contains an invalid mapping key")
                 canonical_key = str.__str__(key)
                 if not canonical_key or canonical_key in seen:
@@ -2182,7 +2182,7 @@ def _snapshot_facet_query_taxonomy_identity(
             count += 1
             if count > _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
                 raise ValueError("taxonomy exceeds the configured field-count limit")
-            if not isinstance(key, str) or str.__len__(key) > 128:
+            if not issubclass(type(key), str) or str.__len__(key) > 128:
                 raise ValueError("taxonomy contains an invalid mapping key")
             canonical_key = str.__str__(key)
             if not canonical_key or canonical_key in seen:
@@ -2202,7 +2202,7 @@ def _snapshot_facet_query_taxonomy_identity(
         taxonomy_id = values.get("taxonomy_id", missing)
         version = values.get("version", missing)
 
-    if taxonomy_id is missing or not isinstance(taxonomy_id, str):
+    if taxonomy_id is missing or not issubclass(type(taxonomy_id), str):
         raise ValueError("taxonomy_id must be a non-empty string")
     if str.__len__(taxonomy_id) > _MAX_FACET_QUERY_SCALAR_CHARS:
         raise ValueError("taxonomy_id exceeds the configured scalar length limit")
@@ -2212,7 +2212,7 @@ def _snapshot_facet_query_taxonomy_identity(
     if type(version) is not int or version < 1:
         raise ValueError("taxonomy version must be a positive integer")
 
-    if not isinstance(taxonomy, dict):
+    if not issubclass(type(taxonomy), dict):
         # The two scalar reads above are caller-controlled Mapping callbacks.
         # Revalidate the bounded key inventory and both selected values after
         # those callbacks so a version lookup cannot silently replace the ID
@@ -2228,7 +2228,7 @@ def _snapshot_facet_query_taxonomy_identity(
                     break
                 if len(current_keys) >= _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
                     raise ValueError("taxonomy Mapping changed during identity snapshot")
-                if not isinstance(key, str) or str.__len__(key) > 128:
+                if not issubclass(type(key), str) or str.__len__(key) > 128:
                     raise ValueError("taxonomy Mapping changed during identity snapshot")
                 canonical_key = str.__str__(key)
                 if not canonical_key or canonical_key in current_key_set:
@@ -2273,7 +2273,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
         nonlocal text_chars
         if optional and value is None:
             return None
-        if not isinstance(value, str):
+        if not issubclass(type(value), str):
             raise ValueError(f"{label} must be a string")
         length = str.__len__(value)
         if length > _MAX_FACET_QUERY_TAXONOMY_TEXT_CHARS:
@@ -2309,14 +2309,14 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                 raise ValueError(
                     f"{label} exceeds the configured nesting-depth limit"
                 )
-            if not isinstance(current, (dict, list, tuple)):
+            if not issubclass(type(current), (dict, list, tuple)):
                 continue
             identity = id(current)
             if identity in guarded_builtin_ids:
                 continue
             guarded_builtin_ids.add(identity)
 
-            if isinstance(current, dict):
+            if issubclass(type(current), dict):
                 size = dict.__len__(current)
                 if size > _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
                     raise ValueError(
@@ -2331,7 +2331,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                 mapping_guards.append((current, entries))
                 for _key, child in reversed(entries):
                     pending.append((child, depth + 1))
-            elif isinstance(current, list):
+            elif issubclass(type(current), list):
                 size = list.__len__(current)
                 if size > _MAX_FACET_QUERY_TAXONOMY_ITEMS:
                     raise ValueError(
@@ -2368,7 +2368,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
         label: str,
         allowed: frozenset[str],
     ) -> dict[str, Any]:
-        if not isinstance(value, Mapping):
+        if not issubclass(type(value), Mapping):
             raise ValueError(f"{label} must be an object")
         identity = id(value)
         if identity in active:
@@ -2377,7 +2377,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
         try:
             result: dict[str, Any] = {}
             seen: set[str] = set()
-            if isinstance(value, dict):
+            if issubclass(type(value), dict):
                 size = dict.__len__(value)
                 if size > _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
                     raise ValueError(f"{label} exceeds the configured field-count limit")
@@ -2390,7 +2390,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                     except StopIteration:
                         break
                     charge_item(label)
-                    if not isinstance(key, str) or str.__len__(key) > 128:
+                    if not issubclass(type(key), str) or str.__len__(key) > 128:
                         raise ValueError(f"{label} contains an invalid mapping key")
                     canonical_key = str.__str__(key)
                     if not canonical_key or canonical_key in seen:
@@ -2416,7 +2416,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                     charge_item(label)
                     if len(seen) >= _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
                         raise ValueError(f"{label} exceeds the configured field-count limit")
-                    if not isinstance(key, str) or str.__len__(key) > 128:
+                    if not issubclass(type(key), str) or str.__len__(key) > 128:
                         raise ValueError(f"{label} contains an invalid mapping key")
                     canonical_key = str.__str__(key)
                     if not canonical_key or canonical_key in seen:
@@ -2438,7 +2438,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             active.remove(identity)
 
     def copy_string_list(value: Any, label: str, *, maximum: int) -> list[str]:
-        if not isinstance(value, list):
+        if not issubclass(type(value), list):
             raise ValueError(f"{label} must be an array")
         identity = id(value)
         if identity in active:
@@ -2454,7 +2454,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             for item in original_items:
                 charge_item(label)
                 copied = copy_text(item, f"{label} item")
-                assert isinstance(copied, str)
+                assert issubclass(type(copied), str)
                 result.append(copied)
             return result
         finally:
@@ -2469,12 +2469,12 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
         )
         result: dict[str, Any] = {}
         value_id = fields.get("value_id")
-        if not isinstance(value_id, str) or not value_id:
+        if not issubclass(type(value_id), str) or not value_id:
             raise FacetValidationError("facet contains an invalid value ID")
         result["value_id"] = copy_text(value_id, f"{label}.value_id")
         if "parent_value_id" in fields:
             parent_value_id = fields["parent_value_id"]
-            if parent_value_id is not None and not isinstance(parent_value_id, str):
+            if parent_value_id is not None and not issubclass(type(parent_value_id), str):
                 raise FacetValidationError(
                     f"value {value_id} references an unknown parent value"
                 )
@@ -2487,7 +2487,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
 
     def copy_value_list(value: Any, index: int) -> list[dict[str, Any]]:
         label = f"taxonomy facets[{index}].values"
-        if not isinstance(value, list):
+        if not issubclass(type(value), list):
             raise ValueError(f"{label} must be an array")
         identity = id(value)
         if identity in active:
@@ -2519,17 +2519,17 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
         )
         result: dict[str, Any] = {}
         facet_id = fields.get("facet_id")
-        if not isinstance(facet_id, str) or not facet_id:
+        if not issubclass(type(facet_id), str) or not facet_id:
             raise FacetValidationError("facet IDs must be non-empty and unique")
         result["facet_id"] = copy_text(facet_id, f"{label}.facet_id")
         for key in ("label", "definition", "kind", "value_type", "cardinality"):
             if key in fields:
-                if key in {"kind", "value_type", "cardinality"} and not isinstance(fields[key], str):
+                if key in {"kind", "value_type", "cardinality"} and not issubclass(type(fields[key]), str):
                     raise FacetValidationError(f"facet {facet_id} has invalid {key}")
                 result[key] = copy_text(fields[key], f"{label}.{key}")
         if "parent_id" in fields:
             parent_id = fields["parent_id"]
-            if parent_id is not None and not isinstance(parent_id, str):
+            if parent_id is not None and not issubclass(type(parent_id), str):
                 raise FacetValidationError(f"facet {facet_id} references an unknown parent")
             result["parent_id"] = copy_text(
                 parent_id,
@@ -2538,7 +2538,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             )
         if "applies_to" in fields:
             raw_scopes = fields["applies_to"]
-            if not isinstance(raw_scopes, list):
+            if not issubclass(type(raw_scopes), list):
                 raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
             scope_count = list.__len__(raw_scopes)
             # Enforce the structural cap before inspecting any caller-owned
@@ -2550,7 +2550,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             for scope_index in range(scope_count):
                 scope = list.__getitem__(raw_scopes, scope_index)
                 if (
-                    not isinstance(scope, str)
+                    not issubclass(type(scope), str)
                     or str.__len__(scope) == 0
                 ):
                     raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
@@ -2564,7 +2564,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
         return result
 
     def copy_facet_list(value: Any) -> list[dict[str, Any]]:
-        if not isinstance(value, list):
+        if not issubclass(type(value), list):
             raise ValueError("taxonomy facets must be an array")
         identity = id(value)
         if identity in active:
@@ -2591,7 +2591,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
     )
     result: dict[str, Any] = {}
     if "format" in fields:
-        if not isinstance(fields["format"], str):
+        if not issubclass(type(fields["format"]), str):
             raise FacetValidationError("unsupported taxonomy format")
         result["format"] = copy_text(fields["format"], "taxonomy.format")
     if "schema_version" in fields:
@@ -2599,7 +2599,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             raise FacetValidationError("unsupported taxonomy format")
         result["schema_version"] = copy_int(fields["schema_version"], "taxonomy.schema_version")
     if "taxonomy_id" in fields:
-        if not isinstance(fields["taxonomy_id"], str) or not fields["taxonomy_id"]:
+        if not issubclass(type(fields["taxonomy_id"]), str) or not fields["taxonomy_id"]:
             raise FacetValidationError("taxonomy_id is required")
         result["taxonomy_id"] = copy_text(fields["taxonomy_id"], "taxonomy.taxonomy_id")
     if "version" in fields:
@@ -2607,7 +2607,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             raise FacetValidationError("taxonomy version must be a positive integer")
         result["version"] = copy_int(fields["version"], "taxonomy.version")
     if "status" in fields:
-        if not isinstance(fields["status"], str) or fields["status"] not in {"draft", "review", "active", "retired"}:
+        if not issubclass(type(fields["status"]), str) or fields["status"] not in {"draft", "review", "active", "retired"}:
             raise FacetValidationError("taxonomy status is invalid")
         result["status"] = copy_text(fields["status"], "taxonomy.status")
     if "facets" in fields:
@@ -2627,7 +2627,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                     break
                 if len(current_keys) >= _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
                     raise ValueError("taxonomy Mapping changed during query snapshot")
-                if not isinstance(key, str) or str.__len__(key) > 128:
+                if not issubclass(type(key), str) or str.__len__(key) > 128:
                     raise ValueError("taxonomy Mapping changed during query snapshot")
                 canonical_key = str.__str__(key)
                 if not canonical_key or canonical_key in current_key_set:
@@ -2673,7 +2673,7 @@ def filter_candidates_by_facets(
     """Filter materialized facet assignments at one half-open valid-time instant."""
     resolved_as_of = normalize_facet_as_of(as_of)
     as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
-    if not isinstance(mode, str):
+    if not issubclass(type(mode), str):
         raise ValueError("mode must be a string")
     if str.__len__(mode) > 3:
         raise ValueError("mode is outside the configured length limit")
@@ -2727,7 +2727,7 @@ def filter_candidates_by_facets(
 
     def query_facet_id(query: Mapping[str, Any]) -> str:
         query_facet = query.get("facet_id")
-        if not isinstance(query_facet, str) or not query_facet:
+        if not issubclass(type(query_facet), str) or not query_facet:
             raise ValueError("each facet filter requires facet_id")
         return query_facet
 
@@ -2775,7 +2775,7 @@ def filter_candidates_by_facets(
         assignment_by_id = {
             item.get("assignment_id"): item
             for item in assignments
-            if isinstance(item.get("assignment_id"), str)
+            if issubclass(type(item.get("assignment_id")), str)
         }
         consumed_assignment_ids: set[str] = set()
         for successor in assignments:
@@ -2785,13 +2785,13 @@ def filter_candidates_by_facets(
             predecessor_id = successor.get("supersedes")
             if (
                 successor_id not in validated_successors
-                or not isinstance(predecessor_id, str)
+                or not issubclass(type(predecessor_id), str)
             ):
                 continue
             predecessor = assignment_by_id.get(predecessor_id)
             predecessor_state = (
                 predecessor.get("state")
-                if isinstance(predecessor, Mapping)
+                if issubclass(type(predecessor), Mapping)
                 else None
             )
             if (
@@ -2815,10 +2815,10 @@ def filter_candidates_by_facets(
             # by itself never consumes that earlier reviewed assertion.
             ancestor = predecessor
             visited_ancestors: set[str] = set()
-            while isinstance(ancestor, Mapping):
+            while issubclass(type(ancestor), Mapping):
                 ancestor_id = ancestor.get("assignment_id")
                 if (
-                    not isinstance(ancestor_id, str)
+                    not issubclass(type(ancestor_id), str)
                     or ancestor_id in visited_ancestors
                 ):
                     break
@@ -2833,7 +2833,7 @@ def filter_candidates_by_facets(
                 ):
                     break
                 next_predecessor_id = ancestor.get("supersedes")
-                if not isinstance(next_predecessor_id, str):
+                if not issubclass(type(next_predecessor_id), str):
                     break
                 ancestor = assignment_by_id.get(next_predecessor_id)
         return any(
@@ -2851,7 +2851,7 @@ def filter_candidates_by_facets(
                 else (
                     query_taxonomy is None
                     or (
-                        isinstance(item.get("taxonomy"), Mapping)
+                        issubclass(type(item.get("taxonomy")), Mapping)
                         and item["taxonomy"].get("taxonomy_id") == query_taxonomy.get("taxonomy_id")
                         and item["taxonomy"].get("version") == query_taxonomy.get("version")
                     )
@@ -2869,9 +2869,9 @@ def filter_candidates_by_facets(
 
     def candidate_assignments(candidate: Any, index: int, remaining: int) -> list[Mapping[str, Any]]:
         label = f"candidates[{index}]"
-        if not isinstance(candidate, Mapping):
+        if not issubclass(type(candidate), Mapping):
             raise ValueError(f"{label} must be an object")
-        is_builtin_dict = isinstance(candidate, dict)
+        is_builtin_dict = issubclass(type(candidate), dict)
         try:
             iterator = iter(dict.items(candidate) if is_builtin_dict else candidate)
         except Exception:
@@ -2897,7 +2897,7 @@ def filter_candidates_by_facets(
                 expected_entries.append((key, item_value))
             else:
                 key, item_value = entry, None
-            if not isinstance(key, str):
+            if not issubclass(type(key), str):
                 raise ValueError(f"{label} contains a non-string field key")
             if str.__len__(key) > _MAX_FACET_QUERY_CANDIDATE_KEY_CHARS:
                 raise ValueError(f"{label} contains an oversized field key")
@@ -2915,7 +2915,7 @@ def filter_candidates_by_facets(
                 raw = candidate["facet_assignments"]
             except Exception:
                 raise ValueError(f"{label} mapping lookup failed safely") from None
-        if not isinstance(raw, list):
+        if not issubclass(type(raw), list):
             raise ValueError("candidate facet_assignments must be a list")
         try:
             raw_count = list.__len__(raw)
@@ -2946,8 +2946,8 @@ def filter_candidates_by_facets(
         return assignments
 
     if (
-        isinstance(candidates, (str, bytes, bytearray))
-        or not isinstance(candidates, Iterable)
+        issubclass(type(candidates), (str, bytes, bytearray))
+        or not issubclass(type(candidates), Iterable)
     ):
         raise ValueError("candidates must be an iterable of objects")
     try:
