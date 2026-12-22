@@ -479,6 +479,16 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger memory commit SHA is invalid"
             ) from None
+        # Reject caller-controlled bytes subclasses before any adapter
+        # capability descriptor can execute during snapshot classification.
+        if (
+            type(root_bytes) is not bytes
+            or not root_bytes
+            or len(root_bytes) > MAX_BLOB_BYTES
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger root is empty or exceeds the Git blob size limit"
+            )
         from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 
         if read_path_streaming is None:
@@ -601,8 +611,6 @@ class EventLedgerIndexPair:
                 raise EventLedgerIndexError(
                     "event-ledger reader requires an exact linked Tree/API GET budget pair"
                 )
-        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
-            raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
         required = {
             "event_digest_key",
