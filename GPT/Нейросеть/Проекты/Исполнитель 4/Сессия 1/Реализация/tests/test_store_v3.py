@@ -2465,6 +2465,67 @@ def _v3_assignment_with_taxonomy(taxonomy_sha, **kwargs):
     return assignment
 
 
+class _HostileAdditionalObjects(dict):
+    def __bool__(self):
+        raise AssertionError("caller-controlled additional_objects truthiness must not run")
+
+
+@pytest.mark.parametrize("record_kind", ["knowledge_record", "facet_assignment"])
+def test_v3_knowledge_and_assignment_preflight_additional_objects_without_truthiness(
+    record_kind: str,
+) -> None:
+    port = _candidate_port()
+    store = MemoryStore(port)
+    if record_kind == "knowledge_record":
+        _install_candidate_knowledge_schema(port)
+        record = _candidate_entity_record(
+            "sfra",
+            "person",
+            "fixture/person/no-additional-objects-preflight",
+            "Synthetic no-chunk Knowledge",
+        )
+        kwargs = {
+            "record": record,
+            "record_kind": "knowledge_record",
+            "event_id": "store-v3-knowledge-no-chunk-preflight",
+            "actor_type": "system",
+            "actor_id": "synthetic-v3-test",
+            "created_at": record["created_at"],
+            "target_type": "entity",
+        }
+    else:
+        taxonomy_sha = _seed_v3_assignment_environment(port)
+        assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
+        kwargs = _v3_assignment_args(
+            assignment,
+            "store-v3-assignment-no-chunk-preflight",
+        )
+
+    branch_head_calls = []
+
+    def unexpected_branch_head(branch=BRANCH):
+        branch_head_calls.append(branch)
+        raise AssertionError(
+            "forbidden payload objects must be rejected before any branch read"
+        )
+
+    port.branch_head = unexpected_branch_head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match=f"{record_kind} records cannot add payload chunk objects",
+    ):
+        store.append_record_v3(
+            **kwargs,
+            additional_objects=_HostileAdditionalObjects(
+                {"payloads/forbidden.bin": b"synthetic"}
+            ),
+        )
+
+    assert branch_head_calls == []
+    assert port.commits == 0
+
+
 def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_anchor() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
