@@ -934,7 +934,11 @@ def _snapshot_transition_assignment(
     except FacetValidationError:
         raise
     except ValueError as exc:
-        raise FacetValidationError(f"{label} could not be snapshotted safely") from None
+        # Snapshot helpers normalize callback failures before they reach this
+        # boundary. Preserve their bounded contract errors (for example the
+        # target/review field-count ceiling) instead of hiding them behind a
+        # generic message that makes a valid rejection impossible to diagnose.
+        raise FacetValidationError(str(exc)) from None
     except Exception:
         raise FacetValidationError(f"{label} could not be snapshotted safely") from None
 
