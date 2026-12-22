@@ -3557,10 +3557,11 @@ def test_v3_public_append_snapshots_hostile_mapping_and_string_subclasses_withou
 
     record, chunks = _chunked_interaction()
     hostile_record = HostileRecordMapping(record)
+    hostile_additional_objects = HostileRecordMapping(chunks)
     args = _append_args(
         HostileText("store-v3-hostile-instance-class-input"),
         hostile_record,
-        chunks,
+        hostile_additional_objects,
     )
     args["record_kind"] = HostileText("interaction_record")
     args["actor_type"] = HostileText("user")
@@ -3576,5 +3577,7 @@ def test_v3_public_append_snapshots_hostile_mapping_and_string_subclasses_withou
     assert stored["entries"] == record["entries"]
     assert hostile_record._lookups
     assert all(type(key) is str for key in hostile_record._lookups)
+    assert hostile_additional_objects._lookups
+    assert all(type(key) is str for key in hostile_additional_objects._lookups)
     assert port.commits == 1
 
