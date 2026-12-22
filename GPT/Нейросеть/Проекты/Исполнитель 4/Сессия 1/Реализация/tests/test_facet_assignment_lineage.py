@@ -987,8 +987,17 @@ def test_lineage_sha_validator_rejects_str_subclasses_before_regex() -> None:
 
 
 def test_lineage_snapshot_accepts_local_streaming_reads_without_rest_budgets() -> None:
+    class TrackingMemoryPort(MemoryPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.read_calls: list[tuple[str, str]] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_calls.append((commit_sha, path))
+            return super().read_file(commit_sha, path)
+
     index = make_index()
-    port = MemoryPort()
+    port = TrackingMemoryPort()
     root_bytes, root_sha = persist(index, port)
 
     trees = [
