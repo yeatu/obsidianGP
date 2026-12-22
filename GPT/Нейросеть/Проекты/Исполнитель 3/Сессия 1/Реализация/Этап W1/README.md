@@ -402,3 +402,12 @@ Queued checks are not passes. Only results attached to the exact HEAD named abov
 [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) advanced to exact HEAD `488349ea28a4067801d2faf2c0d584a017570b92`. A final GET-to-GET title race was identified after the outer execution-edge check: `IssueWorkerCore` performs its own `IssueReaderPort.read_issue()`. The production composition now passes `_GuardedProductionIssueReader` as that exact reader, revalidating the live Issue number and reserved synthetic-title exclusion on the response consumed by the core. On a forbidden title/identity it preserves the live body but supplies an inadmissible title, allowing the core's normal digest binding and terminal `REJECTED` status path to complete before SearchVault/ReadSource. A regression uses the real `IssueWorkerCore` and simulates a retitle on the third REST read; it expects `STARTED → REJECTED` and no application call.
 
 Exact-head fixture #51004280824 and synthetic round-trip #51004281118 are **PENDING**. Read-only pilot #51004280815 is **QUEUED**; its PR-event `real-materials-pilot` job is **SKIPPED**. This patch is not yet validated by CI and does not establish live-source acceptance or production activation.
+
+
+## Final core Issue body-digest guard — 22 December 2026
+
+The production synthetic-Issue isolation candidate [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) is at exact HEAD `0d6fa05a1de1216b514ef9b5d0c598f9cdfb860a`. Its newest regression changes the live Issue body only on the final third REST read inside the actual `IssueWorkerCore` reader. The original STARTED body digest must remain authoritative; the request must terminate as `REJECTED/request_body_changed` before SearchVault or ReadSource is called.
+
+Exact-head fixture #51032440443 and synthetic round-trip #51032440451 are **PENDING**; read-only pilot harness #51032440491 is **QUEUED**, with its real-materials job **SKIPPED** on a PR event. GitHub rejected approval by the PR author account; independent review is still outstanding. No pass or live-source acceptance is claimed.
+
+The unified W1/E2/B1 read-only candidate is [PR #1701](https://github.com/yeatu/obsidianGP/pull/1701), exact HEAD `d5978a5bd14e1efc7083013a6f35371d8f814f0a`; all ten fresh combined-head checks remain queued/pending. Keep the manual read-only pilot and all production gates separate. No source, Memory, production setting, live Issue or comment was changed by these documentation updates.
