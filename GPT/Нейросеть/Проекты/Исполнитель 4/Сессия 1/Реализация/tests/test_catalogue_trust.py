@@ -4764,3 +4764,50 @@ def test_trusted_signer_policy_rejects_noncanonical_workflow_paths(
         )
 
 
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_catalogue_trust_malformed_network_markers_require_budgets_before_local_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.streaming_reads: list[tuple[str, str]] = []
+            self.exact_reads: list[tuple[str, str]] = []
+
+        def read_file_streaming(self, commit_sha: str, path: str):
+            self.streaming_reads.append((commit_sha, path))
+            return b"{}"
+
+        def read_file(self, commit_sha: str, path: str):
+            self.exact_reads.append((commit_sha, path))
+            return b"{}"
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        CatalogueTrustError,
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+    ):
+        trust_module._read_exact_commit_file(
+            port,
+            "6" * 40,
+            "memory/v1/events/local.json",
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+    assert port.streaming_reads == []
+    assert port.exact_reads == []
