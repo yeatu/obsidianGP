@@ -470,3 +470,73 @@ def test_reader_rejects_oversized_explicit_commit_sha_before_copy(tmp_path) -> N
 
     assert branch_head_calls == []
     assert read_calls == []
+
+
+def test_assignment_targets_entity_record_require_matching_type_and_stable_id() -> None:
+    entity_id = "ent:synthetic"
+    record = {
+        "record_kind": "entity",
+        "record_id": "sha256:" + "1" * 64,
+        "body": {"entity": {"entity_id": entity_id}},
+    }
+
+    assert MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": record["record_id"]}},
+        record,
+    )
+
+
+def test_assignment_targets_relation_record_require_matching_type_and_stable_id() -> None:
+    relation_id = "rel:synthetic"
+    record = {
+        "record_kind": "relation",
+        "record_id": "sha256:" + "2" * 64,
+        "body": {"relation": {"relation_id": relation_id}},
+    }
+
+    assert MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": record["record_id"]}},
+        record,
+    )
+
+
+def test_generic_knowledge_record_cannot_match_typed_registry_targets() -> None:
+    entity_id = "ent:embedded-but-not-typed"
+    relation_id = "rel:embedded-but-not-typed"
+    record = {
+        "record_kind": "knowledge_note",
+        "record_id": "sha256:" + "3" * 64,
+        "body": {
+            "entity": {"entity_id": entity_id},
+            "relation": {"relation_id": relation_id},
+        },
+    }
+
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": record["record_id"]}},
+        record,
+    )
