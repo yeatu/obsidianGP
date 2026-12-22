@@ -2616,6 +2616,21 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
     assert replay.event_sha256 == proposed.event_sha256
     assert len(port.snapshots) == 2
 
+    # A second value for the same cardinality-one target/facet is rejected
+    # before any immutable commit is created.
+    conflicting_proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+    )
+    before_conflict_commits = port.commits
+    with pytest.raises(MemoryStoreError, match="cardinality"):
+        store.append_record_v3(**_v3_assignment_args(
+            conflicting_proposal,
+            "store-v3-facet-cardinality-conflict",
+        ))
+    assert port.head == proposed.commit_sha
+    assert port.commits == before_conflict_commits
+
     interaction = store.append_record_v3(
         **_append_args(
             "store-v3-interaction-between-assignment-events",
@@ -2681,6 +2696,28 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
     assert review_replay.sequence == reviewed.sequence
     assert port.commits == before_replay_commits
     assert len(port.snapshots) == before_replay_snapshots
+
+    conflicting_review = dict(review)
+    conflicting_review["state"] = "confirmed"
+    conflicting_review["review"] = {
+        "reviewer": "owner",
+        "reviewed_at": review_time,
+        "outcome": "confirmed",
+    }
+    conflicting_review["assignment_id"] = logical_record_id(
+        conflicting_review,
+        "assignment_id",
+    )
+    before_successor_conflict_commits = port.commits
+    with pytest.raises(MemoryStoreError, match="only one reviewed successor"):
+        store.append_record_v3(**_v3_assignment_args(
+            conflicting_review,
+            "store-v3-facet-second-review-successor",
+            actor_type="user",
+            actor_id="owner",
+        ))
+    assert port.head == reviewed.commit_sha
+    assert port.commits == before_successor_conflict_commits
 
     page = MemoryReader(port).read_catalogue_page(
         "facet_assignments",
