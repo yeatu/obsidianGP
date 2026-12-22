@@ -3385,9 +3385,7 @@ class MemoryStore:
                 else None
             )
             if (
-                sequence_now != 0
-                or catalogue_event_head is not None
-                or not isinstance(legacy_head, Mapping)
+                not isinstance(legacy_head, Mapping)
                 or set(legacy_head) != {
                     "event_id",
                     "event_sha256",
@@ -3411,8 +3409,11 @@ class MemoryStore:
 
             if event_ledger_head_raw is None:
                 # The first candidate v2 append may bootstrap an empty four-root
-                # ledger in this same commit. The legacy V1 HEAD was verified
-                # empty above before either branch is allowed to proceed.
+                # ledger only from generation zero with no catalogue event head.
+                if sequence_now != 0 or catalogue_event_head is not None:
+                    raise MemoryStoreError(
+                        "v2 event ledger is missing; only a verified empty candidate catalogue may bootstrap it"
+                    )
                 event_pair = empty_event_ledger_pair_for_commit(
                     self.port,
                     head,
