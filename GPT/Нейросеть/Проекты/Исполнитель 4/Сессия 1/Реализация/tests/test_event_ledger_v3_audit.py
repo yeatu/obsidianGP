@@ -8,7 +8,11 @@ import sfra_memory.event_ledger as event_ledger_module
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.github_gitdata import GitBlobEntry
+from sfra_memory.github_gitdata import (
+    GitBlobEntry,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+)
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexError,
@@ -2482,3 +2486,78 @@ def test_event_ledger_pair_from_root_descriptor_skips_unused_local_budget_reader
     assert port.read_paths
     assert port.budgeted_reader_getter_reads == 0
 
+
+
+
+def test_empty_event_ledger_bootstrap_skips_unused_local_budget_reader() -> None:
+    class ExplicitLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            assert commit_sha == COMMIT
+            return None
+
+    port = ExplicitLocalPort()
+    pair = empty_event_ledger_pair_for_commit(port, COMMIT)
+
+    assert pair.commit_sha == COMMIT
+    assert pair.event_count == 0
+    assert port.budgeted_reader_getter_reads == 0
+
+
+def test_empty_event_ledger_bootstrap_captures_local_budget_reader_when_tree_budget_is_supplied() -> None:
+    class ExplicitLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget | None = None,
+        ) -> bytes | None:
+            return None
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            return None
+
+    port = ExplicitLocalPort()
+    api_budget = GitHubGetRequestBudget(
+        8,
+        purpose="local bootstrap budget regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        8,
+        purpose="local bootstrap budget regression",
+        parent=api_budget,
+    )
+
+    pair = empty_event_ledger_pair_for_commit(
+        port,
+        COMMIT,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert pair.commit_sha == COMMIT
+    assert pair.event_count == 0
+    assert port.budgeted_reader_getter_reads == 1
+    assert tree_budget.used == 0
+    assert api_budget.used == 0
