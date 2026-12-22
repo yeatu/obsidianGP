@@ -132,7 +132,63 @@ def _schema_bundle():
                 "capture_mode": {"enum": ["full_transcript", "structured", "summary", "decision_log", "mixed"]},
                 "created_at": {"type": "string", "format": "date-time"},
                 "participants": {"type": "array", "minItems": 1},
-                "entries": {"type": "array"},
+                "entries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": [
+                            "entry_id",
+                            "entry_type",
+                            "created_at",
+                            "content",
+                        ],
+                        "properties": {
+                            "entry_id": {"type": "string"},
+                            "entry_type": {
+                                "enum": [
+                                    "message",
+                                    "summary",
+                                    "decision",
+                                    "open_question",
+                                    "intent",
+                                    "constraint",
+                                    "correction",
+                                    "tool_event",
+                                    "attachment_ref",
+                                ]
+                            },
+                            "created_at": {"type": "string", "format": "date-time"},
+                            "speaker_id": {"type": ["string", "null"]},
+                            "content": {"type": "string"},
+                            "content_format": {
+                                "enum": ["plain_text", "markdown", "json", "reference"]
+                            },
+                            "reply_to": {"type": ["string", "null"]},
+                            "attachments": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "required": ["media_type", "reference"],
+                                    "properties": {
+                                        "media_type": {"type": "string"},
+                                        "reference": {"type": "string"},
+                                        "sha256": {
+                                            "type": ["string", "null"],
+                                            "pattern": "^sha256:[0-9a-f]{64}$",
+                                        },
+                                        "byte_size": {
+                                            "type": ["integer", "null"],
+                                            "minimum": 0,
+                                        },
+                                    },
+                                },
+                            },
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                },
                 "state": {"enum": ["open", "closed", "superseded", "archived"]},
                 "transcript_payload": {"type": "object"},
             },
@@ -1921,3 +1977,205 @@ def test_local_memory_audit_rejects_nul_path_before_namespace_inventory_validati
         match="memory tree returned an invalid path",
     ):
         MemoryAuditor(port).audit()
+
+
+
+def test_auditor_counts_interaction_metadata_in_shared_json_item_budget(monkeypatch):
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_INTERACTION_JSON_ITEMS", 4)
+    record = {
+        "entries": [],
+        "participants": [{"participant_id": "owner", "role": "user"}],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": "sha256:" + "a" * 64,
+            "byte_size": 1,
+            "parts": [{
+                "path": "memory/v1/interactions/chunks/" + "a" * 64 + ".bin",
+                "sha256": "sha256:" + "a" * 64,
+                "byte_size": 1,
+            }],
+        },
+    }
+
+    class NoReadPort:
+        def read_file(self, *_args, **_kwargs):
+            raise AssertionError("metadata item budget must fail before chunk reads")
+
+    # Root fields (2) + participant array element (1) + participant fields (2) = 5.
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured JSON item-count limit",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=NoReadPort(),
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+        )
+
+
+def test_auditor_rejects_chunked_interaction_entries_outside_exact_persisted_schema():
+    from jsonschema import Draft202012Validator, FormatChecker
+
+    entry = {
+        "entry_id": "entry-with-unknown-attachment-field",
+        "entry_type": "attachment_ref",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "an attached document",
+        "attachments": [
+            {
+                "media_type": "application/pdf",
+                "reference": "attachments/document.pdf",
+                "unknown": "must fail the exact item schema",
+            }
+        ],
+    }
+    raw = canonical_json_bytes([entry])
+    digest = content_digest(raw)
+    path = f"memory/v1/interactions/chunks/{digest.split(':', 1)[1]}.bin"
+    record = {
+        "entries": [],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": digest,
+            "byte_size": len(raw),
+            "parts": [{"path": path, "sha256": digest, "byte_size": len(raw)}],
+        }
+    }
+    schema = _schema_bundle()[INTERACTION_SCHEMA_PATH]["properties"]["entries"]["items"]
+    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+
+    class PayloadPort:
+        def read_file(self, commit_sha, exact_path):
+            assert commit_sha == "a" * 40
+            return raw if exact_path == path else None
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="chunked interaction transcript entry failed its exact-commit schema",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=PayloadPort(),
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+            interaction_entry_validator=validator,
+        )
+
+
+def test_auditor_rejects_chunked_interaction_with_nonempty_inline_entries_before_reads():
+    entry = {
+        "entry_id": "inline-conflict",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "inline copy must not coexist with chunked transcript",
+    }
+    raw = canonical_json_bytes([entry])
+    digest = content_digest(raw)
+    path = f"memory/v1/interactions/chunks/{digest.split(':', 1)[1]}.bin"
+    record = {
+        "entries": [entry],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": digest,
+            "byte_size": len(raw),
+            "parts": [{"path": path, "sha256": digest, "byte_size": len(raw)}],
+        },
+    }
+
+    class NoReadPort:
+        def read_file(self, *_args, **_kwargs):
+            raise AssertionError("conflicting inline entries must fail before chunk reads")
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="empty inline entries list",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=NoReadPort(),
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+        )
+
+
+def test_auditor_bounds_nested_transcript_json_items_with_the_writer_budget(monkeypatch):
+    from jsonschema import Draft202012Validator, FormatChecker
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_INTERACTION_JSON_ITEMS", 8)
+    schema = _schema_bundle()[INTERACTION_SCHEMA_PATH]["properties"]["entries"]["items"]
+    base_validator = Draft202012Validator(schema, format_checker=FormatChecker())
+
+    class CountingValidator:
+        def __init__(self):
+            self.count = 0
+
+        def validate(self, value):
+            self.count += 1
+            base_validator.validate(value)
+
+    entry = {
+        "entry_id": "nested-budget",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "bounded",
+        "tags": ["one", "two", "three"],
+    }
+    validator = CountingValidator()
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured JSON item-count limit",
+    ):
+        MemoryAuditor._validate_chunked_interaction_entries(
+            canonical_json_bytes([entry]),
+            validator,
+        )
+
+    # One array element + five entry properties + three tag elements = nine.
+    assert validator.count == 0
+
+
+def test_auditor_streams_chunked_interaction_entries_with_the_writer_item_limit(monkeypatch):
+    from jsonschema import Draft202012Validator, FormatChecker
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_INTERACTION_ENTRIES", 1)
+    schema = _schema_bundle()[INTERACTION_SCHEMA_PATH]["properties"]["entries"]["items"]
+    base_validator = Draft202012Validator(schema, format_checker=FormatChecker())
+
+    class CountingValidator:
+        def __init__(self):
+            self.count = 0
+
+        def validate(self, value):
+            self.count += 1
+            base_validator.validate(value)
+
+    first = {
+        "entry_id": "one",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "first",
+    }
+    second = {
+        "entry_id": "two",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "second",
+    }
+    validator = CountingValidator()
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured entry-count limit",
+    ):
+        MemoryAuditor._validate_chunked_interaction_entries(
+            canonical_json_bytes([first, second]),
+            validator,
+        )
+    assert validator.count == 1
