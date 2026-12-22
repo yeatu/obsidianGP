@@ -16,6 +16,7 @@ validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
 format_failure_report = _RUNNER_NAMESPACE["format_failure_report"]
 format_query_summary_row = _RUNNER_NAMESPACE["format_query_summary_row"]
+format_w1_offline_summary_row = _RUNNER_NAMESPACE["format_w1_offline_summary_row"]
 list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
 resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
 
@@ -2698,6 +2699,8 @@ def test_query_summary_rows_render_filter_only_cases_without_read_fields() -> No
         "literal_line_markers": ["- [ ] "],
         "b1_included_count": 2,
         "w1_projected_item_count": 2,
+        "search_outcome": "COMPLETED",
+        "search_projection_content_status": "included",
     }
     content_case = {
         "case": "search-and-read",
@@ -2709,6 +2712,9 @@ def test_query_summary_rows_render_filter_only_cases_without_read_fields() -> No
         "included": 1,
         "deferred": 0,
         "stable_node_id_on_fresh_build": True,
+        "search_outcome": "COMPLETED",
+        "search_projection_content_status": "included",
+        "read_source_bytes": 123,
     }
 
     filter_row = format_query_summary_row(filter_only)
@@ -2717,6 +2723,14 @@ def test_query_summary_rows_render_filter_only_cases_without_read_fields() -> No
     assert "| structured-explicit-task-marker-search | filter-only | not run | not run |" in filter_row
     assert "excluded paths, task markers; B1=2; W1=2" in filter_row
     assert "| search-and-read | tasks/open.md | ok | ok | ok (1 / 0) | True |" == content_row
+    assert (
+        "| structured-explicit-task-marker-search | COMPLETED | NOT_RUN_FILTER_ONLY | n/a | included |"
+        == format_w1_offline_summary_row(filter_only)
+    )
+    assert (
+        "| search-and-read | COMPLETED | COMPLETED | 123 | included |"
+        == format_w1_offline_summary_row(content_case)
+    )
 
 
 def test_query_summary_row_escapes_markdown_table_delimiters() -> None:
