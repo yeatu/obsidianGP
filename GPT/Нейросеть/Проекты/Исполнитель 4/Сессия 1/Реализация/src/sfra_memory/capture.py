@@ -46,6 +46,15 @@ class CaptureError(ValueError):
     """An input does not satisfy the computation-artifact capture contract."""
 
 
+def _reject_duplicate_manifest_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("E1 manifest contains duplicate JSON keys")
+        result[key] = value
+    return result
+
+
 def _timestamp(value: str | None) -> str:
     if value is None:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -433,15 +442,31 @@ def build_e1_index_snapshot_request(
         raise CaptureError("E1 state snapshot is incomplete")
     if not callable(verify_state):
         raise CaptureError("trusted E1 verify_state callback is required")
+    try:
+        manifest_bytes = _read_regular_file(
+            manifest_path,
+            root,
+            max_bytes=MAX_REQUEST_BYTES,
+        )
+    except MemoryWriteRequestError:
+        raise CaptureError(
+            "E1 manifest is unsafe or exceeds the configured size limit"
+        ) from None
+    try:
+        manifest = json.loads(
+            manifest_bytes.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_manifest_pairs,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise CaptureError(
+            "E1 manifest is not valid UTF-8 JSON or exceeds parser bounds"
+        ) from None
+    if not isinstance(manifest, dict):
+        raise CaptureError("E1 manifest must be a JSON object")
     verified = verify_state(root)
     if not isinstance(verified, Mapping):
         raise CaptureError("E1 verifier did not return a manifest mapping")
-    manifest_bytes = manifest_path.read_bytes()
-    try:
-        manifest = json.loads(manifest_bytes.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise CaptureError("E1 manifest is not valid UTF-8 JSON") from None
-    if not isinstance(manifest, dict) or dict(verified) != manifest:
+    if dict(verified) != manifest:
         raise CaptureError("E1 verifier result differs from the published manifest")
     database_bytes = database_path.read_bytes()
     database_digest = content_digest(database_bytes)
