@@ -1673,6 +1673,62 @@ def test_supersession_transition_preserves_exact_assignment_validity_window():
         )
 
 
+def test_review_transition_detaches_nested_target_before_later_history_callbacks():
+    from collections.abc import Mapping
+
+    predecessor = assignment(state="proposed")
+    predecessor_id = "sha256:" + "a" * 64
+    predecessor["assignment_id"] = predecessor_id
+    predecessor["target"]["target_id"] = "node-before"
+
+    reviewed_at = "2026-12-09T10:15:00Z"
+    reviewed = assignment(state="confirmed")
+    reviewed.update({
+        "assignment_id": "sha256:" + "b" * 64,
+        "origin": "reviewer",
+        "created_at": reviewed_at,
+        "target": {
+            **reviewed["target"],
+            "target_id": "node-after",
+        },
+        "supersedes": predecessor_id,
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": reviewed_at,
+            "outcome": "confirmed",
+        },
+    })
+
+    class MutatingHistory(Mapping):
+        def __iter__(self):
+            return iter(("probe",))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            assert key == "probe"
+            # This callback runs after the predecessor's top-level assignment
+            # was copied. It must not be able to rewrite the target used by
+            # the already-captured transition snapshot.
+            predecessor["target"]["target_id"] = "node-after"
+            return "observed"
+
+    with pytest.raises(
+        FacetValidationError,
+        match="mapping changed during snapshot",
+    ):
+        validate_assignment_review_transition(
+            reviewed,
+            [predecessor, MutatingHistory()],
+            actor_type="user",
+            actor_id="owner",
+            event_created_at=reviewed_at,
+        )
+
+    assert predecessor["target"]["target_id"] == "node-after"
+
+
 def test_reopen_transition_allows_new_value_only_after_prior_validity_window_ends():
     prior = assignment(state="confirmed", value="person")
     prior_id = prior["assignment_id"]
