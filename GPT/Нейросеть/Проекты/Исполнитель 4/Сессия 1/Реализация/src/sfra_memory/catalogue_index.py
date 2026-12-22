@@ -29,6 +29,7 @@ from .github_gitdata import (
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     is_network_backed_gitdata_port,
+    _validate_tree_request_budget_chain,
 )
 
 SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -69,6 +70,18 @@ _MAX_CURSOR_SEQUENCE_VALUE = 10 ** _MAX_CURSOR_SEQUENCE_DIGITS - 1
 
 class CatalogueIndexError(ValueError):
     """An index identity, ordering, size, or cursor invariant failed."""
+
+
+def _validate_catalogue_tree_budget_chain(
+    tree_get_budget: GitTreeRequestBudget,
+    request_budget: GitHubGetRequestBudget | None,
+    message: str,
+) -> None:
+    """Validate mutable Tree/API ancestry without trusting caller-owned parent links."""
+    try:
+        _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+    except ValueError:
+        raise CatalogueIndexError(message) from None
 
 
 def _safe_isinstance(value: Any, expected_type: type) -> bool:
@@ -172,17 +185,11 @@ def _validate_tree_group_snapshot_binding(
             raise CatalogueIndexError(
                 f"{label} bounded reads require read_file_streaming_with_budget()"
             )
-        try:
-            from .github_gitdata import _validate_tree_request_budget_chain
-
-            _validate_tree_request_budget_chain(
-                tree_get_budget,
-                request_budget,
-            )
-        except ValueError as exc:
-            raise CatalogueIndexError(
-                f"{label} budgets are not an exact matching API/Tree GET pair: {exc}"
-            ) from None
+        _validate_catalogue_tree_budget_chain(
+            tree_get_budget,
+            request_budget,
+            f"{label} budgets are not an exact matching API/Tree GET budget pair",
+        )
         if network_backed and request_budget is None:
             raise CatalogueIndexError(
                 f"{label} network-backed reads require a linked API/Tree GET budget pair"
@@ -562,17 +569,15 @@ class PersistentBPlusTree:
                         "persisted B+ tree lost its exact linked API/Tree GET budget pair"
                     )
             else:
-                try:
-                    from .github_gitdata import _validate_tree_request_budget_chain
-
-                    _validate_tree_request_budget_chain(
-                        tree_get_budget,
-                        request_budget,
-                    )
-                except ValueError:
+                if type(tree_get_budget) is not GitTreeRequestBudget:
                     raise CatalogueIndexError(
-                        "persisted B+ tree lost its exact linked API/Tree GET budget pair"
-                    ) from None
+                        "persisted B+ tree Tree GET budget has an invalid type"
+                    )
+                _validate_catalogue_tree_budget_chain(
+                    tree_get_budget,
+                    request_budget,
+                    "persisted B+ tree lost its exact linked API/Tree GET budget pair",
+                )
                 if network_backed and request_budget is None:
                     raise CatalogueIndexError(
                         "persisted B+ tree lost its exact linked API/Tree GET budget pair"
@@ -610,18 +615,11 @@ class PersistentBPlusTree:
                     raise CatalogueIndexError(
                         "persisted B+ tree Tree GET budget has an invalid type"
                     )
-                network_backed = is_network_backed_gitdata_port(self._read_port)
-                try:
-                    from .github_gitdata import _validate_tree_request_budget_chain
-
-                    _validate_tree_request_budget_chain(
-                        tree_get_budget,
-                        request_budget,
-                    )
-                except ValueError:
-                    raise CatalogueIndexError(
-                        "persisted B+ tree lost its exact linked API/Tree GET budget pair"
-                    ) from None
+                _validate_catalogue_tree_budget_chain(
+                    tree_get_budget,
+                    request_budget,
+                    "persisted B+ tree lost its exact linked API/Tree GET budget pair",
+                )
                 if network_backed and request_budget is None:
                     raise CatalogueIndexError(
                         "persisted B+ tree lost its exact linked API/Tree GET budget pair"
@@ -902,18 +900,19 @@ class PersistentBPlusTree:
                     "network-backed persisted index reads require linked Tree/API GET budgets"
                 )
         else:
-            # Namespace-level reads may use a child Tree budget whose parent is
-            # another Tree budget. Validate the entire chain instead of requiring
-            # the supplied invocation API budget to be the immediate parent.
-            try:
-                from .github_gitdata import _validate_tree_request_budget_chain
-
-                _validate_tree_request_budget_chain(
-                    tree_get_budget,
-                    request_budget,
+            if type(tree_get_budget) is not GitTreeRequestBudget:
+                raise CatalogueIndexError(
+                    "tree_get_budget must be an exact GitTreeRequestBudget"
                 )
-            except ValueError as exc:
-                raise CatalogueIndexError(str(exc)) from None
+            if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+                raise CatalogueIndexError(
+                    "request_budget must be an exact GitHubGetRequestBudget"
+                )
+            _validate_catalogue_tree_budget_chain(
+                tree_get_budget,
+                request_budget,
+                "Tree GET budget must be parented to the same API GET budget",
+            )
             if network_backed and request_budget is None:
                 raise CatalogueIndexError(
                     "request_budget must be an exact GitHubGetRequestBudget"
