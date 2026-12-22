@@ -2518,6 +2518,7 @@ def make_event_ledger_append_delta_fixture(
     child_payload_object_bytes: bytes | None = None,
     chunk_refs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
     chunk_files: dict[str, bytes] | None = None,
+    tamper_child_event_node_bytes: bool = False,
 ):
     parent_sha = "e" * 40
     child_sha = "f" * 40
@@ -2600,8 +2601,30 @@ def make_event_ledger_append_delta_fixture(
     child_root_sha = content_digest(child_root_bytes)
     child_root_path = event_ledger_root_path(child_root_sha)
     child_files = dict(parent_files)
+    event_index_created_nodes: dict[str, bytes] = {}
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+        event_index_created_nodes.update(tree.created_nodes)
+    child_event_index_root_digests = {
+        pair.ordered.root.sha256,
+        pair.event_ids.root.sha256,
+        pair.event_digests.root.sha256,
+    }
+    tampered_event_node_path = None
+    tamperable_digests = [
+        digest
+        for digest in event_index_created_nodes
+        if digest not in child_event_index_root_digests
+    ]
+    if tamper_child_event_node_bytes:
+        assert tamperable_digests
+        tampered_event_node_path = event_ledger_node_path(tamperable_digests[0])
     for digest, raw in pair.created_nodes.items():
-        child_files[event_ledger_node_path(digest)] = raw
+        node_path = event_ledger_node_path(digest)
+        child_files[node_path] = (
+            raw + b"\\n"
+            if node_path == tampered_event_node_path
+            else raw
+        )
     child_files[child_root_path] = child_root_bytes
     child_files[event_record_path(child_event_head["event_sha256"])] = child_event_raw
     child_payload_raw = (
@@ -2634,6 +2657,7 @@ def make_event_ledger_append_delta_fixture(
         "child_event": child_event,
         "child_event_raw": child_event_raw,
         "child_event_sha256": child_event_head["event_sha256"],
+        "tampered_event_node_path": tampered_event_node_path,
     }
 
 
@@ -4630,3 +4654,30 @@ def test_trusted_signer_policy_rejects_noncanonical_workflow_paths(
         )
 
 
+
+
+
+def test_event_ledger_index_delta_rejects_tampered_new_path_copy_node_bytes() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=128,
+        tamper_child_event_node_bytes=True,
+    )
+    assert fixture["tampered_event_node_path"] is not None
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="child EventLedger append node differs from deterministic parent path-copy output",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
