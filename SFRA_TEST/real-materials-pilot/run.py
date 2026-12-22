@@ -442,7 +442,7 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                 name.casefold() == "opacity"
                 and type(value) is str
                 and re.fullmatch(
-                    r"(?:0+(?:\\.0*)?|\\.0+)(?:%)?",
+                    r"(?:0+(?:\.0*)?|\.0+)(?:%)?",
                     value.strip().casefold(),
                 ) is not None
             )
