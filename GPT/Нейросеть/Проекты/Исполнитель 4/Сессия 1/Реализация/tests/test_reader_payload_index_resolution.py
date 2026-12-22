@@ -5,6 +5,7 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    EVENT_LEDGER_NODE_PATH_PREFIX,
     empty_event_ledger_pair_for_commit,
     event_id_key,
     event_ledger_root_path,
@@ -359,7 +360,7 @@ def test_network_backed_reader_shares_api_budget_through_eventledger_payload_res
     assert port.branch_head_calls == 0
     assert EVENT_LEDGER_HEAD_PATH in read_paths
     assert root_path in read_paths
-    assert any(path.startswith("memory/v1/ledger/v2/index-nodes/sha256/") for path in read_paths)
+    assert any(path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX) for path in read_paths)
     assert all(part.path in read_paths for part in parts)
     assert any(path.startswith(descriptor_prefix) for path in read_paths)
     assert port.api_budget is not None
