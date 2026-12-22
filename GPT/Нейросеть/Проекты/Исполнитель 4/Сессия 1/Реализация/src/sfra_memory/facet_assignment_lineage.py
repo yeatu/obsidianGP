@@ -488,6 +488,10 @@ class FacetAssignmentLineageIndex:
                 "read_file_streaming",
             )
             exact_reader = _capture_local_lineage_reader(port, "read_file")
+            if not callable(exact_reader):
+                raise FacetAssignmentLineageError(
+                    "local lineage B+ root reader does not expose read_file()"
+                )
         snapshot_port = _FacetAssignmentLineageReadPortSnapshot(
             port,
             budgeted_reader,
