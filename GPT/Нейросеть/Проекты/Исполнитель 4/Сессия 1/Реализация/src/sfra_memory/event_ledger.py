@@ -78,6 +78,9 @@ from .github_gitdata import (
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+    MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     capture_network_backed_gitdata_reader,
     _validate_tree_request_budget_chain,
 )
@@ -2241,7 +2244,10 @@ def audit_event_ledger_stream(
     if max_phase_items_per_invocation is not None and max_work_pages is None:
         raise EventLedgerStreamAuditError(
             "phase-aware continuation requires a finite max_work_pages value "
-            "to bound exact-prefix EventLedger repla    # Resolve adapter capabilities exactly once. Dynamic descriptors are
+            "to bound exact-prefix EventLedger replay"
+        )
+
+    # Resolve adapter capabilities exactly once. Dynamic descriptors are
     # not a stable interface: a second lookup can return a different callable
     # and cause nested index readers to classify the same port differently.
     original_port = port
@@ -2484,8 +2490,6 @@ def audit_event_ledger_stream(
                 "network-backed payload inventory requires iter_file_entries() "
                 "and read_blob_entry() together"
             )
-
-           )
 
     def read_bootstrap_file(pinned_commit: str, path: str) -> bytes | None:
         if callable(budgeted_exact_read):
