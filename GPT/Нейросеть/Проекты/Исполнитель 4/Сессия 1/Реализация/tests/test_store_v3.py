@@ -4132,3 +4132,38 @@ def test_v3_empty_ledger_inventory_rejects_hostile_descriptor_before_field_acces
     assert delegate.read_paths == []
     assert delegate.budgeted_reads == []
     assert delegate.commits == 0
+
+
+
+
+@pytest.mark.parametrize("failure_point", ["schema_check", "catalogue_validation"])
+def test_v3_catalogue_schema_validation_normalizes_recursion_failures(
+    monkeypatch,
+    failure_point: str,
+) -> None:
+    if failure_point == "schema_check":
+        def fail_schema_check(_schema):
+            raise RecursionError("synthetic packaged catalogue schema recursion")
+
+        monkeypatch.setattr(
+            v3_store_module.Draft202012Validator,
+            "check_schema",
+            fail_schema_check,
+        )
+    else:
+        def fail_catalogue_validation(self, _catalogue, *args, **kwargs):
+            raise RecursionError("synthetic candidate catalogue recursion")
+
+        monkeypatch.setattr(
+            v3_store_module.Draft202012Validator,
+            "validate",
+            fail_catalogue_validation,
+        )
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        v3_store_module._validate_catalogue({})
+
+
