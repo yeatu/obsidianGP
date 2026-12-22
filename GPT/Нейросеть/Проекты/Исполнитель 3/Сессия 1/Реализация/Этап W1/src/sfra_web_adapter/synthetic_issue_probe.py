@@ -177,7 +177,6 @@ class _CapturingRead:
 
 def validate_probe_event(payload: Mapping[str, object], *, event_name: str, action: str):
     """Validate the webhook envelope and exact, allowlisted v1 request."""
-    event = parse_synthetic_probe_issue_event(payload, event_name=event_name, action=action)
     issue_data = payload.get("issue")
     repository_data = payload.get("repository")
     if not isinstance(issue_data, Mapping) or not isinstance(repository_data, Mapping):
@@ -185,6 +184,7 @@ def validate_probe_event(payload: Mapping[str, object], *, event_name: str, acti
     title = issue_data.get("title")
     if not isinstance(title, str) or not title.startswith(PROBE_TITLE_PREFIX):
         raise SyntheticProbeError("invalid_probe_title")
+    event = parse_synthetic_probe_issue_event(payload, event_name=event_name, action=action)
     issue_user = issue_data.get("user")
     if not isinstance(issue_user, Mapping):
         raise SyntheticProbeError("invalid_issue_author")
