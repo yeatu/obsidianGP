@@ -1229,14 +1229,25 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if not issubclass(type(record_kind), str) or record_kind not in {"interaction_record", "computation_artifact"}:
+    if not issubclass(type(record_kind), str):
+        raise ValueError("candidate v3 Store record_kind is invalid")
+    record_kind = str.__str__(record_kind)
+    if record_kind not in {"interaction_record", "computation_artifact"}:
         raise ValueError("candidate v3 Store supports interaction_record and computation_artifact only")
-    if not issubclass(type(event_id), str) or not _EVENT_ID_RE.fullmatch(event_id):
+    if not issubclass(type(event_id), str):
+        raise ValueError("event_id must be a stable 1-128 character idempotency key")
+    event_id = str.__str__(event_id)
+    if not _EVENT_ID_RE.fullmatch(event_id):
         raise ValueError("event_id must be a stable 1-128 character idempotency key")
     if (
         not issubclass(type(actor_type), str)
-        or actor_type not in {"user", "assistant", "system", "tool"}
         or not issubclass(type(actor_id), str)
+    ):
+        raise ValueError("actor identity is invalid")
+    actor_type = str.__str__(actor_type)
+    actor_id = str.__str__(actor_id)
+    if (
+        actor_type not in {"user", "assistant", "system", "tool"}
         or not actor_id
     ):
         raise ValueError("actor identity is invalid")
@@ -1253,10 +1264,14 @@ def append_record_v3(
             raise MemoryStoreError("record exceeds the single-object size limit") from None
         raise MemoryStoreError(str(exc)) from None
     expected_target = _KIND_METADATA[record_kind][4]
-    if not issubclass(type(target_type), str) or target_type != expected_target:
+    if not issubclass(type(target_type), str):
+        raise ValueError("target_type is required")
+    target_type = str.__str__(target_type)
+    if target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
     if not issubclass(type(created_at), str):
         raise ValueError("created_at must be an ISO-8601 string")
+    created_at = str.__str__(created_at)
     store._parse_time(created_at)
 
     id_field, schema_name, catalogue_key, default_event_type, _target, _namespace = _KIND_METADATA[record_kind]
