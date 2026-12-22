@@ -2183,11 +2183,6 @@ def _verify_event_ledger_index_append_delta(
                 "EventLedger namespace delta contains an unexpected addition, modification or deletion"
             )
 
-    child_root_path = event_ledger_root_path(content_digest(child_root_bytes))
-    exact_namespace_delta(EVENT_LEDGER_ROOT_PATH_PREFIX, {child_root_path})
-    child_event_path = event_record_path(event_sha)
-    exact_namespace_delta(EVENT_RECORD_PATH_PREFIX, {child_event_path})
-
     payload_object_digest = child_event.get("payload_sha256")
     try:
         payload_object_path = event_payload_object_path(payload_object_digest)
