@@ -8084,7 +8084,7 @@ def test_event_ledger_four_root_open_reuses_one_budgeted_reader_snapshot() -> No
         (sequence, rows[sequence - 1][1])
         for sequence in range(41, 48)
     ]
-    loaded.verify_event(synthetic_id(40), event_sha(40), 40)
+    loaded.verify_event(synthetic_id(39), event_sha(40), 40)
     loaded.verify_payload_chunk("interactions", chunk_digest)
 
     assert port.reader_getter_reads == 1
