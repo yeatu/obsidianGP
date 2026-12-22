@@ -1300,7 +1300,13 @@ def main():
             "w1_offline": {
                 "network_requests": 0,
                 "github_issue_comments_written": 0,
-                "completed_search_and_read_pairs": len(w1_results),
+                "completed_search_cases": len(w1_results),
+                "completed_search_and_read_pairs": sum(
+                    1 for item in w1_results if item.get("read_outcome") == "COMPLETED"
+                ),
+                "structured_filter_searches": sum(
+                    1 for item in w1_results if item.get("excluded_paths") is not None
+                ),
                 "cases": w1_results,
             },
             "read_only": {
@@ -1334,6 +1340,12 @@ def main():
             "|---|---|---:|---:|---|---:|",
         ]
         for item in results:
+            if item.get("read_outcome") != "COMPLETED":
+                rows.append(
+                    "| " + item["case"] + " | structured-filter search only | "
+                    + "Not run | Not run | B1/W1 exclusions verified | Not measured |"
+                )
+                continue
             rows.append(
                 "| " + item["case"] + " | " + item["matched_path"] + " | "
                 + item["node_read_status"] + " | " + item["document_read_status"] + " | "
@@ -1350,8 +1362,8 @@ def main():
         for item in w1_results:
             rows.append(
                 "| " + item["case"] + " | " + item["search_outcome"] + " | "
-                + item["read_outcome"] + " | " + str(item["read_source_bytes"]) + " | "
-                + item["search_projection_content_status"] + " |"
+                + item["read_outcome"] + " | " + str(item.get("read_source_bytes", 0)) + " | "
+                + item.get("search_projection_content_status", "not read") + " |"
             )
         rows.extend([
             "",
