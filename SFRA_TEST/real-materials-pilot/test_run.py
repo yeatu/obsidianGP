@@ -2565,6 +2565,14 @@ def test_markdown_scanners_preserve_visible_content_around_inline_html_comments(
     )
 
 
+def test_markdown_scanner_handles_many_inline_comments_without_prefix_rescans() -> None:
+    segments = [f"word<!-- hidden {index} -->" for index in range(8192)]
+    raw_text = "#### Visible " + " ".join(segments) + " ending\n"
+    expected_heading = "Visible " + " ".join("word" for _ in segments) + " ending"
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {expected_heading}
+
+
 def test_markdown_scanners_do_not_open_fences_inside_html_comments() -> None:
     raw_text = (
         "<!-- commented example\n"

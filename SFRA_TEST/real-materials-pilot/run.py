@@ -1010,9 +1010,10 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
         visible_parts = []
         position = 0
         commented_prefix = False
+        visible_prefix_has_non_whitespace = False
         while position < len(line):
             if in_html_comment:
-                if not "".join(visible_parts).strip():
+                if not visible_prefix_has_non_whitespace:
                     commented_prefix = True
                 closing_index = line.find("-->", position)
                 if closing_index < 0:
@@ -1038,15 +1039,21 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                         run_end - position,
                     )
                     if close_end is not None:
-                        visible_parts.append(line[position:close_end])
+                        visible_span = line[position:close_end]
+                        visible_parts.append(visible_span)
+                        if visible_span.strip():
+                            visible_prefix_has_non_whitespace = True
                         position = close_end
                         continue
-                visible_parts.append(line[position:run_end])
+                visible_run = line[position:run_end]
+                visible_parts.append(visible_run)
+                if visible_run.strip():
+                    visible_prefix_has_non_whitespace = True
                 position = run_end
                 continue
 
             if line.startswith("<!--", position):
-                if not "".join(visible_parts).strip():
+                if not visible_prefix_has_non_whitespace:
                     commented_prefix = True
                 closing_index = line.find("-->", position + 4)
                 if closing_index < 0:
@@ -1056,7 +1063,10 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 position = closing_index + 3
                 continue
 
-            visible_parts.append(line[position])
+            character = line[position]
+            visible_parts.append(character)
+            if not character.isspace():
+                visible_prefix_has_non_whitespace = True
             position += 1
 
         visible_line = "".join(visible_parts)
