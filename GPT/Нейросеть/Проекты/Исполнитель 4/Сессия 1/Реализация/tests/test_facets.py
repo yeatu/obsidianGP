@@ -364,7 +364,7 @@ def test_taxonomy_rejects_oversized_applies_to_before_string_callbacks(monkeypat
 
     with pytest.raises(
         FacetValidationError,
-        match="applies_to exceeds the configured item-count limit",
+        match="applies_to scope-count limit",
     ):
         validate_taxonomy(value)
 
