@@ -146,6 +146,13 @@ def _read_exact(
 ) -> bytes | None:
     from .store import MemoryStoreError
 
+    def require_exact_bytes(raw: Any) -> bytes | None:
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryStoreError(
+                "candidate v3 exact-path read did not return exact bytes"
+            )
+        return raw
+
     try:
         budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
     except Exception:
@@ -163,7 +170,7 @@ def _read_exact(
                 "candidate v3 exact-path read requires an exact linked Tree/API budget pair and budget-aware reader"
             )
         try:
-            return budgeted_reader(
+            raw = budgeted_reader(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
@@ -173,6 +180,7 @@ def _read_exact(
             raise MemoryStoreError(
                 "candidate v3 exact-path read exceeded the shared GET budget or could not be read"
             ) from None
+        return require_exact_bytes(raw)
     marker_lookup_failed = False
     try:
         marker_values = (
@@ -207,17 +215,29 @@ def _read_exact(
     try:
         streaming_reader = getattr(store.port, "read_file_streaming", None)
         if callable(streaming_reader):
-            return streaming_reader(commit_sha, path)
-        exact_reader = getattr(store.port, "read_file", None)
-        if not callable(exact_reader):
-            raise MemoryStoreError(
-                "candidate v3 exact-path adapter does not expose a callable reader"
-            )
-        return exact_reader(commit_sha, path)
+            raw = streaming_reader(commit_sha, path)
+        else:
+            exact_reader = getattr(store.port, "read_file", None)
+            if not callable(exact_reader):
+                raise MemoryStoreError(
+                    "candidate v3 exact-path adapter does not expose a callable reader"
+                )
+            raw = exact_reader(commit_sha, path)
     except MemoryStoreError:
         raise
     except Exception:
         raise MemoryStoreError("candidate v3 exact-path read failed") from None
+    return require_exact_bytes(raw)
+
+
+def _require_exact_branch_head(raw: Any) -> str:
+    from .store import MemoryStoreError
+
+    if type(raw) is not str or re.fullmatch(r"[0-9a-f]{40}", raw) is None:
+        raise MemoryStoreError(
+            "candidate v3 branch-head read did not return an exact commit SHA"
+        )
+    return raw
 
 
 def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
@@ -1365,7 +1385,7 @@ def append_record_v3(
     for _attempt in range(store.max_retries):
         if api_get_budget is not None:
             try:
-                head = branch_head_reader(
+                observed_head = branch_head_reader(
                     MEMORY_BRANCH,
                     request_budget=api_get_budget,
                 )
@@ -1380,9 +1400,10 @@ def append_record_v3(
                     "candidate v3 local adapter does not expose a callable branch_head()"
                 )
             try:
-                head = local_branch_head(MEMORY_BRANCH)
+                observed_head = local_branch_head(MEMORY_BRANCH)
             except Exception:
                 raise MemoryStoreError("candidate v3 branch head read failed") from None
+        head = _require_exact_branch_head(observed_head)
         store._schema_validate(
             head,
             schema_name,
