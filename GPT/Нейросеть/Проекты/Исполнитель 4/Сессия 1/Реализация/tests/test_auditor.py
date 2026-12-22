@@ -1004,6 +1004,61 @@ def test_network_backed_audit_uses_one_shared_api_and_tree_get_budget():
     assert all(budget is port.api_budget for budget in port.blob_api_budgets)
 
 
+def test_network_backed_audit_bounds_aggregate_path_bytes(monkeypatch):
+    import sfra_memory.auditor as auditor_module
+    from sfra_memory.github_gitdata import GitBlobEntry
+
+    monkeypatch.setattr(auditor_module, "_MAX_MEMORY_AUDIT_PATH_BYTES", 200)
+    commit_sha = "b" * 40
+    paths = [
+        f"memory/v1/objects/sha256/{index:064x}.json"
+        for index in range(3)
+    ]
+
+    class OversizedPathInventoryPort:
+        network_backed = True
+
+        def __init__(self):
+            self.yielded_paths = []
+            self.blob_reads = []
+
+        def iter_file_entries(
+            self,
+            requested_commit,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert requested_commit == commit_sha
+            assert prefix == "memory/v1/"
+            tree_get_budget.consume()
+            for index, path in enumerate(paths):
+                self.yielded_paths.append(path)
+                yield GitBlobEntry(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha=f"{index + 1:040x}",
+                    size=1,
+                )
+
+        def read_blob_entry(self, entry, *, request_budget):
+            self.blob_reads.append(entry.path)
+            raise AssertionError("path-byte exhaustion must fail before blob hydration")
+
+    port = OversizedPathInventoryPort()
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured path-byte inventory limit",
+    ):
+        MemoryAuditor(port).audit(commit_sha=commit_sha, max_api_gets=16)
+
+    assert len(port.yielded_paths) == 3
+    assert sum(len(path.encode("utf-8")) for path in port.yielded_paths[:2]) <= 200
+    assert sum(len(path.encode("utf-8")) for path in port.yielded_paths) > 200
+    assert port.blob_reads == []
+
+
 def test_network_backed_audit_fails_closed_when_shared_get_budget_is_exhausted():
     from sfra_memory.github_gitdata import GitBlobEntry
 
