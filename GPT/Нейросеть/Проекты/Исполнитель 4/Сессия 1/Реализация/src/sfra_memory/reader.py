@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import heapq
 import json
+import math
 import re
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -371,10 +372,21 @@ class MemoryReader:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        def reject_non_finite_constant(token: str) -> None:
+            raise ValueError(f"{token} is not a JSON number")
+
+        def parse_finite_float(token: str) -> float:
+            value = float(token)
+            if not math.isfinite(value):
+                raise ValueError("JSON number is outside the finite float range")
+            return value
+
         try:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
                 object_pairs_hook=_reject_duplicate_reader_json_pairs,
+                parse_constant=reject_non_finite_constant,
+                parse_float=parse_finite_float,
             )
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             raise MemoryReadError(
@@ -385,11 +397,15 @@ class MemoryReader:
         return value
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one blob at an exact commit without requiring a commit-wide path index."""
+        """Read one exact-commit blob and require immutable builtin bytes from the adapter."""
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
-            return streaming_reader(commit_sha, path)
-        return self.port.read_file(commit_sha, path)
+            raw = streaming_reader(commit_sha, path)
+        else:
+            raw = self.port.read_file(commit_sha, path)
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryReadError("exact-commit memory read did not return exact bytes")
+        return raw
 
     def _load_payload_chunk_index(
         self,
