@@ -23,6 +23,7 @@ from sfra_memory.audit_contract import (
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    EVENT_LEDGER_NODE_PATH_PREFIX,
     build_event_ledger_indexes,
     event_id_key,
     event_ledger_node_path,
@@ -3316,6 +3317,53 @@ def test_event_ledger_legacy_root_split_stops_at_the_shared_node_read_ceiling(
         )
 
     assert observed_node_reads <= trust_module.MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
+
+
+def test_event_ledger_index_delta_rejects_tampered_child_path_copy_node_bytes():
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(port, prior_event_count=128)
+    parent_files = port.snapshots[fixture["parent_sha"]]
+    child_files = port.snapshots[fixture["child_sha"]]
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    root_paths = {
+        event_ledger_node_path(child_root[name]["sha256"])
+        for name in (
+            "ordered_root",
+            "event_id_index_root",
+            "event_digest_root",
+            "payload_chunk_root",
+        )
+    }
+    newly_added_non_root_nodes = sorted(
+        path
+        for path in child_files
+        if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+        and path not in parent_files
+        and path not in root_paths
+    )
+    assert newly_added_non_root_nodes
+    tampered_path = newly_added_non_root_nodes[0]
+    expected_raw = child_files[tampered_path]
+    # Keep a byte string at the expected content-addressed path. The path
+    # inventory still reports the exact addition, but its contents no longer
+    # match the deterministic parent path-copy replay.
+    child_files[tampered_path] = expected_raw + b" "
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="differs from deterministic parent path-copy output",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
 
 
 def test_event_ledger_index_delta_rejects_unreferenced_added_node_blob():
