@@ -1892,6 +1892,8 @@ class GitHubGitDataPort:
             raise GitDataError("Git tree identity is invalid")
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise GitDataError("request budget must be an exact GitHubGetRequestBudget")
+        if request_budget is not None and tree_get_budget is None:
+            raise GitDataError("request_budget requires tree_get_budget for a budgeted Tree GET")
         if tree_get_budget is not None:
             try:
                 _validate_tree_request_budget_chain(tree_get_budget, request_budget)
