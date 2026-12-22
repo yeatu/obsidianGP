@@ -7,6 +7,7 @@ from datetime import datetime
 from importlib.resources import files as resource_files
 import hashlib
 import json
+import math
 import re
 import unicodedata
 from typing import Any, Iterator, Mapping, Protocol, Sequence
@@ -1301,10 +1302,37 @@ class MemoryStore:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        def reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("persisted JSON contains duplicate object keys")
+                result[key] = value
+            return result
+
+        def reject_non_finite_constant(token: str) -> None:
+            raise ValueError(f"persisted JSON contains a non-standard numeric constant: {token}")
+
+        def parse_finite_float(token: str) -> float:
+            value = float(token)
+            if not math.isfinite(value):
+                raise ValueError("persisted JSON contains a non-finite floating-point number")
+            return value
+
         try:
-            value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise MemoryStoreError(f"{label} is not valid UTF-8 JSON") from None
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=reject_duplicate_pairs,
+                parse_constant=reject_non_finite_constant,
+                parse_float=parse_finite_float,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            # json.loads also raises ValueError for CPython's integer-string
+            # conversion ceiling. Ambiguous keys and non-finite numbers share
+            # the same fail-closed persisted-object boundary.
+            raise MemoryStoreError(
+                f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
+            ) from None
         if not isinstance(value, dict):
             raise MemoryStoreError(f"{label} must contain a JSON object")
         return value
