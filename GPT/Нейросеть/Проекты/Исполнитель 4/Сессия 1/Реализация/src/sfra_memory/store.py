@@ -1392,7 +1392,7 @@ def _v1_memory_store_network_capabilities(
     port: Any,
 ) -> tuple[bool, Any, Any]:
     """Classify a write port and capture its two budgeted readers in one pass."""
-    if isinstance(port, GitHubGitDataPort):
+    if issubclass(type(port), GitHubGitDataPort):
         return (
             True,
             _capture_v1_memory_store_capability(port, "branch_head_with_budget"),
