@@ -447,6 +447,8 @@ class FacetAssignmentLineageIndex:
 
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+            raise FacetAssignmentLineageError("lineage root is empty or oversized")
         budgeted_reader, detected_network_backed = (
             capture_network_backed_gitdata_reader(
                 port,
@@ -501,8 +503,6 @@ class FacetAssignmentLineageIndex:
             exact_reader=exact_reader,
             network_backed=network_backed,
         )
-        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
-            raise FacetAssignmentLineageError("lineage root is empty or oversized")
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
         required = {
             "assignment_event_count",
