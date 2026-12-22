@@ -579,3 +579,56 @@ def test_memory_read_cli_commands_expose_shared_get_budget():
         assert defaults.max_api_gets == 800
         assert explicit.max_api_gets == 37
 
+
+
+
+@pytest.mark.parametrize(
+    "capability",
+    ("branch_head_with_budget", "read_file_streaming_with_budget"),
+)
+def test_network_reader_normalizes_budgeted_capability_getter_failures(
+    capability: str,
+) -> None:
+    class UnreadableBudgetedReaderPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def _branch(self, branch: str, *, request_budget):
+            self.calls.append("branch")
+            return HEAD
+
+        def _read(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.calls.append("read")
+            return None
+
+        @property
+        def branch_head_with_budget(self):
+            if capability == "branch_head_with_budget":
+                raise RuntimeError("untrusted branch capability getter")
+            return self._branch
+
+        @property
+        def read_file_streaming_with_budget(self):
+            if capability == "read_file_streaming_with_budget":
+                raise RuntimeError("untrusted exact-path capability getter")
+            return self._read
+
+    port = UnreadableBudgetedReaderPort()
+    reader = MemoryReader(port)
+    with pytest.raises(MemoryReadError, match="MemoryReader capability lookup failed") as exc:
+        if capability == "branch_head_with_budget":
+            reader.port.branch_head(BRANCH)
+        else:
+            reader.port.read_file_streaming(HEAD, CATALOGUE)
+
+    assert "untrusted " not in str(exc.value)
+    assert port.calls == []
