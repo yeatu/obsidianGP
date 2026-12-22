@@ -2482,8 +2482,9 @@ def audit_event_ledger_stream(
     }
 
     class CapturedEventLedgerAuditPort:
-        network_backed = network_backed
-        is_network_backed = network_backed
+        def __init__(self) -> None:
+            self.network_backed = network_backed
+            self.is_network_backed = network_backed
 
         def __getattr__(self, name):
             if name in captured_capabilities:
