@@ -8067,6 +8067,8 @@ def test_public_v2_local_audit_skips_unused_network_only_capability_getters() ->
 
 
 def test_public_v2_local_audit_keeps_plain_budget_reader_for_tree_accounting() -> None:
+    from sfra_memory.github_gitdata import GitTreeRequestBudget
+
     delegate, _root = make_empty_atomic_ledger_port()
 
     class ExplicitLocalPortWithBudgetedMethod:
@@ -8100,6 +8102,6 @@ def test_public_v2_local_audit_keeps_plain_budget_reader_for_tree_accounting() -
     assert result.event_count == 0
     assert port.budgeted_reads > 0
     assert port.tree_budgets
-    assert all(type(budget) is event_ledger_module.GitTreeRequestBudget for budget in port.tree_budgets)
+    assert all(type(budget) is GitTreeRequestBudget for budget in port.tree_budgets)
     assert all(budget.used > 0 for budget in set(port.tree_budgets))
 
