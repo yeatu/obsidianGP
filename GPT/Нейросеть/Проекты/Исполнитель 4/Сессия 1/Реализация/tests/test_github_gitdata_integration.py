@@ -221,6 +221,10 @@ def make_port(monkeypatch, fake):
             b'{"value":1,"value":1}',
             id="duplicate-json-key",
         ),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
     ],
 )
 def test_gitdata_response_parser_normalizes_ambiguous_and_over_limit_json(
