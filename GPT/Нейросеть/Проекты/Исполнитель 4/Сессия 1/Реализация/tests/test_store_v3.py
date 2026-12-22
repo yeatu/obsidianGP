@@ -3256,3 +3256,30 @@ def test_v3_store_rejects_branch_budget_only_adapter_before_any_reads() -> None:
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+
+
+def test_v3_writer_uses_canonical_classifier_for_unmarked_tree_blob_ports_before_io() -> None:
+    port = _candidate_port()
+    port.network_backed = None
+    port.is_network_backed = None
+    port.read_file_streaming_with_budget = None
+    port.branch_head_with_budget = None
+    original_head = port.head
+
+    # _candidate_port exposes both immutable Tree enumeration and blob
+    # hydration. Without an explicit local marker, either is sufficient to
+    # require the network-backed writer's shared API budget path.
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 writes require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-unmarked-tree-blob-adapter", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+    assert port.budgeted_branch_head_reads == []
