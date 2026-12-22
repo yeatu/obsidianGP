@@ -3869,6 +3869,27 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
 
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_non_boolean_network_markers_fail_closed_even_with_local_opt_out(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+    assert is_network_backed_gitdata_port(InvalidMarkerPort()) is True
+
+
 def test_network_backed_classification_does_not_read_caller_controlled_class_attribute() -> None:
     from sfra_memory.github_gitdata import is_network_backed_gitdata_port
 
