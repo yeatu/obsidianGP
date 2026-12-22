@@ -4402,7 +4402,7 @@ def test_authoritative_v1_writer_shares_one_get_budget_per_nested_write_and_retr
         event_id="session-budgeted-turn-2",
         actor_type="user",
         actor_id="owner",
-        created_at="2026-12-09T12:01:00Z",
+        created_at="2026-12-09T12:00:00Z",
     )
     second_budget = port.commit_budgets[-1]
     second_api_budgets = tuple(port.api_budgets[len(first_api_budgets):])
