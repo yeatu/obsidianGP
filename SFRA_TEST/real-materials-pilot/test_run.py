@@ -1004,3 +1004,22 @@ def test_w1_filter_projection_rejects_unknown_inclusion_reason_and_still_exclude
             literal_line_markers=("- [ ] ",),
             allow_required_context=True,
         )
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t"], ids=("four-spaces", "tab"))
+def test_indented_code_blocks_cannot_supply_semantic_or_structural_evidence(indent):
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "Visible introduction.\n\n"
+        + indent + "hidden-evidence-token\n"
+        + indent + "## Hidden code heading\n"
+        + indent + "- [ ] hidden code task\n\n"
+        + "## Visible heading\n"
+        + "- [ ] Visible task"
+    )
+
+    assert "hidden-evidence-token" not in project(raw_text).casefold()
+    assert headings(raw_text) == {"Visible heading"}
+    assert bullets(raw_text) == ("- [ ] Visible task",)
