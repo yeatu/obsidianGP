@@ -439,14 +439,14 @@ def _copy_bounded_json_value(
             # children. The bounded copy runs after this graph snapshot.
             if (
                 current_depth >= _MAX_WRITE_JSON_DEPTH
-                and issubclass(type(current), 8424)
+                and issubclass(type(current), (dict, list, tuple))
             ):
                 raise ValueError(
                     f"{label} exceeds the configured JSON nesting limit"
                 )
             if current_depth > _MAX_WRITE_JSON_DEPTH:
                 continue
-            if not issubclass(type(current), 8703):
+            if not issubclass(type(current), (dict, list, tuple)):
                 # Custom Mapping/Sequence objects stay opaque until the normal
                 # bounded copy obtains values through their public contract.
                 continue
@@ -594,7 +594,7 @@ def _copy_bounded_json_value(
         # Match the canonical streaming encoder: JSON scalars may sit at
         # depth 64, but another Mapping/list/tuple container at that depth
         # would exceed the shared nesting contract even when it is empty.
-        if depth >= _MAX_WRITE_JSON_DEPTH and issubclass(type(item), 15608):
+        if depth >= _MAX_WRITE_JSON_DEPTH and issubclass(type(item), (Mapping, list, tuple)):
             raise ValueError(f"{label} exceeds the configured JSON nesting limit")
 
         if issubclass(type(item), Mapping):
