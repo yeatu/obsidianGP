@@ -20,6 +20,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
+    MAX_TREE_ENTRIES,
     GitBlobEntry,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
@@ -140,6 +141,10 @@ class _BudgetedMemoryAuditPort:
                 ):
                     raise MemoryAuditError(
                         "network-backed memory audit received an invalid exact-commit blob entry"
+                    )
+                if len(paths) >= MAX_TREE_ENTRIES:
+                    raise MemoryAuditError(
+                        "network-backed memory audit exceeded the configured path inventory limit"
                     )
                 paths.append(entry.path)
                 entries[entry.path] = entry
