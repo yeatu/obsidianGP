@@ -1468,3 +1468,65 @@ def test_auditor_hashes_artifact_chunks_without_assembling_the_full_payload() ->
     # join would add another 6 MiB peak; incremental hashing stays far below it.
     assert peak < 2 * 1024 * 1024
 
+
+
+def test_auditor_rejects_bytes_subclasses_before_bool_or_len_in_exact_reads() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+    class Port:
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            return HostileBytes(b"x")
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="synthetic exact file is empty or exceeds the configured size limit",
+    ):
+        MemoryAuditor(Port())._read(
+            "a" * 40,
+            "memory/v1/synthetic.json",
+            "synthetic exact file",
+        )
+
+
+def test_auditor_rejects_bytes_subclasses_before_payload_chunk_len_or_hash() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+    raw = b"x"
+    digest = content_digest(raw)
+    path = f"memory/v1/artifacts/chunks/{digest.split(':', 1)[1]}.bin"
+
+    class Port:
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            assert exact_path == path
+            return HostileBytes(raw)
+
+    record = {
+        "payload": {
+            "media_type": "application/octet-stream",
+            "sha256": digest,
+            "byte_size": len(raw),
+            "parts": [{"path": path, "sha256": digest, "byte_size": len(raw)}],
+        }
+    }
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="payload chunk integrity verification failed",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=Port(),
+            namespace="artifacts",
+        )
+
