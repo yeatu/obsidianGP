@@ -133,3 +133,37 @@ def test_unmarked_network_blob_capabilities_cannot_use_local_btree_fallback(
         )
 
     assert port.local_reads == 0
+
+
+def test_explicit_local_btree_marker_does_not_probe_network_only_capabilities() -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+
+    class ExplicitLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append(exact_path)
+            return source.nodes.get(source.root.sha256)
+
+        def __getattr__(self, name: str):
+            if name in {"iter_file_entries", "read_blob_entry", "branch_head_with_budget"}:
+                raise AssertionError("explicit local marker must avoid network capability probes")
+            raise AttributeError(name)
+
+    port = ExplicitLocalPort()
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        source.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+    )
+
+    assert persisted.root == source.root
+    assert port.read_paths
