@@ -25,6 +25,7 @@ from .catalogue_index import (
     SHA256_REF_RE,
 )
 from .github_gitdata import (
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
@@ -225,10 +226,14 @@ def _iter_object_file_readers(
         else:
             entries = entry_iterator(commit_sha, OBJECT_DIRECTORY_PREFIX)
         for entry in entries:
-            entry_commit = getattr(entry, "commit_sha", None)
-            object_path = getattr(entry, "path", None)
-            blob_sha = getattr(entry, "blob_sha", None)
-            size = getattr(entry, "size", None)
+            if type(entry) is not GitBlobEntry:
+                raise CatalogueObjectAuditError(
+                    "object file iterator returned a non-canonical blob entry descriptor"
+                )
+            entry_commit = entry.commit_sha
+            object_path = entry.path
+            blob_sha = entry.blob_sha
+            size = entry.size
             _validate_object_directory_path(object_path)
             if (
                 type(entry_commit) is not str
