@@ -431,7 +431,7 @@ def test_v3_store_appends_generic_knowledge_note_and_reader_restores_exact_commi
         "actor_type": "user",
         "actor_id": "synthetic-owner",
         "created_at": record["created_at"],
-        "target_type": "note",
+        "target_type": "document",
     }
 
     appended = store.append_record_v3(**append_args)
@@ -447,7 +447,7 @@ def test_v3_store_appends_generic_knowledge_note_and_reader_restores_exact_commi
     event = json.loads(snapshot[event_record_path(appended.event_sha256)])
     assert event["event_type"] == "knowledge_record_added"
     assert event["target"] == {
-        "target_type": "note",
+        "target_type": "document",
         "target_id": appended.logical_id,
     }
     assert event["metadata"] == {"record_kind": "knowledge_record"}
