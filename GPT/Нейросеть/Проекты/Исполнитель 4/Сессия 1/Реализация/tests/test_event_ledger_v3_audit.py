@@ -10,12 +10,16 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.github_gitdata import GitBlobEntry
 from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexError,
+    EventLedgerIndexPair,
     EventLedgerStreamAuditError,
     _open_event_ledger_audit_indexes,
     _validate_payload_inventory_mode,
     _verify_event_payload_chunks,
     empty_event_ledger_pair_for_commit,
+    build_event_ledger_indexes,
+    event_ledger_node_path,
     event_ledger_root_path,
 )
 from sfra_memory.event_ledger_v3_writer_index import (
@@ -2551,3 +2555,139 @@ def test_event_ledger_stream_treats_unmarked_blob_capabilities_as_network_before
         )
 
     assert port.io_calls == []
+
+
+def test_event_ledger_pair_from_root_descriptor_skips_unused_local_budget_reader() -> None:
+    pair, root_bytes = build_event_ledger_indexes(
+        [],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    files = {
+        event_ledger_node_path(digest): raw
+        for digest, raw in pair.created_nodes.items()
+    }
+
+    class ExplicitLocalPortWithUnavailableBudgetReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+            self.budgeted_reader_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local EventLedger capability must not be resolved")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            assert commit_sha == COMMIT
+            self.read_paths.append(exact_path)
+            return files.get(exact_path)
+
+    port = ExplicitLocalPortWithUnavailableBudgetReader()
+    opened = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+
+    assert opened.event_count == 0
+    assert port.read_paths
+    assert port.budgeted_reader_getter_reads == 0
+
+
+def test_event_ledger_pair_from_root_descriptor_snapshots_dynamic_reader_once() -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    snapshot = delegate.snapshots[result.commit_sha]
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    root_bytes = snapshot[head["root_path"]]
+
+    class DynamicBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.reader_getter_reads = 0
+            self.read_paths: list[str] = []
+
+        def __getattr__(self, name):
+            if name in {
+                "network_backed",
+                "is_network_backed",
+                "branch_head_with_budget",
+            }:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.reader_getter_reads += 1
+                if self.reader_getter_reads > 1:
+                    raise RuntimeError("budgeted reader descriptor was resolved twice")
+                return self._read_file_streaming_with_budget
+            return getattr(delegate, name)
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            assert commit_sha == result.commit_sha
+            tree_get_budget.consume()
+            self.read_paths.append(path)
+            return delegate.read_file_streaming(commit_sha, path)
+
+    port = DynamicBudgetedReaderPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=128,
+        purpose="direct EventLedger root reader snapshot regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="direct EventLedger root reader snapshot regression",
+        parent=api_budget,
+    )
+
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        result.commit_sha,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert pair.event_count == 1
+    assert port.reader_getter_reads == 1
+    assert port.read_paths
+    assert tree_budget.used == len(port.read_paths)
+    assert api_budget.used == tree_budget.used
+
+def test_event_ledger_bootstrap_read_rejects_hostile_bytes_before_length_or_decode():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    original_reader = port.read_file_streaming
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    def hostile_reader(commit_sha, path):
+        raw = original_reader(commit_sha, path)
+        if path == EVENT_LEDGER_HEAD_PATH and raw is not None:
+            return HostileBytes(raw)
+        return raw
+
+    port.read_file_streaming = hostile_reader
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="bootstrap read did not return exact bytes",
+    ):
+        audit_event_ledger_stream(port, result.commit_sha, page_size=1)
+
