@@ -1625,10 +1625,9 @@ class GitHubGitDataPort:
     ) -> str:
         if type(require_trusted_memory_commit) is not bool:
             raise ValueError("require_trusted_memory_commit must be boolean")
-        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
-            raise ValueError("request_budget must be a GitHubGetRequestBudget")
-        if require_trusted_memory_commit and request_budget is None:
-            raise ValueError("trusted memory commits require an invocation GET budget")
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("memory commits require an exact invocation API GET budget")
+        _validate_api_request_budget_chain(request_budget)
         branch = _builtin_text(branch, "branch", maximum_length=64)
         expected_head = _builtin_text(expected_head, "expected_head", maximum_length=40)
         message = _builtin_text(message, "commit message", maximum_length=65_536)
@@ -1668,13 +1667,9 @@ class GitHubGitDataPort:
 
         # All caller-controlled update paths and payloads are now detached and
         # validated. Only after preflight may the adapter read the moving ref.
-        current_head = (
-            self.branch_head(branch)
-            if request_budget is None
-            else self.branch_head_with_budget(
-                branch,
-                request_budget=request_budget,
-            )
+        current_head = self.branch_head_with_budget(
+            branch,
+            request_budget=request_budget,
         )
         if current_head != expected_head:
             raise BranchConflict("memory branch changed before commit construction")
@@ -1728,26 +1723,20 @@ class GitHubGitDataPort:
             )
 
         if not require_trusted_memory_commit:
-            if request_budget is None:
-                for path, expected in updates.items():
-                    observed = self.read_file_streaming(commit_sha, path)
-                    if observed != expected:
-                        raise GitDataError("memory commit read-back verification failed")
-            else:
-                readback_tree_budget = GitTreeRequestBudget(
-                    limit=MAX_TRUSTED_COMMIT_READBACK_TREE_GETS,
-                    purpose="memory commit read-back",
-                    parent=request_budget,
+            readback_tree_budget = GitTreeRequestBudget(
+                limit=MAX_TRUSTED_COMMIT_READBACK_TREE_GETS,
+                purpose="memory commit read-back",
+                parent=request_budget,
+            )
+            for path, expected in updates.items():
+                observed = self.read_file_streaming_with_budget(
+                    commit_sha,
+                    path,
+                    tree_get_budget=readback_tree_budget,
+                    request_budget=request_budget,
                 )
-                for path, expected in updates.items():
-                    observed = self.read_file_streaming_with_budget(
-                        commit_sha,
-                        path,
-                        tree_get_budget=readback_tree_budget,
-                        request_budget=request_budget,
-                    )
-                    if observed != expected:
-                        raise GitDataError("memory commit read-back verification failed")
+                if observed != expected:
+                    raise GitDataError("memory commit read-back verification failed")
         return commit_sha
 
 
