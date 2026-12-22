@@ -20,7 +20,6 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
-    MAX_TREE_ENTRIES,
     GitBlobEntry,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
@@ -63,10 +62,28 @@ _EVENT_TYPES_BY_KIND = {
     "computation_artifact": {"computation_artifact_added"},
     "facet_assignment": {"facet_assignment_proposed", "facet_assignment_reviewed"},
 }
+_MEMORY_SCHEMA_NAMES = frozenset(
+    {
+        "catalogue.schema.json",
+        "event.schema.json",
+        "facet-taxonomy.schema.json",
+    }
+    | {spec[1] for spec in _RECORD_SPECS.values()}
+)
 _MAX_EVENTS = 20_000
 _MAX_OBJECTS = 50_000
 _MAX_CHUNKS = 50_000
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
+# A valid V1 snapshot has at most one taxonomy snapshot per event, plus core-v1,
+# two root files, and the complete fixed schema bundle.
+_MAX_MEMORY_AUDIT_PATHS = (
+    _MAX_EVENTS
+    + _MAX_OBJECTS
+    + (2 * _MAX_CHUNKS)
+    + (_MAX_EVENTS + 1)
+    + 2
+    + len(_MEMORY_SCHEMA_NAMES)
+)
 DEFAULT_MEMORY_AUDIT_API_GETS = 800
 MAX_MEMORY_AUDIT_API_GETS = 4_096
 
@@ -142,7 +159,7 @@ class _BudgetedMemoryAuditPort:
                     raise MemoryAuditError(
                         "network-backed memory audit received an invalid exact-commit blob entry"
                     )
-                if len(paths) >= MAX_TREE_ENTRIES:
+                if len(paths) >= _MAX_MEMORY_AUDIT_PATHS:
                     raise MemoryAuditError(
                         "network-backed memory audit exceeded the configured path inventory limit"
                     )
@@ -378,18 +395,12 @@ class MemoryAuditor:
     @staticmethod
     def _validate_snapshot_path_inventory(paths: tuple[str, ...]) -> None:
         """Reject files outside the complete, supported v1 memory namespace."""
-        schema_names = {
-            "catalogue.schema.json",
-            "event.schema.json",
-            "facet-taxonomy.schema.json",
-        }
-        schema_names.update(spec[1] for spec in _RECORD_SPECS.values())
         fixed_paths = {
             f"{MEMORY_ROOT}catalogue/current.json",
             f"{MEMORY_ROOT}ledger/HEAD.json",
         } | {
             f"{MEMORY_ROOT}schemas/{name}"
-            for name in schema_names
+            for name in _MEMORY_SCHEMA_NAMES
         }
         dynamic_prefixes = (
             f"{MEMORY_ROOT}events/",
