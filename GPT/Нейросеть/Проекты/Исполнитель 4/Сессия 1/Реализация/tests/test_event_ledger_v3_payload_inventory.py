@@ -95,6 +95,8 @@ class ExactInventoryPort:
         *,
         request_budget: GitHubGetRequestBudget | None = None,
     ):
+        if request_budget is not None:
+            request_budget.consume()
         if entry.commit_sha != COMMIT_SHA:
             raise AssertionError("v3 inventory blob read escaped its exact commit")
         raw = self.files.get(entry.path)
