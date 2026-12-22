@@ -985,6 +985,29 @@ def test_gitdata_public_readers_reject_budget_subclasses_before_http(monkeypatch
             request_budget=HostileApiBudget(limit=5),
         )
 
+    cyclic_tree_budget = module.GitTreeRequestBudget(limit=5)
+    cyclic_tree_budget.parent = cyclic_tree_budget
+    with pytest.raises(ValueError, match="Git tree budget chain contains a cycle"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=cyclic_tree_budget,
+        )
+
+    cyclic_api_budget = module.GitHubGetRequestBudget(limit=5)
+    cyclic_api_budget.parent = cyclic_api_budget
+    api_linked_tree = module.GitTreeRequestBudget(
+        limit=5,
+        parent=cyclic_api_budget,
+    )
+    with pytest.raises(ValueError, match="GitHub GET budget chain contains a cycle"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=api_linked_tree,
+            request_budget=cyclic_api_budget,
+        )
+
     assert fake.calls == []
 
 
