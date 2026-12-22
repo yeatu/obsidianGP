@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 import tracemalloc
 from types import SimpleNamespace
 
@@ -9228,3 +9229,40 @@ def test_streaming_event_audit_rejects_noncanonical_event_linked_taxonomy_snapsh
             page_size=1,
             scan_orphan_taxonomy_snapshots=True,
         )
+
+
+
+def test_event_ledger_json_depth_limit_is_explicit_and_stable() -> None:
+    too_deep = b'{"value":' + b"[" * 65 + b"0" + b"]" * 65 + b"}"
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="synthetic event is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        event_ledger_module._strict_json_object(too_deep, "synthetic event")
+
+    at_limit = b'{"value":' + b"[" * 63 + b"0" + b"]" * 63 + b"}"
+    parsed = event_ledger_module._strict_json_object(at_limit, "synthetic event")
+    assert type(parsed) is dict
+
+
+def test_event_ledger_integer_token_limit_ignores_process_global_digit_setting() -> None:
+    getter = getattr(sys, "get_int_max_str_digits", None)
+    setter = getattr(sys, "set_int_max_str_digits", None)
+    if not callable(getter) or not callable(setter):
+        pytest.skip("this Python runtime does not expose the integer digit setting")
+
+    previous_limit = getter()
+    setter(0)
+    try:
+        oversized = b'{"value":' + b"9" * 4_301 + b"}"
+        with pytest.raises(
+            EventLedgerIndexError,
+            match="synthetic event is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+        ):
+            event_ledger_module._strict_json_object(oversized, "synthetic event")
+
+        boundary = b'{"value":' + b"9" * 4_300 + b"}"
+        parsed = event_ledger_module._strict_json_object(boundary, "synthetic event")
+        assert len(str(parsed["value"])) == 4_300
+    finally:
+        setter(previous_limit)
