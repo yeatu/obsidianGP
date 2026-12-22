@@ -2057,14 +2057,19 @@ def _verify_event_ledger_index_append_delta(
                 "EventLedger append child root is not the deterministic one-insert path-copy result"
             )
 
-        node_reads = len(old_tree.nodes) + len(new_tree.nodes)
+        # The node cache retains both lazy reads and path-copy outputs.
+        # Only nodes not created by this replay were read from the pinned parent.
+        parent_snapshot_node_reads = len(old_tree.nodes) - len(old_tree.created_nodes)
+        node_reads = parent_snapshot_node_reads + len(new_tree.nodes)
         if node_reads > max_node_reads:
             raise CatalogueTrustError(
                 "EventLedger append proof exceeded its B+ node-read ceiling"
             )
 
         unchanged_sibling_refs = 0
-        for raw in old_tree.nodes.values():
+        for digest, raw in old_tree.nodes.items():
+            if digest in old_tree.created_nodes:
+                continue
             try:
                 node = _strict_json_object(raw, "parent EventLedger append path node")
             except CatalogueTrustError:
