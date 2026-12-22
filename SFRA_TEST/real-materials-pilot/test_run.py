@@ -1195,3 +1195,39 @@ def test_list_nested_fenced_code_cannot_supply_semantic_or_structural_evidence(
     assert "hidden-list-evidence-token" not in visible
     assert heading_inventory(raw_text) == {"Visible heading"}
     assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
+
+
+@pytest.mark.parametrize(
+    ("container_prefix", "content_prefix", "fence"),
+    [
+        ("- > ", "  > ", "```"),
+        ("> - > ", ">   > ", "~~~"),
+    ],
+    ids=("blockquote-inside-list", "nested-list-and-blockquotes"),
+)
+def test_fenced_code_closes_with_list_and_blockquote_in_either_order(
+    container_prefix,
+    content_prefix,
+    fence,
+):
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = "\n".join(
+        [
+            container_prefix + fence + "text",
+            content_prefix + "hidden-evidence-token",
+            content_prefix + "## Hidden subheading",
+            content_prefix + "- [ ] hidden task",
+            content_prefix + fence,
+            "Visible semantic evidence.",
+            "## Visible heading",
+            "- [ ] Visible task",
+        ]
+    )
+
+    visible = project(raw_text).casefold()
+    assert "hidden-evidence-token" not in visible
+    assert "visible semantic evidence" in visible
+    assert heading_inventory(raw_text) == {"Visible heading"}
+    assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
