@@ -53,6 +53,56 @@ PINNED_COMMIT = "a" * 40
 CATALOGUE_NODE_PREFIX = INDEX_NODE_PATH_PREFIX
 
 
+
+
+
+class BudgetedBlobEntryPort:
+    network_backed = True
+
+    def __init__(self, delegate: FixturePort) -> None:
+        self.files = delegate.files
+        self.blob_reads: list[str] = []
+        self.tree_gets = 0
+        self.api_gets = 0
+
+    def iter_file_entries(
+        self,
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        tree_get_budget.consume()
+        self.tree_gets += 1
+        for path, raw in sorted(self.files.items()):
+            if path.startswith(prefix):
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha="a" * 40,
+                    size=len(raw),
+                )
+
+    def read_blob_entry(self, entry, *, request_budget):
+        request_budget.consume()
+        self.api_gets += 1
+        self.blob_reads.append(entry.path)
+        return self.files[entry.path]
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        request_budget.consume()
+        self.api_gets += 1
+        return self.files.get(path)
+
+
 class FixturePort:
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)
@@ -1664,3 +1714,56 @@ def test_historical_audit_unreadable_network_marker_fails_closed_before_reads() 
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
     assert delegate.reads == []
+
+
+
+def test_historical_audit_checks_node_file_count_before_next_blob_hydration() -> None:
+    port = BudgetedBlobEntryPort(populated_fixture())
+
+    with pytest.raises(HistoricalIndexAuditError, match="file-count bound"):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            max_node_files=1,
+        )
+
+    node_reads = [
+        path for path in port.blob_reads
+        if "/index-nodes/" in path
+    ]
+    assert len(node_reads) == 1
+    assert port.api_gets == 1
+
+
+def test_historical_audit_checks_declared_node_bytes_before_blob_hydration() -> None:
+    port = BudgetedBlobEntryPort(populated_fixture())
+
+    with pytest.raises(HistoricalIndexAuditError, match="total byte budget"):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            max_node_total_bytes=1,
+        )
+
+    assert port.blob_reads == []
+    assert port.api_gets == 0
+
+
+def test_historical_audit_checks_root_descriptor_count_before_next_blob_hydration() -> None:
+    port = BudgetedBlobEntryPort(populated_fixture())
+
+    with pytest.raises(HistoricalIndexAuditError, match="descriptor-count bound"):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            max_root_descriptors=1,
+        )
+
+    root_reads = [
+        path for path in port.blob_reads
+        if "/index-roots/" in path
+        or path.startswith(historical_index_audit.EVENT_LEDGER_ROOT_PATH_PREFIX)
+        or path.startswith(historical_index_audit.FACET_ASSIGNMENT_LINEAGE_ROOT_PATH_PREFIX)
+    ]
+    assert len(root_reads) == 1
+    assert port.api_gets == len(port.blob_reads)
