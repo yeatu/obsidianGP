@@ -394,6 +394,16 @@ def _require_taxonomy_snapshot_digest(
         )
 
 
+def _canonical_json_values_equal(left: Any, right: Any, *, label: str) -> bool:
+    """Compare detached JSON values without Python's bool/int/float equality collapse."""
+    try:
+        return canonical_json_bytes(left) == canonical_json_bytes(right)
+    except (TypeError, ValueError, RecursionError, UnicodeError, OverflowError):
+        raise FacetValidationError(
+            f"{label} cannot be compared as canonical JSON"
+        ) from None
+
+
 def validate_facet_taxonomy_continuity(
     previous_taxonomy: Mapping[str, Any],
     current_taxonomy: Mapping[str, Any],
@@ -441,7 +451,11 @@ def validate_facet_taxonomy_continuity(
         raise FacetValidationError("assignment taxonomy continuity version is invalid")
     if old_version == new_version:
         if previous_sha256 == current_sha256:
-            if dict(previous) != dict(current):
+            if not _canonical_json_values_equal(
+                previous,
+                current,
+                label="identical taxonomy snapshots",
+            ):
                 raise FacetValidationError("identical taxonomy digests resolve to different content")
             return
         validate_taxonomy_activation_preserves_review_snapshot(previous, current)
@@ -475,7 +489,11 @@ def validate_facet_taxonomy_continuity(
         raise FacetValidationError("assignment facet is absent from one taxonomy version")
     old_core = {key: value for key, value in old_facet.items() if key != "values"}
     new_core = {key: value for key, value in new_facet.items() if key != "values"}
-    if old_core != new_core:
+    if not _canonical_json_values_equal(
+        old_core,
+        new_core,
+        label="facet definition continuity",
+    ):
         raise FacetValidationError(
             "assignment facet definition changed; an owner-reviewed migration/reset is required"
         )
@@ -488,7 +506,11 @@ def validate_facet_taxonomy_continuity(
     }
     for old_value in old_values:
         value_id = old_value.get("value_id") if issubclass(type(old_value), Mapping) else None
-        if not issubclass(type(value_id), str) or dict(new_by_id.get(value_id, {})) != dict(old_value):
+        if not issubclass(type(value_id), str) or not _canonical_json_values_equal(
+            new_by_id.get(value_id, {}),
+            old_value,
+            label="facet value continuity",
+        ):
             raise FacetValidationError(
                 "assignment facet removed or changed a value; an owner-reviewed migration/reset is required"
             )
