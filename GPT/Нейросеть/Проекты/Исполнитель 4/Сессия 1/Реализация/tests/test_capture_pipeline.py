@@ -440,6 +440,148 @@ def test_inbox_reader_rejects_hard_link_added_during_read(
     assert reads and sum(reads) <= target.stat().st_size
 
 
+def test_e2_snapshot_is_rejected_before_unbounded_materialization(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sys
+    import types
+    from pathlib import Path
+
+    from sfra_memory import capture_pipeline
+    from sfra_memory.write_request import MAX_PAYLOAD_BYTES
+
+    state_root = tmp_path / "e1-state"
+    state_root.mkdir()
+    source_db = tmp_path / "source.sqlite3"
+    source_db.write_bytes(b"synthetic source")
+    producer_modules = {
+        "sfra_indexer": types.ModuleType("sfra_indexer"),
+        "sfra_indexer.state": types.ModuleType("sfra_indexer.state"),
+        "sfra_search": types.ModuleType("sfra_search"),
+        "sfra_search.runtime": types.ModuleType("sfra_search.runtime"),
+        "sfra_search.structural": types.ModuleType("sfra_search.structural"),
+        "sfra_context_builder": types.ModuleType("sfra_context_builder"),
+        "sfra_context_builder.validation": types.ModuleType(
+            "sfra_context_builder.validation"
+        ),
+    }
+    producer_modules["sfra_indexer"].__path__ = []
+    producer_modules["sfra_search"].__path__ = []
+    producer_modules["sfra_context_builder"].__path__ = []
+    producer_modules["sfra_indexer.state"].verify_state_directory = lambda _root: {}
+    producer_modules["sfra_search.structural"].get_source_node = lambda *_args: None
+    producer_modules["sfra_context_builder"].ContextBuilder = object
+    producer_modules["sfra_context_builder"].TiktokenCounter = object
+    producer_modules["sfra_context_builder.validation"].validate_context_pack = (
+        lambda *_args, **_kwargs: None
+    )
+
+    def search_structural_database(
+        _source_db,
+        _query,
+        *,
+        limit,
+        entity_config,
+        snapshot_output,
+    ):
+        with Path(snapshot_output).open("wb") as handle:
+            handle.truncate(MAX_PAYLOAD_BYTES + 1)
+        return {
+            "integrity": {"ok": True},
+            "search": {"results": []},
+        }
+
+    producer_modules["sfra_search.runtime"].search_structural_database = (
+        search_structural_database
+    )
+    for name, module in producer_modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(
+        capture_pipeline,
+        "build_e1_index_snapshot_request",
+        lambda **_kwargs: ({"synthetic": "e1"}, b"e1"),
+    )
+
+    def forbidden_read_bytes(_path):
+        raise AssertionError("E2 snapshot must use descriptor-backed bounded reads")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
+
+    with pytest.raises(
+        CaptureError,
+        match="E2 snapshot could not be read safely or exceeds the configured payload limit",
+    ):
+        build_capture_from_producers(
+            e1_state_dir=state_root,
+            e2_source_database=source_db,
+            query="synthetic bounded snapshot",
+            source_commit_sha="a" * 40,
+            request_prefix="bounded-e2",
+        )
+
+
+@pytest.mark.parametrize("oversized_kind", ["request", "payload"])
+def test_submit_preflights_oversized_existing_inbox_files_without_unbounded_read_or_partial_append(
+    tmp_path,
+    monkeypatch,
+    oversized_kind,
+) -> None:
+    from pathlib import Path
+
+    from sfra_memory.canonical import canonical_json_bytes
+    from sfra_memory.write_request import MAX_PAYLOAD_BYTES, MAX_REQUEST_BYTES
+
+    artifacts = [
+        _artifact(
+            "bounded-inbox-first",
+            "E1",
+            "snapshot_manifest",
+            b"first bounded payload",
+        ),
+        _artifact(
+            "bounded-inbox-second",
+            "E2",
+            "retrieval_result",
+            b"second bounded payload",
+        ),
+    ]
+    bundle = tmp_path / "bounded-bundle"
+    stage_capture_bundle(bundle, artifacts)
+
+    inbox = tmp_path / "bounded-inbox"
+    requests_dir = inbox / "requests"
+    payloads_dir = inbox / "payloads"
+    requests_dir.mkdir(parents=True)
+    payloads_dir.mkdir()
+
+    second_request, _second_payload = artifacts[1]
+    request_path = requests_dir / f"{second_request['request_id']}.json"
+    payload_digest = second_request["payload_ref"]["sha256"].split(":", 1)[1]
+    payload_path = payloads_dir / f"{payload_digest}.bin"
+
+    if oversized_kind == "request":
+        with request_path.open("wb") as handle:
+            handle.truncate(MAX_REQUEST_BYTES + 1)
+    else:
+        request_path.write_bytes(canonical_json_bytes(second_request) + b"\n")
+        with payload_path.open("wb") as handle:
+            handle.truncate(MAX_PAYLOAD_BYTES + 1)
+
+    def forbidden_read_bytes(_path):
+        raise AssertionError("local inbox replay must use descriptor-backed bounded reads")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
+    with pytest.raises(CaptureError, match="local inbox.*configured byte limit"):
+        submit_capture_bundle(bundle, inbox)
+
+    first_request = requests_dir / f"{artifacts[0][0]['request_id']}.json"
+    first_digest = artifacts[0][0]["payload_ref"]["sha256"].split(":", 1)[1]
+    first_payload = payloads_dir / f"{first_digest}.bin"
+    assert not first_request.exists()
+    assert not first_payload.exists()
+
+
 def test_bundle_loader_accepts_exact_aggregate_payload_limit(
     tmp_path,
     monkeypatch,
