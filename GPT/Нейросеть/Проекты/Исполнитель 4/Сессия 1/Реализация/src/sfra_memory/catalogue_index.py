@@ -911,7 +911,7 @@ class PersistentBPlusTree:
                 break
 
         known_network_backed = (
-            isinstance(port, GitHubGitDataPort)
+            issubclass(type(port), GitHubGitDataPort)
             or marker_lookup_failed
             or any(value is True for value in marker_values)
         )
