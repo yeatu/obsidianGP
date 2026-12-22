@@ -5114,7 +5114,7 @@ def test_store_normalizes_exact_read_adapter_call_failures(reader_kind: str) -> 
     class FailingExactReadPort:
         def read_file(self, head: str, path: str) -> bytes:
             if reader_kind == "read_file":
-                raise RuntimeError("untrusted direct read failure")
+                raise MemoryStoreError("untrusted direct read failure")
             return b"unused"
 
         def read_file_streaming(self, head: str, path: str) -> bytes:
