@@ -33,6 +33,27 @@ from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStor
 from sfra_memory.write_request import process_write_request
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1_500 + b"0" + b"]" * 1_500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5_000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_memory_store_json_object_normalizes_persisted_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="deep persisted object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryStore._json_object(raw, "deep persisted object")
+
+
 BRANCH = "sfra-memory"
 CATALOGUE = "memory/v1/catalogue/current.json"
 LEDGER = "memory/v1/ledger/HEAD.json"
