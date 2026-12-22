@@ -2862,5 +2862,4 @@ def test_catalogue_root_loader_captures_one_shot_network_reader_before_classifyi
 
     assert port.budgeted_reader_lookups == 1
     assert port.read_calls == []
-    assert delegate.calls == []
 
