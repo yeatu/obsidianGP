@@ -32,6 +32,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     is_network_backed_gitdata_port,
+    _validate_tree_request_budget_chain,
 )
 
 
@@ -202,18 +203,15 @@ def _iter_object_file_readers(
                     "network-backed catalogue object inventory requires the invocation Tree GET budget"
                 )
             if request_budget is None:
-                entries = entry_iterator(
-                    commit_sha,
-                    OBJECT_DIRECTORY_PREFIX,
-                    tree_get_budget=tree_get_budget,
+                raise CatalogueObjectAuditError(
+                    "network-backed catalogue object inventory requires a linked API/Tree GET budget pair"
                 )
-            else:
-                entries = entry_iterator(
-                    commit_sha,
-                    OBJECT_DIRECTORY_PREFIX,
-                    tree_get_budget=tree_get_budget,
-                    request_budget=request_budget,
-                )
+            entries = entry_iterator(
+                commit_sha,
+                OBJECT_DIRECTORY_PREFIX,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         else:
             entries = entry_iterator(commit_sha, OBJECT_DIRECTORY_PREFIX)
         for entry in entries:
@@ -312,21 +310,15 @@ def audit_catalogue_object_files(
             raise CatalogueObjectAuditError(
                 "GitHub GET request budget requires a network-backed audit and Tree GET budget"
             )
-        ancestor = tree_get_budget.parent
-        while ancestor is not None and ancestor is not request_budget:
-            ancestor = ancestor.parent
-        if ancestor is None:
-            raise CatalogueObjectAuditError(
-                "Tree GET and GitHub GET budgets must share the same parent chain"
-            )
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            raise CatalogueObjectAuditError(str(exc)) from None
     elif tree_get_budget is not None:
-        ancestor = tree_get_budget.parent
-        while ancestor is not None and not isinstance(ancestor, GitHubGetRequestBudget):
-            ancestor = ancestor.parent
-        if ancestor is not None:
-            raise CatalogueObjectAuditError(
-                "request_budget is required when the Tree GET budget has a GitHub GET budget ancestor"
-            )
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, None)
+        except ValueError as exc:
+            raise CatalogueObjectAuditError(str(exc)) from None
     if type(phase_position) is not int or not 0 <= phase_position < (1 << 63):
         raise CatalogueObjectAuditError("catalogue object audit phase position is outside the bounded range")
     if max_phase_items_per_invocation is not None and (
@@ -365,10 +357,11 @@ def audit_catalogue_object_files(
         )
     if network_backed and (
         tree_get_budget is None
+        or request_budget is None
         or not callable(getattr(port, "read_file_streaming_with_budget", None))
     ):
         raise CatalogueObjectAuditError(
-            "network-backed catalogue object audit requires a shared Tree GET budget and read_file_streaming_with_budget()"
+            "network-backed catalogue object audit requires a shared Tree GET budget, linked API GET budget and read_file_streaming_with_budget()"
         )
     if not callable(entry_iterator) and not callable(getattr(port, "iter_paths", None)):
         raise CatalogueObjectAuditError(
