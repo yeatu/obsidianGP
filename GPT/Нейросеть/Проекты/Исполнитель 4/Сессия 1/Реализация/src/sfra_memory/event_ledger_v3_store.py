@@ -735,13 +735,13 @@ def append_record_v3(
             "candidate v3 Store supports knowledge_record, interaction_record, "
             "computation_artifact and facet_assignment"
         )
-    if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+    if type(event_id) is not str or not _EVENT_ID_RE.fullmatch(event_id):
         raise ValueError("event_id must be a stable 1-128 character idempotency key")
     if (
-        not isinstance(actor_type, str)
+        type(actor_type) is not str
         or actor_type not in {"user", "assistant", "system", "tool"}
-        or not isinstance(actor_id, str)
-        or not actor_id
+        or type(actor_id) is not str
+        or len(actor_id) == 0
     ):
         raise ValueError("actor identity is invalid")
     if not isinstance(record, Mapping):
@@ -758,7 +758,7 @@ def append_record_v3(
         raise MemoryStoreError(str(exc)) from None
 
     expected_target = _KIND_METADATA[record_kind][4]
-    if not isinstance(target_type, str) or not target_type:
+    if type(target_type) is not str or len(target_type) == 0:
         raise ValueError("target_type is required")
     if expected_target is not None and target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
@@ -768,7 +768,7 @@ def append_record_v3(
         and target_type != record.get("record_kind")
     ):
         raise ValueError("entity/relation knowledge events require a matching target_type")
-    if not isinstance(created_at, str):
+    if type(created_at) is not str:
         raise ValueError("created_at must be an ISO-8601 string")
     store._parse_time(created_at)
 
