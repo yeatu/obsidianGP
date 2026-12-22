@@ -3492,3 +3492,62 @@ def test_network_gitdata_classifier_does_not_read_untrusted_class_attribute() ->
 
     assert is_network_backed_gitdata_port(HostilePort()) is True
 
+
+
+def test_v3_append_reuses_captured_budget_and_inventory_capabilities_across_reads() -> None:
+    delegate = _candidate_port()
+
+    class OneShotAppendPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.branch_reader_lookups = 0
+            self.iterator_lookups = 0
+            self.blob_reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            if self.budgeted_reader_lookups == 1:
+                return delegate.read_file_streaming_with_budget
+            return None
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_reader_lookups += 1
+            if self.branch_reader_lookups == 1:
+                return delegate.branch_head_with_budget
+            return None
+
+        @property
+        def iter_file_entries(self):
+            self.iterator_lookups += 1
+            if self.iterator_lookups == 1:
+                return delegate.iter_file_entries
+            return None
+
+        @property
+        def read_blob_entry(self):
+            self.blob_reader_lookups += 1
+            if self.blob_reader_lookups == 1:
+                return delegate.read_blob_entry
+            return None
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotAppendPort()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-one-shot-captured-budgeted-reader", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.budgeted_reads
+    assert delegate.budgeted_branch_head_reads
+    assert port.budgeted_reader_lookups == 1
+    assert port.branch_reader_lookups == 1
+    assert port.iterator_lookups == 1
+    assert port.blob_reader_lookups == 1
