@@ -634,6 +634,12 @@ class MemoryAuditor:
                     raise MemoryAuditError("inline interaction entries are invalid")
                 return set()
             raise MemoryAuditError("computation artifact payload manifest is missing")
+        if namespace == "interactions":
+            inline_entries = record.get("entries")
+            if type(inline_entries) is not list or inline_entries:
+                raise MemoryAuditError(
+                    "chunked interaction record must have an empty inline entries list"
+                )
 
         media_type = manifest.get("media_type")
         if not isinstance(media_type, str) or not media_type:
