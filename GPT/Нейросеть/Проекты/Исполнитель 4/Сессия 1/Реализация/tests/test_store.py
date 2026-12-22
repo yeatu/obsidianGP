@@ -4372,7 +4372,10 @@ class _BudgetedNetworkFakeGitDataPort(FakeGitDataPort):
         request_budget=None,
     ):
         self.commit_budgets.append(request_budget)
-        return super().commit_files(
+        assert request_budget is not None
+        self.branch_head_with_budget(branch, request_budget=request_budget)
+        request_budget.consume()  # Simulated base commit-tree GET.
+        commit_sha = super().commit_files(
             updates,
             expected_head=expected_head,
             message=message,
@@ -4380,6 +4383,20 @@ class _BudgetedNetworkFakeGitDataPort(FakeGitDataPort):
             require_trusted_memory_commit=require_trusted_memory_commit,
             request_budget=request_budget,
         )
+        readback_tree_budget = store_module.GitTreeRequestBudget(
+            limit=request_budget.limit,
+            purpose="synthetic commit read-back",
+            parent=request_budget,
+        )
+        for path, expected in updates.items():
+            observed = self.read_file_streaming_with_budget(
+                commit_sha,
+                path,
+                tree_get_budget=readback_tree_budget,
+                request_budget=request_budget,
+            )
+            assert observed == expected
+        return commit_sha
 
 
 def test_authoritative_v1_writer_shares_one_get_budget_per_nested_write_and_retry_scope():
