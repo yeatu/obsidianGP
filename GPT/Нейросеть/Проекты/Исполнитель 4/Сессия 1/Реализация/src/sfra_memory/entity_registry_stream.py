@@ -7,8 +7,8 @@ by the authoritative V1 MemoryAuditor and the candidate V2 EventLedger audit.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 from .entity_registry import (
