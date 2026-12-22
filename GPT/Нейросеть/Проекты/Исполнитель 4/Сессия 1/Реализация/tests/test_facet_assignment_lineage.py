@@ -1355,3 +1355,26 @@ def test_lineage_root_open_reuses_one_captured_budgeted_reader_across_all_trees(
     assert port.lookups == 1
     assert port.read_calls
     assert tree_budget.used == api_budget.used
+
+def test_lineage_root_bytes_are_rejected_before_any_adapter_capability_lookup() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined root __len__ must not run")
+
+    class Port:
+        @property
+        def network_backed(self):
+            raise AssertionError("invalid root must be rejected before adapter capability access")
+
+        @property
+        def is_network_backed(self):
+            raise AssertionError("invalid root must be rejected before adapter capability access")
+
+    with pytest.raises(FacetAssignmentLineageError, match="lineage root is empty or oversized"):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            Port(),
+            COMMIT,
+            HostileBytes(b"{}"),
+        )
+
+
