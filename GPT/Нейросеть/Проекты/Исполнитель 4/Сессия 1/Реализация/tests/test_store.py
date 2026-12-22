@@ -151,12 +151,16 @@ class FakeGitDataPort:
         self.commits = 0
         self.force_used = False
         self.budgeted_reads = []
+        self.branch_head_reads = []
         self.provenance_reads = []
         self.trusted_memory_commit = True
         self.trusted_commit_publications = 0
 
-    def branch_head(self, branch=BRANCH):
+    def branch_head(self, branch=BRANCH, *, request_budget=None):
         assert branch == BRANCH
+        self.branch_head_reads.append((branch, request_budget))
+        if request_budget is not None:
+            request_budget.consume()
         return self.head
 
     def verify_trusted_memory_commit(
@@ -208,6 +212,7 @@ class FakeGitDataPort:
         branch=BRANCH,
         require_trusted_memory_commit=False,
         request_budget=None,
+        tree_get_budget=None,
     ):
         assert branch == BRANCH
         if expected_head != self.head:
@@ -1244,7 +1249,7 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert tree_budget.limit == store_module.MAX_CATALOGUE_INDEX_TREE_GETS
     assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
     assert tree_budget.parent is api_budget
-    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads) + len(port.branch_head_reads)
     assert len(port.provenance_reads) == 2
     assert port.trusted_commit_publications == 1
 
@@ -1448,6 +1453,7 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
             branch=BRANCH,
             require_trusted_memory_commit=False,
             request_budget=None,
+            tree_get_budget=None,
         ):
             if self.fail_once:
                 self.fail_once = False
@@ -1459,6 +1465,7 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
                 branch=branch,
                 require_trusted_memory_commit=require_trusted_memory_commit,
                 request_budget=request_budget,
+                tree_get_budget=tree_get_budget,
             )
 
     port = make_v2_fake_port(ConflictOncePort())
@@ -1479,7 +1486,7 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     assert len(tree_budgets) == 1
     assert len(api_budgets) == 1
     api_budget = next(iter(api_budgets.values()))
-    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads) + len(port.branch_head_reads)
     assert port.trusted_commit_publications == 1
 
 
