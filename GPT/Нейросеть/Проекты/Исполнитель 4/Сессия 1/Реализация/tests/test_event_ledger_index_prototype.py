@@ -672,6 +672,7 @@ class AtomicEventLedgerPort:
         self.commits: list[dict[str, object]] = []
         self.read_calls: list[tuple[str, str]] = []
         self.path_scan_calls: list[tuple[str, str]] = []
+        self.read_api_budgets: list[GitHubGetRequestBudget | None] = []
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
         if branch != MEMORY_BRANCH:
@@ -690,6 +691,7 @@ class AtomicEventLedgerPort:
         tree_get_budget,
         request_budget=None,
     ) -> bytes | None:
+        self.read_api_budgets.append(request_budget)
         if commit_sha not in self.snapshots:
             raise ValueError("unknown immutable commit")
         # This test adapter performs no network calls. Consume one synthetic
@@ -2940,6 +2942,51 @@ def test_streaming_event_audit_optionally_reconciles_catalogue_object_inventory(
     assert port.path_scan_calls == [(commit_sha, OBJECT_DIRECTORY_PREFIX)]
     assert port.read_calls
     assert {read_commit for read_commit, _path in port.read_calls} == {commit_sha}
+
+
+def test_streaming_event_audit_keeps_explicit_local_adapter_off_rest_budget() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    knowledge = synthetic_catalogue_object("knowledge_records", 1)
+    artifact = synthetic_catalogue_object("computation_artifacts", 2)
+    commit_sha = seed_candidate_v2_catalogue(
+        port,
+        {
+            "knowledge_records": [knowledge],
+            "computation_artifacts": [artifact],
+        },
+    )
+
+    without_scan = audit_event_ledger_stream(port, commit_sha, page_size=1)
+    assert without_scan.catalogue_object_files_verified is None
+    assert without_scan.catalogue_object_bytes_verified is None
+    assert without_scan.catalogue_object_family_counts is None
+
+    port.read_calls.clear()
+    port.path_scan_calls.clear()
+    report = audit_event_ledger_stream(
+        port,
+        commit_sha,
+        page_size=1,
+        scan_catalogue_objects=True,
+    )
+
+    assert report.commit_sha == commit_sha
+    assert report.event_count == 0
+    assert report.catalogue_object_files_verified == 2
+    assert report.catalogue_object_bytes_verified == len(knowledge) + len(artifact)
+    assert report.catalogue_object_family_counts == (
+        ("knowledge_records", 1),
+        ("interaction_records", 0),
+        ("facet_assignments", 0),
+        ("computation_artifacts", 1),
+    )
+    assert port.path_scan_calls == [(commit_sha, OBJECT_DIRECTORY_PREFIX)]
+    assert port.read_calls
+    assert {read_commit for read_commit, _path in port.read_calls} == {commit_sha}
+    # Local fakes may expose the network-shaped protocol for Tree accounting,
+    # but must never receive a GitHub REST budget.
+    assert port.read_api_budgets
+    assert all(budget is None for budget in port.read_api_budgets)
 
 
 def test_streaming_event_audit_fails_closed_on_orphan_catalogue_object() -> None:
