@@ -5027,6 +5027,52 @@ def test_store_exact_read_skips_unused_network_capabilities_for_explicit_local_p
     assert port.read_paths == [(HEAD_1, CATALOGUE)]
 
 
+def test_v2_writer_snapshots_local_read_file_capability_once() -> None:
+    delegate = make_v2_fake_port()
+
+    class OneShotLocalReadPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_file_lookups = 0
+            self.read_paths: list[tuple[str, str]] = []
+
+        @property
+        def read_file(self):
+            self.read_file_lookups += 1
+            if self.read_file_lookups > 1:
+                raise RuntimeError("local read_file descriptor was resolved twice")
+
+            def tracked_read(commit_sha: str, exact_path: str):
+                self.read_paths.append((commit_sha, exact_path))
+                return delegate.read_file(commit_sha, exact_path)
+
+            return tracked_read
+
+        @property
+        def read_file_streaming(self):
+            raise AttributeError("local adapter intentionally exposes direct reads only")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotLocalReadPort()
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v2-local-read-file-snapshot",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T12:15:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.read_file_lookups == 1
+    assert len(port.read_paths) >= 2
+    assert delegate.commits == 1
+
+
 def test_v2_writer_classifies_from_one_captured_network_capability_snapshot() -> None:
     delegate = make_v2_fake_port()
 
