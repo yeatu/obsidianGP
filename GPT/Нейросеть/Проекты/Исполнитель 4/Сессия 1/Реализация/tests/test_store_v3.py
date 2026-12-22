@@ -2446,6 +2446,59 @@ def _seed_v3_assignment_environment(port) -> str:
     return taxonomy_sha
 
 
+def _enable_v3_typed_registry_targets(port) -> str:
+    """Extend the isolated V3 fixture with exact Entity/Relation assignment facets."""
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    template = taxonomy["facets"][0]
+    for facet_id, label, definition, target_type, value_id, value_label in (
+        (
+            "entity.kind",
+            "Entity kind",
+            "Synthetic Entity classification.",
+            "entity",
+            "entity.kind.person",
+            "Person",
+        ),
+        (
+            "relation.kind",
+            "Relation kind",
+            "Synthetic Relation classification.",
+            "relation",
+            "relation.kind.supports",
+            "Supports",
+        ),
+    ):
+        facet = dict(template)
+        facet.update({
+            "facet_id": facet_id,
+            "parent_id": None,
+            "label": label,
+            "definition": definition,
+            "values": [{"value_id": value_id, "label": value_label}],
+            "applies_to": [target_type],
+            "cardinality": "one",
+        })
+        taxonomy["facets"].append(facet)
+
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    snapshot[taxonomy_path] = taxonomy_raw
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(snapshot[catalogue_path])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[catalogue_path] = canonical_json_bytes(catalogue)
+
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(snapshot[assignment_schema_path])
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"]
+    }
+    snapshot[assignment_schema_path] = canonical_json_bytes(assignment_schema)
+    return taxonomy_sha
+
+
 def _v3_assignment_args(assignment, event_id, *, actor_type="assistant", actor_id="model"):
     return {
         "record": assignment,
@@ -2893,6 +2946,131 @@ def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_v
     assert port.commits == before_commits
     assert len(port.snapshots) == 5
 
+
+
+def test_v3_store_round_trips_typed_entity_and_relation_assignments() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    taxonomy_sha = _enable_v3_typed_registry_targets(port)
+    store = MemoryStore(port)
+
+    def append_knowledge(record, event_id, record_kind):
+        return store.append_record_v3(
+            record=record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-v3-registry-test",
+            created_at=record["created_at"],
+            target_type=record_kind,
+        )
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/typed-assignment-source",
+        "Synthetic typed assignment source",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/typed-assignment-target",
+        "Synthetic typed assignment target",
+    )
+    entity_a_result = append_knowledge(
+        entity_a,
+        "store-v3-typed-target-entity-a",
+        "entity",
+    )
+    entity_b_result = append_knowledge(
+        entity_b,
+        "store-v3-typed-target-entity-b",
+        "entity",
+    )
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "typed-assignment-round-trip"},
+    )
+    relation_result = append_knowledge(
+        relation,
+        "store-v3-typed-target-relation",
+        "relation",
+    )
+
+    typed_targets = (
+        (
+            "entity",
+            "entity.kind",
+            "entity.kind.person",
+            entity_a["body"]["entity"]["entity_id"],
+            entity_a_result,
+            "store-v3-typed-entity-assignment",
+            "2026-12-09T12:10:00Z",
+        ),
+        (
+            "relation",
+            "relation.kind",
+            "relation.kind.supports",
+            relation["body"]["relation"]["relation_id"],
+            relation_result,
+            "store-v3-typed-relation-assignment",
+            "2026-12-09T12:11:00Z",
+        ),
+    )
+    assignment_results = []
+    for target_type, facet_id, value, target_id, knowledge_result, event_id, created_at in typed_targets:
+        assignment = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            value=value,
+            created_at=created_at,
+        )
+        assignment["facet_id"] = facet_id
+        assignment["target"] = {
+            "target_type": target_type,
+            "target_id": target_id,
+            "content_hash": knowledge_result.object_sha256,
+            "source_commit_sha": knowledge_result.commit_sha,
+        }
+        assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+        assignment_results.append(
+            store.append_record_v3(**_v3_assignment_args(assignment, event_id))
+        )
+
+    final_commit = assignment_results[-1].commit_sha
+    page = MemoryReader(port).read_catalogue_page(
+        "facet_assignments",
+        limit=10,
+        commit_sha=final_commit,
+    )
+    assert len(page["items"]) == 2
+    assert {item["body_sha256"] for item in page["items"]} == {
+        item.object_sha256 for item in assignment_results
+    }
+
+    audited = audit_event_ledger_stream(
+        port,
+        final_commit,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 5
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 3,
+        "interaction_records": 0,
+        "facet_assignments": 2,
+        "computation_artifacts": 0,
+    }
 
 
 def test_v3_typed_assignment_content_hash_must_resolve_exact_registry_revision() -> None:
