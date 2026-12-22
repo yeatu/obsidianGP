@@ -7864,6 +7864,45 @@ def test_event_ledger_root_bytes_are_rejected_before_any_adapter_capability_look
     assert port.lookups == []
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_event_ledger_root_open_rejects_malformed_network_markers_before_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    _pair, root_bytes = build_event_ledger_indexes([])
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append(exact_path)
+            return None
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event-ledger bootstrap requires its exact linked Tree/API GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            root_bytes,
+        )
+
+    assert port.read_paths == []
+
+
 def test_event_ledger_root_loader_preserves_local_streaming_compatibility() -> None:
     source_pair, descriptor = build_event_ledger_indexes([])
     port = LedgerPort(persist_all_nodes(source_pair))
