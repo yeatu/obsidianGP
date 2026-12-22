@@ -7,6 +7,7 @@ or reinterpretation is attempted.
 """
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping
 from dataclasses import dataclass
 import codecs
@@ -53,6 +54,7 @@ from .payload_chunk_manifest import (
 )
 from .github_gitdata import (
     BranchConflict,
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
@@ -105,6 +107,33 @@ class _PreparedPayload:
     location_refs: tuple[PayloadChunkLocationRef, ...]
     updates: Mapping[str, bytes]
     has_decisions: bool = False
+
+
+class _CapturedV3StorePort:
+    """Forward one V3 append through a stable snapshot of adapter capabilities."""
+
+    __slots__ = (
+        "_delegate",
+        "_capabilities",
+        "network_backed",
+        "is_network_backed",
+    )
+
+    def __init__(
+        self,
+        delegate: Any,
+        capabilities: Mapping[str, Any],
+        network_backed: bool,
+    ) -> None:
+        self._delegate = delegate
+        self._capabilities = capabilities
+        self.network_backed = network_backed
+        self.is_network_backed = network_backed
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._capabilities:
+            return self._capabilities[name]
+        return getattr(self._delegate, name)
 
 
 def _read_exact(
@@ -370,8 +399,12 @@ def _verify_empty_ledger_namespace_inventory(
             else:
                 entries = iter_entries(head, prefix)
             for entry in entries:
-                entry_commit = getattr(entry, "commit_sha", None)
-                path = getattr(entry, "path", None)
+                if type(entry) is not GitBlobEntry:
+                    raise ValueError(
+                        "namespace iterator returned a non-canonical GitBlobEntry descriptor"
+                    )
+                entry_commit = entry.commit_sha
+                path = entry.path
                 if (
                     type(entry_commit) is not str
                     or entry_commit != head
@@ -1168,7 +1201,9 @@ def append_record_v3(
         _prepare_bounded_record_payload,
     )
 
-    if isinstance(store.port, GitHubGitDataPort):
+    # Do not let an adapter-controlled __class__ property participate in
+    # the production-port guard; inspect the actual runtime type instead.
+    if issubclass(type(store.port), GitHubGitDataPort):
         raise MemoryStoreError(
             "candidate v3 Store writes are disabled for GitHubGitDataPort and for ports without "
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
@@ -1229,39 +1264,72 @@ def append_record_v3(
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
     try:
-        budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
-        branch_head_reader = getattr(store.port, "branch_head_with_budget", None)
-    except Exception:
-        raise MemoryStoreError(
-            "candidate v3 adapter capability lookup failed"
-        ) from None
-    marker_lookup_failed = False
-    try:
         marker_values = (
             getattr(store.port, "network_backed", None),
             getattr(store.port, "is_network_backed", None),
         )
+        captured_capabilities = {
+            "read_file_streaming_with_budget": getattr(
+                store.port, "read_file_streaming_with_budget", None
+            ),
+            "branch_head_with_budget": getattr(
+                store.port, "branch_head_with_budget", None
+            ),
+            "iter_file_entries": getattr(store.port, "iter_file_entries", None),
+            "read_blob_entry": getattr(store.port, "read_blob_entry", None),
+            "read_file_streaming": None,
+            "read_file": None,
+            "branch_head": None,
+        }
     except Exception:
-        marker_values = (None, None)
-        marker_lookup_failed = True
-    capability_lookup_failed = False
-    try:
-        capability_values = (
-            budgeted_reader,
-            branch_head_reader,
-            getattr(store.port, "iter_file_entries", None),
-            getattr(store.port, "read_blob_entry", None),
-        )
-    except Exception:
-        capability_values = (None, None, None, None)
-        capability_lookup_failed = True
+        raise MemoryStoreError(
+            "candidate v3 adapter capability lookup failed"
+        ) from None
+    budgeted_reader = captured_capabilities["read_file_streaming_with_budget"]
+    branch_head_reader = captured_capabilities["branch_head_with_budget"]
+    capability_values = (
+        budgeted_reader,
+        branch_head_reader,
+        captured_capabilities["iter_file_entries"],
+        captured_capabilities["read_blob_entry"],
+    )
     network_backed = is_network_backed_gitdata_port(
         store.port,
         marker_values=marker_values,
         capability_values=capability_values,
-        marker_lookup_failed=marker_lookup_failed,
-        capability_lookup_failed=capability_lookup_failed,
     )
+    # Local exact-read and moving-head capabilities are only relevant when
+    # this adapter has no budgeted exact reader. Do not query optional fallback
+    # properties on a path that will never use them.
+    if not callable(budgeted_reader) and not network_backed:
+        try:
+            captured_capabilities["read_file_streaming"] = getattr(
+                store.port, "read_file_streaming", None
+            )
+            captured_capabilities["read_file"] = getattr(
+                store.port, "read_file", None
+            )
+            captured_capabilities["branch_head"] = getattr(
+                store.port, "branch_head", None
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "candidate v3 adapter capability lookup failed"
+            ) from None
+    # Every nested exact-path reader and empty-namespace preflight receives
+    # this proxy. A stateful property cannot return a callable for preflight
+    # and then change or disappear during a later blob/path read.
+    captured_port = _CapturedV3StorePort(
+        store.port,
+        captured_capabilities,
+        network_backed,
+    )
+    # Copy the Store so its bound methods keep their normal self-binding
+    # while every method sees the captured port. A delegating facade would
+    # return methods still bound to the original Store and therefore bypass
+    # the proxy through the original self.port attribute.
+    store = copy.copy(store)
+    store.port = captured_port
     if network_backed and not callable(budgeted_reader):
         raise MemoryStoreError(
             "network-backed candidate v3 writes require read_file_streaming_with_budget()"
@@ -1306,7 +1374,15 @@ def append_record_v3(
                     "candidate v3 branch head could not be read within the shared GET budget"
                 ) from None
         else:
-            head = store.port.branch_head(MEMORY_BRANCH)
+            local_branch_head = captured_capabilities["branch_head"]
+            if not callable(local_branch_head):
+                raise MemoryStoreError(
+                    "candidate v3 local adapter does not expose a callable branch_head()"
+                )
+            try:
+                head = local_branch_head(MEMORY_BRANCH)
+            except Exception:
+                raise MemoryStoreError("candidate v3 branch head read failed") from None
         store._schema_validate(
             head,
             schema_name,

@@ -3492,3 +3492,143 @@ def test_network_gitdata_classifier_does_not_read_untrusted_class_attribute() ->
 
     assert is_network_backed_gitdata_port(HostilePort()) is True
 
+
+
+def test_v3_append_reuses_captured_budget_and_inventory_capabilities_across_reads() -> None:
+    delegate = _candidate_port()
+
+    class OneShotAppendPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.branch_reader_lookups = 0
+            self.iterator_lookups = 0
+            self.blob_reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            if self.budgeted_reader_lookups == 1:
+                return delegate.read_file_streaming_with_budget
+            return None
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_reader_lookups += 1
+            if self.branch_reader_lookups == 1:
+                return delegate.branch_head_with_budget
+            return None
+
+        @property
+        def iter_file_entries(self):
+            self.iterator_lookups += 1
+            if self.iterator_lookups == 1:
+                return delegate.iter_file_entries
+            return None
+
+        @property
+        def read_blob_entry(self):
+            self.blob_reader_lookups += 1
+            if self.blob_reader_lookups == 1:
+                return delegate.read_blob_entry
+            return None
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("budgeted append must not resolve the local streaming fallback")
+
+        @property
+        def read_file(self):
+            raise AssertionError("budgeted append must not resolve the direct local fallback")
+
+        @property
+        def branch_head(self):
+            raise AssertionError("budgeted append must not resolve the local branch-head fallback")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotAppendPort()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-one-shot-captured-budgeted-reader", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.budgeted_reads
+    assert delegate.budgeted_branch_head_reads
+    assert port.budgeted_reader_lookups == 1
+    assert port.branch_reader_lookups == 1
+    assert port.iterator_lookups == 1
+    assert port.blob_reader_lookups == 1
+
+
+def test_v3_store_production_adapter_guard_does_not_read_untrusted_class_property() -> None:
+    delegate = _candidate_port()
+
+    class HostileClassPort:
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            if name == "candidate_v3_write_enabled":
+                return False
+            return getattr(delegate, name)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 Store writes are disabled",
+    ):
+        MemoryStore(HostileClassPort()).append_record_v3(
+            **_append_args(
+                "store-v3-hostile-class-property",
+                sample_interaction(),
+                {},
+            )
+        )
+
+    assert delegate.read_paths == []
+    assert delegate.budgeted_reads == []
+    assert delegate.commits == 0
+
+
+def test_v3_empty_ledger_inventory_rejects_hostile_descriptor_before_field_access() -> None:
+    delegate = _candidate_port()
+    descriptor_accesses: list[str] = []
+
+    class HostileEntry:
+        def __getattribute__(self, name):
+            if name in {"commit_sha", "path"}:
+                descriptor_accesses.append(name)
+                raise AssertionError("caller-defined descriptor field access must not run")
+            return object.__getattribute__(self, name)
+
+    class HostileInventoryPort:
+        network_backed = False
+
+        def __getattr__(self, name):
+            if name == "iter_file_entries":
+                def iter_file_entries(commit_sha, prefix, **_kwargs):
+                    assert commit_sha == HEAD_1
+                    yield HostileEntry()
+                return iter_file_entries
+            return getattr(delegate, name)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="empty candidate EventLedger bootstrap namespace inventory is invalid",
+    ):
+        v3_store_module._verify_empty_ledger_namespace_inventory(
+            MemoryStore(HostileInventoryPort()),
+            HEAD_1,
+            None,
+            None,
+        )
+
+    assert descriptor_accesses == []
+    assert delegate.read_paths == []
+    assert delegate.budgeted_reads == []
+    assert delegate.commits == 0
