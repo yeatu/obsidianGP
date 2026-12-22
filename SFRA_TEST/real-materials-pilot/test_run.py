@@ -360,7 +360,7 @@ def test_manual_source_checkout_is_anchored_to_the_exact_vault_allowlist() -> No
         "- name: Run real-materials pilot", verify_checkout
     )]
 
-    assert "sparse-checkout: |\\n            /ГП/" in source_step
+    assert "sparse-checkout: |\n            /ГП/" in source_step
     assert "sparse-checkout-cone-mode: false" in source_step
     assert 'source_sparse_paths="$(git -C source-checkout sparse-checkout list)"' in verify_step
     assert 'test "$source_sparse_paths" = "/ГП/"' in verify_step
