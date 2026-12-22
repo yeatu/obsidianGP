@@ -2524,6 +2524,19 @@ def test_markdown_scanners_preserve_comment_tokens_inside_single_line_code_spans
     )
 
 
+def test_markdown_scanner_closes_code_span_after_backslash_before_comment() -> None:
+    tick = chr(96)
+    raw_text = (
+        "#### Actual heading "
+        + tick + "code" + chr(92) + tick
+        + "<!-- hidden suffix -->tail" + tick + "\n"
+    )
+    expected = "Actual heading " + tick + "code" + chr(92) + tick + "tail" + tick
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {expected}
+    assert "hidden suffix" not in expected
+
+
 def test_markdown_scanners_do_not_treat_escaped_backticks_as_code_spans() -> None:
     escaped_tick = chr(92) + chr(96)
     raw_text = (

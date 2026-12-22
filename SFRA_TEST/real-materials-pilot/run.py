@@ -966,12 +966,9 @@ def _same_line_code_span_end(line, position, delimiter_length):
         run_end = cursor + 1
         while run_end < len(line) and line[run_end] == backtick:
             run_end += 1
-        backslashes = 0
-        check = cursor - 1
-        while check >= 0 and line[check] == chr(92):
-            backslashes += 1
-            check -= 1
-        if backslashes % 2 == 0 and run_end - cursor == delimiter_length:
+        # Backslash escapes do not apply inside a code span, so even a
+        # backslash immediately before this run cannot escape its closing role.
+        if run_end - cursor == delimiter_length:
             return run_end
         cursor = run_end
     return None
