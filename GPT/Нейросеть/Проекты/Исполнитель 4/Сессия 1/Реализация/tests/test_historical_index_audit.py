@@ -2417,3 +2417,44 @@ def test_historical_strict_json_parser_rejects_hostile_bytes_before_bool_len_or_
             HostileBytes(b"{}"),
             "hostile historical document",
         )
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_historical_audit_malformed_network_markers_cannot_select_local_fallback(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    delegate = populated_fixture()
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.path_iterator_calls = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        def iter_paths(self, commit_sha: str, prefix: str):
+            self.path_iterator_calls += 1
+            yield from delegate.iter_paths(commit_sha, prefix)
+
+        def read_file(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return delegate.read_file(commit_sha, path)
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.path_iterator_calls == 0
+    assert port.read_calls == []
