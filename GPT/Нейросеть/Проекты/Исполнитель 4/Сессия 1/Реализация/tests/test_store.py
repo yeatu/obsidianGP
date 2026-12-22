@@ -2841,6 +2841,10 @@ def test_additional_object_snapshot_normalizes_bytes_subclasses_without_override
     import sfra_memory.store as store_module
 
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
@@ -2883,6 +2887,10 @@ def test_additional_object_snapshot_normalizes_bytes_subclasses_without_override
 )
 def test_v1_v2_artifact_helpers_snapshot_hostile_bytes_before_chunking(writer_name: str):
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
@@ -5180,6 +5188,10 @@ def test_v2_writer_classifies_from_one_captured_network_capability_snapshot() ->
 
 def test_store_rejects_hostile_bytes_subclass_from_direct_adapter_read() -> None:
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("caller-defined __len__ must not run")
         def __bool__(self):
@@ -5214,6 +5226,10 @@ def test_store_rejects_hostile_bytes_subclass_from_direct_adapter_read() -> None
 
 def test_store_rejects_hostile_bytes_subclass_from_streaming_adapter_read() -> None:
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def decode(self, *args, **kwargs):
             raise AssertionError("caller-defined decode must not run")
 
@@ -5240,6 +5256,10 @@ def test_store_rejects_hostile_bytes_subclass_from_budgeted_candidate_read() -> 
     )
 
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def decode(self, *args, **kwargs):
             raise AssertionError("caller-defined decode must not run")
 
