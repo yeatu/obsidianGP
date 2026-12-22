@@ -225,44 +225,6 @@ def _chunked_interaction_from_entries(entries):
 
 
 @pytest.mark.parametrize(
-    "entry",
-    [
-        pytest.param(
-            {
-                "entry_type": "message",
-                "created_at": "2026-12-10T00:00:00Z",
-                "speaker_id": "owner",
-                "content": "required entry_id is absent",
-                "content_format": "plain_text",
-            },
-            id="missing-required-entry-id",
-        ),
-        pytest.param(
-            {
-                "entry_id": "invalid-enum",
-                "entry_type": "not-an-entry-type",
-                "created_at": "2026-12-10T00:00:00Z",
-                "speaker_id": "owner",
-                "content": "invalid entry type",
-                "content_format": "plain_text",
-            },
-            id="unsupported-entry-type",
-        ),
-        pytest.param(
-            {
-                "entry_id": "extra-property",
-                "entry_type": "message",
-                "created_at": "2026-12-10T00:00:00Z",
-                "speaker_id": "owner",
-                "content": "extra property is forbidden",
-                "content_format": "plain_text",
-                "unrecognized_field": True,
-            },
-            id="additional-property",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
     "entry_type",
     [
         "message",
@@ -368,6 +330,44 @@ def test_v3_store_rejects_unknown_nested_attachment_property_before_commit() -> 
     assert port.commits == 0
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(
+            {
+                "entry_type": "message",
+                "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
+                "content": "required entry_id is absent",
+                "content_format": "plain_text",
+            },
+            id="missing-required-entry-id",
+        ),
+        pytest.param(
+            {
+                "entry_id": "invalid-enum",
+                "entry_type": "not-an-entry-type",
+                "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
+                "content": "invalid entry type",
+                "content_format": "plain_text",
+            },
+            id="unsupported-entry-type",
+        ),
+        pytest.param(
+            {
+                "entry_id": "extra-property",
+                "entry_type": "message",
+                "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
+                "content": "extra property is forbidden",
+                "content_format": "plain_text",
+                "unrecognized_field": True,
+            },
+            id="additional-property",
+        ),
+    ],
+)
 def test_v3_store_rejects_chunked_interaction_entries_that_violate_exact_schema_before_commit(
     entry,
 ) -> None:
