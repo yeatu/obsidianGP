@@ -357,6 +357,59 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
 
 
 
+
+
+def test_gitdata_legacy_commit_accounts_for_base_tree_and_readback_budgets(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    api_budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=32, parent=api_budget)
+
+    commit_sha = port.commit_files(
+        {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+        expected_head=fake.branch_head,
+        message="legacy bounded memory commit",
+        request_budget=api_budget,
+        tree_get_budget=tree_budget,
+    )
+
+    assert fake.branch_head == commit_sha
+    assert api_budget.used == sum(1 for call in fake.calls if call[0] == "GET")
+    assert tree_budget.used == sum(
+        1 for call in fake.calls if call[0] == "GET" and "/git/trees/" in call[1]
+    )
+    assert api_budget.used > 3
+    assert tree_budget.used > 0
+
+
+def test_gitdata_legacy_commit_preflights_readback_budgets_before_ref_update(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    api_budget = GitHubGetRequestBudget(limit=3)
+    tree_budget = GitTreeRequestBudget(limit=32, parent=api_budget)
+
+    with pytest.raises(
+        GitDataError,
+        match="cannot reserve the shared GET budget",
+    ):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=fake.branch_head,
+            message="legacy commit with insufficient budget",
+            request_budget=api_budget,
+            tree_get_budget=tree_budget,
+        )
+
+    assert fake.branch_head == "1" * 40
+    assert list(fake.refs) == [MEMORY_BRANCH]
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+    assert not any(
+        method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
+
+
 def test_gitdata_branch_head_consumes_shared_get_budget(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
