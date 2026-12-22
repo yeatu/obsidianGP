@@ -3163,3 +3163,80 @@ def test_gitdata_prefix_iterator_propagates_linked_api_budget_to_tree_get(monkey
         f"/repos/yeatu/obsidianGP/git/commits/{fake.branch_head}",
         f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
     ]
+
+def test_gitdata_exact_path_reader_charges_each_nested_tree_get(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    content_bytes = b"nested-memory"
+    path = "memory/v1/catalogue/current.json"
+    blob_header = b"blob " + str(len(content_bytes)).encode("ascii") + b"\\x00"
+    blob_sha = hashlib.sha1(blob_header + content_bytes).hexdigest()
+    fake.trees[fake.initial_tree] = {path: blob_sha}
+    fake.blobs[blob_sha] = content_bytes
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = GitHubGetRequestBudget(limit=10)
+    tree_budget = GitTreeRequestBudget(limit=5, parent=api_budget)
+
+    result = port.read_file_streaming_with_budget(
+        fake.branch_head,
+        path,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    routes = [route for method, route, *_rest in fake.calls if method == "GET"]
+    assert result == content_bytes
+    assert tree_budget.used == 4
+    assert api_budget.used == 6  # commit metadata + four Trees + one blob
+    assert sum("/git/trees/" in route for route in routes) == 4
+    assert routes[0].endswith(f"/git/commits/{fake.branch_head}")
+    assert routes[-1].endswith(f"/git/blobs/{blob_sha}")
+
+
+def test_gitdata_prefix_iterator_charges_each_nested_tree_get(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    content_bytes = b"nested-memory"
+    path = "memory/v1/catalogue/current.json"
+    blob_header = b"blob " + str(len(content_bytes)).encode("ascii") + b"\\x00"
+    blob_sha = hashlib.sha1(blob_header + content_bytes).hexdigest()
+    fake.trees[fake.initial_tree] = {path: blob_sha}
+    fake.blobs[blob_sha] = content_bytes
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = GitHubGetRequestBudget(limit=10)
+    tree_budget = GitTreeRequestBudget(limit=5, parent=api_budget)
+
+    entries = list(
+        port.iter_file_entries(
+            fake.branch_head,
+            "memory/v1/",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+    )
+
+    routes = [route for method, route, *_rest in fake.calls if method == "GET"]
+    assert len(entries) == 1
+    assert entries[0].commit_sha == fake.branch_head
+    assert entries[0].path == path
+    assert entries[0].blob_sha == blob_sha
+    assert entries[0].size == len(content_bytes)
+    assert tree_budget.used == 3
+    assert api_budget.used == 4  # commit metadata plus three Tree GETs
+    assert sum("/git/trees/" in route for route in routes) == 3
+    assert routes[0].endswith(f"/git/commits/{fake.branch_head}")
+
