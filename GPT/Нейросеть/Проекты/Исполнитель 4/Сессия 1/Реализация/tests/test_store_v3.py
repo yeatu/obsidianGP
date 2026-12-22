@@ -42,6 +42,40 @@ from test_store import (
 def _candidate_port(port=None):
     candidate = make_v2_fake_port(port)
 
+    # The shared legacy FakeGitDataPort schema only declares entries as an
+    # array. Candidate V3 transcript validation needs the exact item contract
+    # from the same immutable snapshot, so enrich this V3-only fixture schema.
+    schema_path = "memory/v1/schemas/interaction-record.schema.json"
+    schema_raw = candidate.read_file(candidate.head, schema_path)
+    assert schema_raw is not None
+    interaction_schema = json.loads(schema_raw)
+    interaction_schema["properties"]["entries"] = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "required": [
+                "entry_id",
+                "entry_type",
+                "created_at",
+                "speaker_id",
+                "content",
+                "content_format",
+            ],
+            "properties": {
+                "entry_id": {"type": "string", "minLength": 1},
+                "entry_type": {"enum": ["message", "decision"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "speaker_id": {"type": "string", "minLength": 1},
+                "content": {"type": "string"},
+                "content_format": {"const": "plain_text"},
+            },
+            "additionalProperties": False,
+        },
+    }
+    candidate.snapshots[candidate.head][schema_path] = canonical_json_bytes(
+        interaction_schema
+    )
+
     def git_blob_sha(raw: bytes) -> str:
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
         return hashlib.sha1(header + raw).hexdigest()
@@ -120,6 +154,142 @@ def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, cont
         expected_media_type="application/vnd.sfra.interaction-entries+json",
     )
     return record, additional
+
+
+def _chunked_interaction_from_entries(entries):
+    record = sample_interaction()
+    record["entries"] = [dict(entry) for entry in entries]
+    entries_bytes = canonical_json_bytes(record["entries"])
+    split = max(1, len(entries_bytes) // 2)
+    chunks = (entries_bytes[:split], entries_bytes[split:])
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        if not chunk:
+            continue
+        digest = content_digest(chunk)
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[path] = chunk
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(entries_bytes),
+        byte_size=len(entries_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+    return record, additional
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(
+            {
+                "entry_type": "message",
+                "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
+                "content": "required entry_id is absent",
+                "content_format": "plain_text",
+            },
+            id="missing-required-entry-id",
+        ),
+        pytest.param(
+            {
+                "entry_id": "invalid-enum",
+                "entry_type": "not-an-entry-type",
+                "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
+                "content": "invalid entry type",
+                "content_format": "plain_text",
+            },
+            id="unsupported-entry-type",
+        ),
+        pytest.param(
+            {
+                "entry_id": "extra-property",
+                "entry_type": "message",
+                "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
+                "content": "extra property is forbidden",
+                "content_format": "plain_text",
+                "unrecognized_field": True,
+            },
+            id="additional-property",
+        ),
+    ],
+)
+def test_v3_store_rejects_chunked_interaction_entries_that_violate_exact_schema_before_commit(
+    entry,
+) -> None:
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry does not satisfy the exact-commit interaction schema",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-schema-reject-"
+                + content_digest(canonical_json_bytes(entry)).split(":", 1)[1][:12],
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_store_does_not_schema_project_chunk_before_manifest_sha_verification(
+    monkeypatch,
+) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_module
+
+    record, additional = _chunked_interaction()
+    port = _candidate_port()
+    original_head = port.head
+    observed_chunks = []
+    original_projector = v3_module._CanonicalInteractionEntriesProjector
+
+    class ObservedProjector(original_projector):
+        def feed(self, chunk: bytes) -> None:
+            observed_chunks.append(chunk)
+            super().feed(chunk)
+
+    monkeypatch.setattr(
+        v3_module,
+        "_CanonicalInteractionEntriesProjector",
+        ObservedProjector,
+    )
+    first_path = next(iter(additional))
+    additional[first_path] = additional[first_path] + b"tampered"
+
+    with pytest.raises(MemoryStoreError):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-unverified-part-not-projected",
+                record,
+                additional,
+            )
+        )
+
+    assert observed_chunks == []
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
 
 
 def test_v3_writer_tail_digest_accessor_remains_a_property():
