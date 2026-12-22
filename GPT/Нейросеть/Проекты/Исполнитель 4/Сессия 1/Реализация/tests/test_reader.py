@@ -526,3 +526,53 @@ def test_reader_json_object_rejects_non_finite_json_numbers() -> None:
         MemoryReader._json_object(b'{"value":NaN}', "synthetic object")
     with pytest.raises(MemoryReadError, match="is not valid UTF-8 JSON"):
         MemoryReader._json_object(b'{"value":1e10000}', "synthetic object")
+
+
+
+def test_reader_rejects_hostile_bytes_subclass_at_exact_read_boundary() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    port = ReaderPort(sample_record())
+    original_read = port.read_file
+
+    def hostile_read(commit_sha, path):
+        raw = original_read(commit_sha, path)
+        if path == CATALOGUE and raw is not None:
+            return HostileBytes(raw)
+        return raw
+
+    port.read_file = hostile_read
+
+    with pytest.raises(
+        MemoryReadError,
+        match="exact-commit memory read did not return exact bytes",
+    ):
+        MemoryReader(port).list_interactions()
+
+
+def test_interaction_transcript_projector_rejects_hostile_bytes_before_decode() -> None:
+    from sfra_memory.reader import _JsonArrayObjectProjector
+
+    class HostileBytes(bytes):
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    projected = []
+    projector = _JsonArrayObjectProjector(projected.append)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript chunk is not exact bytes",
+    ):
+        projector.feed(HostileBytes(b"[]"))
+
+    assert projected == []
+
