@@ -48,6 +48,10 @@ HEAD_1 = "0" * 40
 
 
 class FakeGitDataPort:
+    # This fixture is an in-memory immutable snapshot adapter, not a network port.
+    # Declare that explicitly because it exposes budget-aware compatibility methods.
+    network_backed = False
+
     def __init__(self):
         self.head = HEAD_1
         self.snapshots = {
@@ -3574,3 +3578,10 @@ def test_bounded_json_graph_capture_rejects_max_depth_container_before_scanning_
             value,
             label=f"preflight depth-before-capture {container_kind} regression",
         )
+
+
+
+def test_fake_gitdata_port_is_explicitly_local() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    assert is_network_backed_gitdata_port(FakeGitDataPort()) is False
