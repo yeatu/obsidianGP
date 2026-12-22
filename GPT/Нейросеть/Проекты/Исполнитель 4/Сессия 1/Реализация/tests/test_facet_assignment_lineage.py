@@ -718,3 +718,38 @@ def test_confirmed_cardinality_one_review_continues_to_reserve_its_value():
             cardinality_one=True,
             load_assignment=records.__getitem__,
         )
+
+
+def test_cardinality_review_history_scan_fails_closed_above_bound():
+    class OversizedLineage:
+        assignment_event_count = 5001
+
+        def get_cardinality_representative(self, _group_key):
+            return FacetAssignmentLineageReference(
+                sequence=1,
+                event_sha256=sha(b"oversized-history-event"),
+                assignment_sha256=sha(b"oversized-history-assignment"),
+            )
+
+    current = assignment(
+        assignment_id=sha(b"oversized-history-current"),
+        value="editor",
+    )
+    reads = []
+
+    def unexpected_read(digest):
+        reads.append(digest)
+        raise AssertionError("bounded history rejection must happen before object reads")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="history exceeds the bounded review scan limit",
+    ):
+        validate_cardinality_one_assignment(
+            OversizedLineage(),
+            current,
+            cardinality_one=True,
+            load_assignment=unexpected_read,
+        )
+
+    assert reads == []
