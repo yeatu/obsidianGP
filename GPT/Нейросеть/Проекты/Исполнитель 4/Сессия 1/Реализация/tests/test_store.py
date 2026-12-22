@@ -1482,7 +1482,7 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     with pytest.raises(
         MemoryStoreError,
-        match="shared GET budget",
+        match="shared index GET budget",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -1505,6 +1505,11 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
 def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
     port = make_v2_fake_port()
+    initial_snapshot = port.snapshots[port.head]
+    initial_event_nodes = {
+        path for path in initial_snapshot
+        if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+    }
     store = MemoryStore(port)
 
     result = store.append_record_v2(
@@ -1562,7 +1567,9 @@ def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
         path for path in snapshot
         if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
     }
-    assert actual_event_nodes == expected_event_nodes
+    # Immutable parent nodes remain present in the child Git tree even when
+    # a path-copy append creates replacement roots.
+    assert actual_event_nodes == initial_event_nodes | expected_event_nodes
     pair = EventLedgerIndexPair.from_root_descriptor(port, result.commit_sha, event_root)
     pair.verify_event("session-27-turn-1", result.event_sha256, 1)
 
@@ -3181,7 +3188,7 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     assert "memory/v1/schemas/facet-assignment.schema.json" in budgeted_paths
     assert "memory/v1/taxonomy/core-v1.json" in budgeted_paths
     assert "memory/v1/schemas/facet-taxonomy.schema.json" in budgeted_paths
-    assert first.object_path in budgeted_paths
+    assert proposed.object_path in budgeted_paths
     assert len(port.budgeted_reads) == len(port.read_paths)
 
     lineage_root = second_snapshot[sidecar_head["lineage_root_path"]]
@@ -4241,7 +4248,7 @@ def test_store_rejects_budgeted_v2_adapter_without_branch_head_budget_before_io(
 
     with pytest.raises(
         MemoryStoreError,
-        match="budgeted candidate v2 writes require branch_head_with_budget",
+        match="budgeted candidate index reads require branch_head_with_budget",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
