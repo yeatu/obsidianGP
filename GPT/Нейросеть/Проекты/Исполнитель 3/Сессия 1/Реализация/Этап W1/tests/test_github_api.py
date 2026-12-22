@@ -214,7 +214,7 @@ def test_rest_client_rejects_string_subclasses_for_connection_identity():
         )
 
 
-def test_rest_client_rejects_integer_subclasses_before_url_formatting():
+def test_rest_client_rejects_integer_subclasses_before_url_formatting(monkeypatch):
     class HostileIssueNumber(int):
         def __format__(self, *_args, **_kwargs):
             raise AssertionError("caller-defined issue-number formatting must not run")
@@ -224,12 +224,29 @@ def test_rest_client_rejects_integer_subclasses_before_url_formatting():
 
     instance = client()
     calls = []
+    monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: calls.append(args))
     with pytest.raises(ValueError, match="positive built-in integer"):
         instance.get_issue(HostileIssueNumber(9))
     with pytest.raises(ValueError, match="positive built-in integer"):
         instance.list_comments(HostileIssueNumber(9))
     with pytest.raises(ValueError, match="positive built-in integer"):
         instance.create_comment(HostileIssueNumber(9), "bounded")
+    assert calls == []
+
+
+def test_comment_body_rejects_spoofed_class_before_string_operations(monkeypatch):
+    class HostileObject:
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not run")
+
+    instance = client()
+    calls = []
+    monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: calls.append(args))
+
+    with pytest.raises(ValueError, match="comment body must be text"):
+        instance.create_comment(9, HostileObject())
+
     assert calls == []
 
 
