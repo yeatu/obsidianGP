@@ -424,6 +424,7 @@ class FakeGitDataPort:
         self.snapshots: dict[str, dict[str, bytes]] = {}
         self.commit_parents: dict[str, str | None] = {}
         self.read_order: list[tuple[str, str]] = []
+        self.tree_delta_prefixes: list[str] = []
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self.read_order.append((commit_sha, path))
@@ -454,6 +455,7 @@ class FakeGitDataPort:
         request_budget=None,
         max_changed_paths: int = 1024,
     ) -> dict[str, str]:
+        self.tree_delta_prefixes.append(prefix)
         parent_files = self.snapshots[parent_commit_sha]
         child_files = self.snapshots[child_commit_sha]
         changed: dict[str, str] = {}
@@ -596,6 +598,7 @@ def store_catalogue_subject(
     root_bytes_by_family: dict[str, bytes],
     *,
     event_record_bytes: bytes | tuple[bytes, ...] | None = None,
+    event_payload_bytes: bytes | tuple[bytes, ...] | None = None,
     include_empty_lineage: bool = True,
 ) -> None:
     """Materialize a fake immutable commit with exact Catalogue and EventLedger roots.
@@ -638,10 +641,17 @@ def store_catalogue_subject(
             event_sha = content_digest(raw)
             events.append((event["event_id"], event_sha))
             files[event_record_path(event_sha)] = raw
-            payload_raw = (
-                b"synthetic event payload "
-                + str(expected_sequence).encode("ascii")
-            )
+            if type(event_payload_bytes) is bytes:
+                payload_raw = event_payload_bytes
+            elif type(event_payload_bytes) is tuple:
+                if len(event_payload_bytes) != len(event_records):
+                    raise AssertionError("event payload bytes must match the event count")
+                payload_raw = event_payload_bytes[expected_sequence - 1]
+            else:
+                payload_raw = (
+                    b"synthetic event payload "
+                    + str(expected_sequence).encode("ascii")
+                )
             assert content_digest(payload_raw) == event["payload_sha256"]
             files[event_payload_object_path(event["payload_sha256"])] = payload_raw
             previous_event_sha = event_sha
@@ -1979,7 +1989,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     )
     with pytest.raises(
         CatalogueTrustError,
-        match="parent audit attestation EventLedger/lineage snapshot is not bound",
+        match="parent audit attestation EventLedger/Lineage snapshot is not bound",
     ):
         build_successor_predicate(
             mismatched_parent_bundle,
@@ -2198,6 +2208,7 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         fanout=3,
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier, port=port)
     child_root, changed = append_pair(
         port, parent_sha, child_sha, parent_root, digest_number(999)
@@ -2501,6 +2512,9 @@ def make_event_ledger_append_delta_fixture(
     port: FakeGitDataPort,
     *,
     prior_event_count: int = 128,
+    child_payload_object_bytes: bytes | None = None,
+    chunk_refs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
+    chunk_files: dict[str, bytes] | None = None,
 ):
     parent_sha = "e" * 40
     child_sha = "f" * 40
@@ -2566,6 +2580,7 @@ def make_event_ledger_append_delta_fixture(
         "synthetic-appended-event",
         sequence=prior_event_count + 1,
         previous_event_sha256=parent_event_sha,
+        payload_bytes=child_payload_object_bytes,
     )
     child_event = json.loads(child_event_raw.decode("utf-8"))
     pair = EventLedgerIndexPair.from_root_descriptor(
@@ -2576,6 +2591,7 @@ def make_event_ledger_append_delta_fixture(
     assert pair.append(
         child_event_head["event_id"],
         child_event_head["event_sha256"],
+        chunk_refs=chunk_refs,
     )
     child_root_bytes = pair.root_descriptor()
     child_root_sha = content_digest(child_root_bytes)
@@ -2586,11 +2602,14 @@ def make_event_ledger_append_delta_fixture(
     child_files[child_root_path] = child_root_bytes
     child_files[event_record_path(child_event_head["event_sha256"])] = child_event_raw
     child_payload_raw = (
-        b"synthetic event payload "
-        + str(child_event["sequence"]).encode("ascii")
+        child_payload_object_bytes
+        if child_payload_object_bytes is not None
+        else b"synthetic event payload " + str(child_event["sequence"]).encode("ascii")
     )
     assert content_digest(child_payload_raw) == child_event["payload_sha256"]
     child_files[event_payload_object_path(child_event["payload_sha256"])] = child_payload_raw
+    if chunk_files is not None:
+        child_files.update(chunk_files)
     child_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
         "event_count": prior_event_count + 1,
         "event_id_key": event_id_key(child_event["event_id"]),
@@ -2720,18 +2739,12 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
         {"knowledge_records": parent_root},
         include_empty_lineage=False,
     )
-    legacy_profile = AuditProfile(
-        required_phases=tuple(
-            phase
-            for phase in SUPPORTED_AUDIT_PHASES
-            if phase != "orphan_assignment_references"
-        )
-    )
+    # A trusted bootstrap must use the complete current audit profile.
+    # The child scenario below is what exercises the legacy no-sidecar case.
     policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
         port=port,
-        profile=legacy_profile,
     )
 
     child_root, _changed = append_pair(
@@ -2783,7 +2796,6 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
     profile, report, historical = make_audit_evidence(
         child_subject,
         port=port,
-        profile=legacy_profile,
     )
 
     with pytest.raises(
@@ -2820,12 +2832,48 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         parent_sha,
         [digest_number(index) for index in range(1, 5)],
     )
+
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "draft",
+        "created_at": "2026-12-20T11:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic exact taxonomy for Lineage successor tests.",
+        "facets": [
+            {
+                "facet_id": "role",
+                "parent_id": None,
+                "label": "Role",
+                "definition": "A synthetic assignment role.",
+                "kind": "classification",
+                "value_type": "string",
+                "values": [],
+                "applies_to": ["entity"],
+                "cardinality": "one",
+            }
+        ],
+    }
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy_pointer = {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "path": taxonomy_path,
+        "sha256": taxonomy_sha,
+        "status": "draft",
+    }
     parent_subject = make_subject(
         parent_sha,
         selected_root=parent_root,
         selected_count=4,
+        taxonomy_override=taxonomy_pointer,
     )
     store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    port.snapshots[parent_sha][taxonomy_path] = taxonomy_raw
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
@@ -2839,10 +2887,42 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         parent_root,
         digest_number(999),
     )
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "assignment_id": "placeholder",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_sha,
+        },
+        "target": {
+            "target_type": "entity",
+            "target_id": "synthetic-target",
+            "content_hash": None,
+            "source_commit_sha": None,
+        },
+        "facet_id": "role",
+        "state": "proposed",
+        "origin": "model",
+        "confidence": 0.9,
+        "created_at": "2026-12-20T12:00:00Z",
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"kind": "synthetic-fixture"}],
+        "review": None,
+        "value": "author",
+    }
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assignment_raw = canonical_json_bytes(assignment)
     child_event_bytes, child_event_head = make_synthetic_event(
         "synthetic-facet-assignment-event",
         record_kind="facet_assignment",
+        sequence=1,
+        payload_bytes=assignment_raw,
     )
+    child_event = json.loads(child_event_bytes.decode("utf-8"))
     child_subject = make_subject(
         child_sha,
         selected_root=child_root,
@@ -2850,21 +2930,23 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         generation=1,
         event_head=child_event_head,
         updated_at="2026-12-20T12:00:00Z",
+        taxonomy_override=taxonomy_pointer,
     )
     store_catalogue_subject(
         port,
         child_subject,
         {"knowledge_records": child_root},
         event_record_bytes=child_event_bytes,
+        event_payload_bytes=assignment_raw,
         include_empty_lineage=False,
     )
 
-    assignment_id = digest_number(91001)
-    assignment_sha = digest_number(91002)
+    assignment_id = assignment["assignment_id"]
+    assignment_sha = child_event["payload_sha256"]
     group_key = facet_assignment_cardinality_group_key(
-        "entity",
-        "synthetic-target",
-        "role",
+        assignment["target"]["target_type"],
+        assignment["target"]["target_id"],
+        assignment["facet_id"],
     )
     lineage = FacetAssignmentLineageIndex.create_empty(
         leaf_capacity=2,
@@ -3988,7 +4070,9 @@ def test_lineage_append_delta_proves_bounded_four_root_path_copy_and_splits():
 
     assert proof["sha256"].startswith("sha256:")
     assert proof["node_reads"] < 100
-    assert proof["unchanged_sibling_refs"] > 0
+    # The parent is one root leaf with two entries. Splitting it into two
+    # child leaves replaces that whole leaf, so no untouched sibling reference exists.
+    assert proof["unchanged_sibling_refs"] == 0
     assert proof["tree_proofs"]["assignment_event_sequence"]["new_height"] == 1
     assert proof["tree_proofs"]["assignment_id"]["new_height"] == 1
     assert proof["tree_proofs"]["cardinality_group"]["new_height"] == 1
@@ -4429,6 +4513,7 @@ def test_gh_attestation_verifier_rejects_signer_workflow_ref_prefix_collision() 
         "verificationMaterial": {"synthetic": True},
         "dsseEnvelope": {"payload": "synthetic-envelope"},
     }
+    attestation_bundle_bytes = canonical_json_bytes(attestation_bundle)
     output = [{
         "attestation": attestation_bundle,
         "verificationResult": {
@@ -4458,7 +4543,7 @@ def test_gh_attestation_verifier_rejects_signer_workflow_ref_prefix_collision() 
         GhAttestationVerifier(
             popen_factory=_fake_verifier_factory(process, [])
         ).verify(
-            attestation_bundle,
+            attestation_bundle_bytes,
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
@@ -4473,6 +4558,7 @@ def test_gh_attestation_verifier_rejects_wrong_signer_workflow_ref() -> None:
         "verificationMaterial": {"synthetic": True},
         "dsseEnvelope": {"payload": "synthetic-envelope"},
     }
+    attestation_bundle_bytes = canonical_json_bytes(attestation_bundle)
     output = [{
         "attestation": attestation_bundle,
         "verificationResult": {
@@ -4502,7 +4588,7 @@ def test_gh_attestation_verifier_rejects_wrong_signer_workflow_ref() -> None:
         GhAttestationVerifier(
             popen_factory=_fake_verifier_factory(process, [])
         ).verify(
-            attestation_bundle,
+            attestation_bundle_bytes,
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
