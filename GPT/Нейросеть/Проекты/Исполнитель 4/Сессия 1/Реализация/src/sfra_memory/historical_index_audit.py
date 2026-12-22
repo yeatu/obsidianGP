@@ -77,46 +77,6 @@ DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS = 800
 # Bound every retained B+ root traversal independently of the inventory frontier.
 MAX_HISTORICAL_INDEX_TREE_HEIGHT = 64
 
-
-
-def _is_network_backed_port(port: object) -> bool:
-    """Fail closed for network-capable adapters unless a local port opts out.
-
-    A real GitHub adapter or an explicit true marker always wins. Explicit
-    false markers are reserved for trusted in-memory/local adapters. An
-    unmarked adapter that exposes budget-aware read or branch-head capabilities
-    is network-backed, because treating it as local would permit GET-budget
-    enforcement to be bypassed by omitting a marker.
-    """
-    if isinstance(port, GitHubGitDataPort):
-        return True
-
-    marker_values: list[object] = []
-    for marker in ("network_backed", "is_network_backed"):
-        try:
-            marker_values.append(getattr(port, marker, None))
-        except Exception:
-            # An unreadable marker cannot prove that the adapter is local.
-            return True
-
-    if any(value is True for value in marker_values):
-        return True
-    if any(value is False for value in marker_values):
-        return False
-
-    for capability in (
-        "read_file_streaming_with_budget",
-        "branch_head_with_budget",
-        "iter_file_entries",
-        "read_blob_entry",
-    ):
-        try:
-            if callable(getattr(port, capability, None)):
-                return True
-        except Exception:
-            # An unreadable capability is ambiguous; retain the fail-closed rule.
-            return True
-    return False
 CATALOGUE_ROOT_PREFIXES = tuple(
     (
         f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/",
@@ -154,20 +114,89 @@ class HistoricalIndexAuditResult:
     api_get_attempts: int
 
 
-def _callable_capability(
+@dataclass(frozen=True, slots=True)
+class _HistoricalIndexAuditAdapterCapabilities:
+    """One immutable snapshot of the adapter surface used by a single audit."""
+
+    network_backed: bool
+    iter_file_entries: Callable[..., Any] | None
+    read_blob_entry: Callable[..., Any] | None
+    read_file_streaming_with_budget: Callable[..., Any] | None
+    iter_paths: Callable[..., Any] | None
+    read_file_streaming: Callable[..., Any] | None
+    read_file: Callable[..., Any] | None
+    lookup_errors: frozenset[str]
+
+
+def _snapshot_historical_index_audit_capabilities(
     port: object,
-    name: str,
-    *,
-    label: str,
-) -> Any | None:
-    """Resolve optional adapter methods without leaking hostile descriptor errors."""
-    try:
-        value = getattr(port, name, None)
-    except Exception:
-        raise HistoricalIndexAuditError(
-            f"{label} adapter capability lookup failed"
-        ) from None
-    return value if callable(value) else None
+) -> _HistoricalIndexAuditAdapterCapabilities:
+    """Resolve adapter markers and read capabilities once before any I/O."""
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    capability_names = (
+        "iter_file_entries",
+        "read_blob_entry",
+        "read_file_streaming_with_budget",
+        "iter_paths",
+        "read_file_streaming",
+        "read_file",
+    )
+    required_capabilities = {
+        "iter_file_entries",
+        "read_blob_entry",
+        "read_file_streaming_with_budget",
+    }
+    resolved: dict[str, Callable[..., Any] | None] = {}
+    lookup_errors: set[str] = set()
+    for name in capability_names:
+        try:
+            value = getattr(port, name, None)
+        except Exception:
+            if name in required_capabilities:
+                raise HistoricalIndexAuditError(
+                    "historical index audit adapter capability lookup failed"
+                ) from None
+            lookup_errors.add(name)
+            value = None
+        resolved[name] = value if callable(value) else None
+
+    if isinstance(port, GitHubGitDataPort) or marker_lookup_failed:
+        network_backed = True
+    elif any(value is True for value in marker_values):
+        network_backed = True
+    elif any(value is False for value in marker_values):
+        network_backed = False
+    else:
+        try:
+            branch_head_reader = getattr(port, "branch_head_with_budget", None)
+        except Exception:
+            network_backed = True
+        else:
+            network_backed = (
+                callable(branch_head_reader)
+                or resolved["read_file_streaming_with_budget"] is not None
+                or resolved["iter_file_entries"] is not None
+                or resolved["read_blob_entry"] is not None
+            )
+
+    return _HistoricalIndexAuditAdapterCapabilities(
+        network_backed=network_backed,
+        iter_file_entries=resolved["iter_file_entries"],
+        read_blob_entry=resolved["read_blob_entry"],
+        read_file_streaming_with_budget=resolved["read_file_streaming_with_budget"],
+        iter_paths=resolved["iter_paths"],
+        read_file_streaming=resolved["read_file_streaming"],
+        read_file=resolved["read_file"],
+        lookup_errors=frozenset(lookup_errors),
+    )
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -245,7 +274,7 @@ def _is_safe_exact_inventory_path(path: object, prefix: str) -> bool:
 
 
 def _iter_exact_files(
-    port: HistoricalIndexAuditPort,
+    capabilities: _HistoricalIndexAuditAdapterCapabilities,
     commit_sha: str,
     prefix: str,
     *,
@@ -255,10 +284,19 @@ def _iter_exact_files(
     network_backed: bool,
     before_read: Callable[[str, int | None], None] | None = None,
 ) -> Iterator[tuple[str, bytes]]:
-    entry_iterator = _callable_capability(port, "iter_file_entries", label=label)
-    blob_reader = _callable_capability(port, "read_blob_entry", label=label)
+    entry_iterator = capabilities.iter_file_entries
+    blob_reader = capabilities.read_blob_entry
     has_iterator = entry_iterator is not None
     has_reader = blob_reader is not None
+    if network_backed and not (
+        has_iterator
+        and has_reader
+        and capabilities.read_file_streaming_with_budget is not None
+    ):
+        raise HistoricalIndexAuditError(
+            f"{label} on a network-backed adapter requires iter_file_entries(), "
+            "read_blob_entry() and read_file_streaming_with_budget()"
+        )
     if has_iterator != has_reader:
         raise HistoricalIndexAuditError(
             f"{label} adapter exposes an incomplete exact Git blob-entry interface"
@@ -280,9 +318,6 @@ def _iter_exact_files(
                     tree_get_budget=tree_get_budget,
                 )
             for entry in entries:
-                # The adapter contract is exact: only canonical immutable
-                # GitBlobEntry descriptors may cross the blob-read boundary.
-                # Reject subclasses before attribute access.
                 if type(entry) is not GitBlobEntry:
                     raise HistoricalIndexAuditError(
                         f"{label} iterator returned a non-canonical GitBlobEntry descriptor"
@@ -338,34 +373,34 @@ def _iter_exact_files(
             f"{label} on a network-backed adapter requires iter_file_entries() "
             "and read_blob_entry() with the shared Tree GET budget"
         )
-    iterator = _callable_capability(port, "iter_paths", label=label)
+    if "iter_paths" in capabilities.lookup_errors:
+        raise HistoricalIndexAuditError(
+            f"{label} adapter capability lookup failed"
+        ) from None
+    iterator = capabilities.iter_paths
     if iterator is None:
         raise HistoricalIndexAuditError(
             f"{label} requires exact-commit iter_paths() or Git blob-entry streaming"
         )
-    budgeted_reader = _callable_capability(
-        port,
-        "read_file_streaming_with_budget",
-        label=label,
-    )
+    budgeted_reader = capabilities.read_file_streaming_with_budget
     if budgeted_reader is not None:
-        if network_backed:
-            reader = lambda commit, path: budgeted_reader(
-                commit,
-                path,
-                tree_get_budget=tree_get_budget,
-                request_budget=request_budget,
-            )
-        else:
-            reader = lambda commit, path: budgeted_reader(
-                commit,
-                path,
-                tree_get_budget=tree_get_budget,
-            )
+        reader = lambda commit, path: budgeted_reader(
+            commit,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
     else:
-        reader = _callable_capability(port, "read_file_streaming", label=label)
+        if "read_file_streaming" in capabilities.lookup_errors:
+            raise HistoricalIndexAuditError(
+                f"{label} adapter capability lookup failed"
+            ) from None
+        reader = capabilities.read_file_streaming
         if reader is None:
-            reader = _callable_capability(port, "read_file", label=label)
+            if "read_file" in capabilities.lookup_errors:
+                raise HistoricalIndexAuditError(
+                    f"{label} adapter capability lookup failed"
+                ) from None
+            reader = capabilities.read_file
         if reader is None:
             raise HistoricalIndexAuditError(
                 f"{label} adapter does not expose a callable exact-file reader"
@@ -834,7 +869,7 @@ def _lineage_trees(
 
 
 def _read_exact(
-    port: HistoricalIndexAuditPort,
+    capabilities: _HistoricalIndexAuditAdapterCapabilities,
     commit_sha: str,
     path: str,
     *,
@@ -842,13 +877,9 @@ def _read_exact(
     request_budget: GitHubGetRequestBudget,
     network_backed: bool,
 ) -> bytes | None:
-    budgeted_reader = _callable_capability(
-        port,
-        "read_file_streaming_with_budget",
-        label="historical exact-commit root-anchor read",
-    )
+    budgeted_reader = capabilities.read_file_streaming_with_budget
     try:
-        if callable(budgeted_reader):
+        if budgeted_reader is not None:
             if network_backed:
                 raw = budgeted_reader(
                     commit_sha,
@@ -868,17 +899,17 @@ def _read_exact(
                     "network-backed historical root-anchor reads require "
                     "read_file_streaming_with_budget()"
                 )
-            reader = _callable_capability(
-                port,
-                "read_file_streaming",
-                label="historical exact-commit root-anchor read",
-            )
+            if "read_file_streaming" in capabilities.lookup_errors:
+                raise HistoricalIndexAuditError(
+                    "historical exact-commit root-anchor adapter capability lookup failed"
+                ) from None
+            reader = capabilities.read_file_streaming
             if reader is None:
-                reader = _callable_capability(
-                    port,
-                    "read_file",
-                    label="historical exact-commit root-anchor read",
-                )
+                if "read_file" in capabilities.lookup_errors:
+                    raise HistoricalIndexAuditError(
+                        "historical exact-commit root-anchor adapter capability lookup failed"
+                    ) from None
+                reader = capabilities.read_file
             if reader is None:
                 raise HistoricalIndexAuditError(
                     "historical exact-commit root-anchor adapter does not expose a callable reader"
@@ -893,15 +924,13 @@ def _read_exact(
     except HistoricalIndexAuditError:
         raise
     except Exception:
-        # Keep Git-data transport and shared-budget failures inside the public
-        # read-only historical-audit error boundary.
         raise HistoricalIndexAuditError(
             "historical exact-commit root-anchor read failed"
         ) from None
 
 
 def _verify_current_root_anchors(
-    port: HistoricalIndexAuditPort,
+    capabilities: _HistoricalIndexAuditAdapterCapabilities,
     commit_sha: str,
     connection: sqlite3.Connection,
     *,
@@ -910,7 +939,7 @@ def _verify_current_root_anchors(
     network_backed: bool,
 ) -> None:
     catalogue_raw = _read_exact(
-        port,
+        capabilities,
         commit_sha,
         CATALOGUE_V2_PATH,
         tree_get_budget=tree_get_budget,
@@ -982,7 +1011,7 @@ def _verify_current_root_anchors(
                 )
 
     event_head_raw = _read_exact(
-        port,
+        capabilities,
         commit_sha,
         EVENT_LEDGER_HEAD_PATH,
         tree_get_budget=tree_get_budget,
@@ -1076,7 +1105,7 @@ def _verify_current_root_anchors(
 
         if event_head["event_count"] > 0:
             event_root_raw = _read_exact(
-                port,
+                capabilities,
                 commit_sha,
                 root_path,
                 tree_get_budget=tree_get_budget,
@@ -1163,7 +1192,7 @@ def _verify_current_root_anchors(
                 )
 
     lineage_head_raw = _read_exact(
-        port,
+        capabilities,
         commit_sha,
         FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         tree_get_budget=tree_get_budget,
@@ -1245,24 +1274,21 @@ def audit_historical_index_nodes(
             "historical GitHub GET limit is outside its configured bound"
         )
 
-    network_backed = _is_network_backed_port(port)
-    has_entry_iterator = _callable_capability(
-        port, "iter_file_entries", label="historical index audit"
-    ) is not None
-    has_blob_reader = _callable_capability(
-        port, "read_blob_entry", label="historical index audit"
-    ) is not None
-    has_budgeted_reader = _callable_capability(
-        port, "read_file_streaming_with_budget", label="historical index audit"
-    ) is not None
-    if has_entry_iterator != has_blob_reader:
-        raise HistoricalIndexAuditError(
-            "historical index audit adapter exposes an incomplete exact Git blob-entry interface"
-        )
-    if network_backed and not (has_entry_iterator and has_blob_reader and has_budgeted_reader):
+    adapter_capabilities = _snapshot_historical_index_audit_capabilities(port)
+    network_backed = adapter_capabilities.network_backed
+    has_entry_iterator = adapter_capabilities.iter_file_entries is not None
+    has_blob_reader = adapter_capabilities.read_blob_entry is not None
+    has_budgeted_reader = adapter_capabilities.read_file_streaming_with_budget is not None
+    if network_backed and not (
+        has_entry_iterator and has_blob_reader and has_budgeted_reader
+    ):
         raise HistoricalIndexAuditError(
             "network-backed historical index audit requires iter_file_entries(), "
             "read_blob_entry() and read_file_streaming_with_budget()"
+        )
+    if has_entry_iterator != has_blob_reader:
+        raise HistoricalIndexAuditError(
+            "historical index audit adapter exposes an incomplete exact Git blob-entry interface"
         )
 
     if (shared_tree_get_budget is None) != (shared_api_get_budget is None):
@@ -1417,7 +1443,7 @@ def audit_historical_index_nodes(
                 for namespace, prefix, allow_flat, allow_sharded, allow_two_level_sharded in node_scans:
                     try:
                         for node_path, raw in _iter_exact_files(
-                            port,
+                            adapter_capabilities,
                             commit_sha,
                             prefix,
                             label=f"{namespace} node inventory",
@@ -1491,7 +1517,7 @@ def audit_historical_index_nodes(
                 for category, prefix, root_type, family, allow_flat, allow_sharded, allow_two_level_sharded in root_scans:
                     try:
                         for root_path, raw in _iter_exact_files(
-                            port,
+                            adapter_capabilities,
                             commit_sha,
                             prefix,
                             label=f"{category} root inventory",
@@ -1586,7 +1612,7 @@ def audit_historical_index_nodes(
                 connection.commit()
 
                 _verify_current_root_anchors(
-                    port,
+                    adapter_capabilities,
                     commit_sha,
                     connection,
                     tree_get_budget=tree_get_budget,
