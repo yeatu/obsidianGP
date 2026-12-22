@@ -70,12 +70,12 @@ class EntityRegistryStreamAudit:
         return len(self._relations)
 
     def contains_entity(self, entity_id: str) -> bool:
-        """Return whether this stable Entity ID appeared earlier in the streamed Knowledge history."""
-        return entity_id in self._entity_ids
+        """Return whether this exact builtin Entity ID appeared in earlier Knowledge history."""
+        return type(entity_id) is str and entity_id in self._entity_ids
 
     def contains_relation(self, relation_id: str) -> bool:
-        """Return whether this stable Relation ID appeared earlier in the streamed Knowledge history."""
-        return relation_id in self._relation_ids
+        """Return whether this exact builtin Relation ID appeared in earlier Knowledge history."""
+        return type(relation_id) is str and relation_id in self._relation_ids
 
     def add_knowledge_record(self, record: Mapping[str, Any]) -> None:
         """Validate and retain only registry metadata from one Knowledge record."""
