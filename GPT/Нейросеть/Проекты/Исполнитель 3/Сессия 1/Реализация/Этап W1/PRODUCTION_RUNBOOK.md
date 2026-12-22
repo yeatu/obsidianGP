@@ -275,3 +275,15 @@ This addendum supersedes the older PR #1640 SHA/status snapshots above.
 - No production setting, source Vault, Memory state, Issue or comment was changed. The new commit is test-only; the worker remains subject to its existing runtime gate.
 
 Current W1 pilot candidate remains [PR #1701](https://github.com/yeatu/obsidianGP/pull/1701), exact HEAD `d5978a5bd14e1efc7083013a6f35371d8f814f0a`. Its ten combined W1/E2/B1/Producer/benchmark checks are queued or pending. PR-event `real-materials-pilot` remains skipped; the manual canonical-main, exact-source-SHA read-only pilot has not been run on the integrated candidate. Do not treat skipped, queued or pending jobs as passes.
+
+
+## W1 REST input hardening restack — 22 December 2026
+
+The W1 GitHub REST client input boundary is now carried on the current main base in [PR #1883](https://github.com/yeatu/obsidianGP/pull/1883), exact HEAD `aaee057aa2676433062bdf845896718e6b0526f0`.
+
+- Issue IDs must be exact positive built-in integers within the signed 64-bit range before URL formatting or REST calls.
+- The same preflight applies to `get_issue`, `list_comments` and `create_comment`.
+- Connection identity rejects hostile string subclasses; comment bodies are bounded to 60 KiB UTF-8 before request construction and reject malformed Unicode.
+- Exact-head Web-adapter fixture [#51037428694](https://github.com/yeatu/obsidianGP/actions/runs/51037428694), W1 synthetic round-trip [#51037428567](https://github.com/yeatu/obsidianGP/actions/runs/51037428567), and read-only pilot harness [#51037428581](https://github.com/yeatu/obsidianGP/actions/runs/51037428581) are **QUEUED**. The actual `real-materials-pilot` execution remains skipped for the PR event; harness completion does not imply live-source acceptance.
+- This is REST-client input validation only. It does not submit a live Issue/comment, activate the worker, change production settings, or implement Gateway.
+- Old #1607 is closed as superseded by #1883. Its earlier green checks are historical and do not transfer to the new exact head.
