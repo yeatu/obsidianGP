@@ -187,11 +187,28 @@ def _schema() -> dict[str, Any]:
     return value
 
 
+def _reject_non_finite_json_constant(token: str) -> None:
+    raise MemoryWriteRequestError(
+        f"JSON input contains a non-standard numeric constant: {token}"
+    )
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise MemoryWriteRequestError(
+            "JSON input contains a non-finite floating-point number"
+        )
+    return value
+
+
 def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
     try:
         value = json.loads(
             raw.decode("utf-8", errors="strict"),
             object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=_reject_non_finite_json_constant,
+            parse_float=_parse_finite_json_float,
         )
     except MemoryWriteRequestError:
         raise
@@ -339,6 +356,8 @@ def process_write_request(
                 entries = json.loads(
                     payload.decode("utf-8", errors="strict"),
                     object_pairs_hook=_reject_duplicate_pairs,
+                    parse_constant=_reject_non_finite_json_constant,
+                    parse_float=_parse_finite_json_float,
                 )
             except MemoryWriteRequestError:
                 raise
