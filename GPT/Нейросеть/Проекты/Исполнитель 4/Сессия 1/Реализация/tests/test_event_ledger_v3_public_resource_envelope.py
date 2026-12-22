@@ -47,6 +47,7 @@ class StreamingPublicAuditPort:
         "_invocation_budget",
         "_invocation_api_budget",
         "_walk_budgets",
+        "_exact_read_budgets",
         "_active_entries",
         "_max_active_entries",
         "_entry_scan_count",
@@ -62,6 +63,7 @@ class StreamingPublicAuditPort:
         self._invocation_budget: GitTreeRequestBudget | None = None
         self._invocation_api_budget: GitHubGetRequestBudget | None = None
         self._walk_budgets: dict[str, GitTreeRequestBudget] = {}
+        self._exact_read_budgets: dict[str, list[GitTreeRequestBudget]] = {}
         self._active_entries = 0
         self._max_active_entries = 0
         self._entry_scan_count = 0
@@ -115,6 +117,7 @@ class StreamingPublicAuditPort:
         self._bind_budget(tree_get_budget)
         if request_budget is not self._invocation_api_budget:
             raise AssertionError("public Auditor exact reads did not reuse the invocation API budget")
+        self._exact_read_budgets.setdefault(path, []).append(tree_get_budget)
         self._exact_read_count += 1
         return self._files.get(path)
 
@@ -328,11 +331,43 @@ def _measure_public_audit(chunk_count: int) -> PublicAuditMeasurement:
     assert port._invocation_budget is not None
     assert port._invocation_budget.limit == MAX_V3_PAYLOAD_AUDIT_TREE_GETS
     assert port._invocation_budget.used == 0
+    descriptor_prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    interaction_prefix = "memory/v1/interactions/chunks/"
+    artifact_prefix = "memory/v1/artifacts/chunks/"
     assert set(port._walk_budgets) == {
-        "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
-        "memory/v1/interactions/chunks/",
-        "memory/v1/artifacts/chunks/",
+        descriptor_prefix,
+        interaction_prefix,
+        artifact_prefix,
     }
+    # Exact-path descriptor resolution must consume the descriptor namespace
+    # child, not the broad bootstrap Tree budget. Manifest chunk reads must
+    # likewise consume only their own namespace child.
+    descriptor_exact_paths = [
+        path for path in port._exact_read_budgets
+        if path.startswith(descriptor_prefix)
+    ]
+    interaction_exact_paths = [
+        path for path in port._exact_read_budgets
+        if path.startswith(interaction_prefix)
+    ]
+    assert descriptor_exact_paths
+    assert interaction_exact_paths
+    assert all(
+        budget is port._walk_budgets[descriptor_prefix]
+        for path in descriptor_exact_paths
+        for budget in port._exact_read_budgets[path]
+    )
+    assert all(
+        budget is port._walk_budgets[interaction_prefix]
+        for path in interaction_exact_paths
+        for budget in port._exact_read_budgets[path]
+    )
+    assert all(
+        budget is port._invocation_budget
+        for path, budgets in port._exact_read_budgets.items()
+        if not path.startswith((descriptor_prefix, interaction_prefix, artifact_prefix))
+        for budget in budgets
+    )
     expected_limits = {
         "memory/v1/ledger/v3/payload-chunk-locations/sha256/":
             MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
