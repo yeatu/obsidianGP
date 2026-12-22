@@ -562,7 +562,13 @@ class EventLedgerIndexPair:
         file_reader = None
         if tree_get_budget is None and not network_backed:
             if read_path_streaming:
-                streaming_reader = read_port_capability("read_file_streaming")
+                # The local streaming method is optional even when the caller
+                # requests streaming-compatible reads. Fall back to the exact
+                # commit reader if its dynamic descriptor is unavailable.
+                try:
+                    streaming_reader = read_port_capability("read_file_streaming")
+                except EventLedgerIndexError:
+                    streaming_reader = None
             if not callable(streaming_reader):
                 file_reader = read_port_capability("read_file")
 
@@ -1338,17 +1344,27 @@ def prepare_event_ledger_commit(
                     raise EventLedgerIndexError(
                         "network-backed facet-assignment sidecar reads require linked Tree/API GET budgets"
                     )
-                sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+                try:
+                    sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+                except Exception:
+                    sidecar_reader = None
                 if not callable(sidecar_reader):
-                    sidecar_reader = getattr(exact_port, "read_file", None)
-                existing_sidecar_head = (
-                    sidecar_reader(
-                        expected_head_sha,
-                        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-                    )
-                    if callable(sidecar_reader)
-                    else None
-                )
+                    try:
+                        sidecar_reader = getattr(exact_port, "read_file", None)
+                    except Exception:
+                        sidecar_reader = None
+                if callable(sidecar_reader):
+                    try:
+                        existing_sidecar_head = sidecar_reader(
+                            expected_head_sha,
+                            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                        )
+                    except Exception:
+                        raise EventLedgerIndexError(
+                            "local facet-assignment sidecar exact read failed"
+                        ) from None
+                else:
+                    existing_sidecar_head = None
             if existing_sidecar_head is not None:
                 raise EventLedgerIndexError(
                     "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
