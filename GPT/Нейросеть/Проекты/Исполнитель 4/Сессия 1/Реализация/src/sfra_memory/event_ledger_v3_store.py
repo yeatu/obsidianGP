@@ -753,7 +753,7 @@ def append_record_v3(
     if type(target_type) is not str or not target_type or len(target_type) > 64:
         raise ValueError("target_type must be a non-empty bounded string")
     if record_kind == "knowledge_record":
-        knowledge_kind = supplied.get("record_kind")
+        knowledge_kind = record.get("record_kind")
         if type(knowledge_kind) is not str or not knowledge_kind or len(knowledge_kind) > 64:
             raise MemoryStoreError("candidate V3 Knowledge record_kind is missing or malformed")
         if knowledge_kind in {"entity", "relation"}:
