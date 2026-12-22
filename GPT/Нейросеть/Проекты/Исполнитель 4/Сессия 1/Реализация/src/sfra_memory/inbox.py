@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -44,6 +45,17 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _reject_non_finite_constant(token: str) -> None:
+    raise ValueError(f"rejection JSON contains a non-standard numeric constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("rejection JSON contains a non-finite floating-point number")
+    return value
+
+
 def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
     if path.is_symlink() or not path.is_file():
         raise InboxPlanError("rejection record must be a regular file")
@@ -54,11 +66,21 @@ def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
         value = json.loads(
             path.read_text(encoding="utf-8"),
             object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_finite_float,
         )
     except InboxPlanError:
         raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        raise InboxPlanError("rejection record is not valid UTF-8 JSON") from None
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        ValueError,
+    ):
+        raise InboxPlanError(
+            "rejection record is not valid UTF-8 JSON or exceeds parser bounds"
+        ) from None
     if not isinstance(value, dict):
         raise InboxPlanError("rejection record must be a JSON object")
     expected_fields = {
