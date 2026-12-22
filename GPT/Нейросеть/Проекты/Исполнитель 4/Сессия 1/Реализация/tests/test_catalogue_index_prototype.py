@@ -2750,3 +2750,50 @@ def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
     assert api_budget.used == api_used_before
     assert tree_budget.used == tree_used_before
 
+
+
+
+def test_persisted_tree_rejects_cyclic_local_budget_chain_before_any_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.github_gitdata import GitTreeRequestBudget
+
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader()
+    port.network_backed = False
+    tree_budget = GitTreeRequestBudget(limit=5)
+    tree_budget.parent = tree_budget
+
+    def read_budgeted(
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ) -> bytes | None:
+        tree_get_budget.consume()
+        port.calls.append((commit_sha, path))
+        return port.read_file(commit_sha, path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+
+    with pytest.raises(CatalogueIndexError, match="Git tree budget chain contains a cycle"):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered.root,
+            leaf_capacity=ordered.leaf_capacity,
+            fanout=ordered.fanout,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+        )
+
+    assert port.calls == []
+    assert tree_budget.used == 0
