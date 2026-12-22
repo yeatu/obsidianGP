@@ -5421,3 +5421,56 @@ def test_record_writers_avoid_caller_controlled_instance_class_hooks(
     assert all(type(key) is str for key in hostile_record.lookups)
     assert port.commits == 1
 
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v1_writer_malformed_network_markers_cannot_select_local_unbudgeted_path(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.branch_head_calls = 0
+            self.read_calls: list[tuple[str, str]] = []
+            self.commit_calls = 0
+
+        def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+            self.branch_head_calls += 1
+            return HEAD_1
+
+        def read_file(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return None
+
+        def commit_files(self, *args, **kwargs):
+            self.commit_calls += 1
+            raise AssertionError("a malformed network marker must fail before commit")
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed V1 writes require budget-aware branch-head and exact-path readers",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-malformed-network-marker",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T11:20:00Z",
+            target_type="interaction",
+        )
+
+    assert port.branch_head_calls == 0
+    assert port.read_calls == []
+    assert port.commit_calls == 0
