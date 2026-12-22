@@ -1,9 +1,11 @@
 """Candidate-only atomic Store append integration for EventLedger v3.
 
-This module deliberately supports only interaction and computation-artifact
-records. It leaves the existing v1 Store and candidate v2 writer unchanged.
-A populated v2 EventLedger is read-only to this writer: no implicit migration
-or reinterpretation is attempted.
+This module supports generic Knowledge notes, Interactions and Computation
+Artifacts. Entity/Relation writes remain disabled until exact-commit Registry
+revision validation is integrated; FacetAssignments remain disabled until
+their lineage sidecar is updated atomically. The existing v1 Store and
+candidate v2 writer are unchanged. A populated v2 EventLedger is read-only to
+this writer: no implicit migration or reinterpretation is attempted.
 """
 from __future__ import annotations
 
