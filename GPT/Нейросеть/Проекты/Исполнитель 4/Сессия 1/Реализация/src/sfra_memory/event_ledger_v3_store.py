@@ -762,10 +762,9 @@ def append_record_v3(
             raise MemoryStoreError(
                 "candidate V3 Entity/Relation writes require exact-commit Registry revision validation and are not enabled in the generic Knowledge writer"
             )
-        if target_type != knowledge_kind:
-            raise ValueError(
-                f"knowledge_record events require target_type={knowledge_kind!r}"
-            )
+        # For generic Knowledge, target_type identifies the indexed target
+        # (for example document/node/passage); it is distinct from the
+        # record_kind that selects the Knowledge payload schema.
     elif target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
     if not isinstance(created_at, str):
