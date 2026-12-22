@@ -396,6 +396,15 @@ def budgeted_iter_paths(port, commit_sha, prefix=MEMORY_ROOT, *, budgets=None):
     )
 
 
+def budgeted_tree_index(port, commit_sha, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port._tree_index(
+        commit_sha,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
