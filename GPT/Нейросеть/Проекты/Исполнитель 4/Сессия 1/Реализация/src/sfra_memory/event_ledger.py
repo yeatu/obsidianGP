@@ -265,10 +265,14 @@ def _validate_facet_assignment_registry_target(
         raise EventLedgerStreamAuditError("facet assignment target is malformed")
     target_type = target.get("target_type")
     target_id = target.get("target_id")
-    if type(target_type) is not str or target_type not in {"entity", "relation"}:
+    if type(target_type) is not str:
         raise EventLedgerStreamAuditError("facet assignment target type is malformed")
     if type(target_id) is not str:
         raise EventLedgerStreamAuditError("facet assignment target identity is malformed")
+    # Entity/Relation are the Registry-backed target kinds. Other target kinds
+    # (for example, artifact) are validated by the exact event-time assignment
+    # schema and taxonomy before this membership guard runs; they have no
+    # Entity Registry entry to require.
     if target_type == "entity" and not entity_registry.contains_entity(target_id):
         raise EventLedgerStreamAuditError(
             "facet assignment entity target is missing from prior Entity Registry events"
