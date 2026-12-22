@@ -2593,7 +2593,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             # string values, including potentially hostile str subclasses.
             if scope_count > _MAX_FACET_APPLIES_TO_SCOPES:
                 raise FacetValidationError(
-                    f"facet {facet_id} applies_to exceeds the configured item-count limit"
+                    f"facet {facet_id} applies_to exceeds the configured applies_to scope-count limit"
                 )
             for scope_index in range(scope_count):
                 scope = list.__getitem__(raw_scopes, scope_index)
