@@ -1279,7 +1279,7 @@ class MemoryStore:
         record: dict[str, Any],
         *,
         validate_facet_semantics: bool = True,
-    ) -> None:
+    ) -> Draft202012Validator:
         path = f"{MEMORY_ROOT}schemas/{schema_name}"
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         raw_schema = (
@@ -1292,12 +1292,14 @@ class MemoryStore:
         schema = self._json_object(raw_schema, schema_name)
         try:
             Draft202012Validator.check_schema(schema)
-            Draft202012Validator(schema, format_checker=FormatChecker()).validate(record)
-        except (SchemaError, ValidationError, TypeError, ValueError) as exc:
+            validator = Draft202012Validator(schema, format_checker=FormatChecker())
+            validator.validate(record)
+        except (SchemaError, ValidationError, TypeError, ValueError, RecursionError) as exc:
             # Do not echo record values or potentially sensitive content.
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
             self._validate_facet_assignment(head, record)
+        return validator
 
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
         streaming_reader = getattr(self.port, "read_file_streaming", None)
