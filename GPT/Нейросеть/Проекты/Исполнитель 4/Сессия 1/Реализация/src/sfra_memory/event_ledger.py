@@ -1166,14 +1166,42 @@ def _prepare_payload_chunk_refs(
             raise EventLedgerIndexError(
                 "payload chunk reuse requires the exact linked Tree/API GET budget pair"
             )
-        streaming_reader = (
-            getattr(read_port, "read_file_streaming", None)
-            if read_port is not None
-            else None
-        )
-        read_exact = streaming_reader if callable(streaming_reader) else (
-            read_port.read_file if read_port is not None else None
-        )
+        # Both ordinary readers are optional on explicitly local adapters.
+        # A failing streaming descriptor must not prevent the exact-file fallback.
+        try:
+            streaming_reader = (
+                getattr(read_port, "read_file_streaming", None)
+                if read_port is not None
+                else None
+            )
+        except Exception:
+            streaming_reader = None
+        if callable(streaming_reader):
+            selected_reader = streaming_reader
+        else:
+            try:
+                selected_reader = (
+                    getattr(read_port, "read_file", None)
+                    if read_port is not None
+                    else None
+                )
+            except Exception:
+                selected_reader = None
+
+        if callable(selected_reader):
+            def read_exact(exact_commit_sha: str, exact_path: str) -> bytes | None:
+                if exact_commit_sha != expected_head_sha:
+                    raise EventLedgerIndexError(
+                        "payload chunk reuse attempted to leave the exact EventLedger commit"
+                    )
+                try:
+                    return selected_reader(exact_commit_sha, exact_path)
+                except Exception:
+                    raise EventLedgerIndexError(
+                        "payload chunk reuse exact-path read failed"
+                    ) from None
+        else:
+            read_exact = None
     running_hash = hashlib.sha256()
     transcript_bytes = bytearray() if namespace == "interactions" else None
     observed_total = 0
