@@ -427,6 +427,28 @@ class _VisibleSemanticHTMLParser(HTMLParser):
             for name, value in attrs
             if type(name) is str and name.casefold() == "style"
         ]
+        hidden_presentation = any(
+            (
+                name.casefold() == "display"
+                and type(value) is str
+                and value.strip().casefold() == "none"
+            )
+            or (
+                name.casefold() == "visibility"
+                and type(value) is str
+                and value.strip().casefold() in {"hidden", "collapse"}
+            )
+            or (
+                name.casefold() == "opacity"
+                and type(value) is str
+                and re.fullmatch(
+                    r"(?:0+(?:\\.0*)?|\\.0+)(?:%)?",
+                    value.strip().casefold(),
+                ) is not None
+            )
+            for name, value in attrs
+            if type(name) is str
+        )
         hidden_style = False
         for style_value in style_values:
             if type(style_value) is not str:
@@ -490,6 +512,7 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         hidden_element = (
             "hidden" in attribute_values
             or hidden_style
+            or hidden_presentation
             or (tag == "dialog" and "open" not in attribute_values)
         )
         void_element = tag in {
