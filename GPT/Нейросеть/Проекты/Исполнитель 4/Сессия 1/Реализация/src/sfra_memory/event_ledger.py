@@ -2266,6 +2266,7 @@ def audit_event_ledger_stream(
     iter_paths_capability = (
         read_port_capability("iter_paths")
         if capture_inventory_capabilities
+        and not callable(entry_iterator_capability)
         else None
     )
     read_exact_file_legacy = (
