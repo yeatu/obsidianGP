@@ -1060,6 +1060,19 @@ def test_gitdata_budgeted_tree_diff_forwards_shared_api_budget(monkeypatch):
     ) == 8
 
 
+def test_gitdata_prefix_iterator_rejects_missing_api_budget_before_http(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(
+        ValueError,
+        match="request_budget is required for exact prefix traversal",
+    ):
+        list(port.iter_file_entries(fake.branch_head, "memory/v1/"))
+
+    assert fake.calls == []
+
+
 def test_gitdata_prefix_iterator_rejects_incomplete_api_budget_before_http(monkeypatch):
     import sfra_memory.github_gitdata as module
 
@@ -2954,8 +2967,12 @@ def test_gitdata_prefix_iterator_snapshots_hostile_prefix_and_commit_sha(monkeyp
     port = make_port(monkeypatch, fake)
     seen = []
 
-    def commit_tree(commit_sha):
+    api_budget = GitHubGetRequestBudget(limit=5)
+    tree_budget = GitTreeRequestBudget(limit=5, parent=api_budget)
+
+    def commit_tree(commit_sha, *, request_budget):
         assert type(commit_sha) is str
+        assert request_budget is api_budget
         seen.append(commit_sha)
         return fake.initial_tree
 
@@ -2966,9 +2983,13 @@ def test_gitdata_prefix_iterator_snapshots_hostile_prefix_and_commit_sha(monkeyp
         port.iter_file_entries(
             HostileString(fake.branch_head),
             HostileString("memory/v1/"),
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
         )
     ) == []
     assert seen == [fake.branch_head]
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
 
 
 def test_gitdata_commit_snapshots_branch_head_message_and_update_paths(monkeypatch):
