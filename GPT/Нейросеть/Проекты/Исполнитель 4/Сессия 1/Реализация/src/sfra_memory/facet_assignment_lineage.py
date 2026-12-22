@@ -1036,9 +1036,14 @@ def validate_cardinality_one_assignment(
             raise FacetAssignmentLineageError(
                 "cardinality review successor object is invalid"
             )
-        _require_sha256(child.get("assignment_id"), "cardinality successor assignment ID")
+        child_id = child.get("assignment_id")
+        _require_sha256(child_id, "cardinality successor assignment ID")
+        indexed_successor = index.get_assignment_reference(child_id)
         if (
-            predecessor_assignment.get("state") != "proposed"
+            indexed_successor is None
+            or indexed_successor.assignment_sha256 != successor.assignment_sha256
+            or indexed_successor.sequence != successor.sequence
+            or predecessor_assignment.get("state") != "proposed"
             or child.get("supersedes") != predecessor_id
             or child.get("state") not in _REVIEWED_STATES
             or _assignment_cardinality_group_key(child) != group_key
@@ -1094,8 +1099,11 @@ def validate_cardinality_one_assignment(
     # The first representative was rejected/superseded. There may still be
     # another active same-value proposal in the group, so inspect the bounded
     # sequence index and apply each immutable review edge before deciding.
-    group_assignments: list[tuple[FacetAssignmentLineageReference, Mapping[str, Any]]] = []
+    group_assignments: list[
+        tuple[FacetAssignmentLineageReference, Mapping[str, Any]]
+    ] = []
     observed_sequences: set[int] = set()
+    representative_found = False
     for sequence_key, reference_sha in index.iter_assignment_sequence_items():
         reference = index.read_reference(reference_sha)
         if sequence_key != facet_assignment_sequence_key(reference.sequence):
@@ -1114,7 +1122,18 @@ def validate_cardinality_one_assignment(
         _require_sha256(prior_id, "cardinality history assignment ID")
         if _assignment_cardinality_group_key(prior) != group_key:
             continue
+        if reference.assignment_sha256 == representative.assignment_sha256:
+            representative_found = True
         group_assignments.append((reference, prior))
+
+    if len(observed_sequences) != index.assignment_event_count:
+        raise FacetAssignmentLineageError(
+            "cardinality assignment history does not match the lineage sequence count"
+        )
+    if not representative_found:
+        raise FacetAssignmentLineageError(
+            "cardinality group representative is absent from its assignment history"
+        )
 
     active_values: list[tuple[str, Any]] = []
     for reference, prior in group_assignments:
