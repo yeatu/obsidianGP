@@ -1080,9 +1080,8 @@ def test_network_backed_audit_bounds_path_inventory_during_streaming(monkeypatch
         MemoryAuditError,
         match="configured path inventory limit",
     ):
-        MemoryAuditor(port).audit(
+        MemoryAuditor(port, max_api_gets=20).audit(
             commit_sha=commit_sha,
-            max_api_gets=20,
         )
 
     assert port.yielded_entries == 3
