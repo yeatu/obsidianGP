@@ -1357,8 +1357,6 @@ class MemoryStore:
             )
         try:
             raw = reader(head, path)
-        except MemoryStoreError:
-            raise
         except Exception:
             raise MemoryStoreError("GitData adapter exact-path read failed") from None
         return self._require_exact_adapter_bytes(raw)
@@ -1439,8 +1437,6 @@ class MemoryStore:
         if streaming_reader is not None:
             try:
                 raw = streaming_reader(head, path)
-            except MemoryStoreError:
-                raise
             except Exception:
                 raise MemoryStoreError(
                     "candidate exact-path read failed"
