@@ -1051,10 +1051,10 @@ def test_multiline_markdown_code_spans_remain_semantically_visible_and_escape_li
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     raw_text = (
         "Visible before.\n"
-        "\`literal code starts\n"
+        "`literal code starts\n"
         "<script>multiline-code-evidence-token</script>\n"
         "[code link](https://example.test/multiline-code-destination)\n"
-        "and ends\` visible after."
+        "and ends` visible after."
     )
 
     visible = project(raw_text).casefold()
@@ -1068,10 +1068,10 @@ def test_multiline_markdown_code_spans_cannot_supply_structural_heading_or_task_
     bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
     raw_text = (
         "Visible opening.\n"
-        "\`code span starts\n"
+        "`code span starts\n"
         "## Hidden code heading\n"
         "- [ ] hidden code task\n"
-        "and ends\`\n"
+        "and ends`\n"
         "## Visible heading\n"
         "- [ ] visible task"
     )
