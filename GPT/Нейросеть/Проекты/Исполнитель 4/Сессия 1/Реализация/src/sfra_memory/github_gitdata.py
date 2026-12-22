@@ -2234,6 +2234,12 @@ def is_network_backed_gitdata_port(
     if issubclass(type(port), GitHubGitDataPort):
         return True
 
+    if (
+        type(marker_lookup_failed) is not bool
+        or type(capability_lookup_failed) is not bool
+    ):
+        return True
+
     if marker_values is None:
         captured_markers: list[object] = []
         for marker in ("network_backed", "is_network_backed"):
@@ -2243,6 +2249,8 @@ def is_network_backed_gitdata_port(
                 marker_lookup_failed = True
                 break
         marker_values = tuple(captured_markers)
+    elif type(marker_values) is not tuple or len(marker_values) != 2:
+        return True
 
     if marker_lookup_failed:
         return True
@@ -2267,6 +2275,8 @@ def is_network_backed_gitdata_port(
                 capability_lookup_failed = True
                 break
         capability_values = tuple(captured_capabilities)
+    elif type(capability_values) is not tuple or len(capability_values) != 4:
+        return True
 
     if capability_lookup_failed:
         return True
