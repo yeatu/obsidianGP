@@ -2262,11 +2262,6 @@ def audit_event_ledger_stream(
         ) from None
 
     budgeted_exact_read = capability_snapshot["read_file_streaming_with_budget"]
-    read_exact_file_legacy = (
-        capability_snapshot["read_file_streaming"]
-        if callable(capability_snapshot["read_file_streaming"])
-        else capability_snapshot["read_file"]
-    )
     network_backed = is_network_backed_gitdata_port(
         port,
         marker_values=marker_values,
