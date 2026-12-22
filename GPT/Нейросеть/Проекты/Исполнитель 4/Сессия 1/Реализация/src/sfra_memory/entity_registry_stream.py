@@ -71,7 +71,7 @@ class EntityRegistryStreamAudit:
             raise EntityRegistryStreamAuditError(
                 "cannot append Entity Registry records after final validation"
             )
-        if isinstance(record, dict):
+        if issubclass(type(record), dict):
             # Parsed V1 EventLedger records are builtin dictionaries. Keep the
             # unrelated-Knowledge fast-skip without invoking caller overrides.
             record_kind_hint = None
@@ -85,7 +85,7 @@ class EntityRegistryStreamAudit:
                 # str-subclass key with a different hash can coexist beside
                 # the canonical key and normalize to a duplicate later.
                 for key, value in dict.items(record):
-                    if isinstance(key, str) and str.__eq__(key, "record_kind") is True:
+                    if issubclass(type(key), str) and str.__eq__(key, "record_kind") is True:
                         record_kind_key_count += 1
                         if type(key) is not str or record_kind_key_count > 1:
                             unsafe_record_kind_key = True
@@ -96,12 +96,12 @@ class EntityRegistryStreamAudit:
                     "knowledge record kind could not be read safely"
                 ) from None
             if not unsafe_record_kind_key:
-                if not isinstance(record_kind_hint, str):
+                if not issubclass(type(record_kind_hint), str):
                     return
                 record_kind_hint = str.__str__(record_kind_hint)
                 if record_kind_hint not in {"entity", "relation"}:
                     return
-        elif not isinstance(record, Mapping):
+        elif not issubclass(type(record), Mapping):
             raise EntityRegistryStreamAuditError(
                 "knowledge record kind could not be read safely"
             )
@@ -119,7 +119,7 @@ class EntityRegistryStreamAudit:
                 f"Entity Registry stream record is invalid: {exc}"
             ) from exc
         record_kind_hint = record.get("record_kind")
-        if not isinstance(record_kind_hint, str):
+        if not issubclass(type(record_kind_hint), str):
             return
         record_kind_hint = str.__str__(record_kind_hint)
         if record_kind_hint not in {"entity", "relation"}:
