@@ -2221,3 +2221,29 @@ def test_historical_audit_classification_does_not_read_untrusted_class_attribute
     assert callable(capabilities.read_blob_entry)
     assert callable(capabilities.read_file_streaming_with_budget)
 
+
+
+def test_historical_audit_preserves_explicit_local_port_without_instance_class_access() -> None:
+    delegate = populated_fixture()
+
+    class HostileLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    capabilities = (
+        historical_index_audit._snapshot_historical_index_audit_capabilities(
+            HostileLocalPort()
+        )
+    )
+
+    assert capabilities.network_backed is False
+    assert callable(capabilities.iter_paths)
+    assert callable(capabilities.read_file)
+    assert capabilities.iter_file_entries is None
+    assert capabilities.read_blob_entry is None
