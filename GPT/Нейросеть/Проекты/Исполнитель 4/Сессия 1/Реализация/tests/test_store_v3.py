@@ -3348,6 +3348,64 @@ def test_v3_store_normalizes_unreadable_candidate_write_capability_before_io():
     assert calls == []
     assert delegate.commits == 0
 
+def test_v3_local_append_skips_all_unused_network_getters_and_keeps_inventory_readers() -> None:
+    delegate = _candidate_port()
+
+    class ExplicitLocalPortWithUnavailableNetworkGetters:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.branch_budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("explicit local V3 append must skip budgeted reader")
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_budgeted_getter_reads += 1
+            raise AssertionError("explicit local V3 append must skip budgeted branch head")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise AssertionError("optional local streaming reader must fall back")
+
+        def branch_head(self, branch=BRANCH):
+            return delegate.branch_head(branch)
+
+        def read_file(self, commit_sha, exact_path):
+            return delegate.read_file(commit_sha, exact_path)
+
+        def iter_file_entries(self, *args, **kwargs):
+            return delegate.iter_file_entries(*args, **kwargs)
+
+        def read_blob_entry(self, *args, **kwargs):
+            return delegate.read_blob_entry(*args, **kwargs)
+
+        def commit_files(self, *args, **kwargs):
+            return delegate.commit_files(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithUnavailableNetworkGetters()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-local-skip-unused-network-getters", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.read_paths
+    assert delegate.budgeted_getter_reads == 0
+    assert delegate.branch_budgeted_getter_reads == 0
+    assert delegate.streaming_getter_reads == 1
+
+
 def test_v3_local_append_skips_unused_budgeted_getter_and_falls_back_from_streaming() -> None:
     delegate = _candidate_port()
 
