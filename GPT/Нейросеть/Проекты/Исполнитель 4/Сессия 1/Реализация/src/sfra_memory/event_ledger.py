@@ -2260,7 +2260,7 @@ def audit_event_ledger_stream(
     )
     blob_reader_capability = (
         read_port_capability("read_blob_entry")
-        if capture_inventory_capabilities
+        if capture_inventory_capabilities and callable(entry_iterator_capability)
         else None
     )
     iter_paths_capability = (
