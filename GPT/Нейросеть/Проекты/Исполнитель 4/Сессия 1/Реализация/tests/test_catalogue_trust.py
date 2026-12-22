@@ -2937,6 +2937,7 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         child_subject,
         {"knowledge_records": child_root},
         event_record_bytes=child_event_bytes,
+        event_payload_bytes=assignment_raw,
         include_empty_lineage=False,
     )
 
