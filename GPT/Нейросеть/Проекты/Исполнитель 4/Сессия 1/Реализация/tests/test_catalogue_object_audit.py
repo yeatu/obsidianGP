@@ -1281,6 +1281,8 @@ def test_catalogue_object_audit_json_parser_rejects_hostile_bytes_before_bool_le
 
 
 def test_catalogue_object_audit_strict_json_normalizes_deep_recursion_failures() -> None:
+    from sfra_memory.catalogue_object_audit import _strict_json_object
+
     nested = b"[" * 2_000 + b"0" + b"]" * 2_000
     raw = b'{"value":' + nested + b"}"
 
