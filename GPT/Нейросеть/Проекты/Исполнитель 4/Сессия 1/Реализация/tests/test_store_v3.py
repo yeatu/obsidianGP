@@ -51,6 +51,34 @@ from test_store import (
 )
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1_500 + b"0" + b"]" * 1_500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5_000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(b'{"value":1,"value":2}', id="duplicate-object-key"),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_v3_persisted_object_parser_normalizes_ambiguous_and_over_limit_json(
+    raw: bytes,
+) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="persisted object is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryStore._json_object(raw, "persisted object")
+
+
 def _candidate_port(port=None):
     candidate = make_v2_fake_port(port)
 
