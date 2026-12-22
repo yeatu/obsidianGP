@@ -685,10 +685,14 @@ def validate_facet_assignment(
         # Validate and compare only normalized builtin assignment values.
         # This is especially important for numeric subclasses whose equality
         # hooks must not execute in the cardinality-one scan.
-        assignment = _snapshot_effective_facet_assignments((assignment,))[0]
+        assignment = _snapshot_effective_facet_assignments(
+            (assignment,),
+            snapshot_transition_fields=True,
+        )[0]
         if issubclass(type(existing_assignments), Sequence):
             existing_assignments = _snapshot_effective_facet_assignments(
-                existing_assignments
+                existing_assignments,
+                snapshot_transition_fields=True,
             )
         else:
             iterator = iter(existing_assignments)
@@ -706,7 +710,8 @@ def validate_facet_assignment(
                     raise ValueError("existing facet assignments must contain mapping objects")
                 raw_existing.append(item)
             existing_assignments = _snapshot_effective_facet_assignments(
-                tuple(raw_existing)
+                tuple(raw_existing),
+                snapshot_transition_fields=True,
             )
     except ValueError as exc:
         raise FacetValidationError(str(exc)) from None
@@ -807,13 +812,31 @@ def validate_facet_assignment(
                 raise FacetValidationError("single-cardinality facet already has a different active value")
 
 
+def _snapshot_transition_nested_fields(
+    assignment: dict[str, Any],
+    label: str,
+) -> dict[str, Any]:
+    """Detach nested target/review JSON before transition provenance checks."""
+    for field in ("target", "review"):
+        nested = assignment.get(field)
+        if issubclass(type(nested), Mapping):
+            assignment[field] = _snapshot_facet_taxonomy_for_continuity(
+                nested,
+                label=f"{label}.{field}",
+            )
+    return assignment
+
+
 def _snapshot_transition_assignment(
     assignment: Mapping[str, Any],
     label: str,
 ) -> dict[str, Any]:
     """Detach one transition assignment before provenance or lineage reads."""
     try:
-        return _snapshot_effective_facet_assignments((assignment,))[0]
+        return _snapshot_effective_facet_assignments(
+            (assignment,),
+            snapshot_transition_fields=True,
+        )[0]
     except ValueError as exc:
         if issubclass(type(exc), FacetValidationError):
             raise
@@ -828,7 +851,10 @@ def _snapshot_transition_prior_assignments(
     """Take one bounded snapshot of prior assignments, including one-item lookahead."""
     try:
         if issubclass(type(existing_assignments), Sequence):
-            return _snapshot_effective_facet_assignments(existing_assignments)
+            return _snapshot_effective_facet_assignments(
+                existing_assignments,
+                snapshot_transition_fields=True,
+            )
 
         try:
             iterator = iter(existing_assignments)
@@ -851,9 +877,14 @@ def _snapshot_transition_prior_assignments(
                 )
             if not issubclass(type(item), Mapping):
                 raise ValueError("existing facet assignments must contain mapping objects")
-            observed.append(item)
+            observed.append(
+                _snapshot_effective_facet_assignments(
+                    (item,),
+                    snapshot_transition_fields=True,
+                )[0]
+            )
 
-        return _snapshot_effective_facet_assignments(tuple(observed))
+        return observed
     except ValueError as exc:
         if issubclass(type(exc), FacetValidationError):
             raise
@@ -1716,6 +1747,7 @@ def _snapshot_effective_facet_assignments(
     assignments: Any,
     *,
     normalize_values: bool = True,
+    snapshot_transition_fields: bool = False,
 ) -> list[Mapping[str, Any]]:
     """Take one bounded snapshot of caller-owned assignment sequences."""
     if (
@@ -1759,6 +1791,12 @@ def _snapshot_effective_facet_assignments(
                     mapping_guards.append((nested, tuple(dict.items(nested)), index))
                 else:
                     nested_mapping_size_guards.append((nested, nested_size, index))
+            elif canonical_key in {"target", "review"} and issubclass(type(nested), dict):
+                nested_size = dict.__len__(nested)
+                if nested_size <= _MAX_FACET_CONTINUITY_MAPPING_FIELDS:
+                    mapping_guards.append((nested, tuple(dict.items(nested)), index))
+                else:
+                    nested_mapping_size_guards.append((nested, nested_size, index))
 
     def preserve_builtin_mapping_guards(items: Sequence[Any]) -> None:
         # Capture every builtin assignment dict before reading any custom
@@ -1775,6 +1813,11 @@ def _snapshot_effective_facet_assignments(
             index,
             normalize_values=normalize_values,
         )
+        if snapshot_transition_fields:
+            normalized = _snapshot_transition_nested_fields(
+                normalized,
+                f"facet assignments[{index}]",
+            )
         snapshot.append(normalized)
 
     def verify_mapping_guards() -> None:
