@@ -1395,19 +1395,58 @@ class MemoryStore:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> bytes | None:
-        network_backed = is_network_backed_gitdata_port(self.port)
-        # Explicitly local adapters do not need a network-only budgeted reader
-        # unless a Tree/API budget pair was supplied and must be charged.
-        if (
-            tree_get_budget is not None
-            or request_budget is not None
-            or network_backed
-        ):
-            budgeted_reader = self._read_port_capability(
+        marker_values: list[object] = []
+        marker_lookup_failed = False
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                marker_values.append(getattr(self.port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+        known_network_backed = (
+            issubclass(type(self.port), GitHubGitDataPort)
+            or marker_lookup_failed
+            or any(value is True for value in marker_values)
+        )
+        explicitly_local = (
+            not known_network_backed
+            and any(value is False for value in marker_values)
+        )
+        capability_lookup_failed = False
+
+        def capture_exact_read_capability(name: str) -> Any:
+            nonlocal capability_lookup_failed
+            try:
+                return getattr(self.port, name, None)
+            except Exception:
+                capability_lookup_failed = True
+                return None
+
+        # Do not resolve optional network-only capabilities for an explicitly
+        # local adapter unless a caller supplied a budget that must be charged.
+        if tree_get_budget is not None or request_budget is not None or not explicitly_local:
+            budgeted_reader = capture_exact_read_capability(
                 "read_file_streaming_with_budget"
             )
         else:
             budgeted_reader = None
+
+        if explicitly_local:
+            capability_values = (budgeted_reader,)
+        else:
+            capability_values = (
+                budgeted_reader,
+                capture_exact_read_capability("branch_head_with_budget"),
+                capture_exact_read_capability("iter_file_entries"),
+                capture_exact_read_capability("read_blob_entry"),
+            )
+        network_backed = is_network_backed_gitdata_port(
+            self.port,
+            marker_values=tuple(marker_values),
+            capability_values=capability_values,
+            marker_lookup_failed=marker_lookup_failed,
+            capability_lookup_failed=capability_lookup_failed,
+        )
         if tree_get_budget is not None or request_budget is not None:
             if (
                 type(tree_get_budget) is not GitTreeRequestBudget
