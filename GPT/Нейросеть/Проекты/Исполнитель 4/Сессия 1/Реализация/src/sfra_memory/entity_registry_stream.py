@@ -252,7 +252,7 @@ class EntityRegistryStreamAudit:
         # Every relation revision must reference entities that already existed
         # at that point in the append-only EventLedger, not merely in its final state.
         for relation in self._relations:
-            assert isinstance(relation, _RelationRef)
+            assert type(relation) is _RelationRef
             for endpoint in (relation.source_entity_id, relation.target_entity_id):
                 entity_position = first_entity_positions.get(endpoint)
                 if entity_position is None:
