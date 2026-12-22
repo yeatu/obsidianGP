@@ -590,38 +590,92 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         return "".join(self._visible_parts)
 
 
-def _protect_markdown_code_spans_from_html_parsing(line: str) -> str:
-    """Keep inline code visible while preventing its literal HTML from being parsed."""
+def _markdown_code_span_end(text: str, position: int, delimiter_length: int):
+    """Return the matching exact-length backtick run, including across newlines."""
+    backtick = chr(96)
+    cursor = position
+    while cursor < len(text):
+        if text[cursor] != backtick:
+            cursor += 1
+            continue
+        run_end = cursor + 1
+        while run_end < len(text) and text[run_end] == backtick:
+            run_end += 1
+        if run_end - cursor == delimiter_length:
+            return run_end
+        cursor = run_end
+    return None
+
+
+def _markdown_code_span_open_end(text: str, position: int):
+    """Return the end and length of an unescaped backtick delimiter run."""
+    run_end = position + 1
+    while run_end < len(text) and text[run_end] == chr(96):
+        run_end += 1
+    backslashes = 0
+    check = position - 1
+    while check >= 0 and text[check] == chr(92):
+        backslashes += 1
+        check -= 1
+    if backslashes % 2:
+        return None
+    return run_end, run_end - position
+
+
+def _protect_markdown_code_spans_from_html_parsing(text: str) -> str:
+    """Keep single- and multi-line code spans visible without parsing literal HTML."""
     backtick = chr(96)
     parts = []
     position = 0
-    while position < len(line):
-        if line[position] != backtick:
-            parts.append(line[position])
+    while position < len(text):
+        if text[position] != backtick:
+            parts.append(text[position])
             position += 1
             continue
-        run_end = position + 1
-        while run_end < len(line) and line[run_end] == backtick:
-            run_end += 1
-        backslashes = 0
-        check = position - 1
-        while check >= 0 and line[check] == chr(92):
-            backslashes += 1
-            check -= 1
-        close_end = None
-        if backslashes % 2 == 0:
-            close_end = _same_line_code_span_end(line, run_end, run_end - position)
+        opening = _markdown_code_span_open_end(text, position)
+        if opening is None:
+            parts.append(text[position])
+            position += 1
+            continue
+        run_end, delimiter_length = opening
+        close_end = _markdown_code_span_end(text, run_end, delimiter_length)
         if close_end is None:
-            parts.append(line[position:run_end])
+            parts.append(text[position:run_end])
             position = run_end
             continue
-        delimiter_length = run_end - position
-        parts.append(line[position:run_end])
-        code_text = line[run_end:close_end - delimiter_length]
+        parts.append(text[position:run_end])
+        code_text = text[run_end:close_end - delimiter_length]
         parts.append(
             code_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         )
-        parts.append(line[close_end - delimiter_length:close_end])
+        parts.append(text[close_end - delimiter_length:close_end])
+        position = close_end
+    return "".join(parts)
+
+
+def _mask_markdown_code_spans_from_structural_checks(text: str) -> str:
+    """Mask full code spans while preserving line breaks for heading/task inventories."""
+    backtick = chr(96)
+    parts = []
+    position = 0
+    while position < len(text):
+        if text[position] != backtick:
+            parts.append(text[position])
+            position += 1
+            continue
+        opening = _markdown_code_span_open_end(text, position)
+        if opening is None:
+            parts.append(text[position])
+            position += 1
+            continue
+        run_end, delimiter_length = opening
+        close_end = _markdown_code_span_end(text, run_end, delimiter_length)
+        if close_end is None:
+            parts.append(text[position:run_end])
+            position = run_end
+            continue
+        span = text[position:close_end]
+        parts.append(re.sub(r"[^\r\n]", "\x00", span))
         position = close_end
     return "".join(parts)
 
@@ -631,6 +685,16 @@ def _strip_markdown_link_destinations(text: str) -> str:
     output = []
     position = 0
     while position < len(text):
+        if text[position] == chr(96):
+            opening = _markdown_code_span_open_end(text, position)
+            if opening is not None:
+                run_end, delimiter_length = opening
+                close_end = _markdown_code_span_end(text, run_end, delimiter_length)
+                if close_end is not None:
+                    output.append(text[position:close_end])
+                    position = close_end
+                    continue
+
         if text.startswith("](", position):
             preceding_backslashes = 0
             check = position - 1
@@ -713,25 +777,23 @@ def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
         # Reference definitions are metadata, not visible document prose.
         if re.match(r"^ {0,3}\[[^\]]+\]:[ \t]*\S", line):
             continue
-        protected = _protect_markdown_code_spans_from_html_parsing(line)
-        projected_lines.append(_strip_markdown_link_destinations(protected))
+        projected_lines.append(line)
+    protected = _protect_markdown_code_spans_from_html_parsing("\n".join(projected_lines))
+    projected = _strip_markdown_link_destinations(protected)
     parser = _VisibleSemanticHTMLParser()
-    parser.feed("\n".join(projected_lines))
+    parser.feed(projected)
     parser.close()
     return parser.visible_text()
 
 
 def _visible_markdown_lines_for_structural_checks(raw_text):
-    """Return Markdown lines after fences, comments and hidden raw HTML are removed."""
+    """Return Markdown lines after fences, comments, code spans and hidden HTML are removed."""
     markdown_lines = _markdown_lines_outside_fenced_blocks(raw_text)
-    projected_lines = []
-    for line in markdown_lines:
-        # Keep inline code visible but prevent literal HTML inside it from being
-        # interpreted as raw markup by the HTML parser.
-        protected = _protect_markdown_code_spans_from_html_parsing(line)
-        projected_lines.append(_strip_markdown_link_destinations(protected))
+    markdown_text = "\n".join(markdown_lines)
+    masked_code = _mask_markdown_code_spans_from_structural_checks(markdown_text)
+    projected = _strip_markdown_link_destinations(masked_code)
     parser = _VisibleSemanticHTMLParser(hide_code=True)
-    parser.feed("\n".join(projected_lines))
+    parser.feed(projected)
     parser.close()
     return _markdown_lines_outside_fenced_blocks(parser.visible_text())
 
