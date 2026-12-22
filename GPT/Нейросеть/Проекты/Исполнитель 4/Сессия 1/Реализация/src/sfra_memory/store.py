@@ -96,6 +96,7 @@ MAX_CATALOGUE_INDEX_API_GETS = 800
 MAX_CATALOGUE_INDEX_TREE_GETS = 800
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+_MAX_PERSISTED_JSON_INTEGER_TOKEN_DIGITS = 4_300
 _MAX_INLINE_INTERACTION_BYTES = 240 * 1024
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ID_FIELDS = {
@@ -1375,6 +1376,17 @@ class MemoryStore:
         def reject_non_finite_constant(token: str) -> None:
             raise ValueError(f"{token} is not a JSON number")
 
+        def parse_bounded_integer(token: str) -> int:
+            """Bound integer token size independently of CPython's global digit setting."""
+            digits = token[1:] if token.startswith("-") else token
+            if len(digits) > _MAX_PERSISTED_JSON_INTEGER_TOKEN_DIGITS:
+                raise ValueError("persisted JSON integer token exceeds the digit limit")
+            value = 0
+            for offset in range(0, len(digits), 9):
+                chunk = digits[offset:offset + 9]
+                value = value * (10 ** len(chunk)) + int(chunk)
+            return -value if token.startswith("-") else value
+
         def parse_finite_float(token: str) -> float:
             value = float(token)
             if not math.isfinite(value):
@@ -1386,6 +1398,7 @@ class MemoryStore:
                 raw.decode("utf-8", errors="strict"),
                 object_pairs_hook=reject_duplicate_pairs,
                 parse_constant=reject_non_finite_constant,
+                parse_int=parse_bounded_integer,
                 parse_float=parse_finite_float,
             )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
