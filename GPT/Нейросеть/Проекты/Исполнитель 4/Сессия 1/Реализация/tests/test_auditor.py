@@ -372,6 +372,7 @@ def test_auditor_rejects_chunked_interaction_entries_outside_exact_persisted_sch
     digest = content_digest(raw)
     path = f"memory/v1/interactions/chunks/{digest.split(':', 1)[1]}.bin"
     record = {
+        "entries": [],
         "transcript_payload": {
             "media_type": "application/vnd.sfra.interaction-entries+json",
             "sha256": digest,
@@ -398,6 +399,43 @@ def test_auditor_rejects_chunked_interaction_entries_outside_exact_persisted_sch
             namespace="interactions",
             expected_media_type="application/vnd.sfra.interaction-entries+json",
             interaction_entry_validator=validator,
+        )
+
+
+def test_auditor_rejects_chunked_interaction_with_nonempty_inline_entries_before_reads():
+    entry = {
+        "entry_id": "inline-conflict",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "inline copy must not coexist with chunked transcript",
+    }
+    raw = canonical_json_bytes([entry])
+    digest = content_digest(raw)
+    path = f"memory/v1/interactions/chunks/{digest.split(':', 1)[1]}.bin"
+    record = {
+        "entries": [entry],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": digest,
+            "byte_size": len(raw),
+            "parts": [{"path": path, "sha256": digest, "byte_size": len(raw)}],
+        },
+    }
+
+    class NoReadPort:
+        def read_file(self, *_args, **_kwargs):
+            raise AssertionError("conflicting inline entries must fail before chunk reads")
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="empty inline entries list",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=NoReadPort(),
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
         )
 
 
