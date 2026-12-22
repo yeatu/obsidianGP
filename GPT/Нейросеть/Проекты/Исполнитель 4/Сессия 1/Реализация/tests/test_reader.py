@@ -1096,3 +1096,46 @@ def test_reader_rejects_hostile_class_attribute_from_branch_head_before_catalogu
 
     assert port.read_paths == []
 
+def test_memory_reader_snapshots_explicit_local_readers_once() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class OneShotLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.branch_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise AssertionError("local streaming reader descriptor was resolved twice")
+            return self._read_file_streaming
+
+        def _read_file_streaming(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return delegate.read_file(commit_sha, path)
+
+        @property
+        def branch_head(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise AssertionError("local branch-head descriptor was resolved twice")
+            return self._branch_head
+
+        def _branch_head(self, branch: str = BRANCH) -> str:
+            return delegate.branch_head(branch)
+
+    port = OneShotLocalPort()
+    reader = MemoryReader(port)
+
+    first = reader.restore_session("session-restored")
+    second = reader.restore_session("session-restored")
+
+    assert first["records"][0]["entries"][0]["content"].startswith("We decided")
+    assert second["records"][0]["entries"][0]["content"].startswith("We decided")
+    assert port.streaming_getter_reads == 1
+    assert port.branch_getter_reads == 1
+    assert len(port.read_calls) >= 4
