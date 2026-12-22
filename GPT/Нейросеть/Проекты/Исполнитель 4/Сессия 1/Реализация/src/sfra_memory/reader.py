@@ -42,7 +42,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
-    is_network_backed_gitdata_port,
+    GitHubGitDataPort,
 )
 from .store import GitDataPort
 from .entity_registry import (
@@ -100,12 +100,25 @@ MAX_MEMORY_READER_API_GETS = 4_096
 
 
 class _BudgetedMemoryReaderPort:
-    """Bind one network-backed Reader to a single invocation-wide REST GET budget."""
+    """Bind one network-backed Reader to captured capabilities and one REST GET budget."""
 
     network_backed = False
 
-    def __init__(self, port: Any, max_api_gets: int) -> None:
-        self._port = port
+    def __init__(
+        self,
+        *,
+        max_api_gets: int,
+        budgeted_reader: Any,
+        branch_head_reader: Any,
+        budgeted_reader_lookup_failed: bool,
+        branch_head_reader_lookup_failed: bool,
+    ) -> None:
+        # Keep the exact callables captured during classification. Never resolve
+        # dynamic adapter descriptors again after the network/local decision.
+        self._budgeted_reader = budgeted_reader
+        self._branch_head_reader = branch_head_reader
+        self._budgeted_reader_lookup_failed = budgeted_reader_lookup_failed
+        self._branch_head_reader_lookup_failed = branch_head_reader_lookup_failed
         self._request_budget = GitHubGetRequestBudget(
             max_api_gets,
             purpose="MemoryReader exact-snapshot reads",
@@ -117,12 +130,11 @@ class _BudgetedMemoryReaderPort:
         )
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
-        try:
-            reader = getattr(self._port, "branch_head_with_budget", None)
-        except Exception:
+        if self._branch_head_reader_lookup_failed:
             raise MemoryReadError(
                 "network-backed MemoryReader capability lookup failed"
-            ) from None
+            )
+        reader = self._branch_head_reader
         if not callable(reader):
             raise MemoryReadError(
                 "network-backed MemoryReader requires a budget-aware branch-head reader"
@@ -135,12 +147,11 @@ class _BudgetedMemoryReaderPort:
             ) from None
 
     def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
-        try:
-            reader = getattr(self._port, "read_file_streaming_with_budget", None)
-        except Exception:
+        if self._budgeted_reader_lookup_failed:
             raise MemoryReadError(
                 "network-backed MemoryReader capability lookup failed"
-            ) from None
+            )
+        reader = self._budgeted_reader
         if not callable(reader):
             raise MemoryReadError(
                 "network-backed MemoryReader requires read_file_streaming_with_budget()"
@@ -419,14 +430,54 @@ class MemoryReader:
             raise MemoryReadError(
                 f"maximum MemoryReader API GETs must be in [1, {MAX_MEMORY_READER_API_GETS}]"
             )
+        marker_lookup_failed = False
         try:
-            network_backed = is_network_backed_gitdata_port(port)
+            marker_values = (
+                getattr(port, "network_backed", None),
+                getattr(port, "is_network_backed", None),
+            )
         except Exception:
-            raise MemoryReadError(
-                "MemoryReader adapter capability classification failed"
-            ) from None
+            marker_values = (None, None)
+            marker_lookup_failed = True
+
+        captured_capabilities: dict[str, Any] = {}
+        capability_lookup_failed = False
+        for capability in (
+            "read_file_streaming_with_budget",
+            "branch_head_with_budget",
+            "iter_file_entries",
+            "read_blob_entry",
+        ):
+            try:
+                captured_capabilities[capability] = getattr(port, capability, None)
+            except Exception:
+                captured_capabilities[capability] = None
+                capability_lookup_failed = True
+
+        # Match GitData's fail-closed classifier, but classify from the exact
+        # descriptor values that the Reader proxy will later execute.
+        network_backed = (
+            issubclass(type(port), GitHubGitDataPort)
+            or marker_lookup_failed
+            or any(value is True for value in marker_values)
+            or (
+                not any(value is False for value in marker_values)
+                and (
+                    capability_lookup_failed
+                    or any(callable(value) for value in captured_capabilities.values())
+                )
+            )
+        )
         self.port = (
-            _BudgetedMemoryReaderPort(port, max_api_gets)
+            _BudgetedMemoryReaderPort(
+                max_api_gets=max_api_gets,
+                budgeted_reader=captured_capabilities["read_file_streaming_with_budget"],
+                branch_head_reader=captured_capabilities["branch_head_with_budget"],
+                budgeted_reader_lookup_failed=capability_lookup_failed
+                and captured_capabilities["read_file_streaming_with_budget"] is None,
+                branch_head_reader_lookup_failed=capability_lookup_failed
+                and captured_capabilities["branch_head_with_budget"] is None,
+            )
             if network_backed
             else port
         )
