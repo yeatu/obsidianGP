@@ -2822,3 +2822,105 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_hist
         "facet_assignments": 0,
         "computation_artifacts": 0,
     }
+
+
+
+def test_v3_facet_assignment_entity_and_relation_targets_require_exact_knowledge_registry_membership() -> None:
+    from sfra_memory.store import MemorySchemaError
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    taxonomy["facets"][0]["applies_to"] = ["artifact", "entity", "relation"]
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(snapshot[catalogue_path])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[catalogue_path] = canonical_json_bytes(catalogue)
+
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(snapshot[assignment_schema_path])
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"],
+    }
+    snapshot[assignment_schema_path] = canonical_json_bytes(assignment_schema)
+
+    store = MemoryStore(port)
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/facet-target/entity-a",
+        "Facet Target Entity A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/facet-target/entity-b",
+        "Facet Target Entity B",
+    )
+
+    def append_knowledge(record, event_id, target_type):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-facet-target-test",
+            created_at=record["created_at"],
+            target_type=target_type,
+        )
+
+    append_knowledge(entity_a, "v3-facet-target-entity-a", "entity")
+    append_knowledge(entity_b, "v3-facet-target-entity-b", "entity")
+
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-facet-target"},
+    )
+    append_knowledge(relation, "v3-facet-target-relation", "relation")
+
+    def assignment_for(target_type, target_id, event_id):
+        assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
+        assignment["target"] = {
+            "target_type": target_type,
+            "target_id": target_id,
+            "content_hash": "sha256:" + "e" * 64,
+            "source_commit_sha": "a" * 40,
+        }
+        assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+        return store.append_record_v3(**_v3_assignment_args(assignment, event_id))
+
+    entity_result = assignment_for(
+        "entity",
+        entity_a["body"]["entity"]["entity_id"],
+        "v3-facet-target-valid-entity",
+    )
+    relation_result = assignment_for(
+        "relation",
+        relation["body"]["relation"]["relation_id"],
+        "v3-facet-target-valid-relation",
+    )
+    assert entity_result.sequence == 4
+    assert relation_result.sequence == 5
+
+    before_head = port.head
+    before_commits = port.commits
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate Knowledge entity target is missing from the exact Entity Registry",
+    ):
+        assignment_for(
+            "entity",
+            "ent:" + "f" * 64,
+            "v3-facet-target-missing-entity",
+        )
+    assert port.head == before_head
+    assert port.commits == before_commits
