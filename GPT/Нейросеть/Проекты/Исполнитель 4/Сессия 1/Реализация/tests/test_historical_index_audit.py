@@ -62,6 +62,8 @@ class BudgetedBlobEntryPort:
     def __init__(self, delegate: FixturePort, *, omit_sizes: bool = False) -> None:
         self.files = delegate.files
         self.omit_sizes = omit_sizes
+        self.anchor_overrides: dict[str, bytes | None] = {}
+        self.anchor_reads: list[str] = []
         self.blob_reads: list[str] = []
         self.tree_gets = 0
         self.api_gets = 0
@@ -101,6 +103,9 @@ class BudgetedBlobEntryPort:
     ):
         request_budget.consume()
         self.api_gets += 1
+        self.anchor_reads.append(path)
+        if path in self.anchor_overrides:
+            return self.anchor_overrides[path]
         return self.files.get(path)
 
 
@@ -1789,3 +1794,19 @@ def test_historical_audit_stops_at_exhausted_total_bytes_when_tree_size_is_missi
 
     assert len(port.blob_reads) == 1
     assert port.api_gets == 1
+
+
+
+def test_historical_audit_bounds_exact_current_anchor_reads_before_json_parse() -> None:
+    from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+
+    port = BudgetedBlobEntryPort(populated_fixture())
+    port.anchor_overrides[CATALOGUE_V2_PATH] = b"x" * (MAX_BLOB_BYTES + 1)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="root-anchor read is invalid or oversized",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.anchor_reads == [CATALOGUE_V2_PATH]
