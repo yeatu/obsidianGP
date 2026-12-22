@@ -700,6 +700,31 @@ def test_audit_catalogue_objects_rejects_missing_api_budget_for_nested_tree_scop
     assert tree_budget.used == 0
 
 
+def test_audit_catalogue_objects_rejects_missing_api_budget_for_network_reader_before_reads() -> None:
+    port = BudgetedBlobEntryFixturePort(populated_fixture().files)
+    tree_budget = GitTreeRequestBudget(
+        128,
+        purpose="network catalogue Tree budget without API parent",
+    )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="network-backed catalogue object audit requires a linked API/Tree GET budget pair",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            tree_get_budget=tree_budget,
+            request_budget=None,
+        )
+
+    assert port.reads == []
+    assert port.walk_budgets == []
+    assert port.read_budgets == []
+    assert port.api_blob_budgets == []
+    assert tree_budget.used == 0
+
+
 def test_audit_catalogue_objects_rejects_network_path_only_adapter_before_reads() -> None:
     port = NetworkPathOnlyFixturePort(populated_fixture().files)
     budget = GitTreeRequestBudget(128, purpose="synthetic network-only guard")
