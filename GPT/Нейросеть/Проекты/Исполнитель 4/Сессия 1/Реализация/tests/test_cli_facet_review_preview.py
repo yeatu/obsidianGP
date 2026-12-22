@@ -83,8 +83,8 @@ def _install(monkeypatch, *, taxonomy=None, items=None):
             return MEMORY_SHA
 
     class FakeReader:
-        def __init__(self, _port):
-            pass
+        def __init__(self, _port, *, max_api_gets=800):
+            self.port = _port
 
         def get_taxonomy_snapshot(self, *, commit_sha):
             observed["taxonomy_commit"] = commit_sha
