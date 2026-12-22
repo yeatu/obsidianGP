@@ -357,8 +357,13 @@ def _capture_lineage_read_port(
     except Exception:
         exact_reader = None
     exact_reader = exact_reader if callable(exact_reader) else None
+    if not callable(exact_reader) and callable(streaming_reader):
+        # The persisted B+ tree's no-budget path uses its exact-file slot when
+        # streaming mode is disabled; preserve adapters that expose only the
+        # streaming exact-commit method by capturing it into that slot too.
+        exact_reader = streaming_reader
 
-    if not callable(streaming_reader) and not callable(exact_reader):
+    if not callable(exact_reader):
         raise FacetAssignmentLineageError(
             "local lineage adapter has no callable exact-commit reader"
         )
