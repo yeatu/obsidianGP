@@ -305,6 +305,141 @@ def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
 
 
 
+
+
+@pytest.mark.parametrize(
+    ("subdirectory", "filename"),
+    [
+        ("", "capture-manifest.json"),
+        ("requests", "request.json"),
+        ("payloads", ("a" * 64) + ".bin"),
+    ],
+)
+def test_inbox_reader_rejects_external_hardlinks_before_body_read(
+    tmp_path,
+    monkeypatch,
+    subdirectory: str,
+    filename: str,
+) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    target_directory = root / subdirectory if subdirectory else root
+    target_directory.mkdir(parents=True)
+    target = target_directory / filename
+    outside = tmp_path / "outside-private-file.bin"
+    content = b"same bytes as a valid staged inbox file"
+    outside.write_bytes(content)
+    os.link(outside, target)
+
+    opened_identity = (outside.stat().st_dev, outside.stat().st_ino)
+    assert target.stat().st_nlink == 2
+
+    original_read = os.read
+    payload_body_reads: list[int] = []
+
+    def recording_read(file_descriptor: int, size: int) -> bytes:
+        opened = os.fstat(file_descriptor)
+        if (opened.st_dev, opened.st_ino) == opened_identity:
+            payload_body_reads.append(size)
+        return original_read(file_descriptor, size)
+
+    monkeypatch.setattr(write_request_module.os, "read", recording_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input is not a stable regular file",
+    ):
+        _read_regular_file(
+            target,
+            root,
+            max_bytes=1024,
+        )
+
+    assert payload_body_reads == []
+
+
+def test_inbox_reader_rejects_hard_link_added_after_path_check_before_open(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+
+    from pathlib import Path
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "request.json"
+    outside = tmp_path / "outside-raced-before-open.json"
+    target.write_bytes(b'{"request":"synthetic"}')
+    original_open = os.open
+    original_read = os.read
+    linked = False
+    body_reads: list[int] = []
+
+    def link_before_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal linked
+        candidate = Path(file) if isinstance(file, (str, bytes, os.PathLike)) else None
+        if dir_fd is None and candidate == target.resolve() and not linked:
+            os.link(target, outside)
+            linked = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    def recording_read(descriptor: int, size: int) -> bytes:
+        body_reads.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(write_request_module.os, "open", link_before_open)
+    monkeypatch.setattr(write_request_module.os, "read", recording_read)
+    with pytest.raises(MemoryWriteRequestError, match="stable regular file"):
+        _read_regular_file(target, root, max_bytes=1024)
+
+    assert linked is True
+    assert outside.samefile(target)
+    assert body_reads == []
+
+
+def test_inbox_reader_rejects_hard_link_added_during_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "request.json"
+    outside = tmp_path / "outside-raced-during-read.json"
+    target.write_bytes(b'{"request":"synthetic hard-link race"}')
+    original_read = os.read
+    linked = False
+    reads: list[int] = []
+
+    def link_after_read(descriptor: int, size: int) -> bytes:
+        nonlocal linked
+        chunk = original_read(descriptor, size)
+        if chunk and not linked:
+            os.link(target, outside)
+            linked = True
+        reads.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(write_request_module.os, "read", link_after_read)
+    with pytest.raises(MemoryWriteRequestError, match="changed while it was being read"):
+        _read_regular_file(target, root, max_bytes=1024)
+
+    assert linked is True
+    assert outside.samefile(target)
+    assert reads and sum(reads) <= target.stat().st_size
+
+
 def test_bundle_loader_accepts_exact_aggregate_payload_limit(
     tmp_path,
     monkeypatch,
