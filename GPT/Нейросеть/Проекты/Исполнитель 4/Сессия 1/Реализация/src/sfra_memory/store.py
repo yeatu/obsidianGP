@@ -1338,7 +1338,7 @@ class _BudgetedMemoryStorePort:
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         try:
-            return self._exact_path_reader(
+            raw = self._exact_path_reader(
                 commit_sha,
                 path,
                 tree_get_budget=self.tree_get_budget,
@@ -1348,6 +1348,11 @@ class _BudgetedMemoryStorePort:
             raise MemoryStoreError(
                 "V1 memory exact-path read failed or exceeded its shared GET budget"
             ) from None
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryStoreError(
+                "V1 memory exact-path read did not return exact built-in bytes"
+            )
+        return raw
 
     def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
         return self.read_file(commit_sha, path)
@@ -1372,18 +1377,45 @@ class _BudgetedMemoryStorePort:
             ) from None
 
 
+class _ValidatedLocalMemoryStorePort:
+    """Preserve local V1 adapter behavior while validating every returned blob."""
+
+    network_backed = False
+
+    def __init__(self, port: GitDataPort) -> None:
+        self._port = port
+
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        return self._port.branch_head(branch)
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        raw = self._port.read_file(commit_sha, path)
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryStoreError(
+                "V1 memory exact-path read did not return exact built-in bytes"
+            )
+        return raw
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file(commit_sha, path)
+
+    def commit_files(self, updates: Mapping[str, bytes], **kwargs: Any) -> str:
+        return self._port.commit_files(updates, **kwargs)
+
+
 def _budget_v1_memory_store_operation(method: Any) -> Any:
     """Give each outer V1 write one budget; nested helpers/retries share it."""
     @wraps(method)
     def wrapped(self: MemoryStore, *args: Any, **kwargs: Any) -> Any:
         if self._operation_port.get() is not None:
             return method(self, *args, **kwargs)
-        if not is_network_backed_gitdata_port(self._base_port):
-            return method(self, *args, **kwargs)
-        bounded_port = _BudgetedMemoryStorePort(
-            self._base_port,
-            self.max_api_gets,
-        )
+        if is_network_backed_gitdata_port(self._base_port):
+            bounded_port = _BudgetedMemoryStorePort(
+                self._base_port,
+                self.max_api_gets,
+            )
+        else:
+            bounded_port = _ValidatedLocalMemoryStorePort(self._base_port)
         token = self._operation_port.set(bounded_port)
         try:
             return method(self, *args, **kwargs)
@@ -1430,6 +1462,8 @@ class MemoryStore:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        if type(raw) is not bytes:
+            raise MemoryStoreError(f"{label} is not exact built-in bytes")
         try:
             value = json.loads(raw.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError):

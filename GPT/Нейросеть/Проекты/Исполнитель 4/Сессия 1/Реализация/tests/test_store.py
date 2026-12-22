@@ -4970,3 +4970,64 @@ def test_v1_store_budget_context_isolated_between_concurrent_writes_on_one_store
         assert tree_budget.used == 0
     assert port.commit_calls == 0
     assert store.port is port
+
+class _HostileStoreBytes(bytes):
+    def __bool__(self):
+        raise AssertionError("hostile store bytes __bool__ executed")
+
+    def __len__(self):
+        raise AssertionError("hostile store bytes __len__ executed")
+
+    def decode(self, *args, **kwargs):
+        raise AssertionError("hostile store bytes decode executed")
+
+
+@pytest.mark.parametrize("network_backed", [False, True])
+def test_v1_store_rejects_hostile_adapter_bytes_before_any_byte_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    network_backed: bool,
+):
+    if network_backed:
+        port = _BudgetedNetworkFakeGitDataPort()
+    else:
+        port = FakeGitDataPort()
+    event_id = "session-hostile-read-" + ("network" if network_backed else "local")
+    event_path = f"memory/v1/events/{event_id}.json"
+    original_reader = port.read_file_streaming if network_backed else port.read_file
+
+    def hostile_reader(commit_sha, path):
+        if path == event_path:
+            return _HostileStoreBytes(b"{}")
+        return original_reader(commit_sha, path)
+
+    if network_backed:
+        monkeypatch.setattr(port, "read_file_streaming", hostile_reader)
+    else:
+        monkeypatch.setattr(port, "read_file", hostile_reader)
+
+    with pytest.raises(
+        store_module.MemoryStoreError,
+        match="exact built-in bytes",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id=event_id,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    with pytest.raises(
+        store_module.MemoryStoreError,
+        match="exact built-in bytes",
+    ):
+        MemoryStore._json_object(_HostileStoreBytes(b"{}"), "hostile document")
+
+    assert port.commits == 0
+    if network_backed:
+        assert port.commit_budgets == []
+    else:
+        assert port.head == HEAD_1
+
