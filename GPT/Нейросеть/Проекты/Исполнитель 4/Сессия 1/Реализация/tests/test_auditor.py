@@ -946,3 +946,122 @@ def test_auditor_rejects_relation_event_before_entity_endpoints() -> None:
 
     with pytest.raises(MemoryAuditError, match="relation endpoints are invalid"):
         MemoryAuditor(port).audit()
+
+def test_network_backed_audit_uses_one_shared_api_and_tree_get_budget():
+    from sfra_memory.github_gitdata import GitBlobEntry
+
+    delegate = AuditPort()
+
+    class BudgetedNetworkPort:
+        network_backed = True
+
+        def __init__(self, snapshot_port):
+            self.snapshot_port = snapshot_port
+            self.api_budget = None
+            self.tree_budget = None
+            self.blob_api_budgets = []
+
+        def branch_head_with_budget(self, branch, *, request_budget):
+            self.api_budget = request_budget
+            request_budget.consume()
+            return self.snapshot_port.branch_head(branch)
+
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.api_budget = request_budget
+            self.tree_budget = tree_get_budget
+            tree_get_budget.consume()
+            for path, raw in sorted(self.snapshot_port.snapshots[commit_sha].items()):
+                if path.startswith(prefix):
+                    yield GitBlobEntry(
+                        commit_sha=commit_sha,
+                        path=path,
+                        blob_sha="a" * 40,
+                        size=len(raw),
+                    )
+
+        def read_blob_entry(self, entry, *, request_budget):
+            self.blob_api_budgets.append(request_budget)
+            request_budget.consume()
+            return self.snapshot_port.read_file(entry.commit_sha, entry.path)
+
+    port = BudgetedNetworkPort(delegate)
+    report = MemoryAuditor(port).audit(max_api_gets=64)
+
+    assert report["empty_bootstrap"] is True
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.tree_budget.parent is port.api_budget
+    assert port.tree_budget.used == 1
+    assert port.api_budget.used == 2 + len(port.blob_api_budgets)
+    assert port.blob_api_budgets
+    assert all(budget is port.api_budget for budget in port.blob_api_budgets)
+
+
+def test_network_backed_audit_fails_closed_when_shared_get_budget_is_exhausted():
+    from sfra_memory.github_gitdata import GitBlobEntry
+
+    delegate = AuditPort()
+
+    class BudgetedNetworkPort:
+        network_backed = True
+
+        def __init__(self, snapshot_port):
+            self.snapshot_port = snapshot_port
+            self.api_budget = None
+            self.tree_budget = None
+            self.blob_api_budgets = []
+
+        def branch_head_with_budget(self, branch, *, request_budget):
+            self.api_budget = request_budget
+            request_budget.consume()
+            return self.snapshot_port.branch_head(branch)
+
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.api_budget = request_budget
+            self.tree_budget = tree_get_budget
+            tree_get_budget.consume()
+            for path, raw in sorted(self.snapshot_port.snapshots[commit_sha].items()):
+                if path.startswith(prefix):
+                    yield GitBlobEntry(
+                        commit_sha=commit_sha,
+                        path=path,
+                        blob_sha="a" * 40,
+                        size=len(raw),
+                    )
+
+        def read_blob_entry(self, entry, *, request_budget):
+            self.blob_api_budgets.append(request_budget)
+            request_budget.consume()
+            return self.snapshot_port.read_file(entry.commit_sha, entry.path)
+
+    port = BudgetedNetworkPort(delegate)
+    with pytest.raises(MemoryAuditError, match="within its shared GET budget"):
+        MemoryAuditor(port).audit(max_api_gets=1)
+
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.api_budget.used == 1
+    assert port.tree_budget.used == 0
+    assert port.blob_api_budgets == []
+
+
+@pytest.mark.parametrize("invalid_limit", [True, 0, -1, 4097, 1.5, "10"])
+def test_memory_audit_rejects_invalid_shared_get_budget_before_snapshot_reads(invalid_limit):
+    port = AuditPort()
+    with pytest.raises(MemoryAuditError, match="maximum memory audit API GETs"):
+        MemoryAuditor(port).audit(max_api_gets=invalid_limit)
+
