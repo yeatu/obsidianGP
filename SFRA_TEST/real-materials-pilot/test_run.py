@@ -868,3 +868,82 @@ def test_structured_task_marker_filters_ignore_hidden_and_fenced_markers():
 
     with pytest.raises(PilotFailure, match="does not contain a requested literal task marker"):
         verify("visible-task-filter", items, literal_line_markers=("- [ ] ", "TODO:"))
+
+
+@pytest.mark.parametrize(
+    "hidden_markup",
+    [
+        "<div hidden>hidden-evidence-token</div>",
+        '<span style="display:none !important">hidden-evidence-token</span>',
+        '<div style="visibility:collapse">hidden-evidence-token</div>',
+        "<dialog>hidden-evidence-token</dialog>",
+    ],
+    ids=("hidden-attribute", "display-none", "visibility-collapse", "closed-dialog"),
+)
+def test_visible_markdown_projection_ignores_hidden_html_attributes(hidden_markup):
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    visible = project(hidden_markup).casefold()
+    assert "hidden-evidence-token" not in visible
+
+
+def test_closed_details_exposes_only_its_summary_to_semantic_and_structural_checks():
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "<details>\n"
+        "<summary>Visible summary token</summary>\n"
+        "Hidden details body token\n"
+        "## Hidden details heading\n"
+        "- [ ] Hidden details task\n"
+        "</details>\n"
+        "## Visible heading\n"
+        "- [ ] Visible task"
+    )
+
+    visible = project(raw_text).casefold()
+    assert "visible summary token" in visible
+    assert "hidden details body token" not in visible
+    assert "Hidden details heading" not in headings(raw_text)
+    assert headings(raw_text) == {"Visible heading"}
+    assert bullets(raw_text) == ("- [ ] Visible task",)
+
+
+def test_multiline_html_comments_cannot_supply_or_promote_structural_evidence():
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "<!--\n"
+        "hidden-evidence-token\n"
+        "## Hidden heading\n"
+        "- [ ] Hidden task\n"
+        "-->\n"
+        "<!-- hidden prefix -->## Also hidden heading\n"
+        "<!-- hidden prefix -->- [ ] Also hidden task\n"
+        "## Visible heading\n"
+        "- [ ] Visible task"
+    )
+
+    assert "hidden-evidence-token" not in project(raw_text).casefold()
+    assert headings(raw_text) == {"Visible heading"}
+    assert bullets(raw_text) == ("- [ ] Visible task",)
+
+
+def test_inline_code_is_visible_semantically_but_not_counted_as_markdown_structure():
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "Visible \`inline token\` and \`<script>literal code token</script>\`.\n"
+        "<code>## not a heading</code>\n"
+        "<code>- [ ] not a task</code>\n"
+        "## Visible heading\n"
+        "- [ ] Visible task"
+    )
+
+    visible = project(raw_text).casefold()
+    assert "inline token" in visible
+    assert "literal code token" in visible
+    assert headings(raw_text) == {"Visible heading"}
+    assert bullets(raw_text) == ("- [ ] Visible task",)
