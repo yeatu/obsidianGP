@@ -3134,11 +3134,27 @@ class MemoryStore:
             )
             streaming_file_reader = getattr(self.port, "read_file_streaming", None)
             exact_file_reader = getattr(self.port, "read_file", None)
+            branch_head_reader = getattr(self.port, "branch_head_with_budget", None)
+            iter_entries_reader = getattr(self.port, "iter_file_entries", None)
+            blob_entry_reader = getattr(self.port, "read_blob_entry", None)
+            marker_values = (
+                getattr(self.port, "network_backed", None),
+                getattr(self.port, "is_network_backed", None),
+            )
         except Exception:
             raise MemoryStoreError(
                 "candidate index adapter capability lookup failed"
             ) from None
-        network_backed = is_network_backed_gitdata_port(self.port)
+        network_backed = is_network_backed_gitdata_port(
+            self.port,
+            marker_values=marker_values,
+            capability_values=(
+                budgeted_file_reader,
+                branch_head_reader,
+                iter_entries_reader,
+                blob_entry_reader,
+            ),
+        )
         if network_backed and not callable(budgeted_file_reader):
             raise MemoryStoreError(
                 "network-backed candidate index reads require read_file_streaming_with_budget()"
@@ -3159,16 +3175,7 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             if index_api_get_budget is not None:
-                try:
-                    budgeted_branch_head = getattr(
-                        self.port,
-                        "branch_head_with_budget",
-                        None,
-                    )
-                except Exception:
-                    raise MemoryStoreError(
-                        "candidate index adapter capability lookup failed"
-                    ) from None
+                budgeted_branch_head = branch_head_reader
                 if not callable(budgeted_branch_head):
                     raise MemoryStoreError(
                         "budgeted candidate index reads require branch_head_with_budget()"
