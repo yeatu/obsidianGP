@@ -2276,12 +2276,6 @@ def audit_event_ledger_stream(
         and not callable(entry_iterator_capability)
         else None
     )
-    read_exact_file_legacy = (
-        streaming_reader_capability
-        if streaming_reader_capability is not None
-        else exact_reader_capability
-    )
-
     if known_network_backed:
         network_backed = True
     elif explicitly_local:
