@@ -2380,16 +2380,22 @@ def audit_event_ledger_stream(
                 read_kwargs = {"tree_get_budget": bootstrap_tree_get_budget}
                 if api_request_budget is not None:
                     read_kwargs["request_budget"] = api_request_budget
-                return budgeted_exact_read(pinned_commit, path, **read_kwargs)
+                raw = budgeted_exact_read(pinned_commit, path, **read_kwargs)
             except Exception as exc:
                 raise EventLedgerStreamAuditError(
                     f"bounded exact-commit bootstrap read failed: {exc}"
                 ) from exc
-        if not callable(read_exact_file_legacy):
+        else:
+            if not callable(read_exact_file_legacy):
+                raise EventLedgerStreamAuditError(
+                    "local EventLedger adapter does not expose an exact-commit file reader"
+                )
+            raw = read_exact_file_legacy(pinned_commit, path)
+        if raw is not None and type(raw) is not bytes:
             raise EventLedgerStreamAuditError(
-                "local EventLedger adapter does not expose an exact-commit file reader"
+                "exact-commit EventLedger bootstrap read did not return exact bytes"
             )
-        return read_exact_file_legacy(pinned_commit, path)
+        return raw
 
     head_bytes = read_bootstrap_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
