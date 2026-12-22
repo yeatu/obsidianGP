@@ -1256,6 +1256,10 @@ def audit_historical_index_nodes(
             raise HistoricalIndexAuditError(
                 "historical B+ node inventory exceeded its file-count bound"
             )
+        if node_total_bytes >= max_node_total_bytes:
+            raise HistoricalIndexAuditError(
+                "historical B+ node inventory exceeded its total byte budget"
+            )
         if (
             declared_size is not None
             and node_total_bytes + declared_size > max_node_total_bytes
