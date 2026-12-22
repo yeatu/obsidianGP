@@ -131,8 +131,16 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         raise MemoryWriteRequestError("inbox input could not be opened safely") from None
     try:
         before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            raise MemoryWriteRequestError("inbox input is not a regular file")
+        named_before = os.stat(resolved, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or not stat.S_ISREG(named_before.st_mode)
+            or stat.S_ISLNK(named_before.st_mode)
+            or before.st_nlink != 1
+            or named_before.st_nlink != 1
+            or (before.st_dev, before.st_ino) != (named_before.st_dev, named_before.st_ino)
+        ):
+            raise MemoryWriteRequestError("inbox input is not a stable regular file")
         if before.st_size <= 0 or before.st_size > max_bytes:
             raise MemoryWriteRequestError("inbox input size is outside the configured limit")
 
@@ -151,14 +159,18 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
                 )
 
         after = os.fstat(descriptor)
+        named_after = os.stat(resolved, follow_symlinks=False)
         if (
             total_bytes <= 0
             or total_bytes != after.st_size
+            or after.st_nlink != 1
+            or named_after.st_nlink != 1
             or before.st_dev != after.st_dev
             or before.st_ino != after.st_ino
             or before.st_size != after.st_size
             or before.st_mtime_ns != after.st_mtime_ns
             or before.st_ctime_ns != after.st_ctime_ns
+            or (before.st_dev, before.st_ino) != (named_after.st_dev, named_after.st_ino)
         ):
             raise MemoryWriteRequestError("inbox input changed while it was being read")
         return b"".join(chunks)
