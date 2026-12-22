@@ -827,7 +827,7 @@ def _snapshot_transition_prior_assignments(
 ) -> list[Mapping[str, Any]]:
     """Take one bounded snapshot of prior assignments, including one-item lookahead."""
     try:
-        if issubclass(type(existing_assignments), Sequence):
+        if issubclass(type(existing_assignments), (list, tuple)):
             return _snapshot_effective_facet_assignments(existing_assignments)
 
         try:
@@ -851,9 +851,14 @@ def _snapshot_transition_prior_assignments(
                 )
             if not issubclass(type(item), Mapping):
                 raise ValueError("existing facet assignments must contain mapping objects")
-            observed.append(item)
+            # Snapshot before requesting the next item. A generator may run
+            # arbitrary caller code between yields and mutate an assignment
+            # that was already returned; retaining raw references until the
+            # iterable is exhausted would make that mutation part of the
+            # supposedly earlier snapshot.
+            observed.append(_snapshot_effective_facet_assignments((item,))[0])
 
-        return _snapshot_effective_facet_assignments(tuple(observed))
+        return observed
     except ValueError as exc:
         if issubclass(type(exc), FacetValidationError):
             raise
