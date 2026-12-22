@@ -361,10 +361,12 @@ def require_expected_search_content(
     *,
     expected_heading=None,
     expected_bullet_count=None,
+    expected_bullets=(),
     expected_subheadings=(),
     expected_content_terms=(),
 ):
     """Bind semantic assertions to the exact selected node in B1 and W1."""
+    task_bullets = tuple(expected_bullets or ())
     subheadings = tuple(expected_subheadings or ())
     content_terms = tuple(expected_content_terms or ())
     if projection_content_status != "included":
@@ -384,14 +386,19 @@ def require_expected_search_content(
     )
 
     def verify_text(raw_text, surface):
-        if expected_bullet_count is not None:
-            actual = sum(1 for line in raw_text.splitlines() if line.startswith("- "))
-            if actual != expected_bullet_count:
-                raise PilotFailure(
-                    case_label + ": " + surface + " exposes "
-                    + str(actual) + " task bullets; expected "
-                    + str(expected_bullet_count)
-                )
+        actual_bullets = [
+            line for line in raw_text.splitlines() if line.startswith("- ")
+        ]
+        if expected_bullet_count is not None and len(actual_bullets) != expected_bullet_count:
+            raise PilotFailure(
+                case_label + ": " + surface + " exposes "
+                + str(len(actual_bullets)) + " task bullets; expected "
+                + str(expected_bullet_count)
+            )
+        if task_bullets and tuple(actual_bullets) != task_bullets:
+            raise PilotFailure(
+                case_label + ": " + surface + " task list differs from the pinned expected list"
+            )
         for subheading in subheadings:
             if subheading not in raw_text:
                 raise PilotFailure(
@@ -417,6 +424,7 @@ def require_expected_search_content(
         "source_path": candidate.source_path,
         "heading_path": list(candidate.heading_path),
         "task_bullet_count": expected_bullet_count,
+        "task_bullets_verified": bool(task_bullets),
         "subheadings": list(subheadings),
         "content_terms": list(content_terms),
         "included_in_b1": True,
@@ -863,6 +871,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             for key in (
                 "expected_heading",
                 "expected_bullet_count",
+                "expected_bullets",
                 "expected_subheadings",
                 "expected_content_terms",
             )
@@ -875,6 +884,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 search_projection.get("content_status"),
                 expected_heading=spec.get("expected_heading"),
                 expected_bullet_count=spec.get("expected_bullet_count"),
+                expected_bullets=spec.get("expected_bullets", ()),
                 expected_subheadings=spec.get("expected_subheadings", ()),
                 expected_content_terms=spec.get("expected_content_terms", ()),
             )
@@ -1159,6 +1169,29 @@ def main():
             "expected_path": "Хоггвартс/Устройство Хогвартса.md",
             "expected_heading": "7. Открытые вопросы и направления дальнейшей работы",
             "expected_bullet_count": 21,
+            "expected_bullets": [
+                "- Завершить карту соответствия категорий магии факультетам.",
+                "- Определить операционный смысл значений татуировки: 0%, 25%, 50%, 75% и 100%.",
+                "- Описать процедуру выявления генетической предрасположенности и точность оценки Распределяющей Шляпы.",
+                "- Определить, может ли профиль меняться со временем или отражает постоянную генетическую основу, и как показывать поздно проявившиеся способности.",
+                "- Определить состав учеников, включаемых в знаменатель средней результативности, и момент фиксации численности.",
+                "- Установить критерии сравнения достижений разной сложности.",
+                "- Формализовать смешанные достижения, если часть направлений ещё не присвоена ученику.",
+                "- Описать процедуру решения аналитика, подтверждение результата и порядок его оспаривания.",
+                "- Определить учёт личных очков за не присвоенное направление в отдельном школьном зачёте.",
+                "- Формализовать критерии базовой цены, качества, дополнительной полезности и размера выплаты.",
+                "- Разработать механизм против фиктивных сделок, повторных выплат и инфляции личных баллов без обязательного фиксированного бюджета.",
+                "- Уточнить формулы и параметры скидки, надбавки и школьной компенсации.",
+                "- Определить максимальный штраф за плохое исполнение.",
+                "- Решить, применять ли возрастной коэффициент к обычным товарам и услугам и как его считать.",
+                "- Определить, когда младшему исполнителю требуется подтверждение компетентности.",
+                "- Описать подтверждение внешкольных заданий через сов.",
+                "- Определить, получают ли факультеты, занявшие места ниже первого, отдельные награды.",
+                "- Детализировать сроки и квоты наград только при практической необходимости.",
+                "- Уточнить категории доступа к библиотечной информации, не смешивая уровень обучения с допуском к опасной магии.",
+                "- Разработать правила пребывания у Запретного леса и на приграничной территории Хогвартса.",
+                "- При необходимости определить, как именно работает защита тишины в библиотеке и индивидуальный купол вокруг стола.",
+            ],
             "expected_subheadings": [
                 "7.1. Магическая система и факультеты",
                 "7.2. Кубок",
