@@ -33,6 +33,38 @@ class GitHubW1Execution:
     source_commit_sha: str
 
 
+class _LiveIssueTitleGuardWorker:
+    """Recheck the live Issue title immediately before the core begins work."""
+
+    def __init__(self, delegate, client, body_sha256: str, worker_commit_sha: str):
+        self._delegate = delegate
+        self._client = client
+        self._body_sha256 = body_sha256
+        self._worker_commit_sha = worker_commit_sha
+
+    def run(self, issue_number: int, *, snapshot, worker_commit_sha: str):
+        current_issue = GitHubIssueReader(self._client).read_issue(issue_number)
+        try:
+            validate_production_issue_title(getattr(current_issue, "title", None))
+        except EventRejection:
+            return TransportStatusV2(
+                status_schema_version=2,
+                issue_number=issue_number,
+                request_id=None,
+                operation=None,
+                transport_status="REJECTED",
+                request_body_sha256="sha256:" + self._body_sha256,
+                worker_commit_sha=self._worker_commit_sha,
+                error_code="invalid_issue_record",
+                result=None,
+            )
+        return self._delegate.run(
+            issue_number,
+            snapshot=snapshot,
+            worker_commit_sha=worker_commit_sha,
+        )
+
+
 def handle_github_issue_opened_event(
     *,
     client: Any,
@@ -184,7 +216,12 @@ def handle_github_issue_opened_event(
         event_name=event_name,
         action=action,
         comments=client,
-        worker=composition.worker,
+        worker=_LiveIssueTitleGuardWorker(
+            composition.worker,
+            client,
+            prepared.request.body_sha256,
+            worker_commit_sha,
+        ),
         snapshot=snapshot.ref,
         worker_commit_sha=worker_commit_sha,
         response_projection=composition.project_response,

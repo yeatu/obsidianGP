@@ -54,13 +54,19 @@ class _Client:
         self.issue_reads = 0
         self.comment_writes = 0
         self.current_title = "[SFRA] synthetic delivery recovery"
+        self.title_sequence: list[str] = []
 
     def get_issue(self, issue_number: int) -> dict[str, object]:
         assert issue_number == self.issue_number
         self.issue_reads += 1
+        title = (
+            self.title_sequence.pop(0)
+            if self.title_sequence
+            else self.current_title
+        )
         return {
             "number": issue_number,
-            "title": self.current_title,
+            "title": title,
             "user": {"login": "yeatu"},
             "body": BODY,
         }
@@ -161,14 +167,14 @@ def test_completed_duplicate_skips_issue_reread_and_snapshot_rebuild(monkeypatch
     first = _run(client, 31, workspace="/synthetic/runner-temp/31-first")
     assert first.outcome == "COMPLETED"
     assert builds == 1
-    assert client.issue_reads == 1
+    assert client.issue_reads == 2
 
     duplicate = _run(client, 31, workspace="/synthetic/runner-temp/31-duplicate")
 
     assert duplicate.outcome == "already_completed"
     assert duplicate.snapshot_id is None
     assert builds == 1
-    assert client.issue_reads == 1
+    assert client.issue_reads == 2
     markers = authenticated_markers(31, client.comments)
     assert [marker.state for marker in markers] == ["STARTED", "COMPLETED"]
 
@@ -196,7 +202,7 @@ def test_interrupted_started_delivery_retries_without_rebinding_first_digest(mon
 
     assert result.outcome == "COMPLETED"
     assert builds == 1
-    assert client.issue_reads == 1
+    assert client.issue_reads == 2
     assert observed_during_build == [("STARTED",)]
     markers = authenticated_markers(32, client.comments)
     assert [(marker.body_sha256, marker.state) for marker in markers] == [
@@ -262,7 +268,7 @@ def test_different_issue_deliveries_can_build_independent_compositions_concurren
     assert len(builds) == 2
     assert len(set(builds)) == 2  # each Issue gets its own runner workspace
     for issue_number, client in clients.items():
-        assert client.issue_reads == 1
+        assert client.issue_reads == 2
         markers = authenticated_markers(issue_number, client.comments)
         assert [(item.issue_number, item.state) for item in markers] == [
             (issue_number, "STARTED"),
@@ -287,6 +293,35 @@ def test_live_issue_renamed_to_reserved_synthetic_title_is_rejected_before_snaps
     assert result.snapshot_id is None
     assert client.issue_reads == 1
     markers = authenticated_markers(37, client.comments)
+    assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
+    assert client.comment_writes == 2
+    assert '"error_code":"invalid_issue_record"' in client.comments[-1]["body"]
+
+
+def test_live_issue_renamed_after_preflight_is_rejected_at_worker_entry(monkeypatch):
+    client = _Client(38)
+    client.title_sequence = [
+        "[SFRA] synthetic delivery recovery",
+        "[SFRA] [SYNTHETIC-TEST] retitled during composition build",
+    ]
+    builds = 0
+    composition = _composition(BODY)
+
+    def build(**kwargs):
+        nonlocal builds
+        builds += 1
+        return composition
+
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", build)
+
+    result = _run(client, 38, workspace="/synthetic/runner-temp/38-retitled")
+
+    assert result.outcome == "REJECTED"
+    assert result.snapshot_id == composition.snapshot.ref.snapshot_id
+    assert builds == 1
+    assert client.issue_reads == 2
+    assert composition.worker.calls == 0
+    markers = authenticated_markers(38, client.comments)
     assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
     assert client.comment_writes == 2
     assert '"error_code":"invalid_issue_record"' in client.comments[-1]["body"]
