@@ -4118,3 +4118,27 @@ def test_gitdata_blob_entry_reader_requires_api_budget_before_http(monkeypatch):
 
     assert fake.calls == []
 
+
+
+
+def test_gitdata_exact_path_reader_requires_api_budget_for_commit_tree_and_blob_gets(
+    monkeypatch,
+):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    tree_budget = GitTreeRequestBudget(limit=16)
+
+    with pytest.raises(
+        ValueError,
+        match="request_budget is required for exact path traversal",
+    ):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=tree_budget,
+        )
+
+    # A standalone Tree ceiling does not cover the commit metadata and blob
+    # GETs. Reject the incomplete budget pair before any request is made.
+    assert tree_budget.used == 0
+    assert fake.calls == []
