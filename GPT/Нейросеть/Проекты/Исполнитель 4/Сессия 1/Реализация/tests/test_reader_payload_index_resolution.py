@@ -374,6 +374,7 @@ def test_network_backed_reader_shares_get_budget_through_eventledger_payload_ind
         for _path, tree, api in port.reads
     )
 
+
 def test_reader_v2_payload_index_reuses_captured_local_reader() -> None:
     delegate = ExactCommitPort()
     payload = b"v2 indexed flat payload through a one-shot local reader"
