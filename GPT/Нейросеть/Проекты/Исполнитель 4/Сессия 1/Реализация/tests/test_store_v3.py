@@ -4190,3 +4190,26 @@ def test_v2_assignment_validator_keeps_boolean_cardinality_contract() -> None:
         candidate_v3=True,
     )
     assert v3_result == (True, False)
+
+
+def test_v3_lineage_bootstrap_rejects_history_over_event_limit_before_page_or_file_reads() -> None:
+    from sfra_memory.store import _MAX_CANDIDATE_FACET_LINEAGE_BOOTSTRAP_EVENTS
+
+    class OverLimitEventPair:
+        event_count = _MAX_CANDIDATE_FACET_LINEAGE_BOOTSTRAP_EVENTS + 1
+
+        def page(self, *_args, **_kwargs):
+            pytest.fail("over-limit bootstrap must reject before traversing an EventLedger page")
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+
+    def unexpected_file_read(_head, _path):
+        pytest.fail("over-limit bootstrap must reject before reading an EventRecord")
+
+    store._read_exact_candidate_file = unexpected_file_read
+    with pytest.raises(MemoryStoreError, match="lineage bootstrap limit"):
+        store._candidate_event_history_has_facet_assignments(
+            port.head,
+            OverLimitEventPair(),
+        )
