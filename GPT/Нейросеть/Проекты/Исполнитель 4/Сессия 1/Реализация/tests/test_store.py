@@ -48,8 +48,6 @@ HEAD_1 = "0" * 40
 
 
 class FakeGitDataPort:
-    network_backed = False
-
     def __init__(self):
         self.head = HEAD_1
         self.snapshots = {
@@ -2894,7 +2892,6 @@ def test_v2_idempotent_replay_requires_identical_event_metadata():
 
 def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage() -> None:
     from sfra_memory.facet_assignment_lineage import (
-    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
         FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         FacetAssignmentLineageIndex,
     )
@@ -3584,3 +3581,29 @@ def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+
+def test_bounded_json_graph_capture_rejects_max_depth_container_before_scanning_children(
+    monkeypatch: pytest.MonkeyPatch,
+    container_kind: str,
+    deepest: object,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_DEPTH", 4)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 5)
+
+    # Four wrapper containers consume the depth-0..3 allowance. The deepest
+    # builtin container at depth 4 is invalid regardless of its contents. Its
+    # two children also exceed the remaining graph-capture item budget, so a
+    # traversal that snapshots children before checking depth would report the
+    # wrong limit first.
+    value: object = deepest
+    for _ in range(4):
+        value = [value]
+
+    with pytest.raises(ValueError, match="configured JSON nesting limit"):
+        store_module._copy_bounded_json_value(
+            value,
+            label=f"preflight depth-before-capture {container_kind} regression",
+        )
