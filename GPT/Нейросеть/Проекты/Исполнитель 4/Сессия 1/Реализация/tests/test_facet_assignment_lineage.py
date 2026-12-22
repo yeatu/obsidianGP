@@ -1421,10 +1421,13 @@ def test_facet_assignment_lineage_json_parser_normalizes_canonicalization_recurs
 ) -> None:
     import sfra_memory.facet_assignment_lineage as lineage_module
 
+    def reject_deep_serialization(_value: object) -> bytes:
+        raise RecursionError("deep serializer")
+
     monkeypatch.setattr(
         lineage_module,
         "canonical_json_bytes",
-        lambda _value: (_ for _ in ()).throw(RecursionError("deep serializer")),
+        reject_deep_serialization,
     )
     with pytest.raises(
         FacetAssignmentLineageError,
