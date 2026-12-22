@@ -18,6 +18,8 @@ from sfra_memory.catalogue_object_audit import (
     CATALOGUE_FAMILIES,
     OBJECT_DIRECTORY_PREFIX,
     CatalogueObjectAuditError,
+    _iter_object_file_readers,
+    _validate_object_directory_path,
     audit_catalogue_object_files,
 )
 from sfra_memory.github_gitdata import (
@@ -766,3 +768,109 @@ def test_catalogue_object_audit_preflights_full_indexed_count_before_directory_s
     assert port.entry_paths == []
     assert port.blob_reads == []
 
+
+
+def test_catalogue_object_path_rejects_str_subclass_before_startswith() -> None:
+    class HostilePath(str):
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="out-of-scope or non-content-addressed path",
+    ):
+        _validate_object_directory_path(
+            HostilePath(f"{OBJECT_DIRECTORY_PREFIX}{'a' * 64}.json")
+        )
+
+
+@pytest.mark.parametrize("hostile_field", ["commit_sha", "path", "blob_sha"])
+def test_catalogue_blob_entry_rejects_hostile_identity_strings_before_methods(
+    hostile_field: str,
+) -> None:
+    class HostileString(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    class EntryPort:
+        def iter_file_entries(self, _commit_sha: str, _prefix: str):
+            values = {
+                "commit_sha": PINNED_COMMIT,
+                "path": f"{OBJECT_DIRECTORY_PREFIX}{'b' * 64}.json",
+                "blob_sha": "c" * 40,
+                "size": 1,
+            }
+            values[hostile_field] = HostileString(values[hostile_field])
+            yield FakeBlobEntry(**values)
+
+        def read_blob_entry(self, _entry: FakeBlobEntry) -> bytes:
+            raise AssertionError("hostile entry must be rejected before blob read")
+
+    expected = (
+        "out-of-scope or non-content-addressed path"
+        if hostile_field == "path"
+        else "invalid or differently pinned blob entry"
+    )
+    with pytest.raises(CatalogueObjectAuditError, match=expected):
+        next(_iter_object_file_readers(EntryPort(), PINNED_COMMIT))
+
+
+def test_catalogue_object_audit_rejects_hostile_commit_sha_before_reads() -> None:
+    class HostileCommitSha(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port = populated_fixture()
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="catalogue object audit commit SHA is invalid",
+    ):
+        audit_catalogue_object_files(port, HostileCommitSha(PINNED_COMMIT))
+
+    assert port.reads == []
+
+
+@pytest.mark.parametrize("budget_kind", ["tree", "api"])
+def test_catalogue_object_audit_rejects_budget_subclasses_before_parent_access(
+    budget_kind: str,
+) -> None:
+    class HostileTreeBudget(GitTreeRequestBudget):
+        @property
+        def parent(self):
+            raise AssertionError("hostile Tree budget parent must not be accessed")
+
+    class HostileApiBudget(GitHubGetRequestBudget):
+        @property
+        def parent(self):
+            raise AssertionError("hostile API budget parent must not be accessed")
+
+    port = populated_fixture()
+    tree_budget = (
+        HostileTreeBudget(10, purpose="hostile Tree budget")
+        if budget_kind == "tree"
+        else GitTreeRequestBudget(10, purpose="ordinary Tree budget")
+    )
+    api_budget = (
+        HostileApiBudget(10, purpose="hostile API budget")
+        if budget_kind == "api"
+        else GitHubGetRequestBudget(10, purpose="ordinary API budget")
+    )
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match=(
+            "Tree GET budget is invalid"
+            if budget_kind == "tree"
+            else "GitHub GET budget is invalid"
+        ),
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.reads == []
