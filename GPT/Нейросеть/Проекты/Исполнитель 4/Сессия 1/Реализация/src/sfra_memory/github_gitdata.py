@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import time
@@ -466,10 +467,18 @@ class GitHubGitDataPort:
             raise ValueError("a GitHub token is required")
         if not api_url.startswith("https://"):
             raise ValueError("api_url must use HTTPS")
+        if type(timeout) not in (int, float):
+            raise ValueError("GitHub request timeout must be a finite positive number")
+        try:
+            timeout_value = float(timeout)
+        except OverflowError:
+            raise ValueError("GitHub request timeout must be a finite positive number") from None
+        if not math.isfinite(timeout_value) or timeout_value <= 0:
+            raise ValueError("GitHub request timeout must be a finite positive number")
         self.repository = repository
         self._token = token
         self.api_url = api_url.rstrip("/")
-        self.timeout = timeout
+        self.timeout = timeout_value
         if catalogue_trust_policy is None:
             if catalogue_attestation_verifier is not None:
                 raise ValueError(
