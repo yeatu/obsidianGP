@@ -3049,7 +3049,7 @@ def test_v3_store_round_trips_typed_entity_and_relation_assignments() -> None:
         commit_sha=final_commit,
     )
     assert len(page["items"]) == 2
-    assert {item["body_sha256"] for item in page["items"]} == {
+    assert set(page["items"]) == {
         item.object_sha256 for item in assignment_results
     }
 
