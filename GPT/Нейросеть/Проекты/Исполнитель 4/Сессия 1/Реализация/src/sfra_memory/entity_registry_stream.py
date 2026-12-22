@@ -54,6 +54,8 @@ class EntityRegistryStreamAudit:
     def __init__(self) -> None:
         self._entities: list[_RevisionRef] = []
         self._relations: list[_RelationRef] = []
+        self._entity_ids: set[str] = set()
+        self._relation_ids: set[str] = set()
         self._entity_revision_digests: set[tuple[str, str]] = set()
         self._relation_revision_digests: set[tuple[str, str]] = set()
         # One shared position preserves EventLedger order across entity and relation records.
@@ -149,16 +151,18 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"entity identity record is invalid: {exc}"
                 ) from exc
+            stable_id = str(descriptor["entity_id"])
             self._entities.append(
                 _RevisionRef(
-                    stable_id=str(descriptor["entity_id"]),
+                    stable_id=stable_id,
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     position=self._next_position,
                 )
             )
+            self._entity_ids.add(stable_id)
             if object_sha256 is not None:
-                self._entity_revision_digests.add((str(descriptor["entity_id"]), object_sha256))
+                self._entity_revision_digests.add((stable_id, object_sha256))
             self._next_position += 1
         elif record_kind_hint == "relation":
             if len(self._relations) >= _MAX_RELATIONS:
@@ -171,9 +175,10 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"relation identity record is invalid: {exc}"
                 ) from exc
+            stable_id = str(descriptor["relation_id"])
             self._relations.append(
                 _RelationRef(
-                    stable_id=str(descriptor["relation_id"]),
+                    stable_id=stable_id,
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     source_entity_id=str(descriptor["source_entity_id"]),
@@ -181,9 +186,18 @@ class EntityRegistryStreamAudit:
                     position=self._next_position,
                 )
             )
+            self._relation_ids.add(stable_id)
             if object_sha256 is not None:
-                self._relation_revision_digests.add((str(descriptor["relation_id"]), object_sha256))
+                self._relation_revision_digests.add((stable_id, object_sha256))
             self._next_position += 1
+
+    def contains_entity(self, entity_id: str) -> bool:
+        """Return whether a stable Entity ID appeared earlier in the event stream."""
+        return entity_id in self._entity_ids
+
+    def contains_relation(self, relation_id: str) -> bool:
+        """Return whether a stable Relation ID appeared earlier in the event stream."""
+        return relation_id in self._relation_ids
 
     def contains_target_revision(
         self,
