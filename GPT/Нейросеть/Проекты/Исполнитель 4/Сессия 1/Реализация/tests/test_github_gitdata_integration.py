@@ -893,6 +893,21 @@ def _fake_git_blob_sha(content):
     return hashlib.sha1(header + content).hexdigest()
 
 
+def test_gitdata_tree_read_supports_api_budget_without_tree_budget(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    api_budget = GitHubGetRequestBudget(limit=1)
+
+    entries = port._tree_entries(
+        fake.initial_tree,
+        request_budget=api_budget,
+    )
+
+    assert entries == []
+    assert len(fake.calls) == 1
+    assert api_budget.used == 1
+
+
 def test_gitdata_tree_cache_hit_still_requires_exact_api_budget_binding(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
