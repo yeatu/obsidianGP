@@ -759,6 +759,8 @@ def extract_json_section(comment, heading):
 
     encoded = comment[payload_start:payload_end].strip("\r\n")
     return json.loads(encoded)
+
+
 def _projection_item_value(item, key):
     if isinstance(item, dict):
         return item.get(key)
