@@ -2520,6 +2520,7 @@ def make_event_ledger_append_delta_fixture(
     chunk_refs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
     chunk_files: dict[str, bytes] | None = None,
     tamper_child_event_node_bytes: bool = False,
+    prior_chunk_refs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
 ):
     parent_sha = "e" * 40
     child_sha = "f" * 40
@@ -2538,6 +2539,7 @@ def make_event_ledger_append_delta_fixture(
 
     pair, parent_root_bytes = build_event_ledger_indexes(
         events,
+        payload_chunks=prior_chunk_refs,
         leaf_capacity=2,
         fanout=3,
     )
@@ -3440,6 +3442,120 @@ def test_event_ledger_index_delta_rejects_a_changed_payload_chunk_root():
             tree_get_budget=None,
             request_budget=None,
         )
+
+
+def test_event_ledger_payload_map_root_split_stops_at_shared_node_read_ceiling() -> None:
+    port = FakeGitDataPort()
+    chunk_raw = canonical_json_bytes([{"role": "user", "content": "bounded payload-map root split"}])
+    chunk_sha = content_digest(chunk_raw)
+    chunk_path = (
+        "memory/v1/interactions/chunks/"
+        + chunk_sha.split(":", 1)[1]
+        + ".bin"
+    )
+    record = {
+        "entries": [],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": chunk_sha,
+            "byte_size": len(chunk_raw),
+            "parts": [{
+                "path": chunk_path,
+                "sha256": chunk_sha,
+                "byte_size": len(chunk_raw),
+            }],
+        },
+    }
+    # 1,458 prior values produce a perfect 3-ary legacy mapping tree:
+    # 729 full leaves and three children at every internal level. Inserting
+    # one new key splits the leaf, every ancestor and finally the root.
+    prior_chunk_refs = [
+        ("interactions", digest_number(value))
+        for value in range(1, 1459)
+    ]
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=8,
+        child_payload_object_bytes=canonical_json_bytes(record),
+        chunk_refs=[("interactions", chunk_sha)],
+        chunk_files={chunk_path: chunk_raw},
+        prior_chunk_refs=prior_chunk_refs,
+    )
+
+    parent_root = json.loads(fixture["parent_root_bytes"].decode("utf-8"))
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    parent_payload_ref = parent_root["payload_chunk_root"]
+    child_payload_ref = child_root["payload_chunk_root"]
+    assert parent_payload_ref.get("height") is None
+    assert child_payload_ref.get("height") is None
+    parent_payload_node = json.loads(
+        port.snapshots[fixture["parent_sha"]][
+            event_ledger_node_path(parent_payload_ref["sha256"])
+        ].decode("utf-8")
+    )
+    child_payload_node = json.loads(
+        port.snapshots[fixture["child_sha"]][
+            event_ledger_node_path(child_payload_ref["sha256"])
+        ].decode("utf-8")
+    )
+    assert parent_payload_node["leaf"] is False
+    assert len(parent_payload_node["children"]) == 3
+    assert child_payload_node["leaf"] is False
+    assert len(child_payload_node["children"]) == 2
+
+    tree_root_names = (
+        "ordered_root",
+        "event_id_index_root",
+        "event_digest_root",
+        "payload_chunk_root",
+    )
+    observed_roots = {
+        parent_root[name]["sha256"] for name in tree_root_names
+    } | {
+        child_root[name]["sha256"] for name in tree_root_names
+    }
+    observed_node_reads = 0
+    original_load = PersistentBPlusTree._load
+
+    def count_event_ledger_node_reads(
+        tree: PersistentBPlusTree,
+        ref,
+        *,
+        is_root: bool | None = None,
+    ):
+        nonlocal observed_node_reads
+        tree_root = getattr(tree, "root", None)
+        if (
+            tree_root is not None
+            and tree_root.sha256 in observed_roots
+            and ref.sha256 not in tree.nodes
+        ):
+            observed_node_reads += 1
+        return original_load(tree, ref, is_root=is_root)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(
+            PersistentBPlusTree,
+            "_load",
+            count_event_ledger_node_reads,
+        )
+        with pytest.raises(
+            CatalogueTrustError,
+            match="successor payload map proof exceeded its shared B\\+ node-read ceiling",
+        ):
+            trust_module._verify_event_ledger_index_append_delta(
+                port,
+                fixture["parent_sha"],
+                fixture["child_sha"],
+                fixture["parent_root_bytes"],
+                fixture["child_root_bytes"],
+                fixture["child_event"],
+                fixture["child_event_sha256"],
+                tree_get_budget=None,
+                request_budget=None,
+            )
+
+    assert observed_node_reads <= trust_module.MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
 
 
 def test_event_ledger_payload_delta_proves_exact_v2_manifest_insert() -> None:
