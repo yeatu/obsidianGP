@@ -5462,3 +5462,64 @@ def test_v2_writer_uses_one_captured_budgeted_reader_capability() -> None:
     assert delegate.head == original_head
     assert delegate.commits == 0
 
+
+def test_v2_local_writer_skips_unused_network_capability_getters() -> None:
+    delegate = make_v2_fake_port()
+
+    class ExplicitLocalPortWithUnavailableNetworkCapabilities:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.getter_reads = {
+                "read_file_streaming_with_budget": 0,
+                "branch_head_with_budget": 0,
+                "iter_file_entries": 0,
+                "read_blob_entry": 0,
+            }
+
+        def _unavailable(self, name: str):
+            self.getter_reads[name] += 1
+            raise AssertionError(
+                f"unused local V2 capability was resolved: {name}"
+            )
+
+        @property
+        def read_file_streaming_with_budget(self):
+            return self._unavailable("read_file_streaming_with_budget")
+
+        @property
+        def branch_head_with_budget(self):
+            return self._unavailable("branch_head_with_budget")
+
+        @property
+        def iter_file_entries(self):
+            return self._unavailable("iter_file_entries")
+
+        @property
+        def read_blob_entry(self):
+            return self._unavailable("read_blob_entry")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithUnavailableNetworkCapabilities()
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v2-local-skips-network-capabilities",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.head == result.commit_sha
+    assert port.getter_reads == {
+        "read_file_streaming_with_budget": 0,
+        "branch_head_with_budget": 0,
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+    }
+
