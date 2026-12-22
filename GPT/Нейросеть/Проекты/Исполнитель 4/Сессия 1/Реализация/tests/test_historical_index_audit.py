@@ -1607,3 +1607,60 @@ def test_strict_json_object_normalizes_excessive_json_nesting() -> None:
         match="strict JSON is not a canonical UTF-8 JSON object",
     ):
         historical_index_audit._strict_json_object(raw, "strict JSON")
+
+
+
+@pytest.mark.parametrize(
+    "capability",
+    ("read_file_streaming_with_budget", "branch_head_with_budget"),
+)
+def test_historical_audit_treats_unmarked_budget_aware_adapter_as_network(
+    capability: str,
+) -> None:
+    port = populated_fixture()
+    # This local-looking adapter has no network marker, but a budget-aware
+    # capability is sufficient to classify it as network-backed. It must not
+    # fall through to the unbudgeted iter_paths/read_file interface.
+    setattr(port, capability, lambda *_args, **_kwargs: None)
+
+    path_scans: list[tuple[str, str]] = []
+    original_iter_paths = port.iter_paths
+
+    def tracked_iter_paths(commit_sha: str, prefix: str) -> Iterator[str]:
+        path_scans.append((commit_sha, prefix))
+        yield from original_iter_paths(commit_sha, prefix)
+
+    port.iter_paths = tracked_iter_paths
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.reads == []
+    assert path_scans == []
+
+
+def test_historical_audit_unreadable_network_marker_fails_closed_before_reads() -> None:
+    delegate = populated_fixture()
+
+    class UnreadableMarkerPort:
+        @property
+        def network_backed(self):
+            raise RuntimeError("marker getter must not decide that this is local")
+
+        def iter_paths(self, commit_sha: str, prefix: str):
+            return delegate.iter_paths(commit_sha, prefix)
+
+        def read_file(self, commit_sha: str, path: str):
+            return delegate.read_file(commit_sha, path)
+
+    port = UnreadableMarkerPort()
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert delegate.reads == []
