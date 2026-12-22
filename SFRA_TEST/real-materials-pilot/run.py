@@ -1105,7 +1105,47 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         self._visible_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs) -> None:
-        if tag in self._HIDDEN_TAGS or (tag == "code" and self._hide_code):
+        attribute_values = {
+            name.casefold(): value
+            for name, value in attrs
+            if type(name) is str
+        }
+        style_value = attribute_values.get("style")
+        hidden_style = False
+        if type(style_value) is str:
+            for declaration in style_value.split(";"):
+                property_name, separator, property_value = declaration.partition(":")
+                if not separator:
+                    continue
+                property_name = property_name.strip().casefold()
+                property_value = property_value.split("!", 1)[0].strip().casefold()
+                if (
+                    (property_name == "display" and property_value == "none")
+                    or (
+                        property_name == "visibility"
+                        and property_value in {"hidden", "collapse"}
+                    )
+                    or (
+                        property_name == "content-visibility"
+                        and property_value == "hidden"
+                    )
+                ):
+                    hidden_style = True
+                    break
+        hidden_element = (
+            "hidden" in attribute_values
+            or hidden_style
+            or (tag == "dialog" and "open" not in attribute_values)
+        )
+        void_element = tag in {
+            "area", "base", "br", "col", "embed", "hr", "img", "input",
+            "link", "meta", "param", "source", "track", "wbr",
+        }
+        if (
+            tag in self._HIDDEN_TAGS
+            or (tag == "code" and self._hide_code)
+            or (hidden_element and not void_element)
+        ):
             if not self._hidden_tags:
                 self._visible_parts.append("\n")
             self._hidden_tags.append(tag)
