@@ -672,6 +672,7 @@ class AtomicEventLedgerPort:
         self.commits: list[dict[str, object]] = []
         self.read_calls: list[tuple[str, str]] = []
         self.path_scan_calls: list[tuple[str, str]] = []
+        self.read_api_budgets: list[GitHubGetRequestBudget | None] = []
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
         if branch != MEMORY_BRANCH:
@@ -690,6 +691,7 @@ class AtomicEventLedgerPort:
         tree_get_budget,
         request_budget=None,
     ) -> bytes | None:
+        self.read_api_budgets.append(request_budget)
         if commit_sha not in self.snapshots:
             raise ValueError("unknown immutable commit")
         # This test adapter performs no network calls. Consume one synthetic
@@ -2940,6 +2942,11 @@ def test_streaming_event_audit_optionally_reconciles_catalogue_object_inventory(
     assert port.path_scan_calls == [(commit_sha, OBJECT_DIRECTORY_PREFIX)]
     assert port.read_calls
     assert {read_commit for read_commit, _path in port.read_calls} == {commit_sha}
+    # Explicitly local adapters keep synthetic Tree accounting without an
+    # invocation-wide GitHub REST budget, even when they expose the same
+    # read_file_streaming_with_budget() protocol used by network adapters.
+    assert port.read_api_budgets
+    assert all(budget is None for budget in port.read_api_budgets)
 
 
 def test_streaming_event_audit_fails_closed_on_orphan_catalogue_object() -> None:
@@ -7918,3 +7925,9 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     # One direct commit lookup plus one Tree lookup are separate API GETs.
     assert api_budget.used == 2
     assert tree_budget.used >= 1
+
+
+def test_ledger_port_is_explicitly_classified_as_local() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    assert is_network_backed_gitdata_port(LedgerPort({})) is False

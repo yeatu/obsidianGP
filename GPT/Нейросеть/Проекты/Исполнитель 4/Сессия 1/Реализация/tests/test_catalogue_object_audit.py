@@ -18,6 +18,8 @@ from sfra_memory.catalogue_object_audit import (
     CATALOGUE_FAMILIES,
     OBJECT_DIRECTORY_PREFIX,
     CatalogueObjectAuditError,
+    _iter_object_file_readers,
+    _validate_object_directory_path,
     audit_catalogue_object_files,
 )
 from sfra_memory.github_gitdata import (
@@ -766,3 +768,91 @@ def test_catalogue_object_audit_preflights_full_indexed_count_before_directory_s
     assert port.entry_paths == []
     assert port.blob_reads == []
 
+
+def test_catalogue_object_audit_rejects_cyclic_tree_budget_before_any_reads() -> None:
+    from sfra_memory.github_gitdata import GitTreeRequestBudget
+
+    port = populated_fixture()
+    tree_budget = GitTreeRequestBudget(limit=8)
+    tree_budget.parent = tree_budget
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="Git tree budget chain contains a cycle",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            tree_get_budget=tree_budget,
+            network_backed=False,
+        )
+
+    assert port.reads == []
+
+
+
+def test_catalogue_audit_object_path_rejects_hostile_str_before_startswith() -> None:
+    class HostilePath(str):
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    path = HostilePath(f"{OBJECT_DIRECTORY_PREFIX}{'a' * 64}.json")
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="out-of-scope or non-content-addressed path",
+    ):
+        _validate_object_directory_path(path)
+
+
+@pytest.mark.parametrize("hostile_field", ["commit_sha", "path", "blob_sha"])
+def test_catalogue_audit_rejects_hostile_blob_entry_strings_before_methods(hostile_field: str) -> None:
+    class HostileString(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    class EntryPort:
+        def __init__(self) -> None:
+            self.blob_reads = 0
+
+        def iter_file_entries(self, _commit_sha: str, _prefix: str):
+            values = {
+                "commit_sha": PINNED_COMMIT,
+                "path": f"{OBJECT_DIRECTORY_PREFIX}{'b' * 64}.json",
+                "blob_sha": "c" * 40,
+                "size": 1,
+            }
+            values[hostile_field] = HostileString(values[hostile_field])
+            yield FakeBlobEntry(**values)
+
+        def read_blob_entry(self, _entry: FakeBlobEntry) -> bytes:
+            self.blob_reads += 1
+            return b"x"
+
+    port = EntryPort()
+    expected_error = (
+        "out-of-scope or non-content-addressed path"
+        if hostile_field == "path"
+        else "invalid or differently pinned blob entry"
+    )
+    with pytest.raises(CatalogueObjectAuditError, match=expected_error):
+        next(_iter_object_file_readers(port, PINNED_COMMIT))
+
+    assert port.blob_reads == 0
+
+
+def test_catalogue_object_audit_rejects_hostile_commit_sha_before_reads() -> None:
+    class HostileCommitSha(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port = populated_fixture()
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="catalogue object audit commit SHA is invalid",
+    ):
+        audit_catalogue_object_files(port, HostileCommitSha(PINNED_COMMIT))
+
+    assert port.reads == []

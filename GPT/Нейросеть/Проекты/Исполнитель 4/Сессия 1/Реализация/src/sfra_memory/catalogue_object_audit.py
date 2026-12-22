@@ -32,6 +32,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     is_network_backed_gitdata_port,
+    _validate_tree_request_budget_chain,
 )
 
 
@@ -154,7 +155,7 @@ def _clear_pair_caches(pairs: Mapping[str, CatalogueIndexPair]) -> None:
 
 def _validate_object_directory_path(object_path: object) -> str:
     if (
-        not isinstance(object_path, str)
+        type(object_path) is not str
         or not object_path.startswith(OBJECT_DIRECTORY_PREFIX)
         or not re.fullmatch(
             r"[0-9a-f]{64}\.json",
@@ -202,18 +203,15 @@ def _iter_object_file_readers(
                     "network-backed catalogue object inventory requires the invocation Tree GET budget"
                 )
             if request_budget is None:
-                entries = entry_iterator(
-                    commit_sha,
-                    OBJECT_DIRECTORY_PREFIX,
-                    tree_get_budget=tree_get_budget,
+                raise CatalogueObjectAuditError(
+                    "network-backed catalogue object inventory requires a linked API/Tree GET budget pair"
                 )
-            else:
-                entries = entry_iterator(
-                    commit_sha,
-                    OBJECT_DIRECTORY_PREFIX,
-                    tree_get_budget=tree_get_budget,
-                    request_budget=request_budget,
-                )
+            entries = entry_iterator(
+                commit_sha,
+                OBJECT_DIRECTORY_PREFIX,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         else:
             entries = entry_iterator(commit_sha, OBJECT_DIRECTORY_PREFIX)
         for entry in entries:
@@ -223,8 +221,9 @@ def _iter_object_file_readers(
             size = getattr(entry, "size", None)
             _validate_object_directory_path(object_path)
             if (
-                entry_commit != commit_sha
-                or not isinstance(blob_sha, str)
+                type(entry_commit) is not str
+                or entry_commit != commit_sha
+                or type(blob_sha) is not str
                 or not GIT_SHA_RE.fullmatch(blob_sha)
                 or (
                     size is not None
@@ -296,7 +295,7 @@ def audit_catalogue_object_files(
     next-batch reservation is still required before returning a partial result.
     No repository writes or live-branch resolution occur.
     """
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+    if type(commit_sha) is not str or not GIT_SHA_RE.fullmatch(commit_sha):
         raise CatalogueObjectAuditError("catalogue object audit commit SHA is invalid")
     if type(page_size) is not int or not 1 <= page_size <= MAX_PAGE_ENTRIES:
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
@@ -312,21 +311,15 @@ def audit_catalogue_object_files(
             raise CatalogueObjectAuditError(
                 "GitHub GET request budget requires a network-backed audit and Tree GET budget"
             )
-        ancestor = tree_get_budget.parent
-        while ancestor is not None and ancestor is not request_budget:
-            ancestor = ancestor.parent
-        if ancestor is None:
-            raise CatalogueObjectAuditError(
-                "Tree GET and GitHub GET budgets must share the same parent chain"
-            )
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            raise CatalogueObjectAuditError(str(exc)) from None
     elif tree_get_budget is not None:
-        ancestor = tree_get_budget.parent
-        while ancestor is not None and not isinstance(ancestor, GitHubGetRequestBudget):
-            ancestor = ancestor.parent
-        if ancestor is not None:
-            raise CatalogueObjectAuditError(
-                "request_budget is required when the Tree GET budget has a GitHub GET budget ancestor"
-            )
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, None)
+        except ValueError as exc:
+            raise CatalogueObjectAuditError(str(exc)) from None
     if type(phase_position) is not int or not 0 <= phase_position < (1 << 63):
         raise CatalogueObjectAuditError("catalogue object audit phase position is outside the bounded range")
     if max_phase_items_per_invocation is not None and (
@@ -365,10 +358,11 @@ def audit_catalogue_object_files(
         )
     if network_backed and (
         tree_get_budget is None
+        or request_budget is None
         or not callable(getattr(port, "read_file_streaming_with_budget", None))
     ):
         raise CatalogueObjectAuditError(
-            "network-backed catalogue object audit requires a shared Tree GET budget and read_file_streaming_with_budget()"
+            "network-backed catalogue object audit requires a shared Tree GET budget, linked API GET budget and read_file_streaming_with_budget()"
         )
     if not callable(entry_iterator) and not callable(getattr(port, "iter_paths", None)):
         raise CatalogueObjectAuditError(
@@ -572,7 +566,7 @@ def audit_catalogue_object_files(
                         if consume_inventory_item is not None:
                             consume_inventory_item("catalogue objects")
                         raw = read_object()
-                        if not isinstance(object_path, str) or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
+                        if type(object_path) is not str or not object_path.startswith(OBJECT_DIRECTORY_PREFIX):
                             raise CatalogueObjectAuditError(
                                 "object path iterator returned a path outside the candidate object directory"
                             )

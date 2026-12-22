@@ -2148,9 +2148,13 @@ def audit_event_ledger_stream(
     network_backed = is_network_backed_gitdata_port(port)
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
+    # A local adapter may expose the budgeted read shape for deterministic
+    # accounting, but its explicit network_backed=False marker means no REST
+    # GET allowance should be attached. Unmarked budget-capable adapters are
+    # already classified as network-backed by is_network_backed_gitdata_port().
     api_request_budget = (
         GitHubGetRequestBudget(max_api_gets, purpose="EventLedger audit")
-        if network_backed or callable(budgeted_exact_read)
+        if network_backed
         else None
     )
     bootstrap_tree_get_budget = GitTreeRequestBudget(
