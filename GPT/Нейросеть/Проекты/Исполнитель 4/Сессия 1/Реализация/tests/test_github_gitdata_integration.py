@@ -3604,3 +3604,32 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
     assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
     assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
     assert is_network_backed_gitdata_port(ContradictoryPort()) is True
+
+
+def test_gitdata_cache_keys_reject_hostile_sha_string_subclasses_before_hashing(monkeypatch):
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    hostile_commit_sha = HostileString(fake.branch_head)
+    hostile_tree_sha = HostileString(fake.initial_tree)
+
+    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+        port._tree_index(hostile_commit_sha)
+    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+        port._commit_tree_sha(hostile_commit_sha)
+    with pytest.raises(GitDataError, match="Git tree identity is invalid"):
+        port._tree_entries(hostile_tree_sha)
+    with pytest.raises(GitDataError, match="invalid memory subtree identity"):
+        port._tree_index_from_subtrees(hostile_tree_sha)
+
+    # Rejection happens before any GitHub request or cache dictionary lookup.
+    assert fake.calls == []
+    assert port._tree_cache == {}
+    assert port._commit_tree_cache == {}
+    assert port._tree_entry_cache == {}
