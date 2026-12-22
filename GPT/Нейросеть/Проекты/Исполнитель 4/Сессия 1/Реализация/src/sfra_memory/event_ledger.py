@@ -2544,6 +2544,21 @@ def audit_event_ledger_stream(
         ) from exc
     if (
         payload_root_contract.schema_version == 3
+        and explicitly_local
+        and not callable(budgeted_exact_read)
+    ):
+        # V3 needs Tree-accounted reads for B+ nodes, descriptors and chunks.
+        # Resolve an optional local descriptor only after the pinned root has
+        # proved that this invocation uses V3 semantics, then pin it in the
+        # shared capability snapshot for all nested readers and inventory.
+        budgeted_exact_read = read_port_capability(
+            "read_file_streaming_with_budget"
+        )
+        capability_snapshot["read_file_streaming_with_budget"] = (
+            budgeted_exact_read
+        )
+    if (
+        payload_root_contract.schema_version == 3
         and not callable(budgeted_exact_read)
     ):
         raise EventLedgerStreamAuditError(
