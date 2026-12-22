@@ -3040,6 +3040,31 @@ def test_v3_cardinality_one_releases_rejected_proposal_for_new_value() -> None:
     assert appended.commit_sha == port.head
     assert port.commits == 3
 
+    replay = store.append_record_v3(
+        **_v3_assignment_args(
+            replacement,
+            "store-v3-cardinality-after-rejected-proposal",
+        )
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == appended.commit_sha
+    assert port.commits == 3
+
+    active_conflict = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-09T10:25:00Z",
+    )
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                active_conflict,
+                "store-v3-cardinality-after-replacement-conflict",
+            )
+        )
+    assert port.head == appended.commit_sha
+    assert port.commits == 3
+
 
 def test_v3_cardinality_one_allows_non_overlapping_windows_and_still_rejects_overlap() -> None:
     port = _candidate_port()
