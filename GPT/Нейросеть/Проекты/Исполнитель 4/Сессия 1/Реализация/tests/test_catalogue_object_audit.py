@@ -1160,6 +1160,85 @@ def test_local_catalogue_object_audit_falls_back_when_blob_entry_pair_is_partial
 
 
 
+def test_local_object_audit_reuses_one_snapshot_for_exact_and_inventory_readers() -> None:
+    delegate = populated_fixture()
+
+    class OneShotLocalPort(FixturePort):
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self, files: dict[str, bytes]) -> None:
+            super().__init__(files)
+            self.budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.entry_iterator_getter_reads = 0
+            self.blob_reader_getter_reads = 0
+            self.iter_paths_getter_reads = 0
+            self.exact_reader_calls = 0
+            self.path_iterator_calls = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local object audit without a Tree budget must skip budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise RuntimeError("local exact reader descriptor was resolved twice")
+
+            def exact_reader(commit_sha: str, exact_path: str) -> bytes | None:
+                self.exact_reader_calls += 1
+                return FixturePort.read_file(self, commit_sha, exact_path)
+
+            return exact_reader
+
+        @property
+        def iter_file_entries(self):
+            self.entry_iterator_getter_reads += 1
+            raise RuntimeError("optional local blob-entry iterator is unavailable")
+
+        @property
+        def read_blob_entry(self):
+            self.blob_reader_getter_reads += 1
+            raise RuntimeError("optional local blob reader is unavailable")
+
+        @property
+        def iter_paths(self):
+            self.iter_paths_getter_reads += 1
+            if self.iter_paths_getter_reads > 1:
+                raise RuntimeError("local inventory descriptor was resolved twice")
+
+            def path_iterator(commit_sha: str, prefix: str):
+                self.path_iterator_calls += 1
+                yield from FixturePort.iter_paths(self, commit_sha, prefix)
+
+            return path_iterator
+
+    port = OneShotLocalPort(delegate.files)
+    report = audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.object_file_count > 0
+    assert report.complete is True
+    assert port.budgeted_getter_reads == 0
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.entry_iterator_getter_reads == 1
+    assert port.blob_reader_getter_reads == 1
+    assert port.iter_paths_getter_reads == 1
+    assert port.exact_reader_calls > 0
+    assert port.path_iterator_calls == 1
+    assert {commit_sha for commit_sha, _path in port.reads} == {PINNED_COMMIT}
+
+
 def test_catalogue_object_audit_json_parser_rejects_hostile_bytes_before_bool_len_or_decode():
     class HostileBytes(bytes):
         def __bool__(self):
