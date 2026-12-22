@@ -805,6 +805,11 @@ def append_record_v3(
         ):
             raise MemoryStoreError("candidate v3 writer requires an exact canonical v2 catalogue")
         _validate_catalogue(catalogue)
+
+        writer = _load_v3_writer(store, head, catalogue)
+        if writer.event_count != catalogue["generation"]:
+            raise MemoryStoreError("candidate catalogue generation and v3 EventLedger count diverged")
+
         family_indexes = catalogue.get("catalogue_indexes")
         if not isinstance(family_indexes, Mapping) or set(family_indexes) != _FAMILY_NAMES:
             raise MemoryStoreError("candidate v3 catalogue family roots are missing or malformed")
@@ -846,10 +851,6 @@ def append_record_v3(
             raise MemoryStoreError(
                 "candidate facet-assignment lineage ID count disagrees with the catalogue family count"
             )
-
-        writer = _load_v3_writer(store, head, catalogue)
-        if writer.event_count != catalogue["generation"]:
-            raise MemoryStoreError("candidate catalogue generation and v3 EventLedger count diverged")
 
         if record_kind in {"knowledge_record", "facet_assignment"}:
             try:
