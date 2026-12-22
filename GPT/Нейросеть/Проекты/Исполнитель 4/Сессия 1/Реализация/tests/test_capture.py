@@ -194,6 +194,58 @@ def test_e1_snapshot_adapter_bounds_manifest_bytes_before_verifier_callback(tmp_
     assert verifier_calls == []
 
 
+
+def test_e1_snapshot_adapter_bounds_database_bytes_before_reading(tmp_path, monkeypatch) -> None:
+    import sfra_memory.capture as capture_module
+
+    state = tmp_path / "state"
+    state.mkdir()
+    database_path = state / "structure.sqlite3"
+    database_path.write_bytes(b"x" * 65)
+    database_stat = database_path.stat()
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(b"x" * 65),
+        "sqlite_schema_version": 2,
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "executor-1/session",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    (state / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+
+    original_read = capture_module.os.read
+    database_body_reads: list[int] = []
+
+    def observe_read(descriptor: int, size: int) -> bytes:
+        opened = capture_module.os.fstat(descriptor)
+        if (
+            opened.st_dev,
+            opened.st_ino,
+        ) == (
+            database_stat.st_dev,
+            database_stat.st_ino,
+        ):
+            database_body_reads.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(capture_module.os, "read", observe_read)
+    with pytest.raises(
+        CaptureError,
+        match="E1 SQLite snapshot is unsafe or exceeds the configured payload size limit",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-database",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda _root: manifest,
+        )
+
+    assert database_body_reads == []
+
+
 def test_e1_snapshot_adapter_rejects_manifest_database_hash_mismatch(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
