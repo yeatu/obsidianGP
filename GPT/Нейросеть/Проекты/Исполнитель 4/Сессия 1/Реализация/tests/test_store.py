@@ -3095,6 +3095,56 @@ def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
     assert EVENT_LEDGER_HEAD_PATH not in port.snapshots[before]
 
 
+def test_v2_writer_rejects_legacy_history_even_when_v2_ledger_already_exists():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-33-existing-v2",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    # The candidate already has a valid V2 HEAD and non-empty event graph.
+    assert first.sequence == 1
+    assert EVENT_LEDGER_HEAD_PATH in port.snapshots[port.head]
+
+    # Simulate a legacy V1 history appearing in the exact current snapshot.
+    # This is deliberately a post-bootstrap conflict: the writer must inspect
+    # the V1 head on every append, not only while creating the first V2 root.
+    legacy = json.loads(port.snapshots[port.head][LEDGER])
+    legacy.update({
+        "sequence": 1,
+        "event_id": "preexisting-v1-event",
+        "event_sha256": "sha256:" + ("a" * 64),
+    })
+    port.snapshots[port.head][LEDGER] = canonical_json_bytes(legacy)
+
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commit_count
+    with pytest.raises(
+        MemoryStoreError,
+        match="only a verified empty candidate catalogue",
+    ):
+        store.append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-33-attempted-mixed-history",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:01:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commit_count == before_commit_count
+
+
 def test_v2_idempotent_replay_requires_identical_event_metadata():
     port = make_v2_fake_port()
     store = MemoryStore(port)
