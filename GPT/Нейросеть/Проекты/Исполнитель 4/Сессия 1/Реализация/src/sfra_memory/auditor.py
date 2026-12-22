@@ -16,7 +16,15 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import (
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+    GitBlobEntry,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    is_network_backed_gitdata_port,
+)
 from .entity_registry_stream import EntityRegistryStreamAudit, EntityRegistryStreamAuditError
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -58,6 +66,9 @@ _MAX_EVENTS = 20_000
 _MAX_OBJECTS = 50_000
 _MAX_CHUNKS = 50_000
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
+DEFAULT_MEMORY_AUDIT_API_GETS = 800
+MAX_MEMORY_AUDIT_API_GETS = 4_096
+MAX_MEMORY_AUDIT_FILES = 4_096
 
 
 class MemoryAuditPort(Protocol):
@@ -70,11 +81,160 @@ class MemoryAuditError(RuntimeError):
     """A memory snapshot failed one or more integrity invariants."""
 
 
+class _BudgetedMemoryAuditPort:
+    """Expose one network snapshot through exact, shared-budget Git blob entries.
+
+    The legacy MemoryAuditor expects list_paths()/read_file(). This adapter
+    preserves that contract while replacing recursive tree indexing and
+    unmetered per-path reads with one bounded exact-commit inventory and signed
+    GitBlobEntry reads under a single invocation-wide API/Tree budget pair.
+    """
+
+    network_backed = False
+
+    def __init__(self, source: Any, *, max_api_gets: int) -> None:
+        self._source = source
+        self.request_budget = GitHubGetRequestBudget(
+            max_api_gets,
+            purpose="Memory snapshot audit",
+        )
+        self.tree_get_budget = GitTreeRequestBudget(
+            max_api_gets,
+            purpose="Memory snapshot audit Tree traversal",
+            parent=self.request_budget,
+        )
+        self._commit_sha: str | None = None
+        self._entries: dict[str, GitBlobEntry] | None = None
+
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        resolver = getattr(self._source, "branch_head_with_budget", None)
+        if not callable(resolver):
+            raise MemoryAuditError(
+                "network-backed memory audit requires budgeted branch-head resolution"
+            )
+        try:
+            return resolver(branch, request_budget=self.request_budget)
+        except Exception:
+            raise MemoryAuditError(
+                "memory audit branch-head lookup exceeded its shared API GET budget or failed"
+            ) from None
+
+    def list_paths(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+    ) -> tuple[str, ...]:
+        if type(commit_sha) is not str or not _GIT_SHA_RE.fullmatch(commit_sha):
+            raise MemoryAuditError("memory audit commit SHA is invalid")
+        if prefix != MEMORY_ROOT:
+            raise MemoryAuditError("network-backed memory audit is restricted to memory/v1")
+        if self._entries is not None:
+            if commit_sha != self._commit_sha:
+                raise MemoryAuditError("memory audit attempted to change its pinned commit")
+            return tuple(sorted(self._entries))
+
+        iterator = getattr(self._source, "iter_file_entries", None)
+        blob_reader = getattr(self._source, "read_blob_entry", None)
+        if not callable(iterator) or not callable(blob_reader):
+            raise MemoryAuditError(
+                "network-backed memory audit requires exact Git blob-entry streaming"
+            )
+
+        entries: dict[str, GitBlobEntry] = {}
+        try:
+            for entry in iterator(
+                commit_sha,
+                prefix,
+                tree_get_budget=self.tree_get_budget,
+                request_budget=self.request_budget,
+            ):
+                if type(entry) is not GitBlobEntry:
+                    raise MemoryAuditError(
+                        "memory audit inventory returned a non-canonical Git blob entry"
+                    )
+                path = entry.path
+                if (
+                    type(entry.commit_sha) is not str
+                    or entry.commit_sha != commit_sha
+                    or type(path) is not str
+                    or not path.startswith(MEMORY_ROOT)
+                    or "\\" in path
+                    or "\x00" in path
+                    or any(part in {"", ".", ".."} for part in path.split("/"))
+                    or path in entries
+                    or type(entry.blob_sha) is not str
+                    or not re.fullmatch(r"[0-9a-f]{40}", entry.blob_sha)
+                    or (
+                        entry.size is not None
+                        and (
+                            type(entry.size) is not int
+                            or not 0 <= entry.size <= MAX_BLOB_BYTES
+                        )
+                    )
+                ):
+                    raise MemoryAuditError(
+                        "memory audit inventory contains an invalid or duplicate exact-commit entry"
+                    )
+                if len(entries) >= MAX_MEMORY_AUDIT_FILES:
+                    raise MemoryAuditError(
+                        "network-backed memory audit exceeds its bounded file inventory"
+                    )
+                entries[path] = entry
+        except MemoryAuditError:
+            raise
+        except Exception:
+            raise MemoryAuditError(
+                "bounded memory audit inventory exceeded the shared API/Tree GET budget or failed"
+            ) from None
+
+        self._commit_sha = commit_sha
+        self._entries = entries
+        return tuple(sorted(entries))
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if (
+            type(commit_sha) is not str
+            or commit_sha != self._commit_sha
+            or type(path) is not str
+            or "\\" in path
+            or "\x00" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            raise MemoryAuditError("memory audit read is outside its pinned inventory")
+        if self._entries is None:
+            raise MemoryAuditError("memory audit read is outside its pinned inventory")
+        entry = self._entries.get(path)
+        if entry is None:
+            return None
+        try:
+            raw = self._source.read_blob_entry(
+                entry,
+                request_budget=self.request_budget,
+            )
+        except Exception:
+            raise MemoryAuditError(
+                "memory audit blob read exceeded the shared API GET budget or failed"
+            ) from None
+        if type(raw) is not bytes or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryAuditError("memory audit blob read returned invalid or oversized bytes")
+        return raw
+
+
 class MemoryAuditor:
     """Verify catalogue, ledger, events, immutable objects, taxonomy and payload chunks."""
 
-    def __init__(self, port: MemoryAuditPort) -> None:
+    def __init__(
+        self,
+        port: MemoryAuditPort,
+        *,
+        max_api_gets: int = DEFAULT_MEMORY_AUDIT_API_GETS,
+    ) -> None:
+        if type(max_api_gets) is not int or not 1 <= max_api_gets <= MAX_MEMORY_AUDIT_API_GETS:
+            raise ValueError(
+                f"max_api_gets must be between 1 and {MAX_MEMORY_AUDIT_API_GETS}"
+            )
         self.port = port
+        self.max_api_gets = max_api_gets
 
     @staticmethod
     def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -268,6 +428,18 @@ class MemoryAuditor:
 
     def audit(self, commit_sha: str | None = None) -> dict[str, Any]:
         """Audit one immutable memory commit and return a deterministic summary."""
+        if is_network_backed_gitdata_port(self.port):
+            budgeted_port = _BudgetedMemoryAuditPort(
+                self.port,
+                max_api_gets=self.max_api_gets,
+            )
+            report = MemoryAuditor(
+                budgeted_port,
+                max_api_gets=self.max_api_gets,
+            ).audit(commit_sha)
+            report["api_gets_used"] = budgeted_port.request_budget.used
+            report["api_gets_limit"] = self.max_api_gets
+            return report
         if commit_sha is None:
             head = self.port.branch_head(MEMORY_BRANCH)
         else:

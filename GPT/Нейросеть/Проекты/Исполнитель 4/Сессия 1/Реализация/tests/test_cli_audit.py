@@ -16,8 +16,9 @@ def test_audit_cli_checks_repository_and_prints_json_report(monkeypatch, capsys)
             observed["token"] = token
 
     class FakeAuditor:
-        def __init__(self, port):
+        def __init__(self, port, *, max_api_gets):
             observed["port"] = port
+            observed["max_api_gets"] = max_api_gets
 
         def audit(self, commit_sha=None):
             observed["commit_sha"] = commit_sha
@@ -41,6 +42,7 @@ def test_audit_cli_checks_repository_and_prints_json_report(monkeypatch, capsys)
     assert observed["repository"] == "yeatu/obsidianGP"
     assert observed["token"] == "test-read-token"
     assert observed["commit_sha"] == "2" * 40
+    assert observed["max_api_gets"] == 800
     assert captured.err == ""
 
 
@@ -64,8 +66,8 @@ def test_audit_cli_reports_read_or_integrity_failures_separately(monkeypatch, ca
             pass
 
     class BrokenAuditor:
-        def __init__(self, _port):
-            pass
+        def __init__(self, _port, *, max_api_gets):
+            assert max_api_gets == 800
 
         def audit(self, _commit_sha=None):
             raise MemoryAuditError("safe generic test failure")
