@@ -8,6 +8,7 @@ by the authoritative V1 MemoryAuditor and the candidate V2 EventLedger audit.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Mapping
 
 from .entity_registry import (
@@ -57,6 +58,8 @@ class EntityRegistryStreamAudit:
         # against Knowledge records encountered earlier in EventLedger order.
         self._entity_ids: set[str] = set()
         self._relation_ids: set[str] = set()
+        self._entity_revision_digests: set[tuple[str, str]] = set()
+        self._relation_revision_digests: set[tuple[str, str]] = set()
         # One shared position preserves EventLedger order across entity and relation records.
         self._next_position = 0
         self._validated = False
@@ -77,11 +80,39 @@ class EntityRegistryStreamAudit:
         """Return whether this exact builtin Relation ID appeared earlier in Knowledge history."""
         return type(relation_id) is str and relation_id in self._relation_ids
 
-    def add_knowledge_record(self, record: Mapping[str, Any]) -> None:
+    def contains_entity_revision(self, entity_id: str, object_sha256: str) -> bool:
+        """Return whether this exact immutable Entity revision appeared earlier in the stream."""
+        return (
+            type(entity_id) is str
+            and type(object_sha256) is str
+            and (entity_id, object_sha256) in self._entity_revision_digests
+        )
+
+    def contains_relation_revision(self, relation_id: str, object_sha256: str) -> bool:
+        """Return whether this exact immutable Relation revision appeared earlier in the stream."""
+        return (
+            type(relation_id) is str
+            and type(object_sha256) is str
+            and (relation_id, object_sha256) in self._relation_revision_digests
+        )
+
+    def add_knowledge_record(
+        self,
+        record: Mapping[str, Any],
+        *,
+        object_sha256: str | None = None,
+    ) -> None:
         """Validate and retain only registry metadata from one Knowledge record."""
         if self._validated:
             raise EntityRegistryStreamAuditError(
                 "cannot append Entity Registry records after final validation"
+            )
+        if object_sha256 is not None and (
+            type(object_sha256) is not str
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", object_sha256)
+        ):
+            raise EntityRegistryStreamAuditError(
+                "Entity Registry object digest is malformed"
             )
         if isinstance(record, dict):
             # Parsed V1 EventLedger records are builtin dictionaries. Keep the
@@ -158,6 +189,8 @@ class EntityRegistryStreamAudit:
                 )
             )
             self._entity_ids.add(stable_id)
+            if object_sha256 is not None:
+                self._entity_revision_digests.add((stable_id, object_sha256))
             self._next_position += 1
         elif record_kind_hint == "relation":
             if len(self._relations) >= _MAX_RELATIONS:
@@ -182,6 +215,8 @@ class EntityRegistryStreamAudit:
                 )
             )
             self._relation_ids.add(stable_id)
+            if object_sha256 is not None:
+                self._relation_revision_digests.add((stable_id, object_sha256))
             self._next_position += 1
 
     @staticmethod
