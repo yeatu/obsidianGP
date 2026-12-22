@@ -510,7 +510,7 @@ class EventLedgerIndexPair:
                 break
 
         known_network_backed = (
-            isinstance(original_port, GitHubGitDataPort)
+            issubclass(type(original_port), GitHubGitDataPort)
             or marker_lookup_failed
             or any(value is True for value in marker_values)
         )
@@ -2274,7 +2274,7 @@ def audit_event_ledger_stream(
             marker_lookup_failed = True
             break
 
-    if isinstance(port, GitHubGitDataPort) or marker_lookup_failed:
+    if issubclass(type(port), GitHubGitDataPort) or marker_lookup_failed:
         network_backed = True
     elif any(value is True for value in marker_values):
         network_backed = True
