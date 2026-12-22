@@ -872,6 +872,10 @@ def require_prior_unfiltered_non_task_hit(
         raise PilotFailure(case_label + ": prior non-task node is also excluded by source path")
     if prior.get("w1_content_status") != "included":
         raise PilotFailure(case_label + ": prior non-task node was not included in W1")
+    if prior.get("selected_content_visible_as_retrieval_candidate_on_all_surfaces") is not True:
+        raise PilotFailure(
+            case_label + ": prior non-task node was not a retrieval candidate on SearchVault, B1 and W1"
+        )
     if prior.get("selected_content_has_task_marker") is not False:
         raise PilotFailure(case_label + ": prior selected node was not proven free of task markers")
     filtered_surfaces = (
@@ -1714,10 +1718,24 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             candidate.raw_text,
             _PILOT_TASK_MARKERS,
         )
+        selected_retrieval_surfaces = (
+            _verified_content_identities(candidate_items),
+            _verified_content_identities(
+                _retrieval_candidate_projection_items(included_items)
+            ),
+            _verified_content_identities(
+                _retrieval_candidate_projection_items(search_projection.get("items", []))
+            ),
+        )
+        if any(selected_identities[0] not in identities for identities in selected_retrieval_surfaces):
+            raise PilotFailure(
+                spec["label"] + ": selected node is not a verified retrieval candidate on SearchVault, B1 and W1"
+            )
         unfiltered_observations[spec["label"]] = {
             "query": spec["query"],
             "selected_content_identity": selected_identities[0],
             "selected_content_has_task_marker": selected_has_task_marker,
+            "selected_content_visible_as_retrieval_candidate_on_all_surfaces": True,
             "candidate_paths": _source_paths_from_items(candidate_items),
             "b1_paths": _source_paths_from_items(included_items),
             "w1_paths": _source_paths_from_items(search_projection.get("items", [])),

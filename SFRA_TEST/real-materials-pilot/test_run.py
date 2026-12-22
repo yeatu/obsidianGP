@@ -2150,6 +2150,7 @@ def test_prior_task_marker_filter_requires_same_unfiltered_node_to_disappear() -
             "query": "Harry leadership query",
             "selected_content_identity": identity,
             "selected_content_has_task_marker": False,
+            "selected_content_visible_as_retrieval_candidate_on_all_surfaces": True,
             "w1_content_status": "included",
         }
     }
@@ -2180,6 +2181,7 @@ def test_prior_task_marker_filter_rejects_same_node_remaining_in_any_retrieval_s
             "query": "same query",
             "selected_content_identity": identity,
             "selected_content_has_task_marker": False,
+            "selected_content_visible_as_retrieval_candidate_on_all_surfaces": True,
             "w1_content_status": "included",
         }
     }
@@ -2212,6 +2214,7 @@ def test_prior_task_marker_filter_rejects_same_node_remaining_in_any_retrieval_s
     ("field", "value"),
     [
         ("selected_content_has_task_marker", True),
+        ("selected_content_visible_as_retrieval_candidate_on_all_surfaces", False),
         ("w1_content_status", "omitted_too_large"),
     ],
 )
@@ -2240,6 +2243,7 @@ def test_prior_task_marker_filter_rejects_node_also_removed_by_path_exclusion() 
             "query": "same query",
             "selected_content_identity": identity,
             "selected_content_has_task_marker": False,
+            "selected_content_visible_as_retrieval_candidate_on_all_surfaces": True,
             "w1_content_status": "included",
         }
     }
