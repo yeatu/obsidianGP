@@ -4166,4 +4166,20 @@ def test_v3_catalogue_schema_validation_normalizes_recursion_failures(
     ):
         v3_store_module._validate_catalogue({})
 
+def test_v3_persisted_canonical_json_normalizes_serializer_recursion(monkeypatch) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_store_module
+    from sfra_memory.store import MemoryStoreError
 
+    def fail_serialization(_value):
+        raise RecursionError("synthetic persisted object serialization recursion")
+
+    monkeypatch.setattr(v3_store_module, "canonical_json_bytes", fail_serialization)
+    with pytest.raises(
+        MemoryStoreError,
+        match="persisted EventLedger object exceeds canonical serialization bounds",
+    ):
+        v3_store_module._matches_persisted_canonical_json(
+            {"format": "sfra.memory.event.v1"},
+            b'{"format":"sfra.memory.event.v1"}',
+            error_message="persisted EventLedger object exceeds canonical serialization bounds",
+        )
