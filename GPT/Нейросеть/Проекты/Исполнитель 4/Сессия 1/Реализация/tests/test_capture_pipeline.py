@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
+from sfra_memory.canonical import canonical_json_bytes
 from sfra_memory.capture import build_computation_artifact_request
 from sfra_memory.capture_pipeline import (
     CaptureError,
+    _read_bounded_capture_file,
     stage_capture_bundle,
     submit_capture_bundle,
 )
+from sfra_memory.write_request import MAX_PAYLOAD_BYTES, MAX_REQUEST_BYTES
 
 
 def _artifact(request_id: str, component: str, kind: str, payload: bytes):
@@ -96,3 +100,83 @@ def test_submit_preflights_conflicting_request_ids_without_partial_append(tmp_pa
         submit_capture_bundle(bundle, inbox)
 
     assert not (inbox / "requests" / "bundle-conflict-a.json").exists()
+
+
+def test_e2_snapshot_reader_rejects_oversized_file_before_unbounded_read(
+    tmp_path,
+    monkeypatch,
+):
+    producer_root = tmp_path / "producer-output"
+    producer_root.mkdir()
+    snapshot = producer_root / "e2-index.sqlite3"
+    with snapshot.open("wb") as handle:
+        handle.truncate(MAX_PAYLOAD_BYTES + 1)
+
+    def forbidden_read_bytes(_path):
+        raise AssertionError("capture pipeline must not call Path.read_bytes()")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
+    with pytest.raises(CaptureError, match="E2 snapshot.*configured byte limit"):
+        _read_bounded_capture_file(
+            snapshot,
+            producer_root,
+            max_bytes=MAX_PAYLOAD_BYTES,
+            label="E2 snapshot",
+        )
+
+
+@pytest.mark.parametrize("oversized_kind", ["request", "payload"])
+def test_submit_preflights_oversized_existing_inbox_files_without_unbounded_read_or_partial_append(
+    tmp_path,
+    monkeypatch,
+    oversized_kind,
+):
+    artifacts = [
+        _artifact(
+            "bounded-inbox-first",
+            "E1",
+            "snapshot_manifest",
+            b"first bounded payload",
+        ),
+        _artifact(
+            "bounded-inbox-second",
+            "E2",
+            "retrieval_result",
+            b"second bounded payload",
+        ),
+    ]
+    bundle = tmp_path / "bounded-bundle"
+    stage_capture_bundle(bundle, artifacts)
+
+    inbox = tmp_path / "bounded-inbox"
+    requests_dir = inbox / "requests"
+    payloads_dir = inbox / "payloads"
+    requests_dir.mkdir(parents=True)
+    payloads_dir.mkdir()
+
+    second_request, second_payload = artifacts[1]
+    request_path = requests_dir / f"{second_request['request_id']}.json"
+    payload_digest = second_request["payload_ref"]["sha256"].split(":", 1)[1]
+    payload_path = payloads_dir / f"{payload_digest}.bin"
+
+    if oversized_kind == "request":
+        with request_path.open("wb") as handle:
+            handle.truncate(MAX_REQUEST_BYTES + 1)
+    else:
+        request_path.write_bytes(canonical_json_bytes(second_request) + b"\n")
+        with payload_path.open("wb") as handle:
+            handle.truncate(MAX_PAYLOAD_BYTES + 1)
+
+    def forbidden_read_bytes(_path):
+        raise AssertionError("local inbox replay must use descriptor-backed bounded reads")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
+    with pytest.raises(CaptureError, match="local inbox.*configured byte limit"):
+        submit_capture_bundle(bundle, inbox)
+
+    first_request = requests_dir / f"{artifacts[0][0]['request_id']}.json"
+    first_digest = artifacts[0][0]["payload_ref"]["sha256"].split(":", 1)[1]
+    first_payload = payloads_dir / f"{first_digest}.bin"
+    assert not first_request.exists()
+    assert not first_payload.exists()
+
