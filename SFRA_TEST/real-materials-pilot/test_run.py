@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -3244,3 +3245,89 @@ def test_completed_search_read_pair_count_excludes_filter_only_cases() -> None:
     ]
 
     assert count_completed_search_read_pairs(results) == 2
+
+def test_task_marker_filter_preserves_same_verified_candidate_across_search_b1_and_w1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    package = ModuleType("sfra_context_builder")
+    package.__path__ = []
+    validation = ModuleType("sfra_context_builder.validation")
+    validation.has_literal_task_marker = lambda raw_text, markers: any(
+        line.startswith(marker)
+        for line in raw_text.splitlines()
+        for marker in markers
+    )
+    monkeypatch.setitem(sys.modules, "sfra_context_builder", package)
+    monkeypatch.setitem(sys.modules, "sfra_context_builder.validation", validation)
+
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    retrieval_items = _RUNNER_NAMESPACE["_retrieval_candidate_projection_items"]
+    verified_identities = _RUNNER_NAMESPACE["_verified_content_identities"]
+    markers = ("- [ ] ", "TODO:")
+    task_text = "- [ ] Сверить решение с исходным документом.\n"
+    task_digest = "sha256:" + hashlib.sha256(task_text.encode("utf-8")).hexdigest()
+    task_identity = ("Проекты/Открытые задачи.md", "node_" + "a" * 64, task_digest)
+    task = {
+        "source_path": task_identity[0],
+        "node_id": task_identity[1],
+        "content_hash": task_identity[2],
+        "raw_text": task_text,
+        "inclusion_reason": "retrieval_candidate",
+    }
+    parent = {
+        "source_path": "Проекты/Контекст.md",
+        "node_id": "node_" + "b" * 64,
+        "content_hash": "sha256:" + hashlib.sha256(
+            "## Общий контекст без задачи\n".encode("utf-8")
+        ).hexdigest(),
+        "raw_text": "## Общий контекст без задачи\n",
+        "inclusion_reason": "required_parent_context",
+    }
+
+    # SearchVault returns the task as a retrieval hit. B1 and W1 retain that
+    # exact content identity and may additionally carry a non-task parent as
+    # explicitly classified required context.
+    search_candidates = [dict(task)]
+    b1_included = [dict(task), dict(parent)]
+    w1_projected = [dict(task), dict(parent)]
+
+    assert verify(
+        "SearchVault positive task-marker candidate",
+        search_candidates,
+        literal_line_markers=markers,
+    ) == 1
+    assert verify(
+        "B1 included source-path boundary",
+        b1_included,
+        check_markers=False,
+    ) == 2
+    assert verify(
+        "W1 projected source-path boundary",
+        w1_projected,
+        check_markers=False,
+    ) == 2
+
+    b1_retrieval = retrieval_items(b1_included)
+    w1_retrieval = retrieval_items(w1_projected)
+    assert [item["node_id"] for item in b1_retrieval] == [task_identity[1]]
+    assert [item["node_id"] for item in w1_retrieval] == [task_identity[1]]
+    assert verify(
+        "B1 positive retrieval task-marker candidate",
+        b1_retrieval,
+        literal_line_markers=markers,
+    ) == 1
+    assert verify(
+        "W1 positive retrieval task-marker candidate",
+        w1_retrieval,
+        literal_line_markers=markers,
+    ) == 1
+
+    assert verified_identities(search_candidates) == (task_identity,)
+    assert verified_identities(b1_retrieval) == (task_identity,)
+    assert verified_identities(w1_retrieval) == (task_identity,)
+    assert b1_included[1]["inclusion_reason"] == "required_parent_context"
+    assert w1_projected[1]["inclusion_reason"] == "required_parent_context"
+
