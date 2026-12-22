@@ -182,6 +182,65 @@ def test_assignment_review_transition_snapshots_nested_target_and_review_mapping
     )
 
 
+@pytest.mark.parametrize("nested_field", ["target", "review"])
+def test_assignment_review_transition_bounds_nested_transition_mappings(
+    nested_field: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class OversizedMapping(Mapping):
+        def __init__(self) -> None:
+            self.yielded = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            while True:
+                index = self.yielded
+                self.yielded += 1
+                yield f"field-{index}"
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            return "value"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+    event_created_at = "2026-12-09T10:05:00Z"
+    predecessor = assignment(state="proposed")
+    candidate = assignment(state="confirmed")
+    candidate.update({
+        "assignment_id": "sha256:" + "f" * 64,
+        "origin": "reviewer",
+        "created_at": event_created_at,
+        "supersedes": predecessor["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": event_created_at,
+            "outcome": "confirmed",
+        },
+    })
+    oversized = OversizedMapping()
+    candidate[nested_field] = oversized
+
+    with pytest.raises(
+        FacetValidationError,
+        match="exceeds the configured field-count limit",
+    ):
+        validate_assignment_review_transition(
+            candidate,
+            [predecessor],
+            actor_type="user",
+            actor_id="owner",
+            event_created_at=event_created_at,
+        )
+
+    # The 33rd key is the bounded one-item lookahead. No nested values are
+    # read once the mapping exceeds the 32-field transition contract.
+    assert oversized.yielded == 33
+    assert oversized.lookups == 0
+
+
 def test_taxonomy_hierarchy_resolves_descendants():
     value = taxonomy()
     validate_taxonomy(value)
