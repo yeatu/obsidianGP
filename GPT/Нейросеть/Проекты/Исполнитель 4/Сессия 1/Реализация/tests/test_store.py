@@ -4413,3 +4413,56 @@ def test_v2_writer_normalizes_local_exact_reader_capability_getter_failure() -> 
 
     assert "untrusted " not in str(exc.value)
     assert delegate.commits == 0
+
+
+def test_v2_writer_classifies_from_one_captured_budgeted_reader_capability() -> None:
+    delegate = make_v2_fake_port()
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.read_calls = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                return None
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_reader_lookups += 1
+                if self.budgeted_reader_lookups == 1:
+                    return lambda *_args, **_kwargs: None
+                return None
+            if name in {
+                "branch_head_with_budget",
+                "iter_file_entries",
+                "read_blob_entry",
+                "read_file_streaming",
+            }:
+                return None
+            if name == "read_file":
+                def tracked_read(commit_sha, exact_path):
+                    self.read_calls.append((commit_sha, exact_path))
+                    return delegate.read_file(commit_sha, exact_path)
+                return tracked_read
+            return getattr(delegate, name)
+
+    port = OneShotBudgetedReaderPort()
+    original_head = delegate.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate index reads require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-one-shot-budgeted-reader",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.budgeted_reader_lookups == 1
+    assert port.read_calls == []
+    assert delegate.head == original_head
+    assert delegate.commits == 0
