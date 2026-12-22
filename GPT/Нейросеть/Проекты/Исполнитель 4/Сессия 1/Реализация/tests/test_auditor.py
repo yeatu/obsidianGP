@@ -1144,6 +1144,57 @@ def test_auditor_rejects_relation_event_before_entity_endpoints() -> None:
     with pytest.raises(MemoryAuditError, match="relation endpoints are invalid"):
         MemoryAuditor(port).audit()
 
+def test_local_memory_audit_bounds_path_inventory_before_materializing_all_paths(monkeypatch):
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_MEMORY_AUDIT_PATHS", 2)
+    port = AuditPort()
+    yielded = 0
+
+    def oversized_inventory(commit_sha, prefix="memory/v1/"):
+        nonlocal yielded
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        for index in range(10):
+            yielded += 1
+            yield f"memory/v1/unknown/{index}"
+
+    port.list_paths = oversized_inventory
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured path inventory limit",
+    ):
+        MemoryAuditor(port).audit()
+
+    # One-item lookahead rejects the first entry beyond the configured bound.
+    assert yielded == 3
+
+
+def test_local_memory_audit_bounds_aggregate_path_bytes_before_file_reads(monkeypatch):
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_MEMORY_AUDIT_PATH_BYTES", 200)
+    port = AuditPort()
+    yielded = 0
+
+    def oversized_path_inventory(commit_sha, prefix="memory/v1/"):
+        nonlocal yielded
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        for suffix in ("a" * 80, "b" * 80, "c" * 30):
+            yielded += 1
+            yield "memory/v1/" + suffix
+
+    port.list_paths = oversized_path_inventory
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured path-byte inventory limit",
+    ):
+        MemoryAuditor(port).audit()
+
+    assert yielded == 3
+
+
 def test_network_backed_audit_bounds_path_inventory_during_streaming(monkeypatch):
     from sfra_memory import auditor as auditor_module
 
