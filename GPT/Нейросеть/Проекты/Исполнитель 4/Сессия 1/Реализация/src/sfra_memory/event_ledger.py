@@ -269,7 +269,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
 
 def _validated_event_record(raw: bytes) -> dict[str, Any]:
     """Validate the strict canonical v1 event envelope shared by planner and auditor."""
-    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
         raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
     event = _strict_json_object(raw, "event record")
     required_fields = {
@@ -525,7 +525,7 @@ class EventLedgerIndexPair:
         """Open all four roots at one immutable commit without scanning the trees."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
-        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
         required = {
@@ -1150,7 +1150,7 @@ def prepare_event_ledger_commit(
     id_key = event_id_key(event_id)
     event_sha = content_digest(event_bytes)
     payload_sha = event["payload_sha256"]
-    if not isinstance(payload_object_bytes, bytes) or not payload_object_bytes:
+    if type(payload_object_bytes) is not bytes or not payload_object_bytes:
         raise EventLedgerIndexError("event payload object must be non-empty canonical JSON")
     payload_record = _strict_json_object(payload_object_bytes, "event payload object")
     if content_digest(payload_object_bytes) != payload_sha:
@@ -1208,7 +1208,7 @@ def prepare_event_ledger_commit(
     for extra_path, extra_bytes in extras.items():
         if not isinstance(extra_path, str) or not _EVENT_CHUNK_PATH_RE.fullmatch(extra_path):
             raise EventLedgerIndexError("additional event blobs are restricted to content-addressed memory chunks")
-        if not isinstance(extra_bytes, bytes) or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
+        if type(extra_bytes) is not bytes or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("additional event chunks must be non-empty bounded byte strings")
         expected = content_digest(extra_bytes).split(":", 1)[1]
         if not extra_path.endswith("/" + expected + ".bin"):
@@ -1310,7 +1310,7 @@ def prepare_event_ledger_commit(
             ) from exc
 
     for update_path, update_bytes in updates.items():
-        if not isinstance(update_path, str) or not isinstance(update_bytes, bytes) or not update_bytes:
+        if not isinstance(update_path, str) or type(update_bytes) is not bytes or not update_bytes:
             raise EventLedgerIndexError("event-ledger commit plan contains an invalid path or blob")
         if len(update_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger commit plan contains an oversized blob")
@@ -1479,7 +1479,7 @@ class _CanonicalJsonObjectArrayStream:
         )
 
     def feed(self, chunk: bytes) -> None:
-        if self._finished or not isinstance(chunk, bytes):
+        if self._finished or type(chunk) is not bytes:
             raise self._invalid()
         try:
             self._consume(chunk)
@@ -1689,7 +1689,7 @@ def _verify_event_payload_chunks(
             )
         chunk = read_file(commit_sha, location.path)
         if (
-            not isinstance(chunk, bytes)
+            type(chunk) is not bytes
             or len(chunk) != part.byte_size
             or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
         ):
@@ -3987,7 +3987,7 @@ def audit_event_ledger_stream(
                             "facet-assignment reference blob entry could not be read"
                         ) from exc
                     if (
-                        not isinstance(raw_reference, bytes)
+                        type(raw_reference) is not bytes
                         or not raw_reference
                         or len(raw_reference) > MAX_BLOB_BYTES
                         or (
@@ -4590,7 +4590,7 @@ def audit_event_ledger_stream(
                         )
                     )
                     if (
-                        not isinstance(chunk, bytes)
+                        type(chunk) is not bytes
                         or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
                         or (
                             use_blob_entries
