@@ -2229,19 +2229,6 @@ def audit_event_ledger_stream(
         # Dynamic __getattr__ capabilities are also optional on local V2.
         return None
 
-    budgeted_exact_read = (
-        read_explicit_local_budgeted_reader()
-        if explicitly_local
-        else read_port_capability("read_file_streaming_with_budget")
-    )
-    # Branch-head capability is only a network signal here; the audit is pinned
-    # to the caller-supplied commit and never reads the current branch head.
-    # Do not evaluate a local adapter's unused descriptor.
-    branch_head_with_budget_capability = (
-        None
-        if explicitly_local
-        else read_port_capability("branch_head_with_budget")
-    )
     needs_path_inventory = any(
         (
             scan_orphan_event_records,
@@ -2251,6 +2238,19 @@ def audit_event_ledger_stream(
             scan_catalogue_objects,
             include_historical_index_reachability,
         )
+    )
+    budgeted_exact_read = (
+        read_port_capability("read_file_streaming_with_budget")
+        if not explicitly_local or needs_path_inventory
+        else read_explicit_local_budgeted_reader()
+    )
+    # Branch-head capability is only a network signal here; the audit is pinned
+    # to the caller-supplied commit and never reads the current branch head.
+    # Do not evaluate a local adapter's unused descriptor.
+    branch_head_with_budget_capability = (
+        None
+        if explicitly_local
+        else read_port_capability("branch_head_with_budget")
     )
     capture_inventory_capabilities = not explicitly_local or needs_path_inventory
     entry_iterator_capability = (
