@@ -59,6 +59,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
+    is_network_backed_gitdata_port,
 )
 from .facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
 from .payload_chunks import SHA256_PREFIX_2_V1
@@ -116,7 +117,12 @@ def _read_exact(
 ) -> bytes | None:
     from .store import MemoryStoreError
 
-    budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
+    try:
+        budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
+    except Exception:
+        raise MemoryStoreError(
+            "candidate v3 adapter capability lookup failed"
+        ) from None
     if tree_get_budget is not None or request_budget is not None:
         if (
             type(tree_get_budget) is not GitTreeRequestBudget
@@ -138,23 +144,25 @@ def _read_exact(
             raise MemoryStoreError(
                 "candidate v3 exact-path read exceeded the shared GET budget or could not be read"
             ) from None
-    network_backed = (
-        isinstance(store.port, GitHubGitDataPort)
-        or any(
-            getattr(store.port, marker, False) is True
-            for marker in ("network_backed", "is_network_backed")
-        )
-        or callable(budgeted_reader)
-        or callable(getattr(store.port, "branch_head_with_budget", None))
-    )
+    network_backed = is_network_backed_gitdata_port(store.port)
     if network_backed:
         raise MemoryStoreError(
             "network-backed candidate v3 exact-path reads require the shared Tree/API GET budget pair"
         )
-    streaming_reader = getattr(store.port, "read_file_streaming", None)
-    if callable(streaming_reader):
-        return streaming_reader(commit_sha, path)
-    return store.port.read_file(commit_sha, path)
+    try:
+        streaming_reader = getattr(store.port, "read_file_streaming", None)
+        if callable(streaming_reader):
+            return streaming_reader(commit_sha, path)
+        exact_reader = getattr(store.port, "read_file", None)
+        if not callable(exact_reader):
+            raise MemoryStoreError(
+                "candidate v3 exact-path adapter does not expose a callable reader"
+            )
+        return exact_reader(commit_sha, path)
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError("candidate v3 exact-path read failed") from None
 
 
 def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
@@ -237,7 +245,13 @@ def _verify_empty_ledger_namespace_inventory(
     """
     from .store import MemoryStoreError
 
-    iter_entries = getattr(store.port, "iter_file_entries", None)
+    try:
+        iter_entries = getattr(store.port, "iter_file_entries", None)
+    except Exception:
+        raise MemoryStoreError(
+            "candidate v3 adapter capability lookup failed"
+        ) from None
+    network_backed = is_network_backed_gitdata_port(store.port)
     if not callable(iter_entries):
         raise MemoryStoreError(
             "empty candidate EventLedger bootstrap requires exact-commit namespace inventory"
@@ -252,15 +266,6 @@ def _verify_empty_ledger_namespace_inventory(
                 "empty candidate EventLedger namespace inventory requires the exact linked Tree/API GET budget pair"
             )
     else:
-        network_backed = (
-            isinstance(store.port, GitHubGitDataPort)
-            or any(
-                getattr(store.port, marker, False) is True
-                for marker in ("network_backed", "is_network_backed")
-            )
-            or callable(getattr(store.port, "read_file_streaming_with_budget", None))
-            or callable(getattr(store.port, "branch_head_with_budget", None))
-        )
         if network_backed:
             raise MemoryStoreError(
                 "network-backed empty EventLedger namespace inventory requires the shared Tree/API GET budget pair"
@@ -1111,10 +1116,23 @@ def append_record_v3(
         _prepare_bounded_record_payload,
     )
 
-    if (
-        isinstance(store.port, GitHubGitDataPort)
-        or getattr(store.port, "candidate_v3_write_enabled", False) is not True
-    ):
+    if isinstance(store.port, GitHubGitDataPort):
+        raise MemoryStoreError(
+            "candidate v3 Store writes are disabled for GitHubGitDataPort and for ports without "
+            "the explicit synthetic candidate capability; the configured real GitHub adapter "
+            "targets the authoritative sfra-memory branch"
+        )
+    try:
+        candidate_write_enabled = getattr(
+            store.port,
+            "candidate_v3_write_enabled",
+            False,
+        )
+    except Exception:
+        raise MemoryStoreError(
+            "candidate v3 adapter capability lookup failed"
+        ) from None
+    if candidate_write_enabled is not True:
         raise MemoryStoreError(
             "candidate v3 Store writes are disabled for GitHubGitDataPort and for ports without "
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
@@ -1158,15 +1176,14 @@ def append_record_v3(
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
-    budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
-    network_backed = (
-        isinstance(store.port, GitHubGitDataPort)
-        or any(
-            getattr(store.port, marker, False) is True
-            for marker in ("network_backed", "is_network_backed")
-        )
-        or callable(getattr(store.port, "branch_head_with_budget", None))
-    )
+    try:
+        budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
+        branch_head_reader = getattr(store.port, "branch_head_with_budget", None)
+    except Exception:
+        raise MemoryStoreError(
+            "candidate v3 adapter capability lookup failed"
+        ) from None
+    network_backed = is_network_backed_gitdata_port(store.port)
     if network_backed and not callable(budgeted_reader):
         raise MemoryStoreError(
             "network-backed candidate v3 writes require read_file_streaming_with_budget()"
@@ -1181,7 +1198,6 @@ def append_record_v3(
             purpose="candidate v3 EventLedger append",
             parent=api_get_budget,
         )
-        branch_head_reader = getattr(store.port, "branch_head_with_budget", None)
         if not callable(branch_head_reader):
             raise MemoryStoreError(
                 "budgeted candidate v3 writes require branch_head_with_budget()"

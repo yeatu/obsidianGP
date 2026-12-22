@@ -3256,3 +3256,94 @@ def test_v3_store_rejects_branch_budget_only_adapter_before_any_reads() -> None:
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+
+
+def test_v3_writer_uses_canonical_classifier_for_unmarked_tree_blob_ports_before_io() -> None:
+    port = _candidate_port()
+    port.network_backed = None
+    port.is_network_backed = None
+    port.read_file_streaming_with_budget = None
+    port.branch_head_with_budget = None
+    original_head = port.head
+
+    # _candidate_port exposes both immutable Tree enumeration and blob
+    # hydration. Without an explicit local marker, either is sufficient to
+    # require the network-backed writer's shared API budget path.
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 writes require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-unmarked-tree-blob-adapter", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+    assert port.budgeted_branch_head_reads == []
+
+
+def test_v3_exact_path_reader_normalizes_local_fallback_capability_getter_failure() -> None:
+    delegate = _candidate_port()
+
+    class UnreadableFallbackReadPort:
+        network_backed = False
+
+        def __getattr__(self, name):
+            if name == "read_file_streaming_with_budget":
+                return None
+            if name == "read_file_streaming":
+                raise RuntimeError("untrusted local streaming-reader capability getter")
+            return getattr(delegate, name)
+
+    store = MemoryStore(UnreadableFallbackReadPort())
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 exact-path read failed",
+    ) as exc:
+        v3_store_module._read_exact(
+            store,
+            HEAD_1,
+            v3_store_module._CATALOGUE_PATH,
+        )
+
+    assert "untrusted " not in str(exc.value)
+    assert delegate.read_paths == []
+    assert delegate.budgeted_reads == []
+
+
+def test_v3_store_normalizes_unreadable_candidate_write_capability_before_io():
+    delegate = _candidate_port()
+    calls = []
+
+    class UnreadableCandidateCapabilityPort:
+        @property
+        def candidate_v3_write_enabled(self):
+            raise RuntimeError("untrusted candidate capability getter")
+
+        def __getattr__(self, name):
+            value = getattr(delegate, name)
+            if callable(value):
+                def tracked(*args, **kwargs):
+                    calls.append(name)
+                    return value(*args, **kwargs)
+                return tracked
+            return value
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 adapter capability lookup failed",
+    ) as exc:
+        MemoryStore(UnreadableCandidateCapabilityPort()).append_record_v3(
+            **_append_args(
+                "store-v3-unreadable-candidate-capability",
+                sample_interaction(),
+                {},
+            )
+        )
+
+    assert "untrusted " not in str(exc.value)
+    assert calls == []
+    assert delegate.commits == 0
