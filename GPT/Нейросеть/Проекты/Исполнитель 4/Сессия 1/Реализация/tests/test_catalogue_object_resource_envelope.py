@@ -10,6 +10,7 @@ from sfra_memory.catalogue_object_audit import (
     audit_catalogue_object_files,
 )
 from sfra_memory.github_gitdata import (
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
@@ -21,14 +22,6 @@ from test_catalogue_object_audit import (
     build_fixture,
     object_bytes,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class BlobEntry:
-    commit_sha: str
-    path: str
-    blob_sha: str
-    size: int
 
 
 class StreamingCataloguePort:
@@ -114,7 +107,7 @@ class StreamingCataloguePort:
         *,
         tree_get_budget: GitTreeRequestBudget,
         request_budget: GitHubGetRequestBudget | None = None,
-    ) -> Iterator[BlobEntry]:
+    ) -> Iterator[GitBlobEntry]:
         self._check_commit(commit_sha)
         if self._invocation_api_budget is None:
             self._invocation_api_budget = request_budget
@@ -129,7 +122,7 @@ class StreamingCataloguePort:
         try:
             for path in self._object_paths:
                 raw = self._files[path]
-                entry = BlobEntry(
+                entry = GitBlobEntry(
                     commit_sha=commit_sha,
                     path=path,
                     blob_sha=self._git_blob_sha(raw),
@@ -149,7 +142,7 @@ class StreamingCataloguePort:
 
     def read_blob_entry(
         self,
-        entry: BlobEntry,
+        entry: GitBlobEntry,
         *,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes:
