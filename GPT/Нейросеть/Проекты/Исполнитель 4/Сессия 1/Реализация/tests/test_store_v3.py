@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     event_id_key,
@@ -41,6 +41,8 @@ from test_store import (
     _candidate_entity_record,
     _candidate_relation_record,
     ENTITY_CREATED_AT,
+    make_candidate_assignment,
+    seed_candidate_assignment_environment,
 )
 
 
@@ -2599,3 +2601,108 @@ def test_v3_writer_bootstraps_and_refreshes_exact_facet_lineage_anchor_for_ordin
     assert content_digest(second_lineage_root) == second_lineage_head["lineage_root_sha256"]
     assert json.loads(second_lineage_root)["assignment_event_count"] == 0
     assert second.commit_sha == port.head
+
+
+def test_v3_writer_appends_facet_assignment_and_verifies_lineage_on_replay():
+    from sfra_memory.facet_assignment_lineage import FacetAssignmentLineageIndex
+
+    port = _candidate_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    assignment = make_candidate_assignment()
+    assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    store = MemoryStore(port)
+
+    result = store.append_record_v3(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="v3-facet-assignment-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+
+    snapshot = port.snapshots[result.commit_sha]
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    assert catalogue["catalogue_indexes"]["facet_assignments"]["count"] == 1
+    assert catalogue["generation"] == 1
+    event = json.loads(snapshot[event_record_path(result.event_sha256)])
+    assert event["event_type"] == "facet_assignment_proposed"
+    assert event["target"] == {
+        "target_type": "facet_assignment",
+        "target_id": assignment["assignment_id"],
+    }
+    assert event["metadata"] == {"record_kind": "facet_assignment"}
+
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    lineage_head = json.loads(snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    assert lineage_head["event_count"] == 1
+    assert lineage_head["assignment_event_count"] == 1
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+    lineage_root = snapshot[lineage_head["lineage_root_path"]]
+    assert content_digest(lineage_root) == lineage_head["lineage_root_sha256"]
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        result.commit_sha,
+        lineage_root,
+    )
+    reference = lineage.verify_assignment_event(
+        sequence=result.sequence,
+        event_sha256=result.event_sha256,
+        assignment_sha256=result.object_sha256,
+        assignment_id=assignment["assignment_id"],
+    )
+    assert reference.assignment_sha256 == result.object_sha256
+
+    replay = store.append_record_v3(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="v3-facet-assignment-proposal",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == result.commit_sha
+    assert replay.event_sha256 == result.event_sha256
+    assert port.commits == 1
+
+
+def test_v3_facet_assignment_cardinality_one_conflict_fails_before_commit():
+    port = _candidate_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    first = make_candidate_assignment("artifact.kind.one")
+    first["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    first["assignment_id"] = logical_record_id(first, "assignment_id")
+    second = make_candidate_assignment("artifact.kind.two")
+    second["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    second["assignment_id"] = logical_record_id(second, "assignment_id")
+    store = MemoryStore(port)
+
+    store.append_record_v3(
+        first,
+        record_kind="facet_assignment",
+        event_id="v3-facet-cardinality-first",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=first["created_at"],
+        target_type="facet_assignment",
+    )
+    before = port.head
+
+    with pytest.raises(MemoryStoreError, match="candidate facet assignment failed taxonomy, cardinality or review validation"):
+        store.append_record_v3(
+            second,
+            record_kind="facet_assignment",
+            event_id="v3-facet-cardinality-conflict",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+            created_at=second["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert port.head == before
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
