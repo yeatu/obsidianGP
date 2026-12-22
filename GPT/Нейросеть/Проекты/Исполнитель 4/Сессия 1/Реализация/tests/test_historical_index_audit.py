@@ -2141,9 +2141,6 @@ def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_r
         "iter_file_entries",
         "read_blob_entry",
         "read_file_streaming_with_budget",
-        "iter_paths",
-        "read_file_streaming",
-        "read_file",
         "network_backed",
         "is_network_backed",
     }
@@ -2175,9 +2172,6 @@ def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_r
         "iter_file_entries": 1,
         "read_blob_entry": 1,
         "read_file_streaming_with_budget": 1,
-        "iter_paths": 1,
-        "read_file_streaming": 1,
-        "read_file": 1,
         "network_backed": 1,
         "is_network_backed": 1,
     }
