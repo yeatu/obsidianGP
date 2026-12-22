@@ -69,7 +69,6 @@ from .facet_assignment_lineage import (
     facet_assignment_lineage_root_path,
     facet_assignment_predecessor_key,
     facet_assignment_sequence_key,
-    validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
     _MAX_CARDINALITY_ASSIGNMENT_SCAN,
 )
