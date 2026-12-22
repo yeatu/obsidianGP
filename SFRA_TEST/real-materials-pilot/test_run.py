@@ -2272,6 +2272,10 @@ def test_visible_semantic_projection_keeps_prose_around_hidden_html_blocks() -> 
     assert "hidden-style-token" not in visible
 
 
+@pytest.mark.parametrize(
+    "missing_layer",
+    ["SearchVault result", "B1 Context Pack", "W1 search projection"],
+)
 def test_require_expected_search_content_rejects_missing_content_digests(missing_layer: str) -> None:
     require = _RUNNER_NAMESPACE["require_expected_search_content"]
     raw_text = "Expected verified content."
