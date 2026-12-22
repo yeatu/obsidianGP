@@ -8051,3 +8051,33 @@ def test_payload_chunk_reuse_rejects_hostile_bytes_before_len_or_hash() -> None:
     assert port.commit_count == 1
     assert port.head != "a" * 40
 
+
+
+def test_event_ledger_captures_budgeted_reader_once_for_network_classification() -> None:
+    from sfra_memory.event_ledger import (
+        _capture_budgeted_reader_and_network_classification,
+    )
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_reader_lookups += 1
+                if self.budgeted_reader_lookups == 1:
+                    return lambda *_args, **_kwargs: None
+                return None
+            if name in {"branch_head_with_budget", "iter_file_entries", "read_blob_entry"}:
+                return None
+            raise AttributeError(name)
+
+    port = OneShotBudgetedReaderPort()
+    reader, network_backed = _capture_budgeted_reader_and_network_classification(port)
+
+    assert callable(reader)
+    assert network_backed is True
+    assert port.budgeted_reader_lookups == 1
+
