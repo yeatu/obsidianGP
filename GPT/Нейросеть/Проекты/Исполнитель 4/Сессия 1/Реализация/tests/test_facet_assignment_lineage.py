@@ -529,6 +529,84 @@ def test_local_lineage_reference_reads_reuse_direct_reader_when_optional_streami
     assert len(port.reference_reads) == 1
 
 
+def test_network_lineage_reference_reads_reuse_one_group_budgeted_reader_snapshot() -> None:
+    class OneShotBudgetedMemoryPort(MemoryPort):
+        network_backed = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.budgeted_getter_reads = 0
+            self.budgeted_calls: list[
+                tuple[str, GitTreeRequestBudget, GitHubGetRequestBudget]
+            ] = []
+            self.reference_reads: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            if self.budgeted_getter_reads > 1:
+                raise AssertionError("lineage group must capture the budgeted reader once")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            self.budgeted_calls.append((path, tree_get_budget, request_budget))
+            tree_get_budget.consume()
+            request_budget.consume()
+            if "/assignment-refs/" in path:
+                self.reference_reads.append(path)
+            return self.read_file(commit_sha, path)
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("network lineage reads must not use legacy streaming")
+
+    port = OneShotBudgetedMemoryPort()
+    index = make_index()
+    assignment_id = sha(b"network-lineage-reader-snapshot-assignment-id")
+    assignment_sha = sha(b"network-lineage-reader-snapshot-assignment")
+    assert index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"network-lineage-reader-snapshot-event"),
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(index, port)
+    api_budget = GitHubGetRequestBudget(
+        96,
+        purpose="lineage group reader snapshot regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        64,
+        purpose="lineage group reader snapshot regression",
+        parent=api_budget,
+    )
+
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    reference = reopened.get_assignment_reference(assignment_id)
+
+    assert reference is not None
+    assert reference.assignment_sha256 == assignment_sha
+    assert port.budgeted_getter_reads == 1
+    assert len(port.reference_reads) == 1
+    assert all(tree is tree_budget for _path, tree, _api in port.budgeted_calls)
+    assert all(api is api_budget for _path, _tree, api in port.budgeted_calls)
+    assert tree_budget.used == len(port.budgeted_calls)
+    assert api_budget.used == len(port.budgeted_calls)
+
+
 def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets() -> None:
     class BudgetedMemoryPort(MemoryPort):
         def __init__(self) -> None:
