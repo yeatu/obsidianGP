@@ -3401,3 +3401,96 @@ def test_v3_store_rejects_branch_budget_only_adapter_before_any_reads() -> None:
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+
+
+@pytest.mark.parametrize("read_mode", ["direct", "streaming", "budgeted"])
+def test_v3_exact_path_reader_rejects_hostile_bytes_from_all_read_modes(
+    read_mode: str,
+) -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port = _candidate_port()
+    hostile = HostileBytes(b"x")
+    kwargs = {}
+
+    if read_mode == "direct":
+        port.read_file = lambda _commit_sha, _path: hostile
+    elif read_mode == "streaming":
+        port.read_file_streaming = lambda _commit_sha, _path: hostile
+    else:
+        def hostile_budgeted_read(
+            _commit_sha,
+            _path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            return hostile
+
+        port.read_file_streaming_with_budget = hostile_budgeted_read
+        api_budget = GitHubGetRequestBudget(
+            limit=8,
+            purpose="hostile exact-byte V3 budgeted read regression",
+        )
+        tree_budget = GitTreeRequestBudget(
+            limit=8,
+            purpose="hostile exact-byte V3 budgeted read regression",
+            parent=api_budget,
+        )
+        kwargs = {
+            "tree_get_budget": tree_budget,
+            "request_budget": api_budget,
+        }
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 exact-path read did not return exact bytes",
+    ):
+        v3_store_module._read_exact(
+            MemoryStore(port),
+            HEAD_1,
+            v3_store_module._CATALOGUE_PATH,
+            **kwargs,
+        )
+
+
+def test_v3_exact_path_reader_skips_unused_budgeted_getter_for_explicit_local_port() -> None:
+    class ExplicitLocalPortWithUnavailableBudgetReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_calls.append((commit_sha, exact_path))
+            return b"{}"
+
+    port = ExplicitLocalPortWithUnavailableBudgetReader()
+    raw = v3_store_module._read_exact(
+        MemoryStore(port),
+        HEAD_1,
+        v3_store_module._CATALOGUE_PATH,
+    )
+
+    assert raw == b"{}"
+    assert port.budgeted_reader_getter_reads == 0
+    assert port.read_calls == [(HEAD_1, v3_store_module._CATALOGUE_PATH)]
