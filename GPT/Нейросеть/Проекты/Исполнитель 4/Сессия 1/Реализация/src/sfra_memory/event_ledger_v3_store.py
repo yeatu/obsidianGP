@@ -1,9 +1,10 @@
 """Candidate-only atomic Store append integration for EventLedger v3.
 
-This module deliberately supports only interaction and computation-artifact
-records. It leaves the existing v1 Store and candidate v2 writer unchanged.
-A populated v2 EventLedger is read-only to this writer: no implicit migration
-or reinterpretation is attempted.
+This module supports Knowledge, Interaction and Computation Artifact records.
+Knowledge Entity/Relation records are validated against the exact candidate
+Registry snapshot before publication. The existing v1 Store and candidate v2
+writer remain unchanged. A populated v2 EventLedger is read-only to this
+writer: no implicit migration or reinterpretation is attempted.
 """
 from __future__ import annotations
 
@@ -63,6 +64,14 @@ _FAMILY_NAMES = {
     "computation_artifacts",
 }
 _KIND_METADATA = {
+    "knowledge_record": (
+        "record_id",
+        "knowledge-record.schema.json",
+        "knowledge_records",
+        "knowledge_record_added",
+        None,
+        "knowledge",
+    ),
     "interaction_record": (
         "interaction_id",
         "interaction-record.schema.json",
@@ -700,8 +709,10 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if record_kind not in {"interaction_record", "computation_artifact"}:
-        raise ValueError("candidate v3 Store supports interaction_record and computation_artifact only")
+    if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact"}:
+        raise ValueError(
+            "candidate v3 Store supports knowledge_record, interaction_record, and computation_artifact only"
+        )
     if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
         raise ValueError("event_id must be a stable 1-128 character idempotency key")
     if (
@@ -724,7 +735,15 @@ def append_record_v3(
             raise MemoryStoreError("record exceeds the single-object size limit") from None
         raise MemoryStoreError(str(exc)) from None
     expected_target = _KIND_METADATA[record_kind][4]
-    if target_type != expected_target:
+    if record_kind == "knowledge_record":
+        if not isinstance(target_type, str) or not target_type:
+            raise ValueError("target_type is required")
+        typed_kind = record.get("record_kind")
+        if typed_kind in {"entity", "relation"} and target_type != typed_kind:
+            raise ValueError(
+                f"entity/relation knowledge events require target_type={typed_kind!r}"
+            )
+    elif target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
     if not isinstance(created_at, str):
         raise ValueError("created_at must be an ISO-8601 string")
@@ -853,6 +872,23 @@ def append_record_v3(
                 sequence=prior_event["sequence"],
                 idempotent_replay=True,
             )
+
+        if (
+            record_kind == "knowledge_record"
+            and supplied.get("record_kind") in {"entity", "relation"}
+        ):
+            try:
+                store._validate_candidate_entity_registry_append(
+                    head,
+                    index_pair,
+                    old_pointer["count"],
+                    supplied,
+                    lambda commit_sha, path: _read_exact(store, commit_sha, path),
+                )
+            except Exception:
+                # The Store validator already normalizes registry failures to
+                # MemorySchemaError. Do not mask unexpected programming errors.
+                raise
 
         sequence = writer.event_count + 1
         try:
