@@ -1299,72 +1299,113 @@ def _snapshot_assignment_metadata_mapping(value: Any, label: str) -> dict[str, A
         raise ValueError(f"{label} must be an object")
 
     is_builtin_dict = issubclass(type(value), dict)
-    try:
-        iterator = iter(dict.items(value) if is_builtin_dict else value)
-    except Exception:
-        raise ValueError(f"{label} could not be enumerated safely") from None
-
     copied: dict[str, Any] = {}
     observed_keys: list[str] = []
-    while True:
-        try:
-            entry = next(iterator)
-        except StopIteration:
-            break
-        except Exception:
-            raise ValueError(f"{label} could not be enumerated safely") from None
 
-        if len(copied) >= _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
-            raise ValueError(f"{label} exceeds the configured field-count limit")
-        if is_builtin_dict:
-            key, item_value = entry
-        else:
-            key, item_value = entry, None
-        if not issubclass(type(key), str):
-            raise ValueError(f"{label} contains a non-string key")
-        if str.__len__(key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS:
-            raise ValueError(f"{label} contains an invalid key")
-        canonical_key = str.__str__(key)
-        if not canonical_key or canonical_key in copied:
-            raise ValueError(f"{label} contains an empty or duplicate canonical key")
-        if not is_builtin_dict:
-            try:
-                item_value = value[canonical_key]
-            except Exception:
-                raise ValueError(f"{label} field lookup failed safely") from None
+    def normalize_field(canonical_key: str, item_value: Any) -> None:
         copied[canonical_key] = _normalize_facet_filter_scalar(
             item_value,
             f"{label}.{canonical_key}",
         )
         observed_keys.append(canonical_key)
 
-    if not is_builtin_dict:
+    if is_builtin_dict:
         try:
-            iterator = iter(value)
-            current_keys: list[str] = []
+            iterator = iter(dict.items(value))
             while True:
                 try:
-                    key = next(iterator)
+                    key, item_value = next(iterator)
                 except StopIteration:
                     break
                 except Exception:
-                    raise ValueError(f"{label} changed during snapshot") from None
-                if len(current_keys) >= _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
-                    raise ValueError(f"{label} changed during snapshot")
+                    raise ValueError(
+                        f"{label} could not be enumerated safely"
+                    ) from None
+                if len(copied) >= _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+                    raise ValueError(
+                        f"{label} exceeds the configured field-count limit"
+                    )
                 if not issubclass(type(key), str):
-                    raise ValueError(f"{label} changed during snapshot")
+                    raise ValueError(f"{label} contains a non-string key")
                 if str.__len__(key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS:
-                    raise ValueError(f"{label} changed during snapshot")
+                    raise ValueError(f"{label} contains an invalid key")
                 canonical_key = str.__str__(key)
-                if not canonical_key or canonical_key in current_keys:
-                    raise ValueError(f"{label} changed during snapshot")
-                current_keys.append(canonical_key)
-            if len(current_keys) != len(observed_keys) or set(current_keys) != set(observed_keys):
-                raise ValueError(f"{label} changed during snapshot")
+                if not canonical_key or canonical_key in copied:
+                    raise ValueError(
+                        f"{label} contains an empty or duplicate canonical key"
+                    )
+                normalize_field(canonical_key, item_value)
         except ValueError:
             raise
         except Exception:
-            raise ValueError(f"{label} changed during snapshot") from None
+            raise ValueError(f"{label} could not be snapshotted safely") from None
+        return copied
+
+    # A custom Mapping may be infinite or exceed its field budget. Establish
+    # the complete bounded key inventory before executing any __getitem__
+    # callbacks, with one extra key as the overflow lookahead.
+    keys: list[str] = []
+    try:
+        iterator = iter(value)
+        while True:
+            try:
+                key = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise ValueError(f"{label} could not be enumerated safely") from None
+            if len(keys) >= _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+                raise ValueError(
+                    f"{label} exceeds the configured field-count limit"
+                )
+            if not issubclass(type(key), str):
+                raise ValueError(f"{label} contains a non-string key")
+            if str.__len__(key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS:
+                raise ValueError(f"{label} contains an invalid key")
+            canonical_key = str.__str__(key)
+            if not canonical_key or canonical_key in keys:
+                raise ValueError(
+                    f"{label} contains an empty or duplicate canonical key"
+                )
+            keys.append(canonical_key)
+
+        for canonical_key in keys:
+            try:
+                item_value = value[canonical_key]
+            except Exception:
+                raise ValueError(f"{label} field lookup failed safely") from None
+            normalize_field(
+                canonical_key,
+                item_value,
+            )
+
+        # Re-enumerate after value callbacks so a lookup cannot add, remove,
+        # rename or duplicate one of the bounded fields.
+        iterator = iter(value)
+        current_keys: list[str] = []
+        while True:
+            try:
+                key = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise ValueError(f"{label} changed during snapshot") from None
+            if len(current_keys) >= _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+                raise ValueError(f"{label} changed during snapshot")
+            if not issubclass(type(key), str):
+                raise ValueError(f"{label} changed during snapshot")
+            if str.__len__(key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS:
+                raise ValueError(f"{label} changed during snapshot")
+            canonical_key = str.__str__(key)
+            if not canonical_key or canonical_key in current_keys:
+                raise ValueError(f"{label} changed during snapshot")
+            current_keys.append(canonical_key)
+        if len(current_keys) != len(keys) or set(current_keys) != set(keys):
+            raise ValueError(f"{label} changed during snapshot")
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError(f"{label} changed during snapshot") from None
 
     return copied
 
