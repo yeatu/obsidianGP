@@ -952,3 +952,40 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
     monkeypatch.setattr(tree, "_load", unexpected_load)
     with pytest.raises(CatalogueIndexError, match=message):
         tree.get(invalid_key)  # type: ignore[arg-type]
+
+
+
+def test_mapping_replace_path_copies_values_and_preserves_historical_root() -> None:
+    tree = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
+    keys = sorted(digest_for(number) for number in range(17))
+    original_values = {
+        key: digest_for(10_000 + position)
+        for position, key in enumerate(keys)
+    }
+    for key, value in original_values.items():
+        tree.insert(key, value)
+
+    assert tree.height >= 2
+    historical_root = tree.root
+    historical = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
+    historical.root = historical_root
+    historical.nodes = dict(tree.nodes)
+    historical.refs = dict(tree.refs)
+
+    selected_key = keys[8]
+    replacement_value = digest_for(20_000)
+    assert tree.replace(selected_key, replacement_value) is True
+    assert tree.get(selected_key) == replacement_value
+    assert historical.get(selected_key) == original_values[selected_key]
+    assert tree.replace(selected_key, replacement_value) is False
+
+    current_root_sha = tree.root.sha256
+    with pytest.raises(CatalogueIndexError, match="replacement key is missing"):
+        tree.replace(digest_for(100_000), digest_for(20_001))
+    assert tree.root.sha256 == current_root_sha
+
+
+def test_mapping_replace_is_not_available_for_non_mapping_indexes() -> None:
+    tree = PersistentBPlusTree("ordered")
+    with pytest.raises(CatalogueIndexError, match="only by mapping indexes"):
+        tree.replace(digest_for(1), digest_for(2))
