@@ -111,17 +111,14 @@ def _capture_memory_reader_capability(port: Any, name: str) -> Any:
         return _MEMORY_READER_CAPABILITY_LOOKUP_FAILED
 
 
-def _memory_reader_local_capabilities(port: Any) -> tuple[Any, Any]:
-    """Capture ordinary local branch-head and exact-path readers once."""
-    branch_head_reader = _capture_memory_reader_capability(port, "branch_head")
+def _memory_reader_local_exact_reader(port: Any) -> Any:
+    """Capture an ordinary local exact-path reader once."""
     streaming_reader = _capture_memory_reader_capability(port, "read_file_streaming")
     if callable(streaming_reader):
-        exact_path_reader = streaming_reader
-    else:
-        # A local streaming reader is optional. Fall back to the exact-file
-        # reader if its descriptor is absent, non-callable or raises on lookup.
-        exact_path_reader = _capture_memory_reader_capability(port, "read_file")
-    return branch_head_reader, exact_path_reader
+        return streaming_reader
+    # A local streaming reader is optional. Fall back to the exact-file
+    # reader if its descriptor is absent, non-callable or raises on lookup.
+    return _capture_memory_reader_capability(port, "read_file")
 
 
 def _memory_reader_network_capabilities(
@@ -512,8 +509,9 @@ class MemoryReader:
             _memory_reader_network_capabilities(port)
         )
         self._network_backed = network_backed
+        self._local_branch_head_reader = None
+        self._local_branch_head_reader_captured = False
         if network_backed:
-            self._local_branch_head_reader = None
             self._local_exact_path_reader = None
             self.port = _BudgetedMemoryReaderPort(
                 port,
@@ -522,10 +520,7 @@ class MemoryReader:
                 exact_path_reader=exact_path_reader,
             )
         else:
-            (
-                self._local_branch_head_reader,
-                self._local_exact_path_reader,
-            ) = _memory_reader_local_capabilities(port)
+            self._local_exact_path_reader = _memory_reader_local_exact_reader(port)
             self.port = port
         # Cache only immutable exact-commit metadata and payload roots. Both maps
         # are deliberately small so a long-lived Reader cannot accumulate an
@@ -836,6 +831,12 @@ class MemoryReader:
                         "memory branch-head capability lookup failed"
                     ) from None
             else:
+                if not self._local_branch_head_reader_captured:
+                    self._local_branch_head_reader = _capture_memory_reader_capability(
+                        self.port,
+                        "branch_head",
+                    )
+                    self._local_branch_head_reader_captured = True
                 branch_head_reader = self._local_branch_head_reader
                 if branch_head_reader is _MEMORY_READER_CAPABILITY_LOOKUP_FAILED:
                     raise MemoryReadError(
