@@ -718,3 +718,29 @@ def test_rejection_file_replacement_after_inventory_is_rejected(
     assert replaced is True
     assert original_path.is_file()
     assert rejection.is_file()
+
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_rejection_parser_rejects_non_finite_json_numbers(
+    tmp_path,
+    raw: bytes,
+) -> None:
+    root = _make_root(tmp_path, ["bad", "good"])
+    rejection = _write_rejection(root, "bad", "good")
+    rejection.write_bytes(raw)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="rejection record exceeds the configured JSON decoding limits",
+    ):
+        build_inbox_plan(root)
