@@ -117,6 +117,23 @@ def test_memory_reader_json_object_rejects_ambiguous_or_over_bound_json(raw: byt
         MemoryReader._json_object(raw, "synthetic reader object")
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_memory_reader_json_object_rejects_non_finite_numbers(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(raw, "synthetic reader object")
+
+
 def test_memory_reader_catalogue_schema_loader_normalizes_recursive_schema_walker(
     monkeypatch,
 ) -> None:
