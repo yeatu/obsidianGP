@@ -2591,7 +2591,7 @@ def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() ->
         ),
         (
             "tree_subclass",
-            "tree_get_budget must be an exact GitTreeRequestBudget",
+            "Git tree budget chain must contain exact built-in Tree budgets",
         ),
         (
             "api_subclass",
