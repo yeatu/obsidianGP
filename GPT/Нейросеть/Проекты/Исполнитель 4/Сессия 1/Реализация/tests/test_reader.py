@@ -632,3 +632,93 @@ def test_network_reader_normalizes_budgeted_capability_getter_failures(
 
     assert "untrusted " not in str(exc.value)
     assert port.calls == []
+
+
+def test_network_reader_snapshots_branch_and_file_capabilities_once() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class OneShotNetworkReaderPort:
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+            self.budgets: list[object] = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name in {"branch_head_with_budget", "read_file_streaming_with_budget"}:
+                count = self.lookups.get(name, 0) + 1
+                self.lookups[name] = count
+                if count > 1:
+                    raise RuntimeError(f"{name} descriptor was resolved twice")
+                if name == "branch_head_with_budget":
+                    return self._branch_head_with_budget
+                return self._read_file_streaming_with_budget
+            return getattr(delegate, name)
+
+        def _branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+            assert branch == BRANCH
+            self.budgets.append(request_budget)
+            request_budget.consume()
+            return HEAD
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == HEAD
+            self.budgets.append(request_budget)
+            tree_get_budget.consume()
+            return delegate.read_file(commit_sha, path)
+
+    port = OneShotNetworkReaderPort()
+    reader = MemoryReader(port)
+    assert reader.port.branch_head(BRANCH) == HEAD
+    assert reader.port.read_file_streaming(HEAD, CATALOGUE) == delegate.files[CATALOGUE]
+    assert reader.port.read_file_streaming(HEAD, CATALOGUE) == delegate.files[CATALOGUE]
+
+    assert port.lookups == {
+        "branch_head_with_budget": 1,
+        "read_file_streaming_with_budget": 1,
+    }
+    assert len(port.budgets) == 3
+    shared_budget = port.budgets[0]
+    assert all(budget is shared_budget for budget in port.budgets)
+    assert shared_budget.used == 3
+
+
+def test_unmarked_network_reader_with_incomplete_capabilities_fails_closed_before_local_fallback() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class UnmarkedBudgetOnlyPort:
+        def __init__(self) -> None:
+            self.local_reads = 0
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "branch_head_with_budget":
+                return None
+            if name == "read_file_streaming_with_budget":
+                return self._read_file_streaming_with_budget
+            if name == "read_file_streaming":
+                return self._local_read
+            if name == "read_file":
+                return self._local_read
+            raise AttributeError(name)
+
+        def _read_file_streaming_with_budget(self, *args, **kwargs):
+            raise AssertionError("an incomplete network adapter must fail at branch preflight")
+
+        def _local_read(self, *args, **kwargs):
+            self.local_reads += 1
+            return delegate.read_file(*args)
+
+    port = UnmarkedBudgetOnlyPort()
+    reader = MemoryReader(port)
+    with pytest.raises(MemoryReadError, match="budget-aware branch-head reader"):
+        reader.port.branch_head(BRANCH)
+    assert port.local_reads == 0
