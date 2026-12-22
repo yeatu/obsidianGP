@@ -2837,6 +2837,10 @@ def test_additional_object_snapshot_normalizes_bytes_subclasses_without_override
     import sfra_memory.store as store_module
 
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
@@ -2879,6 +2883,10 @@ def test_additional_object_snapshot_normalizes_bytes_subclasses_without_override
 )
 def test_v1_v2_artifact_helpers_snapshot_hostile_bytes_before_chunking(writer_name: str):
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
