@@ -3742,6 +3742,29 @@ def test_gitdata_compare_commit_tree_paths_bounds_commit_and_prefix_strings_befo
     assert tree_reads == []
 
 
+def test_budget_consume_handles_long_acyclic_parent_chains_without_recursion() -> None:
+    api_root = GitHubGetRequestBudget(limit=4)
+    api_chain = [api_root]
+    for _ in range(1200):
+        api_chain.append(
+            GitHubGetRequestBudget(limit=4, parent=api_chain[-1])
+        )
+
+    api_chain[-1].consume()
+    assert all(budget.used == 1 for budget in api_chain)
+
+    tree_root = GitTreeRequestBudget(limit=4, parent=api_root)
+    tree_chain = [tree_root]
+    for _ in range(1200):
+        tree_chain.append(
+            GitTreeRequestBudget(limit=4, parent=tree_chain[-1])
+        )
+
+    tree_chain[-1].consume()
+    assert all(budget.used == 1 for budget in tree_chain)
+    assert api_root.used == 2
+
+
 def test_budget_consumption_rejects_mutated_api_and_tree_cycles_atomically() -> None:
     from sfra_memory.github_gitdata import GitDataError, GitHubGetRequestBudget, GitTreeRequestBudget
 
@@ -3758,6 +3781,37 @@ def test_budget_consumption_rejects_mutated_api_and_tree_cycles_atomically() -> 
         tree_budget.consume()
     assert tree_budget.used == 0
     assert tree_api_budget.used == 0
+
+    # A two-node API cycle must be rejected before any ancestor can be charged.
+    first_api = GitHubGetRequestBudget(limit=3)
+    second_api = GitHubGetRequestBudget(limit=3, parent=first_api)
+    object.__setattr__(first_api, "_parent", second_api)
+    with pytest.raises(GitDataError, match="GitHub GET budget chain contains a cycle"):
+        second_api.consume()
+    assert first_api.used == 0
+    assert second_api.used == 0
+
+    # A two-node Tree cycle likewise leaves both local counters untouched.
+    first_tree = GitTreeRequestBudget(limit=3)
+    second_tree = GitTreeRequestBudget(limit=3, parent=first_tree)
+    object.__setattr__(first_tree, "_parent", second_tree)
+    with pytest.raises(GitDataError, match="Git tree budget chain contains a cycle"):
+        second_tree.consume()
+    assert first_tree.used == 0
+    assert second_tree.used == 0
+
+    # A Tree chain must validate the entire API ancestry before either domain
+    # is charged, not merely validate the first API parent object.
+    cyclic_api = GitHubGetRequestBudget(limit=3)
+    object.__setattr__(cyclic_api, "_parent", cyclic_api)
+    tree_with_cyclic_api_ancestor = GitTreeRequestBudget(
+        limit=3,
+        parent=cyclic_api,
+    )
+    with pytest.raises(GitDataError, match="GitHub GET budget chain contains a cycle"):
+        tree_with_cyclic_api_ancestor.consume()
+    assert tree_with_cyclic_api_ancestor.used == 0
+    assert cyclic_api.used == 0
 
 
 def test_gitdata_request_rejects_mutated_tree_budget_cycle_before_http(monkeypatch) -> None:
