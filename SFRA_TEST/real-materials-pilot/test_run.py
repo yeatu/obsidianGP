@@ -2533,8 +2533,9 @@ def test_markdown_scanner_closes_code_span_after_backslash_before_comment() -> N
     )
     expected = "Actual heading " + tick + "code" + chr(92) + tick + "tail" + tick
 
+    visible_lines = _RUNNER_NAMESPACE["_markdown_lines_outside_fenced_blocks"](raw_text)
+    assert visible_lines == ["#### " + expected]
     assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {expected}
-    assert "hidden suffix" not in expected
 
 
 def test_markdown_scanners_do_not_treat_escaped_backticks_as_code_spans() -> None:
