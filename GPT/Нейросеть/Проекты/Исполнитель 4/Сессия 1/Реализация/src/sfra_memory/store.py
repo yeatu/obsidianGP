@@ -1267,6 +1267,7 @@ class GitDataPort(Protocol):
         branch: str = MEMORY_BRANCH,
         require_trusted_memory_commit: bool = False,
         request_budget: Any | None = None,
+        tree_get_budget: Any | None = None,
     ) -> str: ...
 
 
@@ -3379,6 +3380,7 @@ class MemoryStore:
                         branch=MEMORY_BRANCH,
                         require_trusted_memory_commit=True,
                         request_budget=index_api_get_budget,
+                        tree_get_budget=index_tree_get_budget,
                     )
                 else:
                     commit_sha = self.port.commit_files(
