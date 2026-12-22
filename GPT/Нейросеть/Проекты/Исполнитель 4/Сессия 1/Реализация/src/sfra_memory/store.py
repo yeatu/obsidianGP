@@ -2991,10 +2991,22 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "candidate exact-path read exceeded the shared index GET budget or could not be read"
                     ) from None
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-            if callable(streaming_reader):
-                return streaming_reader(head, path)
-            return self.port.read_file(head, path)
+            try:
+                streaming_reader = getattr(self.port, "read_file_streaming", None)
+                if callable(streaming_reader):
+                    return streaming_reader(head, path)
+                exact_reader = getattr(self.port, "read_file", None)
+                if not callable(exact_reader):
+                    raise MemoryStoreError(
+                        "candidate exact-path adapter does not expose a callable reader"
+                    )
+                return exact_reader(head, path)
+            except MemoryStoreError:
+                raise
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate exact-path read failed"
+                ) from None
 
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
