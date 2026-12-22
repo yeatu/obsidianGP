@@ -2416,3 +2416,55 @@ def test_historical_audit_runtime_type_check_ignores_hostile_instance_class() ->
     assert report.orphan_node_count == 0
     assert delegate.reads
     assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
+
+
+
+def test_local_historical_audit_keeps_root_reader_with_blob_entry_inventory() -> None:
+    delegate = populated_fixture()
+
+    class LocalBlobEntryPort:
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self) -> None:
+            self.anchor_reads: list[str] = []
+            self.inventory_prefixes: list[str] = []
+
+        def iter_file_entries(
+            self,
+            commit_sha: str,
+            prefix: str,
+            *,
+            tree_get_budget,
+        ):
+            assert commit_sha == PINNED_COMMIT
+            tree_get_budget.consume()
+            self.inventory_prefixes.append(prefix)
+            for path, raw in sorted(delegate.files.items()):
+                if path.startswith(prefix):
+                    yield GitBlobEntry(
+                        commit_sha=commit_sha,
+                        path=path,
+                        blob_sha="a" * 40,
+                        size=len(raw),
+                    )
+
+        def read_blob_entry(self, entry):
+            return delegate.files[entry.path]
+
+        def read_file_streaming(self, commit_sha: str, path: str):
+            self.anchor_reads.append(path)
+            return delegate.read_file(commit_sha, path)
+
+        def read_file(self, commit_sha: str, path: str):
+            return self.read_file_streaming(commit_sha, path)
+
+    port = LocalBlobEntryPort()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert port.inventory_prefixes
+    assert port.anchor_reads
+    assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
