@@ -99,7 +99,7 @@ def test_domain_separated_keys_and_target_facet_grouping() -> None:
 def test_lineage_strict_json_parser_enforces_stable_integer_and_depth_bounds() -> None:
     previous_digit_limit = sys.get_int_max_str_digits()
     try:
-        sys.set_int_max_str_digits(0)
+        sys.set_int_max_str_digits(640)
         accepted_positive = b'{"value":' + b"9" * 4300 + b"}"
         accepted_negative = b'{"value":-' + b"9" * 4300 + b"}"
         assert _strict_json_object(accepted_positive, "synthetic lineage")["value"] > 0
