@@ -831,3 +831,71 @@ def test_memory_read_cli_commands_expose_shared_api_get_budget() -> None:
         explicit = parser.parse_args([command, *extra, "--max-api-gets", "37"])
         assert defaults.max_api_gets == 800
         assert explicit.max_api_gets == 37
+
+
+def test_network_backed_reader_executes_the_same_captured_budget_capabilities_it_classified() -> None:
+    delegate = _budgeted_network_reader_port()
+
+    class DynamicBudgetedReaderPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.read_capability_lookups = 0
+            self.branch_capability_lookups = 0
+            self.read_calls: list[str] = []
+            self.api_budget = None
+            self.tree_budget = None
+
+        def __getattr__(self, name):
+            if name == "read_file_streaming_with_budget":
+                self.read_capability_lookups += 1
+                if self.read_capability_lookups == 1:
+                    return self._read_file_streaming_with_budget
+                return None
+            if name == "branch_head_with_budget":
+                self.branch_capability_lookups += 1
+                if self.branch_capability_lookups == 1:
+                    return self._branch_head_with_budget
+                return None
+            if name in {"is_network_backed", "iter_file_entries", "read_blob_entry"}:
+                return None
+            raise AttributeError(name)
+
+        def _branch_head_with_budget(self, branch: str, *, request_budget):
+            assert branch == BRANCH
+            self.api_budget = request_budget
+            request_budget.consume()
+            return HEAD
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == HEAD
+            self.api_budget = request_budget
+            self.tree_budget = tree_get_budget
+            tree_get_budget.consume()
+            request_budget.consume()
+            self.read_calls.append(path)
+            return delegate.files.get(path)
+
+    port = DynamicBudgetedReaderPort()
+    reader = MemoryReader(port, max_api_gets=8)
+    commit_sha = reader.port.branch_head(BRANCH)
+    page = reader.read_catalogue_page(
+        "knowledge_records",
+        commit_sha=commit_sha,
+    )
+
+    assert page["items"] == []
+    assert port.read_capability_lookups == 1
+    assert port.branch_capability_lookups == 1
+    assert port.read_calls == [CATALOGUE]
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.tree_budget.parent is port.api_budget
+    assert port.api_budget.used == 3
