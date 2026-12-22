@@ -1683,12 +1683,12 @@ class MemoryStore:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> bytes | None:
-        budgeted_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
-        )
         if tree_get_budget is not None or request_budget is not None:
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
             if (
                 type(tree_get_budget) is not GitTreeRequestBudget
                 or type(request_budget) is not GitHubGetRequestBudget
@@ -3494,23 +3494,46 @@ class MemoryStore:
         ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
         schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
 
-        # Snapshot V2 read capabilities once. The nested read_exact closure uses
-        # these captured callables for every object/chunk and retry.
+        # Classify the adapter before network-only capability lookup. An
+        # explicit local V2 adapter can use ordinary exact-path reads and must
+        # not have unrelated budget/Tree/blob descriptors resolved.
         try:
-            budgeted_file_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
-            )
-            streaming_file_reader = getattr(self.port, "read_file_streaming", None)
-            exact_file_reader = getattr(self.port, "read_file", None)
-            branch_head_reader = getattr(self.port, "branch_head_with_budget", None)
-            iter_entries_reader = getattr(self.port, "iter_file_entries", None)
-            blob_entry_reader = getattr(self.port, "read_blob_entry", None)
             marker_values = (
                 getattr(self.port, "network_backed", None),
                 getattr(self.port, "is_network_backed", None),
             )
+            explicitly_local = (
+                not issubclass(type(self.port), GitHubGitDataPort)
+                and not any(value is True for value in marker_values)
+                and any(value is False for value in marker_values)
+            )
+            if explicitly_local:
+                budgeted_file_reader = None
+                branch_head_reader = None
+                iter_entries_reader = None
+                blob_entry_reader = None
+                try:
+                    streaming_file_reader = getattr(
+                        self.port,
+                        "read_file_streaming",
+                        None,
+                    )
+                except Exception:
+                    streaming_file_reader = None
+                exact_file_reader = getattr(self.port, "read_file", None)
+                local_branch_head_reader = getattr(self.port, "branch_head", None)
+            else:
+                budgeted_file_reader = getattr(
+                    self.port,
+                    "read_file_streaming_with_budget",
+                    None,
+                )
+                streaming_file_reader = getattr(self.port, "read_file_streaming", None)
+                exact_file_reader = getattr(self.port, "read_file", None)
+                branch_head_reader = getattr(self.port, "branch_head_with_budget", None)
+                iter_entries_reader = getattr(self.port, "iter_file_entries", None)
+                blob_entry_reader = getattr(self.port, "read_blob_entry", None)
+                local_branch_head_reader = None
         except Exception:
             raise MemoryStoreError(
                 "candidate index adapter capability lookup failed"
@@ -3525,6 +3548,13 @@ class MemoryStore:
                 blob_entry_reader,
             ),
         )
+        if not network_backed and local_branch_head_reader is None:
+            try:
+                local_branch_head_reader = getattr(self.port, "branch_head", None)
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate index adapter capability lookup failed"
+                ) from None
         if network_backed and not callable(budgeted_file_reader):
             raise MemoryStoreError(
                 "network-backed candidate index reads require read_file_streaming_with_budget()"
@@ -3562,7 +3592,18 @@ class MemoryStore:
                         "candidate memory branch head could not be read within the shared GET budget"
                     ) from None
             else:
-                head = self._read_port_branch_head()
+                if not callable(local_branch_head_reader):
+                    raise MemoryStoreError(
+                        "candidate index adapter does not expose a callable branch-head reader"
+                    )
+                try:
+                    head = self._require_exact_branch_head(
+                        local_branch_head_reader(MEMORY_BRANCH)
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate memory branch head could not be read"
+                    ) from None
             self._schema_validate(
                 head,
                 schema_name,
