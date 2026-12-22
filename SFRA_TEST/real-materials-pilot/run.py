@@ -2012,6 +2012,32 @@ def format_query_summary_row(item):
     )
 
 
+def format_w1_offline_summary_row(item):
+    """Render W1 search/read rows when filter-only cases intentionally skip reads."""
+    def cell(value):
+        if value is None:
+            return "—"
+        return str(value).replace("|", r"\\|").replace("\\r", " ").replace("\\n", " ")
+
+    required = ("case", "search_outcome", "read_outcome", "search_projection_content_status")
+    if any(key not in item for key in required):
+        raise PilotFailure("W1 offline result is missing summary fields")
+    if item["read_outcome"] == "NOT_RUN_FILTER_ONLY":
+        read_bytes = "n/a"
+    else:
+        read_bytes = item.get("read_source_bytes")
+        if isinstance(read_bytes, bool) or not isinstance(read_bytes, int) or read_bytes < 0:
+            raise PilotFailure("W1 content result has no valid read-source byte count")
+    return (
+        "| " + cell(item["case"])
+        + " | " + cell(item["search_outcome"])
+        + " | " + cell(item["read_outcome"])
+        + " | " + cell(read_bytes)
+        + " | " + cell(item["search_projection_content_status"])
+        + " |"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-git-root", type=Path, required=True)
@@ -2337,11 +2363,7 @@ def main():
             "|---|---|---|---:|---|",
         ])
         for item in w1_results:
-            rows.append(
-                "| " + item["case"] + " | " + item["search_outcome"] + " | "
-                + item["read_outcome"] + " | " + str(item["read_source_bytes"]) + " | "
-                + item["search_projection_content_status"] + " |"
-            )
+            rows.append(format_w1_offline_summary_row(item))
         rows.extend([
             "",
             "W1 ran through the real Issue parser/worker/handler/content projector with "
