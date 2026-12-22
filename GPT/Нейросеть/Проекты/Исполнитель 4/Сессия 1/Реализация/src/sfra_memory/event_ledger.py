@@ -180,7 +180,7 @@ def _preflight_event_ledger_json_depth(text: str) -> None:
         if in_string:
             if escaped:
                 escaped = False
-            elif character == "\\\\":
+            elif character == "\\":
                 escaped = True
             elif character == '"':
                 in_string = False
