@@ -874,3 +874,22 @@ def test_catalogue_object_audit_rejects_budget_subclasses_before_parent_access(
         )
 
     assert port.reads == []
+
+
+
+def test_catalogue_object_audit_rejects_cyclic_tree_budget_before_any_reads() -> None:
+    port = populated_fixture()
+    tree_budget = GitTreeRequestBudget(10, purpose="synthetic cyclic Tree budget")
+    object.__setattr__(tree_budget, "_parent", tree_budget)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="Git tree budget chain contains a cycle",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            tree_get_budget=tree_budget,
+        )
+
+    assert port.reads == []
