@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import audit_event_ledger_stream
 from sfra_memory.github_gitdata import (
+    GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
@@ -37,12 +38,14 @@ class StreamingPublicAuditPort:
     they consume no synthetic Git Tree GET budget units.
     """
 
+    network_backed = False
+
     __slots__ = (
         "_commit_sha",
         "_files",
-        "network_backed",
         "_paths",
         "_invocation_budget",
+        "_invocation_api_budget",
         "_walk_budgets",
         "_active_entries",
         "_max_active_entries",
@@ -55,10 +58,9 @@ class StreamingPublicAuditPort:
     def __init__(self, commit_sha: str, files: dict[str, bytes]) -> None:
         self._commit_sha = commit_sha
         self._files = files
-        # Exact reads are against immutable in-memory bytes, never the network.
-        self.network_backed = False
         self._paths = tuple(sorted(files))
         self._invocation_budget: GitTreeRequestBudget | None = None
+        self._invocation_api_budget: GitHubGetRequestBudget | None = None
         self._walk_budgets: dict[str, GitTreeRequestBudget] = {}
         self._active_entries = 0
         self._max_active_entries = 0
@@ -77,11 +79,21 @@ class StreamingPublicAuditPort:
         return hashlib.sha1(header + raw).hexdigest()
 
     def _bind_budget(self, budget: GitTreeRequestBudget) -> None:
-        root = budget if budget.parent is None else budget.parent
+        root = budget
+        while type(root.parent) is GitTreeRequestBudget:
+            root = root.parent
+        api_parent = root.parent
+        if api_parent is not None and type(api_parent) is not GitHubGetRequestBudget:
+            raise AssertionError("public Auditor Tree budget has an unexpected parent")
         if self._invocation_budget is None:
             self._invocation_budget = root
-        elif self._invocation_budget is not root:
-            raise AssertionError("public Auditor used more than one invocation Tree GET budget")
+            self._invocation_api_budget = api_parent
+        elif (
+            self._invocation_budget is not root
+            or self._invocation_api_budget is not api_parent
+        ):
+            raise AssertionError("public Auditor used more than one invocation budget chain")
+
 
     def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
         self._check_commit(commit_sha)
@@ -97,9 +109,12 @@ class StreamingPublicAuditPort:
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         self._check_commit(commit_sha)
         self._bind_budget(tree_get_budget)
+        if request_budget is not self._invocation_api_budget:
+            raise AssertionError("public Auditor exact reads did not reuse the invocation API budget")
         self._exact_read_count += 1
         return self._files.get(path)
 
@@ -109,9 +124,12 @@ class StreamingPublicAuditPort:
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ):
         self._check_commit(commit_sha)
         self._bind_budget(tree_get_budget)
+        if request_budget is not self._invocation_api_budget:
+            raise AssertionError("public Auditor inventory did not reuse the invocation API budget")
         expected_limits = {
             "memory/v1/ledger/v3/payload-chunk-locations/sha256/":
                 MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
@@ -145,7 +163,14 @@ class StreamingPublicAuditPort:
             finally:
                 self._active_entries -= 1
 
-    def read_blob_entry(self, entry) -> bytes:
+    def read_blob_entry(
+        self,
+        entry,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes:
+        if request_budget is not self._invocation_api_budget:
+            raise AssertionError("public Auditor blob read did not reuse the invocation API budget")
         self._check_commit(entry.commit_sha)
         raw = self._files.get(entry.path)
         if (
