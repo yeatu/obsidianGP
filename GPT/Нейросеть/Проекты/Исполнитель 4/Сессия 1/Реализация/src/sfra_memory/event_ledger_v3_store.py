@@ -149,10 +149,20 @@ def _read_exact(
         raise MemoryStoreError(
             "network-backed candidate v3 exact-path reads require the shared Tree/API GET budget pair"
         )
-    streaming_reader = getattr(store.port, "read_file_streaming", None)
-    if callable(streaming_reader):
-        return streaming_reader(commit_sha, path)
-    return store.port.read_file(commit_sha, path)
+    try:
+        streaming_reader = getattr(store.port, "read_file_streaming", None)
+        if callable(streaming_reader):
+            return streaming_reader(commit_sha, path)
+        exact_reader = getattr(store.port, "read_file", None)
+        if not callable(exact_reader):
+            raise MemoryStoreError(
+                "candidate v3 exact-path adapter does not expose a callable reader"
+            )
+        return exact_reader(commit_sha, path)
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError("candidate v3 exact-path read failed") from None
 
 
 def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
