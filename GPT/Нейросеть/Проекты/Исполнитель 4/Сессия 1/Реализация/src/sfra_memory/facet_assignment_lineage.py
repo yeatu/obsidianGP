@@ -59,7 +59,7 @@ _REFERENCE_PATH_ALGORITHM = "sha256-content-addressed-lineage-reference-v1"
 
 _ACTIVE_CARDINALITY_STATES = frozenset({"proposed", "confirmed", "disputed"})
 _MAX_CARDINALITY_ASSIGNMENT_SCAN = 5_000
-_REVIEWED_STATES = frozenset({"confirmed", "rejected", "disputed"})
+_REVIEWED_STATES = frozenset({"confirmed", "rejected", "disputed", "superseded"})
 
 
 class FacetAssignmentLineageError(ValueError):
@@ -1117,10 +1117,10 @@ def validate_cardinality_one_assignment(
         ):
             continue
 
-        # A reviewed successor consumes its proposed predecessor. Verify that
-        # the indexed successor is a real review record; its own assignment-ID
-        # entry is checked separately during this same bounded scan.
-        if prior.get("state") == "proposed":
+        # A reviewed successor consumes its active predecessor. This also
+        # covers a confirmed/disputed assignment retired by an owner decision.
+        # Its own assignment-ID entry is checked separately during this scan.
+        if prior.get("state") in _ACTIVE_CARDINALITY_STATES:
             successor_reference = index.get_reviewed_successor_reference(prior_id)
             if (
                 successor_reference is not None
