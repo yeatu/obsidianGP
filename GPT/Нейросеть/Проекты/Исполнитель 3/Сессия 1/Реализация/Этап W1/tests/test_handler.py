@@ -21,7 +21,15 @@ def test_handler_rejects_reserved_synthetic_probe_title_before_ledger_or_worker(
 
     event = payload()
     event["issue"]["title"] = "[SFRA] [SYNTHETIC-TEST] isolated probe"
-    comments, worker = Comments(), Worker()
+
+    class NoLedgerAccess(Comments):
+        def list_comments(self, issue_number):
+            raise AssertionError("reserved synthetic issue must be rejected before ledger read")
+
+        def create_comment(self, issue_number, body):
+            raise AssertionError("reserved synthetic issue must be rejected before ledger write")
+
+    comments, worker = NoLedgerAccess(), Worker()
 
     with pytest.raises(EventRejection, match="synthetic_issue_not_allowed"):
         handle_opened_event(
