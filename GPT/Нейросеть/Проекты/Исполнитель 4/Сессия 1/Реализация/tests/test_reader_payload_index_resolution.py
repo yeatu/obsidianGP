@@ -442,7 +442,7 @@ def test_reader_v2_payload_index_reuses_captured_local_reader() -> None:
     assert restored == payload
     assert port.streaming_getter_reads == 1
     assert any(
-        path.startswith("memory/v1/event-ledger/nodes/")
+        path.startswith("memory/v1/ledger/v2/index-nodes/")
         for _commit, path in delegate.calls
     )
     assert all(commit_sha == COMMIT for commit_sha, _path in delegate.calls)
