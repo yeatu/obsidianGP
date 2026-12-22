@@ -2371,3 +2371,29 @@ def test_event_ledger_inventory_rejects_blob_entry_subclasses_before_attribute_a
             page_size=1,
             scan_orphan_payload_chunks=True,
         )
+
+
+
+def test_event_ledger_exact_read_rejects_bytes_subclasses_before_parser_methods() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    original_reader = port.read_file_streaming
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    def hostile_reader(commit_sha, path):
+        raw = original_reader(commit_sha, path)
+        return HostileBytes(raw) if raw is not None else None
+
+    port.read_file_streaming = hostile_reader
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="exact-commit EventLedger read did not return exact bytes",
+    ):
+        audit_event_ledger_stream(port, result.commit_sha, page_size=1)
