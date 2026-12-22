@@ -901,22 +901,35 @@ class PersistentBPlusTree:
         self,
         *,
         clear_cache_after_node: bool = False,
+        require_uniform_depth: bool = False,
     ) -> Iterator[tuple[int | str, str]]:
-        """Stream ordered leaf entries, optionally clearing lazy node caches.
+        """Stream ordered leaf entries with optional whole-tree depth validation.
 
         With cache clearing enabled, node metadata is copied into a bounded
         traversal stack or the current bounded leaf batch before the caches
-        are cleared. The default preserves historical cache-retaining behavior.
+        are cleared. The optional uniform-depth check verifies the B+ invariant
+        without materializing per-entry state; memory remains bounded by the
+        traversal frontier.
         """
         if type(clear_cache_after_node) is not bool:
             raise CatalogueIndexError("clear_cache_after_node must be a boolean")
+        if type(require_uniform_depth) is not bool:
+            raise CatalogueIndexError("require_uniform_depth must be a boolean")
         pending = [(self.root, 0)]
+        expected_leaf_depth: int | None = None
         while pending:
             ref, depth = pending.pop()
             if depth > MAX_INDEX_TREE_HEIGHT:
                 raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._load(ref, is_root=(depth == 0))
             if node["leaf"]:
+                if require_uniform_depth:
+                    if expected_leaf_depth is None:
+                        expected_leaf_depth = depth
+                    elif depth != expected_leaf_depth:
+                        raise CatalogueIndexError(
+                            "index leaves are not at a uniform depth"
+                        )
                 if self.kind == "membership":
                     entries = tuple((digest, digest) for digest in node["entries"])
                 else:
