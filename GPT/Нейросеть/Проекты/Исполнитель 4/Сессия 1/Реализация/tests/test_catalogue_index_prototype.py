@@ -10,13 +10,20 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
+    FORMAT_NODE,
+    FORMAT_NODE_HEIGHT,
+    FORMAT_ROOT_HEIGHT,
     INDEX_NODE_PATH_PREFIX,
     PersistentCatalogueIndexReader,
     MAX_BLOB_BYTES,
+    MAX_INDEX_HEIGHT_SCAN_NODE_VISITS,
+    MAX_INDEX_TREE_HEIGHT,
     MAX_PAGE_ENTRIES,
     NodeRef,
     PersistentBPlusTree,
+    _normalize_commit_sha,
     build_catalogue_indexes,
+    catalogue_index_node_path,
     decode_cursor,
     encode_cursor,
 )
@@ -79,9 +86,9 @@ def test_mapping_point_lookup_materializes_only_selected_child_refs(
     original_node_ref = catalogue_index.NodeRef
     constructed_refs: list[str] = []
 
-    def track_node_ref(sha256, minimum, maximum, count):
+    def track_node_ref(sha256, minimum, maximum, count, height=None):
         constructed_refs.append(sha256)
-        return original_node_ref(sha256, minimum, maximum, count)
+        return original_node_ref(sha256, minimum, maximum, count, height)
 
     monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
 
@@ -127,9 +134,9 @@ def test_persisted_point_lookup_does_not_allocate_aggregate_node_refs(
     original_node_ref = catalogue_index.NodeRef
     constructed_refs: list[str] = []
 
-    def track_node_ref(sha256, minimum, maximum, count):
+    def track_node_ref(sha256, minimum, maximum, count, height=None):
         constructed_refs.append(sha256)
-        return original_node_ref(sha256, minimum, maximum, count)
+        return original_node_ref(sha256, minimum, maximum, count, height)
 
     monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
 
@@ -290,24 +297,124 @@ def test_paired_append_rolls_back_both_index_paths_on_second_tree_failure(monkey
 
 def test_fanout_and_fanout_squared_boundaries_produce_balanced_roots() -> None:
     leaf_capacity = 4
-    fanout = 3
-    sizes = [0, 1, leaf_capacity, leaf_capacity + 1, fanout * leaf_capacity,
-             fanout * leaf_capacity + 1, fanout**2 * leaf_capacity,
-             fanout**2 * leaf_capacity + 1]
+    for fanout in (3, 4, 5):
+        sizes = [
+            0,
+            1,
+            leaf_capacity,
+            leaf_capacity + 1,
+            fanout * leaf_capacity,
+            fanout * leaf_capacity + 1,
+            fanout**2 * leaf_capacity,
+            fanout**2 * leaf_capacity + 1,
+        ]
 
-    for size in sizes:
-        values = [digest_for(i) for i in range(size)]
-        ordered, membership, root_bytes = build_catalogue_indexes(
-            values, leaf_capacity=leaf_capacity, fanout=fanout
+        for size in sizes:
+            values = [digest_for(i) for i in range(size)]
+            ordered, membership, root_bytes = build_catalogue_indexes(
+                values, leaf_capacity=leaf_capacity, fanout=fanout
+            )
+            descriptor = json.loads(root_bytes)
+            assert ordered.root.count == membership.root.count == size
+            assert descriptor["record_count"] == size
+            assert ordered.height <= 3
+            assert membership.height <= 3
+            assert ordered.validate().count == membership.validate().count == size
+            assert max(map(len, ordered.nodes.values())) < 64 * 1024
+            assert max(map(len, membership.nodes.values())) < 64 * 1024
+
+
+@pytest.mark.parametrize("fanout", [3, 4, 5])
+def test_incremental_writer_validates_at_supported_fanout_boundaries(
+    fanout: int,
+) -> None:
+    values = [digest_for(number) for number in range(250)]
+    ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=fanout)
+    membership = PersistentBPlusTree("membership", leaf_capacity=2, fanout=fanout)
+
+    for sequence, digest in enumerate(values):
+        assert ordered.append(digest) is True
+        assert membership.insert(digest, digest) is True
+
+    assert ordered.validate().count == len(values)
+    assert membership.validate().count == len(values)
+
+
+def test_catalogue_index_v3_rejects_fanout_two() -> None:
+    with pytest.raises(ValueError, match="v3 height metadata requires fanout >= 3"):
+        PersistentBPlusTree(
+            "ordered",
+            fanout=2,
+            height_metadata_enabled=True,
         )
-        descriptor = json.loads(root_bytes)
-        assert ordered.root.count == membership.root.count == size
-        assert descriptor["record_count"] == size
-        assert ordered.height <= 3
-        assert membership.height <= 3
-        assert ordered.validate().count == membership.validate().count == size
-        assert max(map(len, ordered.nodes.values())) < 64 * 1024
-        assert max(map(len, membership.nodes.values())) < 64 * 1024
+
+    _ordered, _membership, root_bytes = build_catalogue_indexes([])
+    root = json.loads(root_bytes)
+    assert root["schema_version"] == 3
+    root["fanout"] = 2
+    malformed = canonical_json_bytes(root)
+    with pytest.raises(CatalogueIndexError, match="catalogue index root descriptor is malformed"):
+        PersistentCatalogueIndexReader(
+            InMemoryPinnedReadPort({}),
+            "a" * 40,
+            malformed,
+        )
+
+
+def test_legacy_v2_fanout_two_roots_remain_readable_and_path_copy_writable() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    values = [digest_for(number) for number in range(8)]
+    ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(sequence, digest) for sequence, digest in enumerate(values)],
+        leaf_capacity=2,
+        fanout=2,
+    )
+    membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        [(digest, digest) for digest in sorted(values)],
+        leaf_capacity=2,
+        fanout=2,
+    )
+    pair = CatalogueIndexPair(ordered, membership)
+    root_bytes = pair.root_descriptor()
+    root = json.loads(root_bytes)
+    assert root["format"] == "sfra.memory.catalogue-index-root.v2"
+    assert root["schema_version"] == 2
+    assert root["fanout"] == 2
+    assert "height" not in root["ordered_root"]
+    assert "height" not in root["membership_root"]
+
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    port = InMemoryPinnedReadPort(files)
+    reader = PersistentCatalogueIndexReader(port, "a" * 40, root_bytes)
+    assert reader.page(0, len(values)) == list(enumerate(values))
+    assert reader.contains(values[3]) is True
+
+    persisted = CatalogueIndexPair.from_root_descriptor(port, "a" * 40, root_bytes)
+    new_digest = digest_for(8)
+    assert persisted.append(new_digest) is True
+    updated_root_bytes = persisted.root_descriptor()
+    updated_root = json.loads(updated_root_bytes)
+    assert updated_root["format"] == "sfra.memory.catalogue-index-root.v2"
+    assert updated_root["schema_version"] == 2
+    assert updated_root["fanout"] == 2
+    assert "height" not in updated_root["ordered_root"]
+    assert "height" not in updated_root["membership_root"]
+    assert all(
+        "height" not in json.loads(raw)
+        for raw in persisted.created_nodes.values()
+    )
+    port.files.update(persisted.created_node_paths)
+
+    reopened = PersistentCatalogueIndexReader(port, "b" * 40, updated_root_bytes)
+    assert reopened.page(0, len(values) + 1) == list(enumerate(values + [new_digest]))
+    assert reopened.contains(new_digest) is True
 
 
 def test_path_copy_splits_keep_previous_roots_and_exact_replay_is_idempotent() -> None:
@@ -382,8 +489,17 @@ def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
 
 def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> None:
     count = 1_000_000
+    # A square fanout layout makes every level full at the million-entry
+    # boundary: 10,000 leaves, 100 full internal nodes and a full 100-child
+    # root. The next append therefore splits the leaf, its parent and root.
+    leaf_capacity = 100
+    fanout = 100
     values = [f"sha256:{number:064x}" for number in range(count)]
-    ordered, membership, root_bytes = build_catalogue_indexes(values)
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
     descriptor = json.loads(root_bytes)
 
     max_ordered_node = max(map(len, ordered.nodes.values()))
@@ -394,8 +510,8 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     # Structural recursive validation is covered on boundary fixtures above.
     # The million-entry proof focuses on bounded height, node count, page size,
     # exact membership lookup and serialized node/root byte limits.
-    assert len(ordered.nodes) < 4_100
-    assert len(membership.nodes) < 4_100
+    assert len(ordered.nodes) < 10_200
+    assert len(membership.nodes) < 10_200
     assert max_ordered_node < 64 * 1024
     assert max_membership_node < 64 * 1024
     assert max_ordered_node < MAX_BLOB_BYTES
@@ -406,8 +522,117 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     ]
     assert membership.get(values[count // 2]) == values[count // 2]
 
+    # One append to the million-entry immutable roots must path-copy only the
+    # affected leaf-to-root paths. It must not rebuild either complete tree.
+    index = CatalogueIndexPair(ordered, membership)
+    old_root = json.loads(index.root_descriptor())
+    ordered_height = ordered.height
+    membership_height = membership.height
+    ordered_split_bound = 2 * (ordered_height + 1) + 1
+    membership_split_bound = 2 * (membership_height + 1) + 1
+    ordered_nodes_before = set(ordered.created_nodes)
+    membership_nodes_before = set(membership.created_nodes)
+    old_ordered_root = ordered.root
+    old_membership_root = membership.root
+    next_digest = digest_for(count)
 
+    # Repeat the same append through the lazy persisted-root path used by the
+    # Store. The on-disk fixture contains only immutable nodes reachable from
+    # the exact million-entry roots; each tree initially hydrates its root.
+    from sfra_memory.catalogue_index import catalogue_index_node_path
 
+    persisted_files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    persisted_commit_sha = "e" * 40
+    persisted_port = InMemoryPinnedReadPort(persisted_files)
+    persisted_pair = CatalogueIndexPair.from_root_descriptor(
+        persisted_port,
+        persisted_commit_sha,
+        root_bytes,
+    )
+    assert persisted_pair.ordered.root.count == count
+    assert persisted_pair.membership.root.count == count
+    assert persisted_pair.ordered.created_nodes == {}
+    assert persisted_pair.membership.created_nodes == {}
+
+    # V3 roots carry authenticated relative heights in every node and child
+    # descriptor. The persisted append must therefore visit only the selected
+    # paths, not scan the 10,101-node immutable inventory in either tree.
+    persisted_port.calls.clear()
+    assert persisted_pair.append(next_digest) is True
+    assert len(persisted_pair.ordered.created_nodes) == ordered_split_bound
+    assert len(persisted_pair.membership.created_nodes) == membership_split_bound
+    assert len(persisted_pair.ordered.created_nodes) == 7
+    assert len(persisted_pair.membership.created_nodes) == 7
+    assert 0 < len(persisted_port.calls) <= 24
+    assert {commit for commit, _path in persisted_port.calls} == {
+        persisted_commit_sha
+    }
+
+    persisted_new_root = persisted_pair.root_descriptor()
+    persisted_new_files = dict(persisted_files)
+    persisted_new_files.update(persisted_pair.created_node_paths)
+    reopened_new = CatalogueIndexPair.from_root_descriptor(
+        InMemoryPinnedReadPort(persisted_new_files),
+        "f" * 40,
+        persisted_new_root,
+    )
+    assert reopened_new.ordered.root.count == count + 1
+    assert reopened_new.membership.root.count == count + 1
+    assert reopened_new.ordered.page(count, 1) == [(count, next_digest)]
+    assert reopened_new.membership.get(next_digest) == next_digest
+
+    # The exact prior persisted root remains independently readable and does
+    # not contain the digest appended under the new root.
+    reopened_old = CatalogueIndexPair.from_root_descriptor(
+        InMemoryPinnedReadPort(persisted_files),
+        persisted_commit_sha,
+        root_bytes,
+    )
+    assert reopened_old.ordered.root.count == count
+    assert reopened_old.membership.root.count == count
+    assert reopened_old.ordered.page(count - 1, 1) == [
+        (count - 1, values[count - 1])
+    ]
+    assert reopened_old.membership.get(next_digest) is None
+
+    assert index.append(next_digest) is True
+
+    ordered_delta = set(ordered.created_nodes) - ordered_nodes_before
+    membership_delta = set(membership.created_nodes) - membership_nodes_before
+    # height counts edges, so a root-to-leaf path has height + 1 nodes.
+    # This fixture is full at every level and forces a split at the leaf,
+    # its parent, and the old root, followed by one new root:
+    # two replacement/sibling nodes per level plus the new root.
+    ordered_split_bound = 2 * (ordered_height + 1) + 1
+    membership_split_bound = 2 * (membership_height + 1) + 1
+    assert len(ordered_delta) <= ordered_split_bound
+    assert len(membership_delta) <= membership_split_bound
+    assert len(ordered_delta) == ordered_split_bound == 7
+    assert len(membership_delta) == membership_split_bound == 7
+
+    new_root_bytes = index.root_descriptor()
+    new_root = json.loads(new_root_bytes)
+    assert new_root["record_count"] == count + 1
+    assert len(new_root_bytes) < 64 * 1024
+    assert ordered.page(count, 1) == [(count, next_digest)]
+    assert membership.get(next_digest) == next_digest
+    assert old_root["record_count"] == count
+
+    # Keep both exact prior roots usable after the new root is published.
+    new_ordered_root = ordered.root
+    new_membership_root = membership.root
+    ordered.root = old_ordered_root
+    membership.root = old_membership_root
+    assert ordered.page(count - 7, 10) == [
+        (number, values[number]) for number in range(count - 7, count)
+    ]
+    assert membership.get(next_digest) is None
+    ordered.root = new_ordered_root
+    membership.root = new_membership_root
 def test_cursor_rejects_duplicate_keys_noncanonical_json_padding_and_extensions() -> None:
     commit_sha = "a" * 40
     root_sha = "sha256:" + "b" * 64
@@ -572,9 +797,9 @@ def test_persisted_mapping_and_membership_point_lookups_use_selected_child_refs_
     original_node_ref = catalogue_index.NodeRef
     constructed_refs: list[str] = []
 
-    def track_node_ref(sha256, minimum, maximum, count):
+    def track_node_ref(sha256, minimum, maximum, count, height=None):
         constructed_refs.append(sha256)
-        return original_node_ref(sha256, minimum, maximum, count)
+        return original_node_ref(sha256, minimum, maximum, count, height)
 
     monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
 
@@ -634,6 +859,90 @@ def test_persisted_mapping_and_membership_point_lookups_use_selected_child_refs_
                 + ".json",
             )
         ]
+
+
+def test_public_index_type_checks_do_not_read_hostile_instance_class() -> None:
+    class HostileScalar:
+        def __getattribute__(self, name):
+            if name == "__class__":
+                raise AssertionError("index validation must not inspect caller __class__")
+            return object.__getattribute__(self, name)
+
+    with pytest.raises(CatalogueIndexError, match="memory commit SHA is invalid"):
+        _normalize_commit_sha(HostileScalar())
+
+    with pytest.raises(CatalogueIndexError, match="catalogue entry must be a full"):
+        catalogue_index_node_path(HostileScalar())
+
+
+def test_pinned_reader_normalizes_hostile_commit_sha_before_port_callbacks() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __add__(self, _other):
+            raise AssertionError("caller-controlled concatenation must not run")
+
+    values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader()
+    commit_sha = "c" * 40
+    reader = PersistentCatalogueIndexReader(
+        port,
+        HostileCommitSHA(commit_sha),
+        root_bytes,
+    )
+
+    assert type(reader.commit_sha) is str
+    assert reader.commit_sha == commit_sha
+    assert reader.page(0, 1) == [(0, values[0])]
+    assert port.calls
+    assert all(type(observed_sha) is str for observed_sha, _path in port.calls)
+    assert {observed_sha for observed_sha, _path in port.calls} == {commit_sha}
+
+
+def test_persisted_tree_normalizes_hostile_commit_sha_before_root_read() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __add__(self, _other):
+            raise AssertionError("caller-controlled concatenation must not run")
+
+    _values, ordered, _membership, _root_bytes, port, _reader = make_pinned_reader()
+    commit_sha = "d" * 40
+    tree = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha=HostileCommitSHA(commit_sha),
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+    )
+
+    assert type(tree._read_commit_sha) is str
+    assert tree._read_commit_sha == commit_sha
+    assert port.calls
+    assert all(type(observed_sha) is str for observed_sha, _path in port.calls)
+    assert {observed_sha for observed_sha, _path in port.calls} == {commit_sha}
 
 
 def test_pinned_reader_reads_only_selected_page_nodes_from_exact_commit() -> None:
@@ -760,7 +1069,11 @@ def test_pinned_reader_rejects_invalid_child_ranges_before_following_them() -> N
 
 
 
-def make_persisted_index_port(values: list[str]):
+def make_persisted_index_port(
+    values: list[str],
+    *,
+    height_metadata_enabled: bool = True,
+):
     from sfra_memory.catalogue_index import CatalogueIndexReadPort
 
     class Port(CatalogueIndexReadPort):
@@ -772,7 +1085,33 @@ def make_persisted_index_port(values: list[str]):
             self.calls.append((commit_sha, path))
             return self.files.get(path)
 
-    ordered, membership, root_bytes = build_catalogue_indexes(values, leaf_capacity=16, fanout=8)
+    if height_metadata_enabled:
+        ordered, membership, root_bytes = build_catalogue_indexes(
+            values,
+            leaf_capacity=16,
+            fanout=8,
+        )
+    else:
+        # Legacy v2 roots have no authenticated height fields. Build an exactly
+        # full balanced layout so the next append splits the rightmost leaf,
+        # every internal level, and finally the root. This guarantees the
+        # bounded legacy height-admission DFS is exercised.
+        ordered = PersistentBPlusTree.bulk_load(
+            "ordered",
+            enumerate(values),
+            leaf_capacity=16,
+            fanout=8,
+            height_metadata_enabled=False,
+        )
+        membership = PersistentBPlusTree.bulk_load(
+            "membership",
+            ((digest, digest) for digest in sorted(values)),
+            leaf_capacity=16,
+            fanout=8,
+            height_metadata_enabled=False,
+        )
+        root_bytes = CatalogueIndexPair(ordered, membership).root_descriptor()
+
     files: dict[str, bytes] = {}
     for tree in (ordered, membership):
         for node_digest, node_bytes in tree.nodes.items():
@@ -952,3 +1291,1212 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
     monkeypatch.setattr(tree, "_load", unexpected_load)
     with pytest.raises(CatalogueIndexError, match=message):
         tree.get(invalid_key)  # type: ignore[arg-type]
+
+
+
+def _build_deep_synthetic_tree(
+    kind: str,
+    depth: int,
+) -> tuple[PersistentBPlusTree, list[str]]:
+    """Build a hash/count/range-consistent but deliberately unbalanced legacy tree."""
+    tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=3)
+    tree._height_metadata_enabled = False
+    if kind == "ordered":
+        values = [digest_for(number) for number in range(depth + 1)]
+        subtree = tree._store_leaf([(depth, values[depth])])
+        for sequence in reversed(range(depth)):
+            left = tree._store_leaf([(sequence, values[sequence])])
+            subtree = tree._store_internal([left, subtree])
+    elif kind == "membership":
+        values = sorted(digest_for(number) for number in range(depth + 1))
+        subtree = tree._store_leaf([(values[depth], values[depth])])
+        for index in reversed(range(depth)):
+            left = tree._store_leaf([(values[index], values[index])])
+            subtree = tree._store_internal([left, subtree])
+    else:
+        raise AssertionError("unsupported synthetic tree kind")
+    tree.root = subtree
+    return tree, values
+
+
+def _persist_deep_catalogue_pair(depth: int):
+    ordered, ordered_values = _build_deep_synthetic_tree("ordered", depth)
+    membership, membership_values = _build_deep_synthetic_tree("membership", depth)
+    assert sorted(ordered_values) == membership_values
+    pair = CatalogueIndexPair(ordered, membership)
+    files: dict[str, bytes] = {}
+    for tree in (ordered, membership):
+        for digest, raw in tree.nodes.items():
+            files[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
+    port = InMemoryPinnedReadPort(files)
+    reader = PersistentCatalogueIndexReader(port, "a" * 40, pair.root_descriptor())
+    return ordered, membership, ordered_values, port, reader
+
+
+def _build_full_rightmost_tree(
+    kind: str,
+    depth: int,
+    *,
+    extra_left: int = 0,
+    rightmost_leaf_entries: int = 2,
+) -> tuple[PersistentBPlusTree, list[str]]:
+    """Build a full-fanout chain with a configurable rightmost leaf occupancy."""
+    if type(rightmost_leaf_entries) is not int or rightmost_leaf_entries not in {1, 2}:
+        raise AssertionError("rightmost_leaf_entries must be 1 or 2")
+    tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=3)
+    # This fixture deliberately builds an uneven legacy chain.
+    tree._height_metadata_enabled = False
+    total = (2 * depth) + rightmost_leaf_entries + extra_left
+    if kind == "ordered":
+        values = [digest_for(number) for number in range(total)]
+        first_tail_sequence = total - rightmost_leaf_entries
+        subtree = tree._store_leaf([
+            (sequence, values[sequence])
+            for sequence in range(first_tail_sequence, total)
+        ])
+        for index in reversed(range(depth)):
+            if extra_left and index == 0:
+                left_entries = [
+                    [(0, values[0]), (1, values[1])],
+                    [(2, values[2]), (3, values[3])],
+                ]
+            else:
+                first = (2 * index) + extra_left
+                left_entries = [
+                    [(first, values[first])],
+                    [(first + 1, values[first + 1])],
+                ]
+            left = [tree._store_leaf(entries) for entries in left_entries]
+            subtree = tree._store_internal([left[0], left[1], subtree])
+    elif kind == "membership":
+        values = sorted(digest_for(number) for number in range(total))
+        subtree = tree._store_leaf([
+            (value, value)
+            for value in values[-rightmost_leaf_entries:]
+        ])
+        for index in reversed(range(depth)):
+            if extra_left and index == 0:
+                left_entries = [
+                    [(values[0], values[0]), (values[1], values[1])],
+                    [(values[2], values[2]), (values[3], values[3])],
+                ]
+            else:
+                first = (2 * index) + extra_left
+                left_entries = [
+                    [(values[first], values[first])],
+                    [(values[first + 1], values[first + 1])],
+                ]
+            left = [tree._store_leaf(entries) for entries in left_entries]
+            subtree = tree._store_internal([left[0], left[1], subtree])
+    else:
+        raise AssertionError("unsupported synthetic tree kind")
+    tree.root = subtree
+    return tree, values
+
+
+def _rightmost_leaf_depth(tree: PersistentBPlusTree) -> int:
+    ref = tree.root
+    depth = 0
+    while True:
+        node = tree._load(ref)
+        if node["leaf"]:
+            return depth
+        child = node["children"][-1]
+        ref = NodeRef(child["sha256"], child["min"], child["max"], child["count"])
+        depth += 1
+
+
+def _maximum_leaf_depth(tree: PersistentBPlusTree) -> int:
+    pending = [(tree.root, 0)]
+    maximum = 0
+    while pending:
+        ref, depth = pending.pop()
+        node = tree._load(ref)
+        if node["leaf"]:
+            maximum = max(maximum, depth)
+        else:
+            for child in node["children"]:
+                pending.append((
+                    NodeRef(child["sha256"], child["min"], child["max"], child["count"]),
+                    depth + 1,
+                ))
+    return maximum
+
+
+def test_catalogue_index_rejects_root_split_that_would_overflow_an_untouched_sibling_branch() -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    tree._height_metadata_enabled = False
+    deep_values = [digest_for(number) for number in range(1, 129)]
+    subtree = tree._store_leaf([
+        (127, deep_values[126]),
+        (128, deep_values[127]),
+    ])
+    for index in reversed(range(MAX_INDEX_TREE_HEIGHT - 1)):
+        first = 1 + (2 * index)
+        left = [
+            tree._store_leaf([(first, deep_values[2 * index])]),
+            tree._store_leaf([(first + 1, deep_values[(2 * index) + 1])]),
+        ]
+        subtree = tree._store_internal([left[0], left[1], subtree])
+
+    shallow_left = tree._store_leaf([(0, digest_for(0))])
+    shallow_right = tree._store_leaf([
+        (129, digest_for(129)),
+        (130, digest_for(130)),
+    ])
+    tree.root = tree._store_internal([shallow_left, subtree, shallow_right])
+
+    assert tree.height == 1
+    assert _rightmost_leaf_depth(tree) == 1
+    assert _maximum_leaf_depth(tree) == MAX_INDEX_TREE_HEIGHT
+    old_root = tree.root
+    old_nodes = set(tree.nodes)
+    old_refs = set(tree.refs)
+    old_created = set(tree.created_nodes)
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.append(digest_for(131))
+
+    assert tree.root is old_root
+    assert set(tree.nodes) == old_nodes
+    assert set(tree.refs) == old_refs
+    assert set(tree.created_nodes) == old_created
+
+
+def test_persisted_root_split_scans_all_branches_once_and_caches_maximum_height() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    tree._height_metadata_enabled = False
+    deep_values = [digest_for(number) for number in range(1, 129)]
+    subtree = tree._store_leaf([
+        (127, deep_values[126]),
+        (128, deep_values[127]),
+    ])
+    for index in reversed(range(MAX_INDEX_TREE_HEIGHT - 1)):
+        first = 1 + (2 * index)
+        left = [
+            tree._store_leaf([(first, deep_values[2 * index])]),
+            tree._store_leaf([(first + 1, deep_values[(2 * index) + 1])]),
+        ]
+        subtree = tree._store_internal([left[0], left[1], subtree])
+    shallow_left = tree._store_leaf([(0, digest_for(0))])
+    shallow_right = tree._store_leaf([
+        (129, digest_for(129)),
+        (130, digest_for(130)),
+    ])
+    tree.root = tree._store_internal([shallow_left, subtree, shallow_right])
+    assert _maximum_leaf_depth(tree) == MAX_INDEX_TREE_HEIGHT
+
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for digest, raw in tree.nodes.items()
+    }
+    port = InMemoryPinnedReadPort(files)
+    commit_sha = "c" * 40
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        tree.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=port,
+        commit_sha=commit_sha,
+        node_path_sharded=True,
+    )
+    root_ref = persisted.root
+    assert len(port.calls) == 1
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        persisted.append(digest_for(131))
+
+    assert persisted.root == root_ref
+    assert persisted._maximum_height_cache == (root_ref, MAX_INDEX_TREE_HEIGHT)
+    assert persisted.nodes == {}
+    assert persisted.refs == {}
+    assert persisted.created_nodes == {}
+    scanned_calls = len(port.calls)
+    assert scanned_calls > MAX_INDEX_TREE_HEIGHT // 2
+
+    # The immutable root cache records that an untouched branch is already at
+    # the cap. A second attempt reloads only the insertion path; it does not
+    # scan the full persisted tree a second time.
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        persisted.append(digest_for(131))
+
+    assert persisted._maximum_height_cache == (root_ref, MAX_INDEX_TREE_HEIGHT)
+    assert len(port.calls) - scanned_calls <= 2
+
+
+def test_catalogue_index_accepts_root_growth_to_exact_maximum_height() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT - 1
+    ordered, _ordered_values = _build_full_rightmost_tree("ordered", depth)
+    assert _rightmost_leaf_depth(ordered) == depth
+    next_digest = "sha256:" + "f" * 64
+
+    assert ordered.append(next_digest) is True
+    assert _rightmost_leaf_depth(ordered) == MAX_INDEX_TREE_HEIGHT
+    assert ordered.page(ordered.root.count - 1, 1) == [
+        (ordered.root.count - 1, next_digest)
+    ]
+
+
+def test_catalogue_index_rejects_root_growth_past_height_cap_and_rolls_back() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT
+    ordered, _ordered_values = _build_full_rightmost_tree("ordered", depth)
+    assert _rightmost_leaf_depth(ordered) == depth
+    next_digest = "sha256:" + "f" * 64
+    old_root = ordered.root
+    old_nodes = set(ordered.nodes)
+    old_refs = set(ordered.refs)
+    old_created = set(ordered.created_nodes)
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        ordered.append(next_digest)
+
+    assert ordered.root is old_root
+    assert set(ordered.nodes) == old_nodes
+    assert set(ordered.refs) == old_refs
+    assert set(ordered.created_nodes) == old_created
+
+    membership, membership_values = _build_full_rightmost_tree(
+        "membership",
+        MAX_INDEX_TREE_HEIGHT,
+    )
+    ordered_for_pair, _ordered_values = _build_full_rightmost_tree(
+        "ordered",
+        MAX_INDEX_TREE_HEIGHT - 1,
+        extra_left=2,
+    )
+    pair = CatalogueIndexPair(ordered_for_pair, membership)
+    assert ordered_for_pair.root.count == membership.root.count
+    assert _rightmost_leaf_depth(ordered_for_pair) == depth - 1
+    assert _rightmost_leaf_depth(membership) == depth
+    next_digest = "sha256:" + "f" * 64
+    assert next_digest > max(membership_values)
+    pair_old_ordered_root = ordered_for_pair.root
+    pair_old_membership_root = membership.root
+    pair_ordered_nodes = set(ordered_for_pair.nodes)
+    pair_membership_nodes = set(membership.nodes)
+    pair_ordered_refs = set(ordered_for_pair.refs)
+    pair_membership_refs = set(membership.refs)
+    pair_ordered_created = set(ordered_for_pair.created_nodes)
+    pair_membership_created = set(membership.created_nodes)
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        pair.append(next_digest)
+
+    assert ordered_for_pair.root is pair_old_ordered_root
+    assert membership.root is pair_old_membership_root
+    assert set(ordered_for_pair.nodes) == pair_ordered_nodes
+    assert set(membership.nodes) == pair_membership_nodes
+    assert set(ordered_for_pair.refs) == pair_ordered_refs
+    assert set(membership.refs) == pair_membership_refs
+    assert set(ordered_for_pair.created_nodes) == pair_ordered_created
+    assert set(membership.created_nodes) == pair_membership_created
+
+
+def test_catalogue_index_accepts_exact_maximum_height(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_module
+
+    # A balanced tree at the configured cap proves that the writer's
+    # supported shape also satisfies the validator's uniform-leaf-depth rule.
+    monkeypatch.setattr(catalogue_module, "MAX_INDEX_TREE_HEIGHT", 3)
+    values = [digest_for(number) for number in range(54)]
+    ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(sequence, digest) for sequence, digest in enumerate(values)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    membership_values = sorted(values)
+    membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        [(digest, digest) for digest in membership_values],
+        leaf_capacity=2,
+        fanout=3,
+    )
+
+    assert ordered.height == membership.height == 3
+    assert ordered.page(53, 1) == [(53, values[-1])]
+    assert ordered.validate().count == 54
+    assert list(ordered.iter_items())[-1] == (53, values[-1])
+    assert membership.get(membership_values[-1]) == membership_values[-1]
+    assert membership.validate().count == 54
+
+
+def test_persisted_catalogue_reader_accepts_exact_maximum_tree_height() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT
+    _ordered, _membership, values, _port, reader = _persist_deep_catalogue_pair(depth)
+
+    assert reader.page(depth, 1) == [(depth, values[depth])]
+    assert reader.contains(sorted(values)[-1]) is True
+
+
+def test_append_at_maximum_tree_height_rejects_root_split_atomically() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT
+    tree, _values = _build_full_rightmost_tree(
+        "ordered",
+        depth,
+        rightmost_leaf_entries=1,
+    )
+    next_sequence = tree.root.count
+    first_added = digest_for(100_000)
+
+    # The rightmost leaf has one slot available, so this append can path-copy
+    # without changing the root-to-leaf height or splitting any ancestor.
+    assert tree.append(first_added) is True
+    assert tree.root.count == next_sequence + 1
+    assert tree.root.maximum == next_sequence
+
+    stable_root = tree.root
+    stable_nodes = set(tree.nodes)
+    # The next append splits the rightmost leaf and every full ancestor.
+    # Publishing the resulting new root would create edge 65.
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.append(digest_for(100_001))
+
+    assert tree.root is stable_root
+    assert tree.root.count == next_sequence + 1
+    assert set(tree.nodes) == stable_nodes
+    assert tree.page(next_sequence, 1) == [(next_sequence, first_added)]
+
+
+def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT + 1
+    tree, values = _build_deep_synthetic_tree("ordered", depth)
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.page(depth, 1)
+    with pytest.raises(CatalogueIndexError, match="uniform depth"):
+        tree.validate()
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.get(depth)
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        list(tree.iter_items())
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.reachable_node_hashes()
+    original_root = tree.root
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.append(digest_for(depth + 1))
+    assert tree.root is original_root
+
+    assert tree.root.count == depth + 1
+    assert values[-1] == digest_for(depth)
+
+
+def test_persisted_catalogue_reader_rejects_excessive_page_and_membership_depth() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT + 1
+    _ordered, _membership, values, port, reader = _persist_deep_catalogue_pair(depth)
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        reader.page(depth, 1)
+    # The pinned Reader must stop after the configured path bound rather than
+    # consuming an attacker-controlled chain all the way to its leaf.
+    assert len(port.calls) <= MAX_INDEX_TREE_HEIGHT + 2
+
+    port.calls.clear()
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        # Membership lookup follows digest order, not the ordered sequence
+        # fixture's construction order. Use the maximum digest to exercise
+        # the deliberately right-skewed membership path.
+        reader.contains(sorted(values)[-1])
+    assert len(port.calls) <= MAX_INDEX_TREE_HEIGHT + 2
+
+
+@pytest.mark.parametrize("kind", ["ordered", "membership"])
+def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_module
+
+    monkeypatch.setattr(catalogue_module, "MAX_INDEX_TREE_HEIGHT", 1)
+    values = [digest_for(number) for number in range(7)]
+
+    if kind == "ordered":
+        # With leaf capacity 2 and the minimum supported fanout 3, three
+        # entries produce two leaves and a height-1 root; seven entries need
+        # four leaves, two internal nodes and a height-2 root.
+        at_limit = PersistentBPlusTree.bulk_load(
+            "ordered",
+            [(index, values[index]) for index in range(3)],
+            leaf_capacity=2,
+            fanout=3,
+        )
+        assert at_limit.height == 1
+        assert at_limit.validate().count == 3
+        with pytest.raises(CatalogueIndexError, match="configured height limit"):
+            PersistentBPlusTree.bulk_load(
+                "ordered",
+                [(index, values[index]) for index in range(7)],
+                leaf_capacity=2,
+                fanout=3,
+            )
+    else:
+        membership_values = sorted(values)
+        at_limit = PersistentBPlusTree.bulk_load(
+            "membership",
+            [
+                (value, value)
+                for value in membership_values[:3]
+            ],
+            leaf_capacity=2,
+            fanout=3,
+        )
+        assert at_limit.height == 1
+        assert at_limit.validate().count == 3
+        with pytest.raises(CatalogueIndexError, match="configured height limit"):
+            PersistentBPlusTree.bulk_load(
+                "membership",
+                [
+                    (value, value)
+                    for value in membership_values
+                ],
+                leaf_capacity=2,
+                fanout=3,
+            )
+
+
+
+@pytest.mark.parametrize("kind", ["ordered", "membership"])
+def test_fanout_two_is_preserved_for_legacy_v2_but_rejected_for_v3(
+    kind: str,
+) -> None:
+    values = sorted(digest_for(number) for number in range(5))
+    bulk_items = (
+        [(sequence, digest) for sequence, digest in enumerate(values)]
+        if kind == "ordered"
+        else [(digest, digest) for digest in values]
+    )
+
+    incremental = PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
+    for key, value in bulk_items:
+        if kind == "ordered":
+            assert incremental.append(value) is True
+        else:
+            assert incremental.insert(key, value) is True
+    assert incremental.validate().count == len(values)
+    assert incremental.root.height is None
+
+    bulk = PersistentBPlusTree.bulk_load(
+        kind,
+        bulk_items,
+        leaf_capacity=2,
+        fanout=2,
+    )
+    assert bulk.validate().count == len(values)
+    assert bulk.root.height is None
+    assert json.loads(bulk.nodes[bulk.root.sha256])["format"] == FORMAT_NODE
+
+    with pytest.raises(ValueError, match="v3 height metadata requires fanout >= 3"):
+        PersistentBPlusTree(
+            kind,
+            leaf_capacity=2,
+            fanout=2,
+            height_metadata_enabled=True,
+        )
+    with pytest.raises(ValueError, match="v3 height metadata requires fanout >= 3"):
+        PersistentBPlusTree.bulk_load(
+            kind,
+            bulk_items,
+            leaf_capacity=2,
+            fanout=2,
+            height_metadata_enabled=True,
+        )
+
+
+def test_catalogue_digest_public_inputs_normalize_hostile_string_subclasses() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    class HostileDigest(str):
+        def __len__(self):
+            raise AssertionError("caller-defined digest length must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined digest stringification must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-defined digest hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined digest equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined digest inequality must not run")
+
+        def split(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined digest split must not run")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller-defined digest slicing must not run")
+
+    digest = digest_for(5)
+    supplied = HostileDigest(digest)
+
+    assert catalogue_index_node_path(supplied) == (
+        INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1][:2]
+        + "/" + digest.split(":", 1)[1][2:] + ".json"
+    )
+
+    ordered = PersistentBPlusTree("ordered")
+    assert ordered.append(HostileDigest(digest)) is True
+    assert list(ordered.iter_items()) == [(0, digest)]
+    assert type(list(ordered.iter_items())[0][1]) is str
+
+    membership = PersistentBPlusTree("membership")
+    assert membership.insert(HostileDigest(digest), HostileDigest(digest)) is True
+    assert membership.get(HostileDigest(digest)) == digest
+
+    mapping = PersistentBPlusTree("mapping")
+    mapping_value = digest_for(10)
+    assert mapping.insert(HostileDigest(digest), HostileDigest(mapping_value)) is True
+    assert mapping.get(HostileDigest(digest)) == mapping_value
+
+    directly_loaded_ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(0, HostileDigest(digest))],
+    )
+    directly_loaded_membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        [(HostileDigest(digest), HostileDigest(digest))],
+    )
+    assert list(directly_loaded_ordered.iter_items()) == [(0, digest)]
+    assert list(directly_loaded_membership.iter_items()) == [(digest, digest)]
+
+    assert ordered.validate(HostileDigest(ordered.root.sha256)).count == 1
+    reachable = ordered.reachable_node_hashes([HostileDigest(ordered.root.sha256)])
+    assert ordered.root.sha256 in reachable
+
+    pair = CatalogueIndexPair(
+        PersistentBPlusTree("ordered"),
+        PersistentBPlusTree("membership"),
+    )
+    assert pair.append(HostileDigest(digest)) is True
+    assert pair.validate() == 1
+
+    built_ordered, built_membership, _root = build_catalogue_indexes(
+        [HostileDigest(digest), HostileDigest(digest_for(6))]
+    )
+    assert list(built_ordered.iter_items()) == [(0, digest), (1, digest_for(6))]
+    assert built_membership.get(HostileDigest(digest)) == digest
+
+    values, _ordered, _membership, _root_bytes, _port, reader = make_pinned_reader(20)
+    assert reader.contains(HostileDigest(values[5])) is True
+
+
+
+def test_catalogue_builder_rejects_duplicate_hostile_digest_text_after_normalization() -> None:
+    class HostileDigest(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined digest hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined digest equality must not run")
+
+    digest = digest_for(9)
+    with pytest.raises(
+        CatalogueIndexError,
+        match="duplicate object SHA-256 references",
+    ):
+        build_catalogue_indexes([HostileDigest(digest), HostileDigest(digest)])
+
+
+
+def test_cursor_helpers_normalize_hostile_string_subclasses_before_string_operations() -> None:
+    class HostileString(str):
+        def __bool__(self):
+            raise AssertionError("caller-controlled string truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled string length must not run")
+
+        def __add__(self, other):
+            raise AssertionError("caller-controlled string concatenation must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-controlled string equality must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled string hashing must not run")
+
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+    encoded = encode_cursor(
+        HostileString(commit_sha),
+        HostileString(root_sha),
+        256,
+    )
+    assert decode_cursor(
+        HostileString(encoded),
+        expected_commit_sha=HostileString(commit_sha),
+        expected_root_sha=HostileString(root_sha),
+    ) == 256
+
+
+
+def test_cursor_helpers_bound_token_length_before_base64_decode() -> None:
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+
+    with pytest.raises(CatalogueIndexError, match="configured length limit"):
+        decode_cursor(
+            "A" * 513,
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
+    # A generated token must obey the same limit as externally supplied tokens.
+    with pytest.raises(CatalogueIndexError, match="configured token payload limit"):
+        encode_cursor(commit_sha, root_sha, 10 ** 600)
+
+
+
+def test_cursor_sequence_preflight_accepts_exact_maximum_and_rejects_before_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+    maximum = catalogue_index._MAX_CURSOR_SEQUENCE_VALUE
+    token = encode_cursor(commit_sha, root_sha, maximum)
+    assert len(token) == catalogue_index._MAX_CURSOR_TOKEN_CHARS
+    assert decode_cursor(
+        token,
+        expected_commit_sha=commit_sha,
+        expected_root_sha=root_sha,
+    ) == maximum
+
+    # Allocate the hostile integer before any memory observation and ensure
+    # the encoder rejects it without invoking canonical JSON serialization.
+    import tracemalloc
+
+    oversized = 1 << 10_000_000
+
+    def unexpected_serialization(_value):
+        raise AssertionError("oversized cursor sequence reached JSON serialization")
+
+    monkeypatch.setattr(catalogue_index, "canonical_json_bytes", unexpected_serialization)
+    tracing_before = tracemalloc.is_tracing()
+    if not tracing_before:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            CatalogueIndexError,
+            match="cursor sequence exceeds the configured token payload limit",
+        ):
+            encode_cursor(commit_sha, root_sha, oversized)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not tracing_before:
+            tracemalloc.stop()
+
+
+
+def test_cursor_normalizes_canonical_json_failures_to_catalogue_index_error() -> None:
+    import base64
+    import json
+    from sfra_memory.catalogue_index import (
+        CatalogueIndexError,
+        FORMAT_CURSOR,
+        decode_cursor,
+    )
+
+    value = {
+        "extension": "é",
+        "format": FORMAT_CURSOR,
+        "memory_commit_sha": "a" * 40,
+        "next_sequence": 7,
+        "root_sha256": "sha256:" + "b" * 64,
+        "schema_version": 2,
+    }
+    # This is syntactically valid, compact, sorted UTF-8 JSON, but it contains
+    # decomposed Unicode and therefore cannot be represented as SFRA canonical
+    # JSON. decode_cursor must not leak CanonicalizationError to its caller.
+    raw = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    with pytest.raises(CatalogueIndexError, match="cursor token is malformed"):
+        decode_cursor(
+            token,
+            expected_commit_sha="a" * 40,
+            expected_root_sha="sha256:" + "b" * 64,
+        )
+
+
+
+def test_catalogue_index_validation_rejects_mixed_leaf_depths() -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    # Construct an intentionally malformed legacy tree so the validator,
+    # rather than the height-aware writer, is the component rejecting it.
+    tree._height_metadata_enabled = False
+    shallow = tree._store_leaf([(0, digest_for(0))])
+    deep_left = tree._store_leaf([(1, digest_for(1))])
+    deep_right = tree._store_leaf([(2, digest_for(2))])
+    deep_branch = tree._store_internal([deep_left, deep_right])
+    tree.root = tree._store_internal([shallow, deep_branch])
+
+    # Every descriptor, digest, key range and count is internally consistent.
+    # Only the B+ invariant that all leaves share one depth makes this invalid.
+    with pytest.raises(
+        CatalogueIndexError,
+        match="index leaves are not at a uniform depth",
+    ):
+        tree.validate()
+
+
+def test_catalogue_index_validation_rejects_single_child_non_root_internal_nodes() -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    tree._height_metadata_enabled = False
+    first = tree._store_leaf([(0, digest_for(0))])
+    second = tree._store_leaf([(1, digest_for(1))])
+    with pytest.raises(CatalogueIndexError, match="internal node fanout"):
+        tree._store_internal([first])
+    unary_branch = tree._store(
+        {
+            "children": [first.as_json()],
+            "format": FORMAT_NODE,
+            "kind": "ordered",
+            "leaf": False,
+            "schema_version": 2,
+        },
+        first.minimum,
+        first.maximum,
+        first.count,
+    )
+    tree.root = tree._store_internal([unary_branch, second])
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="index internal node fanout is invalid",
+    ):
+        tree.validate()
+
+
+def test_persisted_root_split_stops_at_absolute_height_scan_node_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_module
+
+    monkeypatch.setattr(
+        catalogue_module,
+        "MAX_INDEX_HEIGHT_SCAN_NODE_VISITS",
+        3,
+    )
+    values = [digest_for(number) for number in range(1_024)]
+    port, old_ordered, old_membership, old_root = make_persisted_index_port(
+        values,
+        height_metadata_enabled=False,
+    )
+    pair = CatalogueIndexPair.from_root_descriptor(port, "d" * 40, old_root)
+    port.calls.clear()
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="configured structural node bound",
+    ):
+        pair.append(digest_for(1_024))
+
+    assert pair.ordered.root == old_ordered.root
+    assert pair.membership.root == old_membership.root
+    assert pair.created_nodes == {}
+    # The insertion path may be loaded before the admission scan starts, but
+    # the complete scan itself cannot fetch an unbounded sibling set.
+    assert len(port.calls) <= 3 + MAX_INDEX_TREE_HEIGHT + 2
+
+
+def test_persisted_root_height_scan_bounds_frontier_before_loading_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_module
+
+    monkeypatch.setattr(
+        catalogue_module,
+        "MAX_INDEX_HEIGHT_SCAN_NODE_VISITS",
+        2,
+    )
+    values = [digest_for(number) for number in range(1_024)]
+    port, ordered, _membership, _root = make_persisted_index_port(
+        values,
+        height_metadata_enabled=False,
+    )
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=16,
+        fanout=8,
+        port=port,
+        commit_sha="e" * 40,
+    )
+    # from_persisted_root already verified and cached the root. The legacy
+    # height scan must reject its eight-child frontier before reading any child.
+    port.calls.clear()
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="configured structural node bound",
+    ):
+        persisted._maximum_tree_height()
+
+    assert port.calls == []
+    assert persisted.nodes == {}
+    assert persisted.refs == {}
+    assert persisted._maximum_height_cache is None
+
+
+def test_pinned_reader_rejects_underfull_nonroot_internal_node_at_larger_fanout() -> None:
+    from sfra_memory.canonical import canonical_json_bytes
+    from sfra_memory.catalogue_index import (
+        PersistentBPlusTree,
+        PersistentCatalogueIndexReader,
+        catalogue_index_node_path,
+    )
+
+    values = [digest_for(number) for number in range(5)]
+    _valid_ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=2,
+        fanout=5,
+    )
+
+    ordered = PersistentBPlusTree(
+        "ordered",
+        leaf_capacity=2,
+        fanout=5,
+        height_metadata_enabled=True,
+    )
+    leaves = [
+        ordered._store_leaf([(sequence, digest)])
+        for sequence, digest in enumerate(values)
+    ]
+    # Build a deliberately underfull child using the root allowance, then
+    # place it below a valid two-child root. A non-root node at fanout 5
+    # requires at least three children.
+    underfull_child = ordered._store_internal(leaves[:2], is_root=True)
+    full_child = ordered._store_internal(leaves[2:])
+    ordered.root = ordered._store_internal(
+        [underfull_child, full_child],
+        is_root=True,
+    )
+
+    root = json.loads(root_bytes)
+    root["ordered_root"] = ordered.root.as_json()
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    reader = PersistentCatalogueIndexReader(
+        InMemoryPinnedReadPort(files),
+        "c" * 40,
+        canonical_json_bytes(root),
+    )
+    with pytest.raises(CatalogueIndexError, match="index internal node fanout is invalid"):
+        reader.page(0, len(values))
+
+
+def test_lazy_persisted_tree_accepts_two_child_root_at_larger_fanout() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    values = [digest_for(number) for number in range(3)]
+    for fanout in (5, 128):
+        source = PersistentBPlusTree.bulk_load(
+            "ordered",
+            [(sequence, digest) for sequence, digest in enumerate(values)],
+            leaf_capacity=2,
+            fanout=fanout,
+        )
+        root_node = json.loads(source.nodes[source.root.sha256])
+        assert len(root_node["children"]) == 2
+
+        files = {
+            catalogue_index_node_path(digest, sharded=True): raw
+            for digest, raw in source.nodes.items()
+        }
+        port = InMemoryPinnedReadPort(files)
+        persisted = PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            source.root,
+            leaf_capacity=2,
+            fanout=fanout,
+            port=port,
+            commit_sha="c" * 40,
+            node_path_sharded=True,
+        )
+
+        assert persisted.validate().count == len(values)
+        assert persisted.page(0, len(values)) == list(enumerate(values))
+
+
+def test_pinned_reader_accepts_two_child_root_at_larger_fanout() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    values = [digest_for(number) for number in range(3)]
+    for fanout in (3, 4, 5, 8):
+        ordered, membership, root_bytes = build_catalogue_indexes(
+            values,
+            leaf_capacity=2,
+            fanout=fanout,
+        )
+        root = json.loads(root_bytes)
+        assert root["fanout"] == fanout
+        ordered_root_node = json.loads(ordered.nodes[ordered.root.sha256])
+        assert len(ordered_root_node["children"]) == 2
+
+        files = {
+            catalogue_index_node_path(digest, sharded=True): raw
+            for tree in (ordered, membership)
+            for digest, raw in tree.nodes.items()
+        }
+        reader = PersistentCatalogueIndexReader(
+            InMemoryPinnedReadPort(files),
+            "b" * 40,
+            root_bytes,
+        )
+        assert reader.page(0, 3) == [
+            (sequence, digest)
+            for sequence, digest in enumerate(values)
+        ]
+
+
+
+def test_pinned_reader_rejects_child_blob_with_forged_height() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    values = [digest_for(number) for number in range(3)]
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=2,
+        fanout=5,
+    )
+    root = json.loads(root_bytes)
+    original_root = json.loads(ordered.nodes[ordered.root.sha256])
+    assert original_root["height"] == 1
+    assert all(child["height"] == 0 for child in original_root["children"])
+
+    # Forge a self-consistent root descriptor and parent node that claim the
+    # children have height 1, while the content-addressed child leaf blobs still
+    # declare height 0. The parent hash alone must not make this mismatch valid.
+    original_root["height"] = 2
+    for child in original_root["children"]:
+        child["height"] = 1
+    forged_root_bytes = canonical_json_bytes(original_root)
+    forged_root_sha = content_digest(forged_root_bytes)
+    root["ordered_root"] = {
+        **root["ordered_root"],
+        "sha256": forged_root_sha,
+        "height": 2,
+    }
+
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    files[catalogue_index_node_path(forged_root_sha, sharded=True)] = forged_root_bytes
+    reader = PersistentCatalogueIndexReader(
+        InMemoryPinnedReadPort(files),
+        "d" * 40,
+        canonical_json_bytes(root),
+    )
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="index node authenticated height is invalid",
+    ):
+        reader.page(0, len(values))
+
+
+
+def test_v3_catalogue_nodes_and_root_commit_authenticated_subtree_heights() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    values = [digest_for(number) for number in range(37)]
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=2,
+        fanout=5,
+    )
+    root = json.loads(root_bytes)
+
+    assert root["format"] == FORMAT_ROOT_HEIGHT
+    assert root["schema_version"] == 3
+    assert root["ordered_root"]["height"] == ordered.height
+    assert root["membership_root"]["height"] == membership.height
+
+    for tree in (ordered, membership):
+        pending = [tree.root]
+        visited: set[str] = set()
+        while pending:
+            ref = pending.pop()
+            if ref.sha256 in visited:
+                continue
+            visited.add(ref.sha256)
+            node = json.loads(tree.nodes[ref.sha256])
+            assert node["format"] == FORMAT_NODE_HEIGHT
+            assert node["schema_version"] == 3
+            assert node["height"] == ref.height
+            if node["leaf"]:
+                assert node["height"] == 0
+                continue
+            assert node["height"] >= 1
+            children = [
+                NodeRef(
+                    child["sha256"],
+                    child["min"],
+                    child["max"],
+                    child["count"],
+                    child["height"],
+                )
+                for child in node["children"]
+            ]
+            assert all(child.height == node["height"] - 1 for child in children)
+            pending.extend(children)
+
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    reader = PersistentCatalogueIndexReader(
+        InMemoryPinnedReadPort(files),
+        "a" * 40,
+        root_bytes,
+    )
+    assert reader.page(30, 7) == [
+        (sequence, values[sequence]) for sequence in range(30, 37)
+    ]
+    assert reader.contains(values[18]) is True
+
+def test_generic_bplus_tree_defaults_to_legacy_v2_node_format() -> None:
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(0, digest_for(0)), (1, digest_for(1)), (2, digest_for(2))],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    root_node = json.loads(tree.nodes[tree.root.sha256])
+    assert tree.root.height is None
+    assert root_node["format"] == "sfra.memory.catalogue-index-node.v2"
+    assert root_node["schema_version"] == 2
+    assert "height" not in root_node
+    assert all("height" not in child for child in root_node["children"])
+
+def test_catalogue_strict_json_normalizes_decoder_recursion() -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    # Keep the hostile input well below the blob-size limit while exceeding
+    # Python's JSON decoder recursion budget.
+    raw = b'{"nested":' * 20_000 + b'null' + b'}' * 20_000
+    with pytest.raises(
+        CatalogueIndexError,
+        match="not valid unambiguous UTF-8 JSON",
+    ):
+        catalogue_index._strict_json_object(raw, "catalogue index node")
+
+
+def test_catalogue_strict_json_normalizes_canonicalization_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    def unexpected_recursion(_value: object) -> bytes:
+        raise RecursionError("synthetic canonicalizer recursion")
+
+    monkeypatch.setattr(catalogue_index, "canonical_json_bytes", unexpected_recursion)
+    with pytest.raises(CatalogueIndexError, match="not canonical JSON"):
+        catalogue_index._strict_json_object(b"{}", "catalogue index root")
+
+
+def test_catalogue_strict_json_normalizes_non_nfc_unicode() -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    raw = '{"format":"é"}'.encode("utf-8")
+    with pytest.raises(CatalogueIndexError, match="not canonical JSON"):
+        catalogue_index._strict_json_object(raw, "catalogue index root")
+
+
+def test_catalogue_strict_json_snapshots_hostile_bytes_subclasses() -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("bytes subclass length override must not run")
+
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness override must not run")
+
+        def __bytes__(self):
+            raise AssertionError("bytes subclass conversion override must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("bytes subclass decode override must not run")
+
+    payload = {"format": "synthetic.catalogue-root"}
+    raw = HostileBytes(canonical_json_bytes(payload))
+
+    assert catalogue_index._strict_json_object(
+        raw,
+        "catalogue index root",
+    ) == payload
+
+
+def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("bytes subclass length override must not run")
+
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness override must not run")
+
+        def __bytes__(self):
+            raise AssertionError("bytes subclass conversion override must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("bytes subclass decode override must not run")
+
+    class HostileBytesPort(InMemoryPinnedReadPort):
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            raw = super().read_file(commit_sha, path)
+            return None if raw is None else HostileBytes(raw)
+
+    values, ordered, _membership, root_bytes, normal_port, _reader = make_pinned_reader(37)
+    commit_sha = "a" * 40
+    port = HostileBytesPort(normal_port.files)
+
+    reader = PersistentCatalogueIndexReader(
+        port,
+        commit_sha,
+        HostileBytes(root_bytes),
+    )
+    assert reader.page(30, 7) == [
+        (sequence, values[sequence]) for sequence in range(30, 37)
+    ]
+
+    # The lazy mutation view has a separate node loader. It must normalize
+    # exact-commit read-port bytes before size, digest, or UTF-8 processing too.
+    lazy_port = HostileBytesPort(normal_port.files)
+    lazy = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=lazy_port,
+        commit_sha=commit_sha,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+    )
+    assert lazy.get(17) == values[17]
+    assert lazy.nodes
+    assert all(type(raw) is bytes for raw in lazy.nodes.values())

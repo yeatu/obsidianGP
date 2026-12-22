@@ -100,9 +100,18 @@ def test_event_ledger_empty_and_single_event_root_contract() -> None:
     value = json.loads(descriptor)
 
     assert value["format"] == EVENT_LEDGER_FORMAT
+    assert value["schema_version"] == 2
     assert value["event_count"] == 0
     assert pair.event_count == 0
     assert pair.validate() == 0
+    for root_key in ("ordered_root", "event_id_index_root", "event_digest_root", "payload_chunk_root"):
+        assert "height" not in value[root_key]
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        for raw in tree.nodes.values():
+            node = json.loads(raw)
+            assert node["format"] == "sfra.memory.catalogue-index-node.v2"
+            assert node["schema_version"] == 2
+            assert "height" not in node
     assert len(descriptor) < 64 * 1024
 
     one_sha = event_sha(1)
