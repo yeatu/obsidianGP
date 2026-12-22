@@ -228,17 +228,33 @@ def _same_line_code_span_end(line, position, delimiter_length):
     return None
 
 
-def _markdown_blockquote_content(line):
-    """Return a Markdown line after its blockquote markers and the quote depth."""
+def _markdown_container_content(line):
+    """Return fence-detection text after blockquote/list container prefixes."""
     position = 0
-    depth = 0
+    quote_depth = 0
+    list_indent = 0
     while True:
-        marker = re.match(r"^ {0,3}> ?", line[position:])
-        if marker is None:
+        remaining = line[position:]
+        quote = re.match(r"^ {0,3}> ?", remaining)
+        if quote is not None:
+            position += quote.end()
+            quote_depth += 1
+            continue
+        list_marker = re.match(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]", remaining)
+        if list_marker is not None:
+            position += list_marker.end()
+            list_indent += list_marker.end()
+            continue
+        break
+    quote_line = line
+    quote_position = 0
+    while True:
+        quote = re.match(r"^ {0,3}> ?", quote_line[quote_position:])
+        if quote is None:
             break
-        position += marker.end()
-        depth += 1
-    return line[position:], depth
+        quote_position += quote.end()
+    quote_line = quote_line[quote_position:]
+    return line[position:], quote_line, quote_depth, list_indent
 
 def _markdown_lines_outside_fenced_blocks(raw_text):
     """Return Markdown lines outside fenced blocks and inline HTML comments."""
@@ -247,6 +263,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
     fence_char = None
     fence_length = 0
     fence_quote_depth = None
+    fence_list_indent = None
     in_html_comment = False
     in_indented_code = False
     in_raw_html_block = False
@@ -264,9 +281,14 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
     )
     backtick = chr(96)
     for line in re.split(r"\r\n|\r|\n", protected_text):
-        blockquote_line, blockquote_depth = _markdown_blockquote_content(line)
+        container_line, blockquote_line, blockquote_depth, list_indent = _markdown_container_content(line)
         if fence_char is not None:
             closing_line = blockquote_line if blockquote_depth == fence_quote_depth else ""
+            if closing_line and fence_list_indent:
+                if closing_line.startswith(" " * fence_list_indent):
+                    closing_line = closing_line[fence_list_indent:]
+                else:
+                    closing_line = ""
             closing = re.match(r"^ {0,3}(\x60+|~+)[ \t]*$", closing_line)
             if (
                 closing is not None
@@ -276,10 +298,11 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 fence_char = None
                 fence_length = 0
                 fence_quote_depth = None
+                fence_list_indent = None
             continue
 
         if not in_raw_html_block:
-            opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", blockquote_line)
+            opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", container_line)
             if not in_html_comment and opening is not None:
                 marker = opening.group(1)
                 info = opening.group(2)
@@ -287,10 +310,11 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                     fence_char = marker[0]
                     fence_length = len(marker)
                     fence_quote_depth = blockquote_depth
+                    fence_list_indent = list_indent
                     in_indented_code = False
                     continue
 
-            if not in_html_comment and raw_html_block_start.match(blockquote_line):
+            if not in_html_comment and raw_html_block_start.match(container_line):
                 in_raw_html_block = True
                 in_indented_code = False
 
@@ -298,7 +322,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
         # until its terminating blank line. Its indented text is still HTML
         # content, not an indented Markdown code block.
         inside_raw_html_block = in_raw_html_block
-        if inside_raw_html_block and not blockquote_line.strip():
+        if inside_raw_html_block and not container_line.strip():
             in_raw_html_block = False
             inside_raw_html_block = True
 
@@ -307,14 +331,14 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
         # to semantic, heading, task-marker, or HTML-comment extraction.
         if not in_html_comment and not inside_raw_html_block:
             if in_indented_code:
-                if not blockquote_line.strip():
+                if not container_line.strip():
                     visible_lines.append("")
                     continue
-                if blockquote_line.startswith("    ") or blockquote_line.startswith("\t"):
+                if container_line.startswith("    ") or container_line.startswith("\t"):
                     visible_lines.append("")
                     continue
                 in_indented_code = False
-            if blockquote_line.startswith("    ") or blockquote_line.startswith("\t"):
+            if container_line.startswith("    ") or container_line.startswith("\t"):
                 in_indented_code = True
                 visible_lines.append("")
                 continue
