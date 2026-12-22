@@ -1268,3 +1268,25 @@ def test_memory_audit_rejects_malformed_paths_inside_dynamic_v1_namespaces(unexp
 
     with pytest.raises(MemoryAuditError):
         MemoryAuditor(port).audit()
+
+def test_auditor_rejects_non_string_inventory_entries_before_deduplication():
+    delegate = AuditPort()
+
+    class UnhashablePath(str):
+        __hash__ = None
+
+    class MalformedInventoryPort:
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+        def list_paths(self, commit_sha, prefix="memory/v1/"):
+            return (
+                *delegate.list_paths(commit_sha, prefix),
+                UnhashablePath("memory/v1/unknown/unhashable.json"),
+            )
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="invalid non-string path",
+    ):
+        MemoryAuditor(MalformedInventoryPort()).audit()
