@@ -227,6 +227,8 @@ def test_payload_index_descriptor_reads_reuse_the_btree_budgeted_reader_snapshot
                 (commit_sha, exact_path, tree_get_budget, request_budget)
             )
             tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
             return base_port.read_file(commit_sha, exact_path)
 
     port = OneShotNetworkPort()
@@ -258,7 +260,7 @@ def test_payload_index_descriptor_reads_reuse_the_btree_budgeted_reader_snapshot
     assert all(call[2] is tree_budget for call in port.budgeted_calls)
     assert all(call[3] is api_budget for call in port.budgeted_calls)
     assert tree_budget.used == len(port.budgeted_calls)
-    assert api_budget.used == len(port.budgeted_calls)
+    assert api_budget.used == 2 * len(port.budgeted_calls)
 
 
 def test_auditor_verifies_v3_manifest_through_exact_location_map() -> None:
