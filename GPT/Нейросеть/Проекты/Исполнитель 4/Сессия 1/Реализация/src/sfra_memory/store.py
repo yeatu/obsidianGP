@@ -1380,7 +1380,9 @@ class MemoryStore:
                 parse_float=parse_finite_float,
             )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-            raise MemoryStoreError(f"{label} is not valid UTF-8 JSON") from None
+            raise MemoryStoreError(
+                f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+            ) from None
         if not issubclass(type(value), dict):
             raise MemoryStoreError(f"{label} must contain a JSON object")
         return value
@@ -3516,7 +3518,7 @@ class MemoryStore:
             catalogue = self._json_object(catalogue_raw, "catalogue")
             try:
                 canonical_catalogue_raw = canonical_json_bytes(catalogue)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 raise MemoryStoreError("candidate v2 catalogue is not canonical JSON") from None
             if canonical_catalogue_raw != catalogue_raw:
                 raise MemoryStoreError("candidate v2 catalogue is not canonical JSON")
@@ -3532,7 +3534,15 @@ class MemoryStore:
                 schema = json.loads(schema_path.read_text(encoding="utf-8"))
                 Draft202012Validator.check_schema(schema)
                 Draft202012Validator(schema, format_checker=FormatChecker()).validate(catalogue)
-            except (OSError, json.JSONDecodeError, SchemaError, ValidationError, TypeError, ValueError) as exc:
+            except (
+                OSError,
+                json.JSONDecodeError,
+                SchemaError,
+                ValidationError,
+                TypeError,
+                ValueError,
+                RecursionError,
+            ) as exc:
                 raise MemorySchemaError(
                     f"catalogue failed validation against catalogue-v2.schema.json: {type(exc).__name__}"
                 ) from None
