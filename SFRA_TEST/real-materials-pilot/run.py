@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -208,6 +209,513 @@ def make_runtime(snapshot):
     return reader, adapter, SearchVaultService(pipeline), SourceReadRequest
 
 
+def _same_line_code_span_end(line, position, delimiter_length):
+    """Return a same-line matching code-span end, or None for a literal run."""
+    backtick = chr(96)
+    cursor = position
+    while cursor < len(line):
+        if line[cursor] != backtick:
+            cursor += 1
+            continue
+        run_end = cursor + 1
+        while run_end < len(line) and line[run_end] == backtick:
+            run_end += 1
+        # Backslash escapes do not apply inside a code span, so even a
+        # backslash immediately before this run cannot escape its closing role.
+        if run_end - cursor == delimiter_length:
+            return run_end
+        cursor = run_end
+    return None
+
+
+def _markdown_lines_outside_fenced_blocks(raw_text):
+    """Return Markdown lines outside fenced blocks and inline HTML comments."""
+    visible_lines = []
+    fence_char = None
+    fence_length = 0
+    in_html_comment = False
+    backtick = chr(96)
+    for line in re.split(r"\r\n|\r|\n", raw_text):
+        if fence_char is not None:
+            closing = re.match(r"^ {0,3}(\x60+|~+)[ \t]*$", line)
+            if (
+                closing is not None
+                and closing.group(1)[0] == fence_char
+                and len(closing.group(1)) >= fence_length
+            ):
+                fence_char = None
+                fence_length = 0
+            continue
+
+        opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line)
+        if not in_html_comment and opening is not None:
+            marker = opening.group(1)
+            info = opening.group(2)
+            if marker[0] != backtick or backtick not in info:
+                fence_char = marker[0]
+                fence_length = len(marker)
+                continue
+
+        # A leading HTML comment is not whitespace. Keep a barrier so text
+        # after it cannot be promoted into an ATX heading or task-list line.
+        visible_parts = []
+        position = 0
+        commented_prefix = False
+        visible_prefix_has_non_whitespace = False
+        while position < len(line):
+            if in_html_comment:
+                if not visible_prefix_has_non_whitespace:
+                    commented_prefix = True
+                closing_index = line.find("-->", position)
+                if closing_index < 0:
+                    position = len(line)
+                    break
+                in_html_comment = False
+                position = closing_index + 3
+                continue
+
+            if line[position] == backtick:
+                run_end = position + 1
+                while run_end < len(line) and line[run_end] == backtick:
+                    run_end += 1
+                backslashes = 0
+                check = position - 1
+                while check >= 0 and line[check] == chr(92):
+                    backslashes += 1
+                    check -= 1
+                if backslashes % 2 == 0:
+                    close_end = _same_line_code_span_end(
+                        line,
+                        run_end,
+                        run_end - position,
+                    )
+                    if close_end is not None:
+                        visible_span = line[position:close_end]
+                        visible_parts.append(visible_span)
+                        if visible_span.strip():
+                            visible_prefix_has_non_whitespace = True
+                        position = close_end
+                        continue
+                visible_run = line[position:run_end]
+                visible_parts.append(visible_run)
+                if visible_run.strip():
+                    visible_prefix_has_non_whitespace = True
+                position = run_end
+                continue
+
+            if line.startswith("<!--", position):
+                if not visible_prefix_has_non_whitespace:
+                    commented_prefix = True
+                closing_index = line.find("-->", position + 4)
+                if closing_index < 0:
+                    in_html_comment = True
+                    position = len(line)
+                    break
+                position = closing_index + 3
+                continue
+
+            character = line[position]
+            visible_parts.append(character)
+            if not character.isspace():
+                visible_prefix_has_non_whitespace = True
+            position += 1
+
+        visible_line = "".join(visible_parts)
+        if commented_prefix:
+            visible_line = "\x00" + visible_line
+        visible_lines.append(visible_line)
+    return visible_lines
+
+
+
+class _VisibleSemanticHTMLParser(HTMLParser):
+    """Collect Markdown prose while excluding non-visible raw HTML sections."""
+
+    _BLOCK_TAGS = frozenset({
+        "address", "article", "aside", "blockquote", "br", "dd", "details",
+        "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+        "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main",
+        "nav", "ol", "p", "section", "summary", "table", "tbody", "td",
+        "tfoot", "th", "thead", "tr", "ul",
+    })
+    _HIDDEN_TAGS = frozenset({
+        "head",
+        "iframe",
+        "noframes",
+        "noscript",
+        "pre",
+        "script",
+        "style",
+        "template",
+        "textarea",
+        "title",
+    })
+
+    def __init__(self, *, hide_code: bool = False) -> None:
+        super().__init__(convert_charrefs=True)
+        self._hide_code = hide_code
+        self._hidden_tags: list[str] = []
+        self._details_stack: list[dict[str, bool | int | None]] = []
+        self._element_stack: list[str] = []
+        self._block_tags: list[str] = []
+        self._structural_line_blocked = False
+        self._structural_line_has_visible_text = False
+        self._visible_parts: list[str] = []
+
+    def _is_content_hidden(self) -> bool:
+        if self._hidden_tags:
+            return True
+        return any(
+            state["inherited_hidden"]
+            or (not state["open"] and not state["summary_open"])
+            for state in self._details_stack
+        )
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        attribute_values = {
+            name.casefold(): value
+            for name, value in attrs
+            if type(name) is str
+        }
+        style_value = attribute_values.get("style")
+        hidden_style = False
+        if type(style_value) is str:
+            for declaration in style_value.split(";"):
+                property_name, separator, property_value = declaration.partition(":")
+                if not separator:
+                    continue
+                property_name = property_name.strip().casefold()
+                property_value = property_value.split("!", 1)[0].strip().casefold()
+                if (
+                    (property_name == "display" and property_value == "none")
+                    or (
+                        property_name == "visibility"
+                        and property_value in {"hidden", "collapse"}
+                    )
+                    or (
+                        property_name == "content-visibility"
+                        and property_value == "hidden"
+                    )
+                ):
+                    hidden_style = True
+                    break
+
+        if tag == "details":
+            inherited_hidden = self._is_content_hidden()
+            self._details_stack.append({
+                "open": "open" in attribute_values,
+                "summary_seen": False,
+                "summary_open": False,
+                "summary_element_depth": None,
+                "element_depth": len(self._element_stack),
+                "inherited_hidden": inherited_hidden,
+            })
+            if not self._hide_code and not inherited_hidden:
+                self._visible_parts.append("\n")
+        elif tag == "summary" and self._details_stack:
+            state = self._details_stack[-1]
+            is_direct_child = (
+                bool(self._element_stack)
+                and self._element_stack[-1] == "details"
+                and len(self._element_stack) == state["element_depth"] + 1
+            )
+            if (
+                is_direct_child
+                and not state["open"]
+                and not state["summary_seen"]
+                and not state["inherited_hidden"]
+            ):
+                state["summary_seen"] = True
+                state["summary_open"] = True
+                state["summary_element_depth"] = len(self._element_stack)
+
+        hidden_element = (
+            "hidden" in attribute_values
+            or hidden_style
+            or (tag == "dialog" and "open" not in attribute_values)
+        )
+        void_element = tag in {
+            "area", "base", "br", "col", "embed", "hr", "img", "input",
+            "link", "meta", "param", "source", "track", "wbr",
+        }
+        if not void_element:
+            self._element_stack.append(tag)
+        if (
+            tag in self._HIDDEN_TAGS
+            or (tag == "code" and self._hide_code)
+            or (hidden_element and not void_element)
+        ):
+            if self._hide_code and not self._structural_line_has_visible_text:
+                self._structural_line_blocked = True
+            if not self._hide_code and not self._hidden_tags and not self._is_content_hidden():
+                self._visible_parts.append("\n")
+            self._hidden_tags.append(tag)
+            return
+        if not self._is_content_hidden() and tag in self._BLOCK_TAGS:
+            if self._hide_code:
+                if tag in {"br", "hr"}:
+                    self._structural_line_blocked = True
+                else:
+                    self._block_tags.append(tag)
+            self._visible_parts.append("\n")
+            if self._hide_code:
+                self._structural_line_has_visible_text = False
+
+    def handle_endtag(self, tag: str) -> None:
+        # Track the actual HTML nesting so only a direct summary child can
+        # expose the first summary of a closed details element.
+        matched_depth = None
+        for index in range(len(self._element_stack) - 1, -1, -1):
+            if self._element_stack[index] == tag:
+                matched_depth = index
+                break
+
+        if tag == "summary" and matched_depth is not None:
+            for state in reversed(self._details_stack):
+                if state["summary_element_depth"] == matched_depth:
+                    state["summary_open"] = False
+                    state["summary_element_depth"] = None
+                    break
+
+        if matched_depth is not None:
+            # Closing any ancestor removes details elements nested inside it,
+            # including malformed/unclosed descendants. Keep only details
+            # states whose opening tag is still an ancestor of the closing tag.
+            self._details_stack = [
+                state
+                for state in self._details_stack
+                if state["element_depth"] < matched_depth
+            ]
+            del self._element_stack[matched_depth:]
+
+        for index in range(len(self._hidden_tags) - 1, -1, -1):
+            if self._hidden_tags[index] == tag:
+                del self._hidden_tags[index:]
+                if self._hide_code:
+                    if not self._structural_line_has_visible_text:
+                        self._structural_line_blocked = True
+                elif not self._is_content_hidden():
+                    self._visible_parts.append("\n")
+                return
+
+        if tag in self._BLOCK_TAGS:
+            if self._hide_code:
+                for index in range(len(self._block_tags) - 1, -1, -1):
+                    if self._block_tags[index] == tag:
+                        del self._block_tags[index:]
+                        break
+                self._structural_line_blocked = True
+                self._structural_line_has_visible_text = False
+            elif not self._is_content_hidden():
+                self._visible_parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._is_content_hidden():
+            if self._hide_code:
+                for part in re.findall(r"\r\n|\r|\n", data):
+                    self._visible_parts.append(part)
+                    self._structural_line_blocked = False
+                    self._structural_line_has_visible_text = False
+            return
+        if not self._hide_code:
+            self._visible_parts.append(data)
+            return
+        for part in re.split(r"(\r\n|\r|\n)", data):
+            if part in {"\r\n", "\r", "\n"}:
+                self._visible_parts.append(part)
+                self._structural_line_blocked = False
+                self._structural_line_has_visible_text = False
+                continue
+            if not part:
+                continue
+            if self._structural_line_blocked or self._block_tags:
+                if not self._structural_line_blocked:
+                    self._visible_parts.append("\x00")
+                self._structural_line_blocked = True
+            elif part.strip():
+                self._structural_line_has_visible_text = True
+            self._visible_parts.append(part)
+
+    def visible_text(self) -> str:
+        return "".join(self._visible_parts)
+
+
+def _protect_markdown_code_spans_from_html_parsing(line: str) -> str:
+    """Keep inline code visible while preventing its literal HTML from being parsed."""
+    backtick = chr(96)
+    parts = []
+    position = 0
+    while position < len(line):
+        if line[position] != backtick:
+            parts.append(line[position])
+            position += 1
+            continue
+        run_end = position + 1
+        while run_end < len(line) and line[run_end] == backtick:
+            run_end += 1
+        backslashes = 0
+        check = position - 1
+        while check >= 0 and line[check] == chr(92):
+            backslashes += 1
+            check -= 1
+        close_end = None
+        if backslashes % 2 == 0:
+            close_end = _same_line_code_span_end(line, run_end, run_end - position)
+        if close_end is None:
+            parts.append(line[position:run_end])
+            position = run_end
+            continue
+        delimiter_length = run_end - position
+        parts.append(line[position:run_end])
+        code_text = line[run_end:close_end - delimiter_length]
+        parts.append(
+            code_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        )
+        parts.append(line[close_end - delimiter_length:close_end])
+        position = close_end
+    return "".join(parts)
+
+
+def _strip_markdown_link_destinations(text: str) -> str:
+    """Keep rendered link labels but discard non-rendered inline/reference destinations."""
+    output = []
+    position = 0
+    while position < len(text):
+        if text.startswith("](", position):
+            preceding_backslashes = 0
+            check = position - 1
+            while check >= 0 and text[check] == chr(92):
+                preceding_backslashes += 1
+                check -= 1
+            if preceding_backslashes % 2 == 0:
+                cursor = position + 2
+                nested_parentheses = 0
+                angle_destination = False
+                escaped = False
+                while cursor < len(text):
+                    character = text[cursor]
+                    if escaped:
+                        escaped = False
+                    elif character == chr(92):
+                        escaped = True
+                    elif angle_destination:
+                        if character == ">":
+                            angle_destination = False
+                    elif character == "<" and nested_parentheses == 0:
+                        angle_destination = True
+                    elif character == "(":
+                        nested_parentheses += 1
+                    elif character == ")":
+                        if nested_parentheses == 0:
+                            output.append("]")
+                            position = cursor + 1
+                            break
+                        nested_parentheses -= 1
+                    cursor += 1
+                else:
+                    output.append(text[position])
+                    position += 1
+                if position == cursor + 1:
+                    continue
+                continue
+
+        if text[position] == "]":
+            preceding_backslashes = 0
+            check = position - 1
+            while check >= 0 and text[check] == chr(92):
+                preceding_backslashes += 1
+                check -= 1
+            if preceding_backslashes % 2 == 0:
+                cursor = position + 1
+                while cursor < len(text) and text[cursor] in " \\t":
+                    cursor += 1
+                if cursor < len(text) and text[cursor] == "[":
+                    label_end = cursor + 1
+                    escaped = False
+                    while label_end < len(text):
+                        character = text[label_end]
+                        if escaped:
+                            escaped = False
+                        elif character == chr(92):
+                            escaped = True
+                        elif character == "]":
+                            output.append("]")
+                            position = label_end + 1
+                            break
+                        label_end += 1
+                    else:
+                        output.append(text[position])
+                        position += 1
+                    if position == label_end + 1:
+                        continue
+                    continue
+
+        output.append(text[position])
+        position += 1
+    return "".join(output)
+
+
+def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
+    """Project reader-facing Markdown text, excluding non-rendered content and link targets."""
+    visible_lines = _markdown_lines_outside_fenced_blocks(raw_text)
+    projected_lines = []
+    for line in visible_lines:
+        # Reference definitions are metadata, not visible document prose.
+        if re.match(r"^ {0,3}\[[^\]]+\]:[ \t]*\S", line):
+            continue
+        protected = _protect_markdown_code_spans_from_html_parsing(line)
+        projected_lines.append(_strip_markdown_link_destinations(protected))
+    parser = _VisibleSemanticHTMLParser()
+    parser.feed("\n".join(projected_lines))
+    parser.close()
+    return parser.visible_text()
+
+
+def _visible_markdown_lines_for_structural_checks(raw_text):
+    """Return Markdown lines after fences, comments and hidden raw HTML are removed."""
+    markdown_lines = _markdown_lines_outside_fenced_blocks(raw_text)
+    projected_lines = []
+    for line in markdown_lines:
+        # Keep inline code visible but prevent literal HTML inside it from being
+        # interpreted as raw markup by the HTML parser.
+        protected = _protect_markdown_code_spans_from_html_parsing(line)
+        projected_lines.append(_strip_markdown_link_destinations(protected))
+    parser = _VisibleSemanticHTMLParser(hide_code=True)
+    parser.feed("\n".join(projected_lines))
+    parser.close()
+    return _markdown_lines_outside_fenced_blocks(parser.visible_text())
+
+
+def _markdown_bullet_inventory(raw_text):
+    """Return exact visible top-level Markdown task bullets."""
+    return tuple(
+        line for line in _visible_markdown_lines_for_structural_checks(raw_text)
+        if line.startswith("- ")
+    )
+
+
+def _markdown_heading_texts(raw_text):
+    """Return exact visible ATX Markdown heading titles."""
+    headings = set()
+    for line in _visible_markdown_lines_for_structural_checks(raw_text):
+        stripped = line.lstrip(" ")
+        if len(line) - len(stripped) > 3:
+            continue
+        marker_count = len(stripped) - len(stripped.lstrip("#"))
+        if (
+            marker_count < 1
+            or marker_count > 6
+            or marker_count >= len(stripped)
+            or stripped[marker_count] not in " \t"
+        ):
+            continue
+        heading_text = stripped[marker_count:].strip()
+        heading_text = re.sub(r"[ \t]+#+[ \t]*$", "", heading_text).strip()
+        if heading_text:
+            headings.add(heading_text)
+    return headings
+
+
 def find_candidate(
     search_result,
     expected_path,
@@ -222,7 +730,7 @@ def find_candidate(
         raw_text = getattr(item, "raw_text", None)
         if not isinstance(raw_text, str):
             return False
-        normalized = raw_text.casefold()
+        normalized = _visible_markdown_text_for_semantic_checks(raw_text).casefold()
         return all(
             isinstance(term, str) and term and term.casefold() in normalized
             for term in required_terms
@@ -311,9 +819,10 @@ def verify_structured_search_filter_projection(
         if markers:
             if not isinstance(raw_text, str):
                 raise PilotFailure(case_label + ": task-marker result has no source text")
+            visible_lines = _visible_markdown_lines_for_structural_checks(raw_text)
             if not any(
                 line.startswith(marker)
-                for line in raw_text.splitlines()
+                for line in visible_lines
                 for marker in markers
             ):
                 raise PilotFailure(
@@ -386,9 +895,7 @@ def require_expected_search_content(
     )
 
     def verify_text(raw_text, surface):
-        actual_bullets = [
-            line for line in raw_text.splitlines() if line.startswith("- ")
-        ]
+        actual_bullets = _markdown_bullet_inventory(raw_text)
         if expected_bullet_count is not None and len(actual_bullets) != expected_bullet_count:
             raise PilotFailure(
                 case_label + ": " + surface + " exposes "
@@ -399,13 +906,14 @@ def require_expected_search_content(
             raise PilotFailure(
                 case_label + ": " + surface + " task list differs from the pinned expected list"
             )
+        visible_headings = _markdown_heading_texts(raw_text)
         for subheading in subheadings:
-            if subheading not in raw_text:
+            if subheading not in visible_headings:
                 raise PilotFailure(
                     case_label + ": " + surface + " omitted expected subheading "
                     + subheading
                 )
-        normalized = raw_text.casefold()
+        normalized = _visible_markdown_text_for_semantic_checks(raw_text).casefold()
         missing = [
             term for term in content_terms
             if not isinstance(term, str) or not term or term.casefold() not in normalized
