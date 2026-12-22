@@ -3196,6 +3196,10 @@ def test_event_ledger_index_delta_rejects_a_changed_payload_chunk_root():
     changed_child_sha = content_digest(changed_child_root)
     changed_child_path = event_ledger_root_path(changed_child_sha)
     child_files = port.snapshots[fixture["child_sha"]]
+    # Keep the tampered child descriptor structurally readable so the proof
+    # reaches the intended payload-map mismatch rather than missing B+ nodes.
+    for digest, raw in chunked_pair.created_nodes.items():
+        child_files[event_ledger_node_path(digest)] = raw
     child_files[changed_child_path] = changed_child_root
     child_head = json.loads(child_files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
     child_head["root_path"] = changed_child_path
