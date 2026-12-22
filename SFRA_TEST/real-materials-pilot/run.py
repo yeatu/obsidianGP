@@ -230,6 +230,7 @@ def _same_line_code_span_end(line, position, delimiter_length):
 
 def _markdown_lines_outside_fenced_blocks(raw_text):
     """Return Markdown lines outside fenced blocks and inline HTML comments."""
+    protected_text, code_span_less_than = _protect_inline_code_spans_from_block_markup(raw_text)
     visible_lines = []
     fence_char = None
     fence_length = 0
@@ -249,7 +250,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
         re.IGNORECASE,
     )
     backtick = chr(96)
-    for line in re.split(r"\r\n|\r|\n", raw_text):
+    for line in re.split(r"\r\n|\r|\n", protected_text):
         if fence_char is not None:
             closing = re.match(r"^ {0,3}(\x60+|~+)[ \t]*$", line)
             if (
@@ -369,7 +370,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
         if commented_prefix:
             visible_line = "\x00" + visible_line
         visible_lines.append(visible_line)
-    return visible_lines
+    return [line.replace(code_span_less_than, "<") for line in visible_lines]
 
 
 
@@ -651,6 +652,41 @@ def _markdown_code_span_open_end(text: str, position: int):
     if backslashes % 2:
         return None
     return run_end, run_end - position
+
+
+def _protect_inline_code_spans_from_block_markup(text: str) -> tuple[str, str]:
+    """Prevent HTML-comment/raw-block scanning from interpreting code-span text."""
+    sentinel_codepoint = 0xE000
+    while chr(sentinel_codepoint) in text:
+        sentinel_codepoint += 1
+        if sentinel_codepoint > 0xF8FF:
+            raise PilotFailure("could not allocate an HTML-safe inline-code sentinel")
+    sentinel = chr(sentinel_codepoint)
+    backtick = chr(96)
+    parts = []
+    position = 0
+    while position < len(text):
+        if text[position] != backtick:
+            parts.append(text[position])
+            position += 1
+            continue
+        opening = _markdown_code_span_open_end(text, position)
+        if opening is None:
+            parts.append(text[position])
+            position += 1
+            continue
+        run_end, delimiter_length = opening
+        close_end = _markdown_code_span_end(text, run_end, delimiter_length)
+        if close_end is None:
+            parts.append(text[position:run_end])
+            position = run_end
+            continue
+        parts.append(text[position:run_end])
+        code_text = text[run_end:close_end - delimiter_length]
+        parts.append(code_text.replace("<", sentinel))
+        parts.append(text[close_end - delimiter_length:close_end])
+        position = close_end
+    return "".join(parts), sentinel
 
 
 def _protect_markdown_code_spans_from_html_parsing(text: str) -> str:
