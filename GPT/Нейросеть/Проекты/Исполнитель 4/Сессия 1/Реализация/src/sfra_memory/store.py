@@ -14,6 +14,7 @@ from typing import Any, Iterator, Mapping, Protocol, Sequence
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import CanonicalizationError, canonical_json_bytes, content_digest, logical_record_id
+from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
@@ -25,6 +26,7 @@ from .event_ledger import (
     EventIdempotencyConflict as EventLedgerIdempotencyConflict,
     EventLedgerIndexError,
     EventLedgerIndexPair,
+    _validated_event_record,
     empty_event_ledger_pair_for_commit,
     event_id_key,
     event_payload_object_path,
@@ -1321,11 +1323,27 @@ class MemoryStore:
         head: str,
         event_pair: EventLedgerIndexPair,
     ) -> bool:
-        """Search a pre-sidecar candidate ledger pagewise before first assignment bootstrap."""
+        """Validate a bounded legacy EventLedger prefix and detect any assignment marker."""
+        event_count = event_pair.event_count
+        if type(event_count) is not int or event_count < 0:
+            raise MemoryStoreError("candidate historical EventRecord count is invalid")
+        if event_count > MAX_AUDIT_ITEMS_PER_INVOCATION:
+            raise MemoryStoreError(
+                "candidate lineage bootstrap exceeds the "
+                f"{MAX_AUDIT_ITEMS_PER_INVOCATION:,}-item EventRecord work limit"
+            )
+
         page_size = 128
-        for start in range(0, event_pair.event_count, page_size):
+        previous_event_sha256: str | None = None
+        for start in range(0, event_count, page_size):
             found = False
-            for sequence, digest in event_pair.page(start, page_size):
+            try:
+                page_entries = event_pair.page(start, page_size)
+            except (EventLedgerIndexError, CatalogueIndexError) as exc:
+                raise MemoryStoreError(
+                    f"candidate historical EventLedger page {start} is invalid: {exc}"
+                ) from None
+            for sequence, digest in page_entries:
                 raw = self._read_exact_candidate_file(head, event_record_path(digest))
                 if (
                     not isinstance(raw, bytes)
@@ -1334,10 +1352,36 @@ class MemoryStore:
                     raise MemoryStoreError(
                         f"candidate event history record {sequence} is missing or corrupt"
                     )
-                event = self._json_object(raw, "candidate historical event")
-                if canonical_json_bytes(event) != raw:
-                    raise MemoryStoreError("candidate historical event is not canonical")
-                if event.get("metadata", {}).get("record_kind") == "facet_assignment":
+                try:
+                    event = _validated_event_record(raw)
+                except EventLedgerIndexError as exc:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} is invalid: {exc}"
+                    ) from None
+                if event["sequence"] != sequence:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} disagrees with its ordered index position"
+                    )
+                try:
+                    event_pair.verify_event(event["event_id"], digest, sequence)
+                except (EventLedgerIndexError, CatalogueIndexError) as exc:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} does not match all EventLedger indexes: {exc}"
+                    ) from None
+                if event["previous_event_sha256"] != previous_event_sha256:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} breaks the previous-event hash chain"
+                    )
+                previous_event_sha256 = digest
+
+                metadata_kind = event["metadata"].get("record_kind")
+                event_type = event["event_type"]
+                target_type = event["target"]["target_type"]
+                if (
+                    metadata_kind == "facet_assignment"
+                    or event_type in {"facet_assignment_proposed", "facet_assignment_reviewed"}
+                    or target_type == "facet_assignment"
+                ):
                     found = True
             self._clear_event_pair_caches(event_pair)
             if found:
@@ -1446,9 +1490,21 @@ class MemoryStore:
         actor_id: str,
         event_created_at: str,
         next_sequence: int,
+        knowledge_index_pair: CatalogueIndexPair | None = None,
+        knowledge_record_count: int | None = None,
+        replay_reference: tuple[int, str, str] | None = None,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
+            state = assignment.get("state")
+            if state == "superseded":
+                raise FacetValidationError(
+                    "candidate lineage does not yet support superseded assignment transitions"
+                )
+            if state == "proposed" and assignment.get("supersedes") is not None:
+                raise FacetValidationError(
+                    "proposed assignments cannot carry a predecessor edge"
+                )
             taxonomy = self._read_current_taxonomy(
                 head,
                 self._taxonomy_ref(catalogue),
@@ -1458,6 +1514,23 @@ class MemoryStore:
                 taxonomy,
                 existing_assignments=(),
             )
+            target = assignment.get("target")
+            if (
+                isinstance(target, Mapping)
+                and target.get("target_type") in {"entity", "relation"}
+            ):
+                if knowledge_index_pair is None or knowledge_record_count is None:
+                    raise MemorySchemaError(
+                        "candidate facet assignment knowledge target cannot be checked without its exact catalogue root"
+                    )
+                self._validate_candidate_entity_registry_append(
+                    head,
+                    knowledge_index_pair,
+                    knowledge_record_count,
+                    None,
+                    self._read_exact_candidate_file,
+                    expected_target=target,
+                )
             facet_id = assignment.get("facet_id")
             facet = next(
                 (item for item in taxonomy.get("facets", []) if item.get("facet_id") == facet_id),
@@ -1490,7 +1563,15 @@ class MemoryStore:
                     predecessor_ref.assignment_sha256,
                     expected_assignment_id=predecessor_id,
                 )
-                if lineage.get_reviewed_successor_reference(predecessor_id) is not None:
+                successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
+                if successor_reference is not None and (
+                    replay_reference is None
+                    or (
+                        successor_reference.sequence,
+                        successor_reference.event_sha256,
+                        successor_reference.assignment_sha256,
+                    ) != replay_reference
+                ):
                     raise FacetValidationError(
                         "a proposed assignment can have only one reviewed successor"
                     )
