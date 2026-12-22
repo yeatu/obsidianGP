@@ -22,7 +22,7 @@ import json
 import re
 from datetime import datetime
 from dataclasses import dataclass
-from types import MappingProxyType
+from types import FunctionType, MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
@@ -2197,8 +2197,40 @@ def audit_event_ledger_stream(
     # Network and unmarked adapters must expose the budgeted exact reader
     # before any I/O. Explicit local V2 adapters can use their ordinary pinned
     # reader; defer this optional descriptor until a V3 root proves it is needed.
+    def read_explicit_local_budgeted_reader() -> Any | None:
+        """Capture a plain local method without invoking an optional property."""
+        try:
+            instance_dict = object.__getattribute__(original_port, "__dict__")
+        except Exception:
+            instance_dict = None
+        if type(instance_dict) is dict and dict.__contains__(
+            instance_dict,
+            "read_file_streaming_with_budget",
+        ):
+            candidate = dict.__getitem__(
+                instance_dict,
+                "read_file_streaming_with_budget",
+            )
+            return candidate if callable(candidate) else None
+
+        for owner in type(original_port).__mro__:
+            namespace = type.__getattribute__(owner, "__dict__")
+            if "read_file_streaming_with_budget" not in namespace:
+                continue
+            descriptor = namespace["read_file_streaming_with_budget"]
+            if type(descriptor) is FunctionType:
+                candidate = descriptor.__get__(original_port, type(original_port))
+                return candidate if callable(candidate) else None
+            if type(descriptor) in (staticmethod, classmethod):
+                candidate = descriptor.__get__(original_port, type(original_port))
+                return candidate if callable(candidate) else None
+            # A property or custom descriptor is optional for local V2.
+            return None
+        # Dynamic __getattr__ capabilities are also optional on local V2.
+        return None
+
     budgeted_exact_read = (
-        None
+        read_explicit_local_budgeted_reader()
         if explicitly_local
         else read_port_capability("read_file_streaming_with_budget")
     )
