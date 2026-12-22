@@ -4161,6 +4161,117 @@ def test_v3_writer_rejects_hostile_event_metadata_strings_before_adapter_io() ->
             MemoryStore(port).append_record_v3(**kwargs)
 
 
+def test_event_auditor_binds_typed_facet_targets_to_prior_exact_registry_revisions() -> None:
+    from sfra_memory.entity_registry_stream import EntityRegistryStreamAudit
+    from sfra_memory.event_ledger import _validate_facet_assignment_registry_target
+
+    entity_a_v1 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/auditor-revision-a",
+        "Synthetic Auditor Entity A v1",
+    )
+    entity_a_v2 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/auditor-revision-a",
+        "Synthetic Auditor Entity A v2",
+        supersedes=entity_a_v1["record_id"],
+    )
+    entity_a_v2["created_at"] = "2026-12-09T12:01:00Z"
+    entity_a_v2["record_id"] = logical_record_id(entity_a_v2, "record_id")
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/auditor-revision-b",
+        "Synthetic Auditor Entity B",
+    )
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a_v1["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "auditor-exact-revision"},
+    )
+    relation["created_at"] = "2026-12-09T12:02:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+
+    digest_a_v1 = content_digest(canonical_json_bytes(entity_a_v1))
+    digest_a_v2 = content_digest(canonical_json_bytes(entity_a_v2))
+    digest_b = content_digest(canonical_json_bytes(entity_b))
+    digest_relation = content_digest(canonical_json_bytes(relation))
+
+    audit = EntityRegistryStreamAudit()
+    target_a = {
+        "target_type": "entity",
+        "target_id": entity_a_v1["body"]["entity"]["entity_id"],
+        "content_hash": digest_a_v1,
+    }
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="entity target is missing from prior Entity Registry events",
+    ):
+        _validate_facet_assignment_registry_target(target_a, audit)
+
+    audit.add_knowledge_record(entity_a_v1, object_sha256=digest_a_v1)
+    _validate_facet_assignment_registry_target(target_a, audit)
+    # Legacy hashless references remain valid when their stable ID is prior.
+    _validate_facet_assignment_registry_target(
+        {
+            "target_type": "entity",
+            "target_id": entity_a_v1["body"]["entity"]["entity_id"],
+        },
+        audit,
+    )
+
+    # A stable ID alone cannot make a future revision digest visible early.
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="content hash does not match a prior Entity Registry revision",
+    ):
+        _validate_facet_assignment_registry_target(
+            {
+                "target_type": "entity",
+                "target_id": entity_a_v1["body"]["entity"]["entity_id"],
+                "content_hash": digest_a_v2,
+            },
+            audit,
+        )
+
+    audit.add_knowledge_record(entity_b, object_sha256=digest_b)
+    audit.add_knowledge_record(entity_a_v2, object_sha256=digest_a_v2)
+    _validate_facet_assignment_registry_target(
+        {
+            "target_type": "entity",
+            "target_id": entity_a_v1["body"]["entity"]["entity_id"],
+            "content_hash": digest_a_v2,
+        },
+        audit,
+    )
+    audit.add_knowledge_record(relation, object_sha256=digest_relation)
+    _validate_facet_assignment_registry_target(
+        {
+            "target_type": "relation",
+            "target_id": relation["body"]["relation"]["relation_id"],
+            "content_hash": digest_relation,
+        },
+        audit,
+    )
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="content hash does not match a prior Entity Registry revision",
+    ):
+        _validate_facet_assignment_registry_target(
+            {
+                "target_type": "relation",
+                "target_id": relation["body"]["relation"]["relation_id"],
+                "content_hash": digest_b,
+            },
+            audit,
+        )
+
+    audit.validate()
+
+
 def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_registry() -> None:
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
