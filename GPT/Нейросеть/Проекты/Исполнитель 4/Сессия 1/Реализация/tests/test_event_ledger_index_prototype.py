@@ -8328,7 +8328,7 @@ def test_event_ledger_audit_reuses_one_snapshot_of_inventory_capabilities() -> N
         "read_file_streaming": 0,
         "read_file": 0,
         "read_file_streaming_with_budget": 1,
-        "branch_head_with_budget": 1,
+        "branch_head_with_budget": 0,
         "iter_file_entries": 1,
         "read_blob_entry": 1,
         "iter_paths": 0,
