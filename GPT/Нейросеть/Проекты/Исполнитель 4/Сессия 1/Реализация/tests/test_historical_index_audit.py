@@ -2177,3 +2177,169 @@ def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_r
     }
     assert delegate.blob_reads
     assert delegate.anchor_reads
+
+@pytest.mark.parametrize("inventory_kind", ["node", "root"])
+def test_historical_audit_rejects_noncanonical_digest_path_before_blob_read(
+    inventory_kind: str,
+) -> None:
+    fixture = populated_fixture()
+    if inventory_kind == "node":
+        target_prefix = historical_index_audit.CATALOGUE_NODE_PREFIXES[0]
+    else:
+        target_prefix = historical_index_audit.CATALOGUE_ROOT_PREFIXES[0][0]
+    invalid_path = target_prefix + "not-a-content-digest.json"
+
+    class InvalidDigestPathPort(BudgetedBlobEntryPort):
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            if prefix == target_prefix:
+                tree_get_budget.consume()
+                self.tree_gets += 1
+                yield GitBlobEntry(
+                    commit_sha=commit_sha,
+                    path=invalid_path,
+                    blob_sha="a" * 40,
+                    size=1,
+                )
+                return
+            yield from super().iter_file_entries(
+                commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+
+    port = InvalidDigestPathPort(fixture)
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="canonical content-addressed file path",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert invalid_path not in port.blob_reads
+
+
+def test_historical_audit_bounds_aggregate_node_path_bytes_before_next_blob(
+    monkeypatch,
+) -> None:
+    fixture = populated_fixture()
+    target_prefix = historical_index_audit.CATALOGUE_NODE_PREFIXES[0]
+    existing_paths = sorted(
+        path for path in fixture.files if path.startswith(target_prefix)
+    )
+    assert len(existing_paths) >= 2
+    admitted_paths = existing_paths[:2]
+    extra_path = target_prefix + "f" * 64 + ".json"
+    assert extra_path not in fixture.files
+
+    byte_limit = sum(len(path.encode("utf-8")) for path in admitted_paths)
+    monkeypatch.setattr(
+        historical_index_audit,
+        "MAX_HISTORICAL_INDEX_AUDIT_PATH_BYTES",
+        byte_limit,
+    )
+
+    class ExtraNodePathPort(BudgetedBlobEntryPort):
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            if prefix == target_prefix:
+                tree_get_budget.consume()
+                self.tree_gets += 1
+                for path in admitted_paths:
+                    yield GitBlobEntry(
+                        commit_sha=commit_sha,
+                        path=path,
+                        blob_sha="a" * 40,
+                        size=len(self.files[path]),
+                    )
+                yield GitBlobEntry(
+                    commit_sha=commit_sha,
+                    path=extra_path,
+                    blob_sha="b" * 40,
+                    size=1,
+                )
+                return
+            yield from super().iter_file_entries(
+                commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+
+    port = ExtraNodePathPort(fixture)
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="total path-byte budget",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.blob_reads == admitted_paths
+    assert port.api_gets == len(admitted_paths)
+
+
+def test_historical_audit_shares_path_byte_budget_between_nodes_and_roots(
+    monkeypatch,
+) -> None:
+    fixture = populated_fixture()
+    node_prefixes = (
+        *historical_index_audit.CATALOGUE_NODE_PREFIXES,
+        *historical_index_audit.EVENT_NODE_PREFIXES,
+        *historical_index_audit.LINEAGE_NODE_PREFIXES,
+    )
+    node_paths = sorted({
+        path
+        for path in fixture.files
+        if any(path.startswith(prefix) for prefix in node_prefixes)
+    })
+    root_prefixes = [
+        prefix
+        for prefix, _family in historical_index_audit.CATALOGUE_ROOT_PREFIXES
+    ] + [
+        historical_index_audit.EVENT_LEDGER_ROOT_PATH_PREFIX,
+        historical_index_audit.FACET_ASSIGNMENT_LINEAGE_ROOT_PATH_PREFIX,
+    ]
+    root_paths_in_scan_order = [
+        path
+        for prefix in root_prefixes
+        for path in sorted(
+            candidate
+            for candidate in fixture.files
+            if candidate.startswith(prefix)
+        )
+    ]
+    assert len(node_paths) > 0
+    assert len(root_paths_in_scan_order) >= 2
+    first_root_path, second_root_path = root_paths_in_scan_order[:2]
+    byte_limit = (
+        sum(len(path.encode("utf-8")) for path in node_paths)
+        + len(first_root_path.encode("utf-8"))
+    )
+    monkeypatch.setattr(
+        historical_index_audit,
+        "MAX_HISTORICAL_INDEX_AUDIT_PATH_BYTES",
+        byte_limit,
+    )
+
+    port = BudgetedBlobEntryPort(fixture)
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="total path-byte budget",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert first_root_path in port.blob_reads
+    assert second_root_path not in port.blob_reads
+    assert all(path in port.blob_reads for path in node_paths)
+
