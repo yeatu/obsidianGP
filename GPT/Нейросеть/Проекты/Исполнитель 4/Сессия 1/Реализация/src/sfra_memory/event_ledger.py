@@ -3483,7 +3483,7 @@ def audit_event_ledger_stream(
         if initial_bytes is None or len(initial_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("initial facet taxonomy snapshot is missing or oversized")
         try:
-            initial = _parse_unambiguous_json_object(
+            initial = _strict_json_object(
                 initial_bytes,
                 "initial facet taxonomy snapshot",
             )
@@ -3535,7 +3535,7 @@ def audit_event_ledger_stream(
                 "taxonomy event payload snapshot is missing, oversized or corrupt"
             )
         try:
-            snapshot = _parse_unambiguous_json_object(
+            snapshot = _strict_json_object(
                 raw,
                 "taxonomy event snapshot",
             )
