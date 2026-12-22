@@ -992,7 +992,7 @@ def _relation_descriptor(
         raise EntityRegistryValidationError("relation qualifiers must be a bounded object")
     normalized_qualifiers = _snapshot_relation_qualifiers(qualifiers)
     for key, value in normalized_qualifiers.items():
-        if not issubclass(type(value), (str, int, float, bool, type(None))) or isinstance(value, float) and not (value == value and abs(value) != float("inf")):
+        if not issubclass(type(value), (str, int, float, bool, type(None))) or issubclass(type(value), float) and not (value == value and abs(value) != float("inf")):
             raise EntityRegistryValidationError("relation qualifier values must be finite JSON scalars")
         if issubclass(type(value), str) and (len(value) > 512 or any(ord(char) < 32 for char in value)):
             raise EntityRegistryValidationError("relation qualifier text is outside the allowed bounds")
