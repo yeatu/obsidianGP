@@ -2712,6 +2712,28 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
         "computation_artifacts": 0,
     }
 
+    # Removing a required sidecar from a descendant must never trigger an
+    # empty-lineage bootstrap that silently forgets prior assignment events.
+    stripped_head = port.commit_files(
+        {},
+        expected_head=reviewed.commit_sha,
+        message="synthetic descendant with missing assignment lineage sidecar",
+        remove_paths=(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,),
+    )
+    before_commits = port.commits
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate assignment EventLedger history exists without its required lineage sidecar",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                "store-v3-reject-missing-lineage-sidecar-after-assignment",
+                sample_interaction("must fail closed after lineage sidecar removal"),
+            )
+        )
+    assert port.head == stripped_head
+    assert port.commits == before_commits
+
 
 def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_history() -> None:
     port = _candidate_port()
