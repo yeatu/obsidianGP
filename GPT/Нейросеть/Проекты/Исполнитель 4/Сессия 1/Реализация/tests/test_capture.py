@@ -419,3 +419,44 @@ def test_batch_preview_rejects_an_invalid_member_without_emitting_a_report():
             (valid_request, valid_payload),
             (invalid_request, b"tampered"),
         ])
+
+def test_capture_payload_apis_reject_hostile_bytes_before_any_byte_hook(tmp_path):
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile capture bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile capture bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile capture bytes decode executed")
+
+    hostile = HostileBytes(b"synthetic payload")
+    with pytest.raises(CaptureError, match="exact built-in bytes"):
+        build_computation_artifact_request(
+            request_id="hostile-payload-builder",
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1.0.0"},
+            payload_bytes=hostile,
+            media_type="application/octet-stream",
+            created_at="2026-12-09T16:30:00Z",
+        )
+
+    request = build_computation_artifact_request(
+        request_id="hostile-payload-preview",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=b"safe synthetic payload",
+        media_type="application/octet-stream",
+        created_at="2026-12-09T16:30:00Z",
+    )
+    with pytest.raises(CaptureError, match="exact built-in bytes"):
+        preview_computation_artifact(request, hostile)
+
+    inbox_root = tmp_path / "hostile-payload-inbox"
+    with pytest.raises(CaptureError, match="exact built-in bytes"):
+        write_computation_artifact_to_inbox(inbox_root, request, hostile)
+    assert not inbox_root.exists()
+
