@@ -1038,6 +1038,10 @@ def test_v3_store_rejects_a_populated_v2_event_ledger_without_migration():
 
 def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
@@ -2319,6 +2323,10 @@ def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomica
     }
 
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
@@ -3409,6 +3417,10 @@ def test_v3_exact_path_reader_rejects_hostile_bytes_from_all_read_modes(
     read_mode: str,
 ) -> None:
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("caller-defined __len__ must not run")
 
