@@ -7,6 +7,7 @@ from datetime import datetime
 from importlib.resources import files as resource_files
 import hashlib
 import json
+import math
 import re
 import unicodedata
 from typing import Any, Iterator, Mapping, Protocol, Sequence
@@ -1301,9 +1302,22 @@ class MemoryStore:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        def reject_non_finite_constant(token: str) -> None:
+            raise ValueError(f"{token} is not a JSON number")
+
+        def parse_finite_float(token: str) -> float:
+            value = float(token)
+            if not math.isfinite(value):
+                raise ValueError("JSON number is outside the finite float range")
+            return value
+
         try:
-            value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                parse_constant=reject_non_finite_constant,
+                parse_float=parse_finite_float,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             raise MemoryStoreError(f"{label} is not valid UTF-8 JSON") from None
         if not isinstance(value, dict):
             raise MemoryStoreError(f"{label} must contain a JSON object")
