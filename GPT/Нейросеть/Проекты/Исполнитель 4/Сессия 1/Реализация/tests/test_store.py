@@ -54,6 +54,13 @@ def test_memory_store_json_object_normalizes_persisted_parser_bounds(raw: bytes)
         MemoryStore._json_object(raw, "deep persisted object")
 
 
+def test_memory_store_json_object_accepts_finite_float_values() -> None:
+    assert MemoryStore._json_object(
+        b'{"value":1.25}',
+        "finite object",
+    ) == {"value": 1.25}
+
+
 @pytest.mark.parametrize(
     "raw",
     [
@@ -64,13 +71,6 @@ def test_memory_store_json_object_normalizes_persisted_parser_bounds(raw: bytes)
         pytest.param(b'{"value":1e10000}', id="float-overflow"),
     ],
 )
-def test_memory_store_json_object_accepts_finite_float_values() -> None:
-    assert MemoryStore._json_object(
-        b'{"value":1.25}',
-        "finite object",
-    ) == {"value": 1.25}
-
-
 def test_memory_store_json_object_rejects_ambiguous_and_non_finite_values(
     raw: bytes,
 ) -> None:
