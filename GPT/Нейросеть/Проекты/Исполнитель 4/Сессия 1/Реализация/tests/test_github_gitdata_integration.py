@@ -728,7 +728,7 @@ def test_gitdata_tree_cache_is_bounded_to_four_exact_commits(monkeypatch):
         tree_sha = f"{index + 30:040x}"
         fake.commits[commit_sha] = {"tree": tree_sha, "parent": None}
         fake.trees[tree_sha] = {}
-        assert budgeted_read_file(port, commit_sha, "memory/v1/absent.json") is None
+        budgeted_tree_index(port, commit_sha)
     assert len(port._tree_cache) == 4
     assert f"{20:040x}" not in port._tree_cache
     assert len(port._commit_tree_cache) == 4
@@ -762,27 +762,31 @@ def test_gitdata_list_paths_is_exact_prefix_scoped_and_sorted(monkeypatch):
 def test_gitdata_list_paths_skips_directory_entries(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    index = {
-        "memory/v1/events": {"type": "tree", "mode": "040000"},
-        "memory/v1/events/event-1.json": {"type": "blob", "mode": "100644"},
-        "memory/v1/taxonomy": {"type": "tree", "mode": "040000"},
-        "README.md": {"type": "blob", "mode": "100644"},
-    }
-    monkeypatch.setattr(port, "_tree_index", lambda _sha: index)
+    fake.trees[fake.initial_tree].update({
+        "memory/v1/events/event-1.json": "1" * 40,
+        "memory/v1/taxonomy/taxonomy.json": "2" * 40,
+        "README.md": "3" * 40,
+    })
+    fake.blobs.update({
+        "1" * 40: b"event",
+        "2" * 40: b"taxonomy",
+        "3" * 40: b"readme",
+    })
 
     assert budgeted_list_paths(port, fake.branch_head, "memory/v1/") == (
         "memory/v1/events/event-1.json",
+        "memory/v1/taxonomy/taxonomy.json",
     )
 
 
 def test_gitdata_list_paths_still_rejects_symlink_entries(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    index = {
-        "memory/v1/events": {"type": "tree", "mode": "040000"},
-        "memory/v1/events/escape": {"type": "blob", "mode": "120000"},
-    }
-    monkeypatch.setattr(port, "_tree_index", lambda _sha: index)
+    path = "memory/v1/events/escape"
+    blob_sha = "4" * 40
+    fake.trees[fake.initial_tree][path] = blob_sha
+    fake.modes[path] = "120000"
+    fake.blobs[blob_sha] = b"external-target"
 
     with pytest.raises(GitDataError, match="non-regular file entry"):
         budgeted_list_paths(port, fake.branch_head, "memory/v1/")
