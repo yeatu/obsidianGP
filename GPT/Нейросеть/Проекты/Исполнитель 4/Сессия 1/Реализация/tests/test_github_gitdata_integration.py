@@ -4229,3 +4229,103 @@ def test_gitdata_exact_path_reader_rejects_parentless_tree_budget_before_http(mo
     assert tree_budget.used == 0
     assert fake.calls == []
 
+
+@pytest.mark.parametrize(
+    "budget_shape",
+    ("none", "api-only", "tree-only", "unlinked-pair"),
+)
+def test_gitdata_prefix_iterator_requires_linked_api_and_tree_budgets_before_http(
+    budget_shape,
+    monkeypatch,
+):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = None
+    tree_budget = None
+    if budget_shape in {"api-only", "unlinked-pair"}:
+        api_budget = module.GitHubGetRequestBudget(limit=5)
+    if budget_shape in {"tree-only", "unlinked-pair"}:
+        tree_budget = module.GitTreeRequestBudget(limit=5)
+    if budget_shape == "unlinked-pair":
+        assert api_budget is not None
+        assert tree_budget is not None
+        assert tree_budget.parent is None
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed prefix iteration requires exact API and Tree GET budgets",
+    ):
+        list(
+            port.iter_file_entries(
+                fake.branch_head,
+                "memory/v1/",
+                tree_get_budget=tree_budget,
+                request_budget=api_budget,
+            )
+        )
+
+    assert api_budget is None or api_budget.used == 0
+    assert tree_budget is None or tree_budget.used == 0
+    assert fake.calls == []
+
+
+def test_gitdata_prefix_iterator_requires_budgets_even_after_commit_and_tree_cache_warmup(
+    monkeypatch,
+):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    blob_sha = "7" * 40
+    fake.trees[fake.initial_tree] = {
+        "memory/v1/catalogue/current.json": blob_sha,
+    }
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    api_budget = module.GitHubGetRequestBudget(limit=16)
+    tree_budget = module.GitTreeRequestBudget(
+        limit=16,
+        parent=api_budget,
+    )
+
+    entries = list(
+        port.iter_file_entries(
+            fake.branch_head,
+            "memory/v1/catalogue/",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+    )
+    assert entries
+    calls_after_warmup = len(fake.calls)
+    assert port._commit_tree_cache
+    assert port._tree_entry_cache
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed prefix iteration requires exact API and Tree GET budgets",
+    ):
+        list(
+            port.iter_file_entries(
+                fake.branch_head,
+                "memory/v1/catalogue/",
+            )
+        )
+
+    # The missing invocation budget is rejected before a warm cache can return
+    # a path inventory and without issuing another network request.
+    assert len(fake.calls) == calls_after_warmup
+    assert api_budget.used >= 1
+    assert tree_budget.used >= 1
