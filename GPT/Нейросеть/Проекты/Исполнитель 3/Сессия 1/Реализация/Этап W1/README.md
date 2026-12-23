@@ -59,6 +59,23 @@ Paste this JSON as the complete Issue body. Generate a **new UUIDv4** for every 
 ```
 
 Do not add fields to the envelope or payload, edit the Issue after opening it, or reuse a request ID. The worker re-reads the originating Issue and checks its body against the first-seen digest before it calls the application.
+A `read_source` follow-up can read a result more deeply. Open another new `[SFRA]` Issue and use a fresh UUID v4. Copy `node_id` and `content_hash` from the **same item** in the earlier `SFRA source content v1` response; replace both placeholders below before submission:
+
+```json
+{
+  "protocol_version": "sfra.issue.v1",
+  "request_id": "4bd582e9-cd16-41ac-96fd-0e298c69b445",
+  "operation": "read_source",
+  "payload": {
+    "node_id": "<copy node_id from one returned item>",
+    "expected_hash": "<copy content_hash from that same item>",
+    "scope": "node",
+    "budget_tokens": 2500
+  }
+}
+```
+
+Generate a fresh UUID v4 rather than reusing the example. Allowed `scope` values are `node`, `parent`, `neighbors` and `document`. `expected_hash` pins the exact fragment: a stale or changed source must fail closed, not silently return a newer revision.
 
 Read the bot-authored terminal response on that **same Issue**:
 - `COMPLETED`: inspect the bounded `SFRA source content v1` block and its source SHA, canonical paths, headings, Node IDs and content hashes. The separate status summary is content-free; source excerpts appear only in the dedicated content block.
