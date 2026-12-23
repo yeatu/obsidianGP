@@ -135,6 +135,38 @@ def _bounded_json_snapshot(
     return snapshot, encoded
 
 
+def _bounded_canonical_json_bytes(
+    value: Any,
+    *,
+    label: str,
+    maximum_bytes: int,
+) -> tuple[Any, bytes]:
+    """Return one detached canonical snapshot after exact bounded-size preflight."""
+    if type(maximum_bytes) is not int or maximum_bytes < 1:
+        raise CaptureError(f"{label} byte limit must be a positive integer")
+    try:
+        budget = [0, 0]
+        normalized = _check_unicode(
+            value,
+            budget=budget,
+            maximum_bytes=maximum_bytes,
+        )
+        if budget[1] > maximum_bytes:
+            raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+        encoded = canonical_json_bytes(normalized)
+        if len(encoded) != budget[1] or len(encoded) > maximum_bytes:
+            raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+        return normalized, encoded
+    except CaptureError:
+        raise
+    except ValueError as exc:
+        if "canonical JSON byte limit" in str(exc):
+            raise CaptureError(f"{label} exceeds the configured JSON byte limit") from None
+        raise CaptureError(f"{label} cannot be represented as bounded canonical JSON") from None
+    except Exception:
+        raise CaptureError(f"{label} cannot be represented as bounded canonical JSON") from None
+
+
 def _snapshot_mapping_fields(
     value: Mapping[str, Any],
     *,
@@ -422,9 +454,12 @@ def build_computation_artifact_request(
             "media_type": media_type,
         },
     }
-    if len(canonical_json_bytes(request)) + 1 > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
-    return request
+    normalized_request, _request_bytes = _bounded_canonical_json_bytes(
+        request,
+        label="write request",
+        maximum_bytes=MAX_REQUEST_BYTES - 1,
+    )
+    return normalized_request
 
 
 def _preflight_computation_artifact_request(
@@ -484,12 +519,11 @@ def _preflight_computation_artifact_request(
     ):
         raise CaptureError("artifact and request media types differ")
 
-    try:
-        request_bytes = canonical_json_bytes(normalized)
-    except (TypeError, ValueError, UnicodeError):
-        raise CaptureError("write request cannot be represented as canonical JSON") from None
-    if len(request_bytes) + 1 > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
+    normalized, request_bytes = _bounded_canonical_json_bytes(
+        normalized,
+        label="write request",
+        maximum_bytes=MAX_REQUEST_BYTES - 1,
+    )
     return normalized, dict(binding), dict(producer), artifact_kind, media_type, request_bytes
 
 
@@ -550,12 +584,11 @@ def preview_computation_artifact(
     ):
         raise CaptureError("payload bytes do not match the content-addressed request reference")
 
-    try:
-        request_bytes = canonical_json_bytes(normalized)
-    except (TypeError, ValueError, UnicodeError):
-        raise CaptureError("write request cannot be represented as canonical JSON") from None
-    if len(request_bytes) + 1 > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
+    normalized, request_bytes = _bounded_canonical_json_bytes(
+        normalized,
+        label="write request",
+        maximum_bytes=MAX_REQUEST_BYTES - 1,
+    )
 
     source_binding = {
         key: binding[key]
@@ -1058,9 +1091,12 @@ def _append_computation_artifact_to_pinned_inbox(
     relative = Path(str(payload_ref.get("path", "")))
     if relative.is_absolute() or relative.parts != ("payloads", payload_name):
         raise CaptureError("payload path is outside the content-addressed inbox layout")
-    request_bytes = canonical_json_bytes(request_snapshot) + b"\n"
-    if len(request_bytes) > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
+    _request_snapshot, canonical_request_bytes = _bounded_canonical_json_bytes(
+        request_snapshot,
+        label="write request",
+        maximum_bytes=MAX_REQUEST_BYTES - 1,
+    )
+    request_bytes = canonical_request_bytes + b"\n"
 
     _verify_pinned_directory_path(root, root_descriptor)
     _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
