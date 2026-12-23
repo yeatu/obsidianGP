@@ -20,7 +20,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
-from .canonical import canonical_json_bytes, content_digest
+from .canonical import _check_unicode, canonical_json_bytes, content_digest
 from .write_request import (
     MAX_PAYLOAD_BYTES,
     MAX_REQUEST_BYTES,
@@ -109,8 +109,18 @@ def _bounded_json_snapshot(
             label=label,
             maximum_bytes=maximum_bytes,
         )
+        # The shared copier's early byte accounting is a safe lower bound.
+        # Canonical JSON escaping can expand control characters (for example
+        # U+0001 becomes a six-byte \\u0001 escape), so measure the exact
+        # canonical representation before allocating the encoded byte buffer.
+        exact_size_budget = [0, 0]
+        _check_unicode(normalized, budget=exact_size_budget)
+        if exact_size_budget[1] > maximum_bytes:
+            raise CaptureError(
+                f"{label} exceeds the configured JSON byte limit"
+            )
         encoded = canonical_json_bytes(normalized)
-        if len(encoded) > maximum_bytes:
+        if len(encoded) != exact_size_budget[1] or len(encoded) > maximum_bytes:
             raise CaptureError(
                 f"{label} exceeds the configured JSON byte limit"
             )
