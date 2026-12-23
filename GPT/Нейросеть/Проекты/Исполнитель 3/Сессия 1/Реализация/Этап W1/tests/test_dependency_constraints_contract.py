@@ -333,10 +333,18 @@ def test_production_worker_uses_separate_runtime_and_build_constraints() -> None
 
     manual_setup = workflow_step("Set up Python before manual source checkout")
     manual_install = workflow_step("Install pinned SFRA runtime packages before manual source checkout")
-    historical_setup = workflow_step("Set up Python for the historical PR pilot")
-    historical_install = workflow_step("Install pinned SFRA runtime packages for the historical PR pilot")
 
     assert manual_setup.count("if: github.event_name == 'workflow_dispatch'") == 1
     assert manual_install.count("if: github.event_name == 'workflow_dispatch'") == 1
-    assert historical_setup.count("if: github.event_name == 'pull_request'") == 1
-    assert historical_install.count("if: github.event_name == 'pull_request'") == 1
+
+    # Source-reading pilot execution is manual-only. PRs run only the isolated
+    # harness job; the removed historical PR pilot must not reappear.
+    assert "Set up Python for the historical PR pilot" not in pilot_workflow
+    assert "Install pinned SFRA runtime packages for the historical PR pilot" not in pilot_workflow
+    pilot_job = pilot_workflow.split("  real-materials-pilot:", maxsplit=1)[1].split(
+        "  harness-tests:", maxsplit=1
+    )[0]
+    assert "github.event_name == 'workflow_dispatch'" in pilot_job
+    assert "github.ref == 'refs/heads/main'" in pilot_job
+    assert "inputs.confirm_read_only == true" in pilot_job
+    assert "if: github.event_name == 'pull_request'" in pilot_workflow

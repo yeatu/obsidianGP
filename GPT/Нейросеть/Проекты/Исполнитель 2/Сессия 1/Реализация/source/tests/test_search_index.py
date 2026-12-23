@@ -316,6 +316,77 @@ def test_source_path_rejects_non_posix_or_traversal(index):
         index.import_nodes([bad2])
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "C:/outside.md",
+        "C:relative.md",
+        "c:relative.md",
+        ".",
+        " leading.md",
+        "trailing.md ",
+        "folder/" + chr(1) + "note.md",
+        "folder/" + chr(127) + "note.md",
+        "folder/" + chr(0x85) + "note.md",
+        "folder/" + chr(0x9F) + "note.md",
+    ],
+)
+def test_source_path_rejects_drive_prefix_edge_whitespace_and_control_characters(index, bad_path):
+    with pytest.raises(ImportValidationError):
+        index.import_nodes([node("bad-path", bad_path, "x")])
+
+
+@pytest.mark.parametrize(
+    "valid_path",
+    [
+        "1:notes.md",
+        "_:notes.md",
+        "я:notes.md",
+        "notes/1:chapter.md",
+    ],
+)
+def test_source_path_accepts_posix_colons_without_drive_letter_prefix(index, valid_path):
+    index.import_nodes([node("colon-path", valid_path, "x")])
+
+    assert index.get_node("colon-path")["source_path"] == valid_path
+
+
+def test_source_path_rejects_str_subclasses_before_calling_overrides(index):
+    class HostilePath(str):
+        def strip(self):
+            raise AssertionError("overridden strip must not be called")
+
+    bad = node("bad-path-subclass", "safe/entry.md", "x")
+    bad["source_path"] = HostilePath("safe/entry.md")
+    with pytest.raises(ImportValidationError, match="built-in string"):
+        index.import_nodes([bad])
+    assert index.check()["active_nodes"] == 0
+
+
+def test_source_path_enforces_exact_utf8_byte_limit(index):
+    ascii_boundary = "a" * 4096
+    multibyte_boundary = "я" * 2048  # two UTF-8 bytes per code point
+    index.import_nodes([
+        node("ascii-boundary", ascii_boundary, "x"),
+        node("multibyte-boundary", multibyte_boundary, "x"),
+    ])
+    assert index.get_node("ascii-boundary")["source_path"] == ascii_boundary
+    assert index.get_node("multibyte-boundary")["source_path"] == multibyte_boundary
+
+    with pytest.raises(ImportValidationError, match="4096 UTF-8 bytes"):
+        index.import_nodes([node("ascii-overflow", "a" * 4097, "x")])
+    with pytest.raises(ImportValidationError, match="4096 UTF-8 bytes"):
+        index.import_nodes([node("multibyte-overflow", "я" * 2049, "x")])
+    assert index.get_node("ascii-overflow") is None
+    assert index.get_node("multibyte-overflow") is None
+
+
+def test_source_path_rejects_unpaired_surrogates_before_import(index):
+    with pytest.raises(ImportValidationError, match="valid UTF-8"):
+        index.import_nodes([node("invalid-utf8", "folder/\ud800.md", "x")])
+    assert index.check()["active_nodes"] == 0
+
+
 def test_mixed_text_and_number_query_requires_both_parts(index):
     index.import_nodes([
         node("n1", "docs/one.md", "Население составляет 18 518 магов."),

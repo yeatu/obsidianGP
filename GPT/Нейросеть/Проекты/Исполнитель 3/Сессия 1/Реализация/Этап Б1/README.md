@@ -50,3 +50,8 @@ resolve_node(node_id: str, snapshot: SnapshotIdentity) -> Mapping | None
 ## Границы Б1
 
 В этом этапе нет SearchAdapter к E2, SourceReader/read_source, GitHub Issue worker, recovery workflow и end-to-end. Эти компоненты подключаются отдельно после приёмки ядра.
+## Поиск с исключениями и literal task markers
+
+- `excluded_paths` — безусловная граница источников: исключённый путь не может попасть ни в retrieval-кандидаты, ни в добавленный через DependencyResolver родительский/обязательный контекст.
+- `literal_line_markers` ограничивают именно retrieval-кандидаты, возвращённые поиском. Resolver-added `required_dependency` / `required_parent_context` могут не содержать task marker: это поясняющий контекст для уже найденной задачи, а не самостоятельная задача.
+- Такой контекст всё равно проходит проверку exact snapshot, Node ID/Content Hash и path exclusions. Если обязательная зависимость находится в исключённом пути или не проходит проверку целостности, atomic dependency group остаётся unresolved/partial.
