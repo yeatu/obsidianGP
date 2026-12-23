@@ -1265,7 +1265,7 @@ def test_auditor_preflights_nested_item_budget_before_json_decoder_materializes_
         "raw_decode",
         unexpected_raw_decode,
     )
-    raw = b'[{"entry_id":"oversized","nested":[' + (b"0," * 20) + b"0]}]'
+    raw = b'[{"entry_id":"oversized","nested":[' + (b"0," * 20) + b"0]}]"
 
     class NeverValidate:
         def validate(self, _entry):
