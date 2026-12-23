@@ -1876,15 +1876,18 @@ def require_expected_search_content(
                     case_label + ": " + label + " omitted expected visible content term " + term
                 )
 
+    # Only emit aggregate verification metadata. Heading names, subheadings,
+    # expected terms and expected bullet text may originate in the real source
+    # corpus and must never be copied into Actions logs or step summaries.
     return {
-        "heading_path": list(candidate_heading),
+        "heading_depth": len(candidate_heading),
         "task_bullet_count": (
             bullet_count(candidate_text)
             if expected_bullet_count is not None or required_bullets else None
         ),
-        "subheadings": list(required_subheadings),
+        "required_subheading_count": len(required_subheadings),
         "exact_task_bullets_verified": bool(required_bullets),
-        "content_terms": list(required_content_terms),
+        "verified_content_term_count": len(required_content_terms),
     }
 
 
@@ -2721,6 +2724,23 @@ def count_completed_search_read_pairs(results):
     )
 
 
+def summarize_full_corpus_preflight(collision_scan, first_inventory):
+    """Emit aggregate identity evidence without source file names or paths."""
+    return {
+        "markdown_documents": collision_scan["documents"],
+        "structural_nodes": collision_scan["nodes"],
+        "base_address_duplicate_count": collision_scan["base_address_duplicate_count"],
+        "disambiguated_node_count": collision_scan["disambiguated_node_count"],
+        "unresolved_collision_count": (
+            collision_scan["nodes"] - first_inventory["unique_node_ids"]
+        ),
+        "final_unique_node_ids": first_inventory["unique_node_ids"],
+        "colliding_document_count": collision_scan["colliding_document_count"],
+        "colliding_documents_truncated": collision_scan["colliding_documents_truncated"],
+        "colliding_documents_sha256": collision_scan["colliding_documents_sha256"],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-git-root", type=Path, required=True)
@@ -2958,20 +2978,9 @@ def main():
 
         report = {
             "status": "success",
-            "full_corpus_preflight": {
-                "markdown_documents": collision_scan["documents"],
-                "structural_nodes": collision_scan["nodes"],
-                "base_address_duplicate_count": collision_scan["base_address_duplicate_count"],
-                "disambiguated_node_count": collision_scan["disambiguated_node_count"],
-                "unresolved_collision_count": (
-                    collision_scan["nodes"] - first_inventory["unique_node_ids"]
-                ),
-                "final_unique_node_ids": first_inventory["unique_node_ids"],
-                "colliding_documents": collision_scan["colliding_documents"],
-                "colliding_document_count": collision_scan["colliding_document_count"],
-                "colliding_documents_truncated": collision_scan["colliding_documents_truncated"],
-                "colliding_documents_sha256": collision_scan["colliding_documents_sha256"],
-            },
+            "full_corpus_preflight": summarize_full_corpus_preflight(
+                collision_scan, first_inventory
+            ),
             "source": {
                 "repository": "yeatu/obsidianGP", "ref": "main", "path": "ГП/",
                 "commit_sha": source_sha,
