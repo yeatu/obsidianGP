@@ -31,7 +31,7 @@ class ReaderPort:
             "type": "array",
             "items": {
                 "type": "object",
-                "additionalProperties": false,
+                "additionalProperties": False,
                 "required": ["entry_id", "entry_type", "created_at", "content"],
                 "properties": {
                     "entry_id": {"type": "string", "minLength": 1},
@@ -53,7 +53,7 @@ class ReaderPort:
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "additionalProperties": false,
+                            "additionalProperties": False,
                             "required": ["media_type", "reference"],
                             "properties": {
                                 "media_type": {"type": "string"},
