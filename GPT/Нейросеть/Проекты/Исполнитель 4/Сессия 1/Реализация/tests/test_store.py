@@ -3583,7 +3583,7 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
     port = make_v2_fake_port()
-    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
+    taxonomy_sha = seed_v2_active_candidate_assignment_environment(port)
     store = MemoryStore(port)
     proposal = make_candidate_assignment("artifact.kind.one")
     proposal["taxonomy"]["version"] = 2
