@@ -142,6 +142,7 @@ def _check_unicode(
     *,
     budget: list[int] | None = None,
     initial_depth: int = 0,
+    maximum_bytes: int | None = None,
     mapping_guards: list[tuple[dict[Any, Any], int, list[tuple[str, Any]]]] | None = None,
     list_guards: list[tuple[list[Any], list[Any]]] | None = None,
 ) -> Any:
@@ -158,13 +159,22 @@ def _check_unicode(
         raise CanonicalizationError("value exceeds the configured canonical JSON nesting depth")
     if budget is None:
         budget = [0, 0]
+    if maximum_bytes is not None and (
+        type(maximum_bytes) is not int or maximum_bytes < 0
+    ):
+        raise CanonicalizationError("canonical JSON byte limit must be a non-negative integer")
+    byte_limit = (
+        MAX_CANONICAL_JSON_BYTES
+        if maximum_bytes is None
+        else min(maximum_bytes, MAX_CANONICAL_JSON_BYTES)
+    )
     if (
         type(budget) is not list
         or len(budget) != 2
         or type(budget[0]) is not int
         or type(budget[1]) is not int
         or not 0 <= budget[0] <= MAX_CANONICAL_JSON_ITEMS
-        or not 0 <= budget[1] <= MAX_CANONICAL_JSON_BYTES
+        or not 0 <= budget[1] <= byte_limit
     ):
         raise CanonicalizationError("canonical JSON shared budget is invalid")
     if mapping_guards is None:
@@ -183,7 +193,7 @@ def _check_unicode(
 
     def charge_bytes(amount: int) -> None:
         nonlocal serialized_bytes
-        if amount < 0 or amount > MAX_CANONICAL_JSON_BYTES - serialized_bytes:
+        if amount < 0 or amount > byte_limit - serialized_bytes:
             raise CanonicalizationError(
                 "value exceeds the configured canonical JSON byte limit"
             )
