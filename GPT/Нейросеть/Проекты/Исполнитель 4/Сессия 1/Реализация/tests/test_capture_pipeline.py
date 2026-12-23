@@ -1103,3 +1103,374 @@ def test_pipeline_rejects_hostile_scalar_subclasses_before_caller_hooks(tmp_path
 
     with pytest.raises(CaptureError, match="created_at"):
         build(created_at=HostileString("2026-12-20T12:00:00Z"))
+
+
+
+
+@pytest.mark.parametrize(
+    ("subdirectory", "filename"),
+    [
+        ("", "capture-manifest.json"),
+        ("requests", "request.json"),
+        ("payloads", ("a" * 64) + ".bin"),
+    ],
+)
+def test_inbox_reader_rejects_external_hardlinks_before_body_read(
+    tmp_path,
+    monkeypatch,
+    subdirectory: str,
+    filename: str,
+) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    target_directory = root / subdirectory if subdirectory else root
+    target_directory.mkdir(parents=True)
+    target = target_directory / filename
+    outside = tmp_path / "outside-private-file.bin"
+    content = b"same bytes as a valid staged inbox file"
+    outside.write_bytes(content)
+    os.link(outside, target)
+
+    opened_identity = (outside.stat().st_dev, outside.stat().st_ino)
+    assert target.stat().st_nlink == 2
+
+    original_read = os.read
+    payload_body_reads: list[int] = []
+
+    def recording_read(file_descriptor: int, size: int) -> bytes:
+        opened = os.fstat(file_descriptor)
+        if (opened.st_dev, opened.st_ino) == opened_identity:
+            payload_body_reads.append(size)
+        return original_read(file_descriptor, size)
+
+    monkeypatch.setattr(write_request_module.os, "read", recording_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input is not a stable regular file",
+    ):
+        _read_regular_file(target, root, max_bytes=1024)
+
+    assert payload_body_reads == []
+
+
+def test_inbox_reader_rejects_hard_link_added_before_open(tmp_path, monkeypatch) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "request.json"
+    outside = tmp_path / "outside-raced-before-open.json"
+    target.write_bytes(b'{"request":"synthetic"}')
+    original_open = os.open
+    original_read = os.read
+    linked = False
+    body_reads: list[int] = []
+
+    def link_before_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal linked
+        if dir_fd is not None and file == target.name and not linked:
+            os.link(target, outside)
+            linked = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    def recording_read(descriptor: int, size: int) -> bytes:
+        body_reads.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(write_request_module.os, "open", link_before_open)
+    monkeypatch.setattr(write_request_module.os, "read", recording_read)
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input is not a stable regular file",
+    ):
+        _read_regular_file(target, root, max_bytes=1024)
+
+    assert linked is True
+    assert outside.samefile(target)
+    assert body_reads == []
+
+
+def test_inbox_reader_rejects_intermediate_directory_symlink_swap_before_open(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    requests = root / "requests"
+    outside = tmp_path / "outside-requests"
+    requests.mkdir(parents=True)
+    outside.mkdir()
+    target = requests / "request.json"
+    (outside / "request.json").write_bytes(b'{"request":"outside"}')
+    target.write_bytes(b'{"request":"inside"}')
+
+    original_open = os.open
+    original_read = os.read
+    swapped = False
+    body_reads: list[int] = []
+
+    def swap_requests_before_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if dir_fd is not None and file == "requests" and not swapped:
+            os.rename(requests, root / "requests-original")
+            os.symlink(outside, requests, target_is_directory=True)
+            swapped = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    def recording_read(descriptor: int, size: int) -> bytes:
+        body_reads.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_requests_before_open)
+    monkeypatch.setattr(write_request_module.os, "read", recording_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input directory changed or is unsafe",
+    ):
+        _read_regular_file(target, root, max_bytes=1024)
+
+    assert swapped is True
+    assert (root / "requests").is_symlink()
+    assert body_reads == []
+
+
+def test_inbox_reader_revalidates_intermediate_directory_after_body_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    requests = root / "requests"
+    outside = tmp_path / "outside-requests-after-read"
+    requests.mkdir(parents=True)
+    outside.mkdir()
+    target = requests / "request.json"
+    target.write_bytes(b'{"request":"directory replaced after open"}')
+    (outside / "request.json").write_bytes(b'{"request":"outside"}')
+
+    original_read = os.read
+    replaced = False
+    observed: list[int] = []
+
+    def replace_requests_after_read(descriptor: int, size: int) -> bytes:
+        nonlocal replaced
+        chunk = original_read(descriptor, size)
+        if chunk and not replaced:
+            os.rename(requests, root / "requests-original")
+            os.symlink(outside, requests, target_is_directory=True)
+            replaced = True
+        observed.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(write_request_module.os, "read", replace_requests_after_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input directory changed while the file was being read",
+    ):
+        _read_regular_file(target, root, max_bytes=1024)
+
+    assert replaced is True
+    assert (root / "requests").is_symlink()
+    assert sum(observed) == len(b'{"request":"directory replaced after open"}')
+
+
+def test_inbox_reader_rejects_hard_link_added_during_read(tmp_path, monkeypatch) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "request.json"
+    outside = tmp_path / "outside-raced-during-read.json"
+    target.write_bytes(b'{"request":"synthetic hard-link race"}')
+    original_read = os.read
+    linked = False
+    reads: list[int] = []
+
+    def link_after_read(descriptor: int, size: int) -> bytes:
+        nonlocal linked
+        chunk = original_read(descriptor, size)
+        if chunk and not linked:
+            os.link(target, outside)
+            linked = True
+        reads.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(write_request_module.os, "read", link_after_read)
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input changed while it was being read",
+    ):
+        _read_regular_file(target, root, max_bytes=1024)
+
+    assert linked is True
+    assert outside.samefile(target)
+    assert reads and sum(reads) <= target.stat().st_size
+
+
+def test_e2_snapshot_is_rejected_before_unbounded_materialization(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sys
+    import types
+    from pathlib import Path
+
+    from sfra_memory import capture_pipeline
+    from sfra_memory.write_request import MAX_PAYLOAD_BYTES
+
+    state_root = tmp_path / "e1-state"
+    state_root.mkdir()
+    source_db = tmp_path / "source.sqlite3"
+    source_db.write_bytes(b"synthetic source")
+    producer_modules = {
+        "sfra_indexer": types.ModuleType("sfra_indexer"),
+        "sfra_indexer.state": types.ModuleType("sfra_indexer.state"),
+        "sfra_search": types.ModuleType("sfra_search"),
+        "sfra_search.runtime": types.ModuleType("sfra_search.runtime"),
+        "sfra_search.structural": types.ModuleType("sfra_search.structural"),
+        "sfra_context_builder": types.ModuleType("sfra_context_builder"),
+        "sfra_context_builder.validation": types.ModuleType(
+            "sfra_context_builder.validation"
+        ),
+    }
+    producer_modules["sfra_indexer"].__path__ = []
+    producer_modules["sfra_search"].__path__ = []
+    producer_modules["sfra_context_builder"].__path__ = []
+    producer_modules["sfra_indexer.state"].verify_state_directory = lambda _root: {}
+    producer_modules["sfra_search.structural"].get_source_node = lambda *_args: None
+    producer_modules["sfra_context_builder"].ContextBuilder = object
+    producer_modules["sfra_context_builder"].TiktokenCounter = object
+    producer_modules["sfra_context_builder.validation"].validate_context_pack = (
+        lambda *_args, **_kwargs: None
+    )
+
+    def search_structural_database(
+        _source_db,
+        _query,
+        *,
+        limit,
+        entity_config,
+        snapshot_output,
+    ):
+        with Path(snapshot_output).open("wb") as handle:
+            handle.truncate(MAX_PAYLOAD_BYTES + 1)
+        return {
+            "integrity": {"ok": True},
+            "search": {"results": []},
+        }
+
+    producer_modules["sfra_search.runtime"].search_structural_database = (
+        search_structural_database
+    )
+    for name, module in producer_modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(
+        capture_pipeline,
+        "build_e1_index_snapshot_request",
+        lambda **_kwargs: ({"synthetic": "e1"}, b"e1"),
+    )
+
+    def forbidden_read_bytes(_path):
+        raise AssertionError("E2 snapshot must use descriptor-backed bounded reads")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
+
+    with pytest.raises(
+        CaptureError,
+        match="E2 snapshot could not be read safely or exceeds the configured payload limit",
+    ):
+        build_capture_from_producers(
+            e1_state_dir=state_root,
+            e2_source_database=source_db,
+            query="synthetic bounded snapshot",
+            source_commit_sha="a" * 40,
+            request_prefix="bounded-e2",
+        )
+
+
+@pytest.mark.parametrize("oversized_kind", ["request", "payload"])
+def test_submit_preflights_oversized_existing_inbox_files_without_unbounded_read_or_partial_append(
+    tmp_path,
+    monkeypatch,
+    oversized_kind,
+) -> None:
+    from pathlib import Path
+
+    from sfra_memory.canonical import canonical_json_bytes
+    from sfra_memory.write_request import MAX_PAYLOAD_BYTES, MAX_REQUEST_BYTES
+
+    artifacts = [
+        _artifact(
+            "bounded-inbox-first",
+            "E1",
+            "snapshot_manifest",
+            b"first bounded payload",
+        ),
+        _artifact(
+            "bounded-inbox-second",
+            "E2",
+            "retrieval_result",
+            b"second bounded payload",
+        ),
+    ]
+    bundle = tmp_path / "bounded-bundle"
+    stage_capture_bundle(bundle, artifacts)
+
+    inbox = tmp_path / "bounded-inbox"
+    requests_dir = inbox / "requests"
+    payloads_dir = inbox / "payloads"
+    requests_dir.mkdir(parents=True)
+    payloads_dir.mkdir()
+
+    second_request, _second_payload = artifacts[1]
+    request_path = requests_dir / f"{second_request['request_id']}.json"
+    payload_digest = second_request["payload_ref"]["sha256"].split(":", 1)[1]
+    payload_path = payloads_dir / f"{payload_digest}.bin"
+
+    if oversized_kind == "request":
+        with request_path.open("wb") as handle:
+            handle.truncate(MAX_REQUEST_BYTES + 1)
+    else:
+        request_path.write_bytes(canonical_json_bytes(second_request) + b"\n")
+        with payload_path.open("wb") as handle:
+            handle.truncate(MAX_PAYLOAD_BYTES + 1)
+
+    def forbidden_read_bytes(_path):
+        raise AssertionError("local inbox replay must use descriptor-backed bounded reads")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
+    expected_error = (
+        "local inbox contains an unreadable or oversized request file"
+        if oversized_kind == "request"
+        else "local inbox replay is missing or has unreadable payload bytes"
+    )
+    with pytest.raises(CaptureError, match=expected_error):
+        submit_capture_bundle(bundle, inbox)
+
+    first_request = requests_dir / f"{artifacts[0][0]['request_id']}.json"
+    first_digest = artifacts[0][0]["payload_ref"]["sha256"].split(":", 1)[1]
+    first_payload = payloads_dir / f"{first_digest}.bin"
+    assert not first_request.exists()
+    assert not first_payload.exists()
+
