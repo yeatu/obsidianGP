@@ -719,3 +719,165 @@ def test_write_request_file_read_is_capped_after_size_preflight(tmp_path, monkey
     assert sum(requested_bytes) == 512 * 1024 + 1
     assert max(requested_bytes) <= 64 * 1024
     assert store.calls == []
+
+
+def test_write_request_reader_rejects_external_hard_link_before_read_or_dispatch(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "hardlink-request-reader",
+        "record_kind": "knowledge_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "knowledge_note",
+        "record": {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "created_at": "2026-12-09T12:00:00Z",
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    outside = tmp_path / "external-request.json"
+    os.link(path, outside)
+    assert path.stat().st_nlink == 2
+
+    original_read = os.read
+    reads = []
+
+    def observe_read(descriptor: int, size: int) -> bytes:
+        reads.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(os, "read", observe_read)
+    store = FakeStore()
+    with pytest.raises(MemoryWriteRequestError, match="stable regular file"):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert reads == []
+    assert store.calls == []
+    assert outside.samefile(path)
+
+
+def test_write_request_reader_rejects_external_payload_hard_link_before_dispatch(
+    tmp_path,
+) -> None:
+    import os
+
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "hardlink-payload-reader",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {
+            "format": "sfra.interaction-record.v1",
+            "schema_version": 1,
+            "created_at": "2026-12-09T12:00:00Z",
+            "entries": [],
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    payload = b'[{"entry_id":"turn-1","content":"hard-link fixture"}]'
+    digest = content_digest(payload)
+    payload_path = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_path.parent.mkdir()
+    payload_path.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    outside = tmp_path / "external-payload.bin"
+    os.link(payload_path, outside)
+    assert payload_path.stat().st_nlink == 2
+
+    store = FakeStore()
+    with pytest.raises(MemoryWriteRequestError, match="stable regular file"):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert store.calls == []
+    assert outside.samefile(payload_path)
+
+
+def test_write_request_reader_detects_hard_link_added_during_payload_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "hardlink-payload-race-reader",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {
+            "format": "sfra.interaction-record.v1",
+            "schema_version": 1,
+            "created_at": "2026-12-09T12:00:00Z",
+            "entries": [],
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    payload = b'[{"entry_id":"turn-1","content":"hard-link race fixture"}]'
+    digest = content_digest(payload)
+    payload_path = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_path.parent.mkdir()
+    payload_path.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    outside = tmp_path / "external-payload-race.bin"
+    original_read = os.read
+    linked = False
+
+    def add_link_after_payload_read(descriptor: int, size: int) -> bytes:
+        nonlocal linked
+        chunk = original_read(descriptor, size)
+        if chunk and not linked and os.fstat(descriptor).st_ino == payload_path.stat().st_ino:
+            os.link(payload_path, outside)
+            linked = True
+        return chunk
+
+    monkeypatch.setattr(os, "read", add_link_after_payload_read)
+    store = FakeStore()
+    with pytest.raises(MemoryWriteRequestError, match="changed while it was being read"):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert linked is True
+    assert outside.samefile(payload_path)
+    assert store.calls == []
+
