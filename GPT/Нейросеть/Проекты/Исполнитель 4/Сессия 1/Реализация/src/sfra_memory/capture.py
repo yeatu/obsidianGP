@@ -982,7 +982,9 @@ def _write_new_file_at(
     parent_descriptor: int,
     name: str,
     content: bytes,
-) -> None:
+    *,
+    before_write: Callable[[], None] | None = None,
+) -> tuple[int, int]:
     if (
         type(name) is not str
         or not name
@@ -1017,6 +1019,8 @@ def _write_new_file_at(
         ):
             raise CaptureError("new inbox file is not a stable regular file")
         created_identity = (before.st_dev, before.st_ino)
+        if before_write is not None:
+            before_write()
         view = memoryview(content)
         while view:
             written = os.write(descriptor, view)
@@ -1036,6 +1040,7 @@ def _write_new_file_at(
         ):
             raise CaptureError("inbox file changed while it was being written")
         completed = True
+        return created_identity
     except FileExistsError:
         raise CaptureError("inbox file already exists") from None
     except CaptureError:
@@ -1052,6 +1057,28 @@ def _write_new_file_at(
                 except OSError:
                     pass
             os.close(descriptor)
+
+
+def _remove_created_file_at(
+    parent_descriptor: int,
+    name: str,
+    identity: tuple[int, int] | None,
+) -> None:
+    """Best-effort rollback of only the regular single-link inode created here."""
+    if identity is None:
+        return
+    try:
+        current = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+        if (
+            stat.S_ISREG(current.st_mode)
+            and current.st_nlink == 1
+            and (current.st_dev, current.st_ino) == identity
+        ):
+            os.unlink(name, dir_fd=parent_descriptor)
+    except OSError:
+        # Preserve the original operation failure. If the name was replaced or
+        # the pinned directory detached, never broaden cleanup to another path.
+        pass
 
 
 def _verify_pinned_directory_path(path: Path, descriptor: int) -> None:
@@ -1104,20 +1131,63 @@ def _append_computation_artifact_to_pinned_inbox(
     if _stat_regular_file_at(requests_descriptor, request_name) is not None:
         raise CaptureError("request ID already exists; inbox is append-only")
     existing_payload = _stat_regular_file_at(payloads_descriptor, payload_name)
-    if existing_payload is not None:
-        if _read_regular_file_at(
+    created_payload_identity: tuple[int, int] | None = None
+    created_request_identity: tuple[int, int] | None = None
+    try:
+        if existing_payload is not None:
+            if _read_regular_file_at(
+                payloads_descriptor,
+                payload_name,
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ) != payload_bytes:
+                raise CaptureError("existing content-addressed payload does not match")
+        else:
+            created_payload_identity = _write_new_file_at(
+                payloads_descriptor,
+                payload_name,
+                payload_bytes,
+            )
+
+        def verify_append_directories_before_request_bytes() -> None:
+            # The request filename is opened O_EXCL relative to the pinned
+            # requests FD before its body is written. Recheck the public root
+            # and both named child directories at that exact boundary.
+            _verify_pinned_directory_path(root, root_descriptor)
+            _verify_pinned_child_directory(
+                root_descriptor,
+                "requests",
+                requests_descriptor,
+            )
+            _verify_pinned_child_directory(
+                root_descriptor,
+                "payloads",
+                payloads_descriptor,
+            )
+
+        created_request_identity = _write_new_file_at(
+            requests_descriptor,
+            request_name,
+            request_bytes,
+            before_write=verify_append_directories_before_request_bytes,
+        )
+
+        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+        _verify_pinned_directory_path(root, root_descriptor)
+    except Exception:
+        # Roll back only entries created by this call, by their captured inode
+        # identities and through the same pinned directory descriptors.
+        _remove_created_file_at(
+            requests_descriptor,
+            request_name,
+            created_request_identity,
+        )
+        _remove_created_file_at(
             payloads_descriptor,
             payload_name,
-            max_bytes=MAX_PAYLOAD_BYTES,
-        ) != payload_bytes:
-            raise CaptureError("existing content-addressed payload does not match")
-    else:
-        _write_new_file_at(payloads_descriptor, payload_name, payload_bytes)
-    _write_new_file_at(requests_descriptor, request_name, request_bytes)
-
-    _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
-    _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
-    _verify_pinned_directory_path(root, root_descriptor)
+            created_payload_identity,
+        )
+        raise
     return root / "requests" / request_name, root / "payloads" / payload_name
 
 
