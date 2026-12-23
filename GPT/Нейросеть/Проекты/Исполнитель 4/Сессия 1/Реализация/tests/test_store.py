@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import sys
 from types import MappingProxyType
 
 import pytest
@@ -51,7 +52,11 @@ from sfra_memory.capture import (
     build_e2_retrieval_result_request,
     write_computation_artifact_to_inbox,
 )
-from sfra_memory.github_gitdata import BranchConflict
+from sfra_memory.github_gitdata import (
+    BranchConflict,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+)
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
@@ -2844,6 +2849,10 @@ def test_additional_object_snapshot_normalizes_bytes_subclasses_without_override
     import sfra_memory.store as store_module
 
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
@@ -2886,6 +2895,10 @@ def test_additional_object_snapshot_normalizes_bytes_subclasses_without_override
 )
 def test_v1_v2_artifact_helpers_snapshot_hostile_bytes_before_chunking(writer_name: str):
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
@@ -4997,3 +5010,838 @@ def test_store_json_object_rejects_non_finite_json_numbers() -> None:
         store._json_object(b'{"value":NaN}', "synthetic object")
     with pytest.raises(MemoryStoreError, match="is not valid UTF-8 JSON"):
         store._json_object(b'{"value":1e10000}', "synthetic object")
+
+
+
+def test_store_exact_read_skips_unused_network_capabilities_for_explicit_local_port() -> None:
+    delegate = FakeGitDataPort()
+
+    class ExplicitLocalPortWithUnavailableNetworkReaders:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_getter_reads = 0
+            self.streaming_reader_getter_reads = 0
+            self.read_paths: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_reader_getter_reads += 1
+            raise AssertionError("unavailable optional local streaming reader must fall back")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append((commit_sha, exact_path))
+            return delegate.read_file(commit_sha, exact_path)
+
+    port = ExplicitLocalPortWithUnavailableNetworkReaders()
+    raw = MemoryStore(port)._read_exact_candidate_file(HEAD_1, CATALOGUE)
+
+    assert raw == delegate.read_file(HEAD_1, CATALOGUE)
+    assert type(raw) is bytes
+    assert port.budgeted_reader_getter_reads == 0
+    assert port.streaming_reader_getter_reads == 1
+    assert port.read_paths == [(HEAD_1, CATALOGUE)]
+
+
+def test_v2_writer_snapshots_local_read_file_capability_once() -> None:
+    delegate = make_v2_fake_port()
+
+    class OneShotLocalReadPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_file_lookups = 0
+            self.read_paths: list[tuple[str, str]] = []
+
+        @property
+        def read_file(self):
+            self.read_file_lookups += 1
+            if self.read_file_lookups > 1:
+                raise RuntimeError("local read_file descriptor was resolved twice")
+
+            def tracked_read(commit_sha: str, exact_path: str):
+                self.read_paths.append((commit_sha, exact_path))
+                return delegate.read_file(commit_sha, exact_path)
+
+            return tracked_read
+
+        @property
+        def read_file_streaming(self):
+            raise AttributeError("local adapter intentionally exposes direct reads only")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotLocalReadPort()
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v2-local-read-file-snapshot",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T12:15:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.read_file_lookups == 1
+    assert len(port.read_paths) >= 2
+    assert delegate.commits == 1
+
+
+def test_v2_writer_treats_unmarked_blob_capability_as_network_before_local_reads() -> None:
+    delegate = make_v2_fake_port()
+
+    class UnmarkedBlobCapabilityPort:
+        def __init__(self) -> None:
+            self.capability_lookups = 0
+
+        def __getattr__(self, name: str):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name in {"read_file_streaming_with_budget", "branch_head_with_budget"}:
+                return None
+            if name == "iter_file_entries":
+                self.capability_lookups += 1
+                return lambda *args, **kwargs: ()
+            if name == "read_blob_entry":
+                return None
+            return getattr(delegate, name)
+
+    port = UnmarkedBlobCapabilityPort()
+    original_head = delegate.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-unmarked-blob-capability",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T11:01:00Z",
+            target_type="interaction",
+        )
+
+    assert port.capability_lookups == 1
+    assert delegate.head == original_head
+    assert delegate.commits == 0
+    assert delegate.read_paths == []
+    assert delegate.budgeted_branch_head_reads == []
+    assert delegate.budgeted_reads == []
+
+
+def test_v2_network_writer_skips_unused_legacy_and_inventory_capability_getters() -> None:
+    class BudgetedOnlyNetworkPort(_BudgetedNetworkFakeGitDataPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.unused_lookups = {
+                "read_file_streaming": 0,
+                "read_file": 0,
+                "iter_file_entries": 0,
+                "read_blob_entry": 0,
+            }
+
+        def _reject_unused(self, name: str):
+            self.unused_lookups[name] += 1
+            raise AssertionError(
+                f"unused network V2 capability was resolved: {name}"
+            )
+
+        @property
+        def read_file_streaming(self):
+            return self._reject_unused("read_file_streaming")
+
+        @property
+        def read_file(self):
+            return self._reject_unused("read_file")
+
+        @property
+        def iter_file_entries(self):
+            return self._reject_unused("iter_file_entries")
+
+        @property
+        def read_blob_entry(self):
+            return self._reject_unused("read_blob_entry")
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.api_budgets.append(request_budget)
+            self.tree_budgets.append(tree_get_budget)
+            self.budgeted_reads.append(
+                (commit_sha, path, tree_get_budget, request_budget)
+            )
+            tree_get_budget.consume()
+            request_budget.consume()
+            return FakeGitDataPort.read_file(self, commit_sha, path)
+
+    port = BudgetedOnlyNetworkPort()
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v2-budgeted-only-network-readers",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T13:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.head == result.commit_sha
+    assert port.commits == 1
+    assert port.budgeted_reads
+    assert port.budgeted_branch_head_reads
+    assert port.unused_lookups == {
+        "read_file_streaming": 0,
+        "read_file": 0,
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+    }
+
+
+def test_v2_writer_classifies_from_one_captured_network_capability_snapshot() -> None:
+    delegate = make_v2_fake_port()
+
+    class OneShotBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+            self.read_calls: list[tuple[str, str]] = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                return None
+            if name in {
+                "read_file_streaming_with_budget",
+                "branch_head_with_budget",
+                "iter_file_entries",
+                "read_blob_entry",
+            }:
+                count = self.lookups.get(name, 0) + 1
+                self.lookups[name] = count
+                if count > 1:
+                    raise RuntimeError(f"{name} descriptor was resolved twice")
+                if name == "read_file_streaming_with_budget":
+                    return lambda *_args, **_kwargs: None
+                return None
+            if name == "read_file":
+                def tracked_read(commit_sha, exact_path):
+                    self.read_calls.append((commit_sha, exact_path))
+                    return delegate.read_file(commit_sha, exact_path)
+                return tracked_read
+            return getattr(delegate, name)
+
+    port = OneShotBudgetedReaderPort()
+    original_head = delegate.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate index reads require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-one-shot-network-capability-snapshot",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.lookups == {
+        "read_file_streaming_with_budget": 1,
+        "branch_head_with_budget": 1,
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+    }
+    assert port.read_calls == []
+    assert delegate.head == original_head
+    assert delegate.commits == 0
+
+
+def test_store_rejects_hostile_bytes_subclass_from_direct_adapter_read() -> None:
+    class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+        def __eq__(self, other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port = FakeGitDataPort()
+    read_calls = []
+
+    def hostile_read(commit_sha, path):
+        read_calls.append((commit_sha, path))
+        return HostileBytes(b"x")
+
+    port.read_file = hostile_read
+    store = MemoryStore(port)
+    with pytest.raises(
+        MemoryStoreError,
+        match="GitData adapter read did not return exact bytes",
+    ):
+        store._replay_taxonomy_event(
+            HEAD_1, event_id="hostile-bytes-replay",
+            event_type="facet_taxonomy_proposed", taxonomy_id="sfra.core",
+            version=2, actor_type="user", actor_id="test-owner",
+        )
+    assert read_calls == [
+        (HEAD_1, "memory/v1/events/hostile-bytes-replay.json")
+    ]
+
+
+def test_store_rejects_hostile_bytes_subclass_from_streaming_adapter_read() -> None:
+    class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    port = FakeGitDataPort()
+
+    def hostile_streaming_read(commit_sha, path):
+        assert commit_sha == HEAD_1
+        assert path == "memory/v1/synthetic.json"
+        return HostileBytes(b"x")
+
+    port.read_file_streaming = hostile_streaming_read
+    with pytest.raises(
+        MemoryStoreError,
+        match="GitData adapter read did not return exact bytes",
+    ):
+        MemoryStore(port)._read_exact_candidate_file(
+            HEAD_1, "memory/v1/synthetic.json"
+        )
+
+def test_store_rejects_hostile_bytes_subclass_from_budgeted_candidate_read() -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    port = FakeGitDataPort()
+
+    def hostile_budgeted_read(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        assert commit_sha == HEAD_1
+        assert path == "memory/v1/synthetic.json"
+        tree_get_budget.consume()
+        request_budget.consume()
+        return HostileBytes(b"x")
+
+    port.read_file_streaming_with_budget = hostile_budgeted_read
+    api_budget = GitHubGetRequestBudget(8)
+    tree_budget = GitTreeRequestBudget(8, parent=api_budget)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate exact-path read exceeded the shared index GET budget or could not be read",
+    ):
+        MemoryStore(port)._read_exact_candidate_file(
+            HEAD_1,
+            "memory/v1/synthetic.json",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert tree_budget.used == 1
+    assert api_budget.used == 1
+
+
+
+
+def test_v2_store_port_detection_does_not_read_untrusted_class_attribute() -> None:
+    delegate = make_v2_fake_port()
+
+    class HostileClassPort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    result = MemoryStore(HostileClassPort()).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v2-hostile-class-attribute",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:02:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.budgeted_branch_head_reads
+    assert delegate.budgeted_reads
+
+@pytest.mark.parametrize("network_backed", [False, True])
+def test_v2_writer_rejects_noncanonical_branch_head_before_any_file_read(
+    network_backed: bool,
+) -> None:
+    port = make_v2_fake_port()
+    read_calls: list[tuple[str, str]] = []
+    original_read = port.read_file
+
+    def tracked_read(commit_sha: str, exact_path: str):
+        read_calls.append((commit_sha, exact_path))
+        return original_read(commit_sha, exact_path)
+
+    port.read_file = tracked_read
+    if network_backed:
+        port.network_backed = True
+        port.branch_head_with_budget = (
+            lambda _branch, *, request_budget: "A" * 40
+        )
+    else:
+        port.branch_head = lambda _branch=BRANCH: "A" * 40
+
+    before_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v2 branch-head read did not return an exact commit SHA",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-invalid-branch-head-" + str(network_backed).lower(),
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T13:00:00Z",
+            target_type="interaction",
+        )
+
+    assert read_calls == []
+    assert port.head == before_head
+    assert port.commits == 0
+    assert port.budgeted_reads == []
+    assert port.read_paths == []
+
+
+def test_store_normalizes_unreadable_exact_read_capabilities_before_io(
+    capability: str,
+    reader_method: str,
+) -> None:
+    class UnreadableExactReadPort:
+        def __init__(self) -> None:
+            self.read_calls: list[tuple[str, str]] = []
+
+        def _read(self, head: str, path: str) -> bytes:
+            self.read_calls.append((head, path))
+            return b"{}"
+
+        @property
+        def read_file(self):
+            if capability == "read_file":
+                raise RuntimeError("untrusted read_file capability getter")
+            return self._read
+
+        @property
+        def read_file_streaming(self):
+            if capability == "read_file_streaming":
+                raise RuntimeError("untrusted streaming capability getter")
+            return None
+
+        @property
+        def read_file_streaming_with_budget(self):
+            if capability == "read_file_streaming_with_budget":
+                raise RuntimeError("untrusted budgeted capability getter")
+            return None
+
+    port = UnreadableExactReadPort()
+    store = MemoryStore(port)
+    with pytest.raises(
+        MemoryStoreError,
+        match="GitData adapter exact-path reader capability lookup failed",
+    ) as exc:
+        if reader_method == "_read_port_file":
+            store._read_port_file(HEAD_1, "memory/v1/synthetic.json")
+        elif capability == "read_file_streaming_with_budget":
+            api_budget = GitHubGetRequestBudget(limit=8)
+            tree_budget = GitTreeRequestBudget(limit=8, parent=api_budget)
+            store._read_exact_candidate_file(
+                HEAD_1,
+                "memory/v1/synthetic.json",
+                tree_get_budget=tree_budget,
+                request_budget=api_budget,
+            )
+        else:
+            store._read_exact_candidate_file(
+                HEAD_1,
+                "memory/v1/synthetic.json",
+            )
+
+    assert "untrusted " not in str(exc.value)
+    assert port.read_calls == []
+
+
+@pytest.mark.parametrize(
+    "reader_kind",
+    ("read_file", "read_file_streaming"),
+)
+
+def test_store_normalizes_exact_read_adapter_call_failures(reader_kind: str) -> None:
+    class FailingExactReadPort:
+        def read_file(self, head: str, path: str) -> bytes:
+            if reader_kind == "read_file":
+                raise MemoryStoreError("untrusted direct read failure")
+            return b"unused"
+
+        def read_file_streaming(self, head: str, path: str) -> bytes:
+            if reader_kind == "read_file_streaming":
+                raise RuntimeError("untrusted streaming read failure")
+            return b"unused"
+
+    store = MemoryStore(FailingExactReadPort())
+    with pytest.raises(MemoryStoreError) as exc:
+        if reader_kind == "read_file":
+            store._read_port_file(HEAD_1, "memory/v1/synthetic.json")
+        else:
+            store._read_exact_candidate_file(
+                HEAD_1,
+                "memory/v1/synthetic.json",
+            )
+
+    assert str(exc.value) in {
+        "GitData adapter exact-path read failed",
+        "GitData adapter streaming exact-path read failed",
+        "candidate exact-path read failed",
+    }
+    assert "untrusted " not in str(exc.value)
+
+
+
+def test_store_rejects_unbudgeted_network_candidate_reads_before_reader_io() -> None:
+    class NetworkPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.read_calls: list[str] = []
+            self.budgeted_calls = 0
+
+        def read_file_streaming_with_budget(
+            self,
+            head,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.budgeted_calls += 1
+            raise AssertionError("budgeted reader must not run without supplied budgets")
+
+        def read_file_streaming(self, head, path):
+            self.read_calls.append("read_file_streaming")
+            return b"{}"
+
+        def read_file(self, head, path):
+            self.read_calls.append("read_file")
+            return b"{}"
+
+    port = NetworkPort()
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate exact-path reads require the exact linked Tree/API budget pair",
+    ):
+        MemoryStore(port)._read_exact_candidate_file(
+            HEAD_1,
+            "memory/v1/synthetic.json",
+        )
+
+    assert port.read_calls == []
+    assert port.budgeted_calls == 0
+
+
+
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_avoid_caller_controlled_instance_class_hooks(
+    writer_version: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class HostileText(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled string __class__ must not be read")
+
+    class HostileRecordMapping(Mapping):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled record __class__ must not be read")
+
+        def __init__(self, source):
+            self._items = tuple(
+                (HostileText(key), value)
+                for key, value in source.items()
+            )
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            return (key for key, _value in self._items)
+
+        def __len__(self) -> int:
+            return len(self._items)
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            for original_key, value in self._items:
+                if str.__eq__(original_key, key):
+                    return value
+            raise KeyError(key)
+
+    record = sample_interaction()
+    hostile_record = HostileRecordMapping(record)
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+    arguments = {
+        "record": hostile_record,
+        "record_kind": HostileText("interaction_record"),
+        "event_id": HostileText(f"{writer_version}-hostile-instance-class-input"),
+        "actor_type": HostileText("user"),
+        "actor_id": HostileText("synthetic-test-owner"),
+        "created_at": HostileText(record["created_at"]),
+        "target_type": HostileText("interaction"),
+    }
+
+    if writer_version == "v1":
+        result = MemoryStore(port).append_record(**arguments)
+    else:
+        result = MemoryStore(port).append_record_v2(**arguments)
+
+    assert result.sequence == 1
+    assert result.commit_sha != original_head
+    assert hostile_record.lookups
+    assert all(type(key) is str for key in hostile_record.lookups)
+    assert port.commits == 1
+
+
+
+
+def test_v2_writer_treats_malformed_local_network_marker_as_network_capable() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    port.is_network_backed = 1
+    port.read_file_streaming_with_budget = None
+    port.branch_head_with_budget = None
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-malformed-network-marker",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T13:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+    assert port.budgeted_branch_head_reads == []
+
+
+def test_v2_writer_rejects_hostile_bytes_from_existing_payload_chunk_before_size_or_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    record = sample_interaction("transcript-" + ("x" * 600_000))
+    first = store.append_interaction_record_v2(
+        record,
+        event_id="v2-hostile-existing-chunk-first",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T12:00:00Z",
+    )
+    stored = json.loads(port.snapshots[first.commit_sha][first.object_path])
+    chunk_path = stored["transcript_payload"]["parts"][0]["path"]
+    original_reader = port.read_file
+
+    class HostileChunkBytes(bytes):
+        def __len__(self):
+            raise AssertionError("hostile V2 chunk __len__ executed")
+
+        def __bool__(self):
+            raise AssertionError("hostile V2 chunk __bool__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile V2 chunk decode executed")
+
+        def __eq__(self, other):
+            raise AssertionError("hostile V2 chunk __eq__ executed")
+
+    def hostile_reader(commit_sha, exact_path):
+        raw = original_reader(commit_sha, exact_path)
+        if exact_path == chunk_path and raw is not None:
+            return HostileChunkBytes(raw)
+        return raw
+
+    monkeypatch.setattr(port, "read_file", hostile_reader)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="GitData adapter read did not return exact bytes",
+    ):
+        store.append_interaction_record_v2(
+            record,
+            event_id="v2-hostile-existing-chunk-second",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:01:00Z",
+        )
+
+    assert port.commits == 1
+    assert port.head == first.commit_sha
+
+
+
+
+def test_memory_store_json_integer_limit_is_independent_of_cpython_setting() -> None:
+    from sfra_memory import store as store_module
+
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        # Simulate an embedding application which disables CPython's process-wide
+        # conversion ceiling. The memory parser must retain its own hard limit.
+        sys.set_int_max_str_digits(0)
+        maximum = store_module._MAX_PERSISTED_JSON_INTEGER_TOKEN_DIGITS
+        accepted = b'{"value":' + b"9" * maximum + b"}"
+        rejected = b'{"value":' + b"9" * (maximum + 1) + b"}"
+
+        parsed = MemoryStore._json_object(accepted, "bounded integer object")
+        assert parsed["value"] > 0
+
+        with pytest.raises(
+            MemoryStoreError,
+            match="bounded integer object is not valid UTF-8 JSON or exceeds parser bounds",
+        ):
+            MemoryStore._json_object(rejected, "bounded integer object")
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_memory_store_json_object_normalizes_persisted_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="deep persisted object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryStore._json_object(raw, "deep persisted object")
+
+
+def test_v2_writer_normalizes_recursive_packaged_catalogue_schema_before_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    class DeepSchemaResource:
+        def joinpath(self, *_parts: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return '{"value":' + ("[" * 1500) + "0" + ("]" * 1500) + "}"
+
+    monkeypatch.setattr(
+        store_module,
+        "files",
+        lambda _package: DeepSchemaResource(),
+    )
+    port = make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-recursive-catalogue-schema",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T13:40:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":1,"value":2}', id="duplicate-object-key"),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_memory_store_json_object_rejects_ambiguous_and_non_finite_values(
+    raw: bytes,
+) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="persisted object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryStore._json_object(raw, "persisted object")

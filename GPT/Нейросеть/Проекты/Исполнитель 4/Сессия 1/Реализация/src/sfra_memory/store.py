@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextvars import ContextVar
 from datetime import datetime
+from functools import wraps
 from importlib.resources import files as resource_files
 import hashlib
 import json
@@ -63,6 +65,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
+    is_network_backed_gitdata_port,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -95,6 +98,7 @@ MAX_CATALOGUE_INDEX_API_GETS = 800
 MAX_CATALOGUE_INDEX_TREE_GETS = 800
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+_MAX_PERSISTED_JSON_INTEGER_TOKEN_DIGITS = 4_300
 _MAX_INLINE_INTERACTION_BYTES = 240 * 1024
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ID_FIELDS = {
@@ -236,7 +240,7 @@ def _copy_bounded_write_mapping(
     maximum_key_bytes_per_entry: int | None = None,
 ) -> dict[str, Any]:
     """Copy an untrusted write Mapping with hard item and optional key-byte ceilings."""
-    if not isinstance(value, Mapping):
+    if not issubclass(type(value), Mapping):
         raise ValueError(f"{label} must be a mapping")
     item_limit = _MAX_WRITE_MAPPING_ITEMS if maximum_items is None else maximum_items
     if type(item_limit) is not int or item_limit < 0:
@@ -255,7 +259,7 @@ def _copy_bounded_write_mapping(
     copied: dict[str, Any] = {}
     copied_key_bytes = 0
     try:
-        if isinstance(value, dict):
+        if issubclass(type(value), dict):
             iterator = iter(dict.items(value))
             is_builtin_dict = True
         else:
@@ -268,7 +272,7 @@ def _copy_bounded_write_mapping(
                 key, item_value = entry
             else:
                 key, item_value = entry, None
-            if not isinstance(key, str):
+            if not issubclass(type(key), str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             remaining_aggregate = (
                 None if maximum_key_bytes is None
@@ -316,7 +320,7 @@ def _copy_bounded_additional_objects(
     )
     total_bytes = 0
     for path, chunk in copied.items():
-        if not isinstance(chunk, bytes):
+        if not issubclass(type(chunk), bytes):
             continue
         chunk_size = bytes.__len__(chunk)
         if chunk_size > MAX_BLOB_BYTES:
@@ -338,7 +342,7 @@ def _copy_bounded_record_mapping(
     """Copy the shallow record envelope before validating special nested inputs."""
     maximum_items = (
         _MAX_WRITE_RECORD_FIELDS
-        if isinstance(value, dict)
+        if issubclass(type(value), dict)
         else None
     )
     return _copy_bounded_write_mapping(
@@ -351,13 +355,13 @@ def _copy_bounded_record_mapping(
 
 def _validate_high_level_interaction_entries(entries: Any) -> None:
     """Validate bounded interaction entries without invoking container subclass overrides."""
-    if not isinstance(entries, list):
+    if not issubclass(type(entries), list):
         raise ValueError("interaction entries must be a list")
     entry_count = list.__len__(entries)
     if entry_count > _MAX_WRITE_JSON_ITEMS:
         raise ValueError("interaction entries exceed the configured JSON item-count limit")
     for index in range(entry_count):
-        if not isinstance(list.__getitem__(entries, index), dict):
+        if not issubclass(type(list.__getitem__(entries, index)), dict):
             raise ValueError("interaction entries must contain objects")
 
 
@@ -438,14 +442,14 @@ def _copy_bounded_json_value(
             # children. The bounded copy runs after this graph snapshot.
             if (
                 current_depth >= _MAX_WRITE_JSON_DEPTH
-                and isinstance(current, (dict, list, tuple))
+                and issubclass(type(current), (dict, list, tuple))
             ):
                 raise ValueError(
                     f"{label} exceeds the configured JSON nesting limit"
                 )
             if current_depth > _MAX_WRITE_JSON_DEPTH:
                 continue
-            if not isinstance(current, (dict, list, tuple)):
+            if not issubclass(type(current), (dict, list, tuple)):
                 # Custom Mapping/Sequence objects stay opaque until the normal
                 # bounded copy obtains values through their public contract.
                 continue
@@ -454,7 +458,7 @@ def _copy_bounded_json_value(
                 continue
             guarded_builtin_ids.add(identity)
 
-            if isinstance(current, dict):
+            if issubclass(type(current), dict):
                 expected_size = dict.__len__(current)
                 if expected_size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
                     raise ValueError(
@@ -490,7 +494,7 @@ def _copy_bounded_json_value(
                     (child, current_depth + 1)
                     for _key, child in expected_entries
                 )
-            elif isinstance(current, list):
+            elif issubclass(type(current), list):
                 size = list.__len__(current)
                 if size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
                     raise ValueError(
@@ -562,7 +566,7 @@ def _copy_bounded_json_value(
         if type(item) is bool:
             charge(4 if item else 5)
             return item
-        if isinstance(item, str):
+        if issubclass(type(item), str):
             remaining = content_limit - content_bytes
             content_bytes += _bounded_utf8_string_size(item, remaining, label)
             charge(_bounded_json_string_bytes(
@@ -571,13 +575,13 @@ def _copy_bounded_json_value(
                 label=label,
             ))
             return str.__str__(item)
-        if isinstance(item, int):
+        if issubclass(type(item), int):
             remaining = content_limit - content_bytes
             integer_bytes = _bounded_integer_decimal_size(item, remaining, label)
             content_bytes += integer_bytes
             charge(integer_bytes)
             return int.__int__(item)
-        if isinstance(item, float):
+        if issubclass(type(item), float):
             # Use the builtin representation of the exact normalized float:
             # json.dumps uses the same shortest-roundtrip decimal form. Count
             # every decimal byte in the shared content and total-byte budgets
@@ -593,10 +597,10 @@ def _copy_bounded_json_value(
         # Match the canonical streaming encoder: JSON scalars may sit at
         # depth 64, but another Mapping/list/tuple container at that depth
         # would exceed the shared nesting contract even when it is empty.
-        if depth >= _MAX_WRITE_JSON_DEPTH and isinstance(item, (Mapping, list, tuple)):
+        if depth >= _MAX_WRITE_JSON_DEPTH and issubclass(type(item), (Mapping, list, tuple)):
             raise ValueError(f"{label} exceeds the configured JSON nesting limit")
 
-        if isinstance(item, Mapping):
+        if issubclass(type(item), Mapping):
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON mapping")
@@ -604,7 +608,7 @@ def _copy_bounded_json_value(
             copied: dict[str, Any] = {}
             charge(2)
             try:
-                if isinstance(item, dict):
+                if issubclass(type(item), dict):
                     iterator = iter(dict.items(item))
                     is_builtin_dict = True
                 else:
@@ -623,7 +627,7 @@ def _copy_bounded_json_value(
                         expected_entries.append((key, child))
                     else:
                         key, child = entry, None
-                    if not isinstance(key, str):
+                    if not issubclass(type(key), str):
                         raise ValueError(f"{label} contains a non-string or duplicate key")
                     remaining = content_limit - content_bytes
                     content_bytes += _bounded_utf8_string_size(key, remaining, label)
@@ -651,7 +655,7 @@ def _copy_bounded_json_value(
                 active.remove(identity)
             return copied
 
-        if isinstance(item, list):
+        if issubclass(type(item), list):
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON sequence")
@@ -687,7 +691,7 @@ def _copy_bounded_json_value(
             finally:
                 active.remove(identity)
 
-        if isinstance(item, tuple):
+        if issubclass(type(item), tuple):
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON sequence")
@@ -755,7 +759,7 @@ def _iter_canonical_json_bytes(
         type(maximum_bytes) is not int or maximum_bytes < 0
     ):
         raise ValueError("maximum_bytes must be a non-negative integer or None")
-    if not isinstance(maximum_bytes_error, str) or not maximum_bytes_error:
+    if not issubclass(type(maximum_bytes_error), str) or not maximum_bytes_error:
         raise ValueError("maximum_bytes_error must be a non-empty string")
     if type(initial_depth) is not int or initial_depth < 0:
         raise ValueError("initial_depth must be a non-negative integer")
@@ -914,9 +918,9 @@ def _iter_canonical_json_bytes(
             yield emit(b"true")
         elif item is False:
             yield emit(b"false")
-        elif isinstance(item, str):
+        elif issubclass(type(item), str):
             yield from encode_string(item)
-        elif isinstance(item, int):
+        elif issubclass(type(item), int):
             if maximum_bytes is not None:
                 # Convert no large integer to decimal before proving its output
                 # can fit in the remaining byte budget. For b-bit integers,
@@ -945,7 +949,7 @@ def _iter_canonical_json_bytes(
             except (TypeError, ValueError):
                 raise CanonicalizationError("integer exceeds canonical JSON parser bounds") from None
             yield emit(encoded.encode("ascii"))
-        elif isinstance(item, float):
+        elif issubclass(type(item), float):
             try:
                 encoded = json.dumps(
                     item,
@@ -956,7 +960,7 @@ def _iter_canonical_json_bytes(
             except (TypeError, ValueError):
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
-        elif isinstance(item, dict):
+        elif issubclass(type(item), dict):
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -979,7 +983,7 @@ def _iter_canonical_json_bytes(
                     raise MemoryStoreError(maximum_bytes_error)
                 try:
                     for key in dict.keys(item):
-                        if not isinstance(key, str):
+                        if not issubclass(type(key), str):
                             raise CanonicalizationError("object has a non-string key")
                         minimum_object_bytes += str.__len__(key)
                         if minimum_object_bytes > remaining_bytes:
@@ -1007,7 +1011,7 @@ def _iter_canonical_json_bytes(
                         raise CanonicalizationError(
                             "object keys changed during canonical JSON serialization"
                         )
-                    if not isinstance(key, str):
+                    if not issubclass(type(key), str):
                         raise CanonicalizationError("object has a non-string key")
                     key_length = str.__len__(key)
                     if remaining_bytes is not None:
@@ -1049,7 +1053,7 @@ def _iter_canonical_json_bytes(
                 depth,
                 expected_by_identity,
             ))
-        elif isinstance(item, list):
+        elif issubclass(type(item), list):
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -1061,7 +1065,7 @@ def _iter_canonical_json_bytes(
             item_count = list.__len__(item)
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "list", item_count, depth))
-        elif isinstance(item, tuple):
+        elif issubclass(type(item), tuple):
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -1291,19 +1295,114 @@ class AppendResult:
     idempotent_replay: bool
 
 
+_CANDIDATE_MEMORY_STORE_CAPABILITIES = frozenset({
+    "network_backed",
+    "is_network_backed",
+    "branch_head_with_budget",
+    "read_file_streaming_with_budget",
+    "read_file_streaming",
+    "read_file",
+    "iter_file_entries",
+    "read_blob_entry",
+})
+_CANDIDATE_CAPABILITY_LOOKUP_FAILED = object()
+
+
+class _CandidateMemoryStorePort:
+    """Lazily snapshot dynamic capability descriptors for one V2 append."""
+
+    __slots__ = ("_port", "_capabilities", "_is_github")
+
+    def __init__(self, port: Any) -> None:
+        self._port = port
+        self._capabilities: dict[str, Any] = {}
+        self._is_github = issubclass(type(port), GitHubGitDataPort)
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in _CANDIDATE_MEMORY_STORE_CAPABILITIES:
+            return getattr(self._port, name)
+        if name == "network_backed" and self._is_github:
+            return True
+        if name not in self._capabilities:
+            try:
+                value = getattr(self._port, name, None)
+            except Exception:
+                value = _CANDIDATE_CAPABILITY_LOOKUP_FAILED
+            self._capabilities[name] = value
+        value = self._capabilities[name]
+        if value is _CANDIDATE_CAPABILITY_LOOKUP_FAILED:
+            raise MemoryStoreError(
+                f"candidate memory adapter capability lookup failed: {name}"
+            ) from None
+        return value
+
+
+def _snapshot_candidate_memory_store_port(method: Any) -> Any:
+    """Pin dynamic read capabilities to one V2 append/retry transaction."""
+    @wraps(method)
+    def wrapped(self: "MemoryStore", *args: Any, **kwargs: Any) -> Any:
+        current_port = self.port
+        if issubclass(type(current_port), _CandidateMemoryStorePort):
+            return method(self, *args, **kwargs)
+        snapshot_port = _CandidateMemoryStorePort(current_port)
+        token = self._operation_port.set(snapshot_port)
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._operation_port.reset(token)
+    return wrapped
+
+
 class MemoryStore:
     """Validated, content-addressed memory writer with an append-only event chain."""
 
     def __init__(self, port: GitDataPort, *, max_retries: int = _MAX_RETRIES) -> None:
         if not 1 <= max_retries <= 10:
             raise ValueError("max_retries must be between 1 and 10")
-        self.port = port
+        self._operation_port: ContextVar[Any | None] = ContextVar(
+            f"sfra_memory_store_port_{id(self)}",
+            default=None,
+        )
+        self._port = port
         self.max_retries = max_retries
+
+    @property
+    def port(self) -> Any:
+        """Return the operation-scoped capability snapshot when one is active."""
+        operation_port = self._operation_port.get()
+        return self._port if operation_port is None else operation_port
+
+    @port.setter
+    def port(self, value: GitDataPort) -> None:
+        """Replace the underlying adapter without changing an active snapshot."""
+        self._port = value
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        if type(raw) is not bytes:
+            raise MemoryStoreError(f"{label} is not exact bytes")
+
+        def reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("persisted JSON contains duplicate object keys")
+                result[key] = value
+            return result
+
         def reject_non_finite_constant(token: str) -> None:
             raise ValueError(f"{token} is not a JSON number")
+
+        def parse_bounded_integer(token: str) -> int:
+            """Bound integer token size independently of CPython's global digit setting."""
+            digits = token[1:] if token.startswith("-") else token
+            if len(digits) > _MAX_PERSISTED_JSON_INTEGER_TOKEN_DIGITS:
+                raise ValueError("persisted JSON integer token exceeds the digit limit")
+            value = 0
+            for offset in range(0, len(digits), 9):
+                chunk = digits[offset:offset + 9]
+                value = value * (10 ** len(chunk)) + int(chunk)
+            return -value if token.startswith("-") else value
 
         def parse_finite_float(token: str) -> float:
             value = float(token)
@@ -1314,14 +1413,50 @@ class MemoryStore:
         try:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=reject_duplicate_pairs,
                 parse_constant=reject_non_finite_constant,
+                parse_int=parse_bounded_integer,
                 parse_float=parse_finite_float,
             )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-            raise MemoryStoreError(f"{label} is not valid UTF-8 JSON") from None
-        if not isinstance(value, dict):
+            raise MemoryStoreError(
+                f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+            ) from None
+        if not issubclass(type(value), dict):
             raise MemoryStoreError(f"{label} must contain a JSON object")
         return value
+
+    @staticmethod
+    def _require_exact_adapter_bytes(raw: Any) -> bytes | None:
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryStoreError("GitData adapter read did not return exact bytes")
+        return raw
+
+    @staticmethod
+    def _require_exact_branch_head(raw: Any) -> str:
+        if type(raw) is not str or re.fullmatch(r"[0-9a-f]{40}", raw) is None:
+            raise MemoryStoreError(
+                "candidate v2 branch-head read did not return an exact commit SHA"
+            )
+        return raw
+
+    def _read_port_capability(self, name: str) -> Any:
+        try:
+            return getattr(self.port, name, None)
+        except Exception:
+            raise MemoryStoreError(
+                "GitData adapter exact-path reader capability lookup failed"
+            ) from None
+
+    def _read_port_file(self, head: str, path: str) -> bytes | None:
+        reader = self._read_port_capability("read_file")
+        if not callable(reader):
+            raise MemoryStoreError("GitData adapter does not expose read_file()")
+        try:
+            raw = reader(head, path)
+        except Exception:
+            raise MemoryStoreError("GitData adapter exact-path read failed") from None
+        return self._require_exact_adapter_bytes(raw)
 
     def _schema_validate(
         self,
@@ -1367,11 +1502,68 @@ class MemoryStore:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> bytes | None:
-        budgeted_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
+        marker_values: list[object] = []
+        marker_lookup_failed = False
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                marker_values.append(getattr(self.port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+        marker_values_invalid = any(
+            value is not None and type(value) is not bool
+            for value in marker_values
         )
+        known_network_backed = (
+            issubclass(type(self.port), GitHubGitDataPort)
+            or marker_lookup_failed
+            or marker_values_invalid
+            or any(value is True for value in marker_values)
+        )
+        explicitly_local = (
+            not known_network_backed
+            and any(value is False for value in marker_values)
+        )
+        capability_lookup_failed = False
+
+        def capture_exact_read_capability(name: str) -> Any:
+            nonlocal capability_lookup_failed
+            try:
+                return getattr(self.port, name, None)
+            except Exception:
+                raise MemoryStoreError(
+                    "GitData adapter exact-path reader capability lookup failed"
+                ) from None
+
+        # Do not resolve optional network-only capabilities for an explicitly
+        # local adapter unless a caller supplied a budget that must be charged.
+        if tree_get_budget is not None or request_budget is not None or not explicitly_local:
+            budgeted_reader = capture_exact_read_capability(
+                "read_file_streaming_with_budget"
+            )
+        else:
+            budgeted_reader = None
+
+        if explicitly_local:
+            capability_values = (budgeted_reader,)
+        else:
+            capability_values = (
+                budgeted_reader,
+                capture_exact_read_capability("branch_head_with_budget"),
+                capture_exact_read_capability("iter_file_entries"),
+                capture_exact_read_capability("read_blob_entry"),
+            )
+        network_backed = is_network_backed_gitdata_port(
+            self.port,
+            marker_values=tuple(marker_values),
+            capability_values=capability_values,
+            marker_lookup_failed=marker_lookup_failed,
+            capability_lookup_failed=capability_lookup_failed,
+        )
+        if network_backed and tree_get_budget is None and request_budget is None:
+            raise MemoryStoreError(
+                "network-backed candidate exact-path reads require the exact linked Tree/API budget pair"
+            )
         if tree_get_budget is not None or request_budget is not None:
             if (
                 type(tree_get_budget) is not GitTreeRequestBudget
@@ -1383,20 +1575,36 @@ class MemoryStore:
                     "budgeted candidate exact-path reads require an exact linked Tree/API budget pair and read_file_streaming_with_budget()"
                 )
             try:
-                return budgeted_reader(
-                    head,
-                    path,
-                    tree_get_budget=tree_get_budget,
-                    request_budget=request_budget,
+                return self._require_exact_adapter_bytes(
+                    budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=tree_get_budget,
+                        request_budget=request_budget,
+                    )
                 )
             except Exception:
                 raise MemoryStoreError(
                     "candidate exact-path read exceeded the shared index GET budget or could not be read"
                 ) from None
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        if network_backed:
+            streaming_reader = self._read_port_capability("read_file_streaming")
+        else:
+            try:
+                streaming_reader = self._read_port_capability("read_file_streaming")
+            except MemoryStoreError:
+                # A local adapter may omit the optional streaming capability;
+                # use its exact read_file() path instead.
+                streaming_reader = None
         if callable(streaming_reader):
-            return streaming_reader(head, path)
-        return self.port.read_file(head, path)
+            try:
+                raw = streaming_reader(head, path)
+            except Exception:
+                raise MemoryStoreError(
+                    "GitData adapter streaming exact-path read failed"
+                ) from None
+            return self._require_exact_adapter_bytes(raw)
+        return self._read_port_file(head, path)
 
     @staticmethod
     def _clear_event_pair_caches(event_pair: EventLedgerIndexPair) -> None:
@@ -1428,7 +1636,7 @@ class MemoryStore:
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
                 )
-                if not isinstance(raw, bytes) or content_digest(raw) != digest:
+                if not issubclass(type(raw), bytes) or content_digest(raw) != digest:
                     raise MemoryStoreError(
                         f"candidate event history record {sequence} is missing or corrupt"
                     )
@@ -1484,7 +1692,7 @@ class MemoryStore:
                 )
                 if (
                     expected_lineage_head is not None
-                    or not isinstance(expected_lineage_roots, Mapping)
+                    or not issubclass(type(expected_lineage_roots), Mapping)
                     or any(value is not None for value in expected_lineage_roots.values())
                 ):
                     raise MemoryStoreError(
@@ -1551,7 +1759,7 @@ class MemoryStore:
                 expected_roots = expected_attestation_predicate.get(
                     "facet_assignment_lineage_root_sha256"
                 )
-                if not isinstance(expected_roots, Mapping):
+                if not issubclass(type(expected_roots), Mapping):
                     raise FacetAssignmentLineageError(
                         "attested facet-assignment lineage roots are malformed"
                     )
@@ -1564,7 +1772,7 @@ class MemoryStore:
                 }
                 for root_name, field_name in lineage_root_fields.items():
                     root_ref = root_descriptor.get(field_name)
-                    if not isinstance(root_ref, Mapping):
+                    if not issubclass(type(root_ref), Mapping):
                         raise FacetAssignmentLineageError(
                             "facet-assignment lineage root reference is malformed"
                         )
@@ -1599,7 +1807,7 @@ class MemoryStore:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> dict[str, Any]:
-        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        if not issubclass(type(digest), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise MemoryStoreError("candidate assignment reference digest is invalid")
         path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
         raw = self._read_exact_candidate_file(
@@ -1608,7 +1816,7 @@ class MemoryStore:
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
-        if not isinstance(raw, bytes) or content_digest(raw) != digest:
+        if not issubclass(type(raw), bytes) or content_digest(raw) != digest:
             raise MemoryStoreError("candidate assignment object is missing or corrupt")
         assignment = self._json_object(raw, "candidate assignment object")
         if (
@@ -1660,7 +1868,7 @@ class MemoryStore:
                 (item for item in taxonomy.get("facets", []) if item.get("facet_id") == facet_id),
                 None,
             )
-            if not isinstance(facet, Mapping):
+            if not issubclass(type(facet), Mapping):
                 raise FacetValidationError("assignment facet does not exist in the current taxonomy")
             cardinality_one = facet.get("cardinality") == "one"
 
@@ -1729,7 +1937,7 @@ class MemoryStore:
         if canonical_json_bytes(catalogue) != catalogue_raw:
             raise MemorySchemaError("facet assignment catalogue is not canonical JSON")
         taxonomy_ref = catalogue.get("taxonomy")
-        if not isinstance(taxonomy_ref, dict):
+        if not issubclass(type(taxonomy_ref), dict):
             raise MemorySchemaError("facet assignment cannot resolve the current taxonomy")
         if (
             record.get("taxonomy", {}).get("taxonomy_id") != taxonomy_ref.get("taxonomy_id")
@@ -1737,7 +1945,7 @@ class MemoryStore:
         ):
             raise MemorySchemaError("facet assignment references a non-current taxonomy version")
         taxonomy_path = taxonomy_ref.get("path")
-        if not isinstance(taxonomy_path, str) or not taxonomy_path.startswith(f"{MEMORY_ROOT}taxonomy/"):
+        if not issubclass(type(taxonomy_path), str) or not taxonomy_path.startswith(f"{MEMORY_ROOT}taxonomy/"):
             raise MemorySchemaError("catalogue taxonomy path is outside the taxonomy root")
         taxonomy_raw = self._read_exact_candidate_file(
             head,
@@ -1755,10 +1963,10 @@ class MemoryStore:
             raise MemorySchemaError("facet assignment taxonomy is not canonical JSON")
         assignment_digests = catalogue.get("facet_assignments", [])
         if (
-            not isinstance(assignment_digests, list)
+            not issubclass(type(assignment_digests), list)
             or len(assignment_digests) > 5000
             or any(
-                not isinstance(digest, str)
+                not issubclass(type(digest), str)
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
                 for digest in assignment_digests
             )
@@ -1832,23 +2040,23 @@ class MemoryStore:
     @staticmethod
     def _taxonomy_ref(catalogue: Mapping[str, Any]) -> dict[str, Any]:
         value = catalogue.get("taxonomy")
-        if not isinstance(value, dict):
+        if not issubclass(type(value), dict):
             raise MemoryStoreError("memory catalogue taxonomy pointer is invalid")
         required = ("taxonomy_id", "version", "path", "sha256", "status")
         if any(key not in value for key in required):
             raise MemoryStoreError("memory catalogue taxonomy pointer is incomplete")
         if (
-            not isinstance(value.get("taxonomy_id"), str)
+            not issubclass(type(value.get("taxonomy_id")), str)
             or type(value.get("version")) is not int
             or value.get("version") < 1
-            or not isinstance(value.get("path"), str)
+            or not issubclass(type(value.get("path")), str)
             or not value["path"].startswith(f"{MEMORY_ROOT}taxonomy/")
             or any(part in {"", ".", ".."} for part in value["path"].split("/"))
             or value.get("status") not in {"draft", "review", "active", "retired"}
             or (
                 value.get("sha256") is not None
                 and (
-                    not isinstance(value.get("sha256"), str)
+                    not issubclass(type(value.get("sha256")), str)
                     or not re.fullmatch(r"sha256:[0-9a-f]{64}", value["sha256"])
                 )
             )
@@ -1908,7 +2116,7 @@ class MemoryStore:
         expected_event_created_at: str | None = None,
     ) -> AppendResult | None:
         event_path = f"{MEMORY_ROOT}events/{event_id}.json"
-        raw_event = self.port.read_file(head, event_path)
+        raw_event = self._read_port_file(head, event_path)
         if raw_event is None:
             return None
         event = self._json_object(raw_event, "existing taxonomy event")
@@ -1919,7 +2127,7 @@ class MemoryStore:
         if (
             event.get("event_id") != event_id
             or event.get("event_type") != event_type
-            or not isinstance(target, Mapping)
+            or not issubclass(type(target), Mapping)
             or target.get("target_type") != "facet_taxonomy"
             or target.get("target_id") != f"{taxonomy_id}@v{version}"
             or event.get("actor") != {"actor_type": actor_type, "actor_id": actor_id}
@@ -1927,7 +2135,7 @@ class MemoryStore:
                 expected_event_created_at is not None
                 and event.get("created_at") != expected_event_created_at
             )
-            or not isinstance(metadata, Mapping)
+            or not issubclass(type(metadata), Mapping)
             or metadata.get("taxonomy_id") != taxonomy_id
             or metadata.get("version") != version
         ):
@@ -1937,7 +2145,7 @@ class MemoryStore:
         ):
             raise IdempotencyConflict("taxonomy event_id was replayed with different review metadata")
         digest = event.get("payload_sha256")
-        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        if not issubclass(type(digest), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise MemoryStoreError("existing taxonomy event has an invalid payload digest")
         if expected_digest is not None and digest != expected_digest:
             raise IdempotencyConflict("taxonomy event_id was replayed with different content")
@@ -1947,9 +2155,9 @@ class MemoryStore:
             f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-{expected_status}-"
             f"{digest.split(':', 1)[1]}.json"
         )
-        if not isinstance(path, str) or path != expected_path:
+        if not issubclass(type(path), str) or path != expected_path:
             raise MemoryStoreError("existing taxonomy event has an unsafe or non-canonical snapshot path")
-        observed = self.port.read_file(head, path)
+        observed = self._read_port_file(head, path)
         if observed is None or content_digest(observed) != digest:
             raise MemoryStoreError("existing taxonomy event points to a missing or changed snapshot")
         taxonomy = self._json_object(observed, "existing taxonomy snapshot")
@@ -1968,7 +2176,7 @@ class MemoryStore:
                 raise MemoryStoreError("proposed taxonomy unexpectedly contains a review decision")
         else:
             review = taxonomy.get("review")
-            if not isinstance(review, Mapping) or (
+            if not issubclass(type(review), Mapping) or (
                 review.get("reviewer") != metadata.get("reviewer")
                 or review.get("reviewed_at") != metadata.get("reviewed_at")
                 or review.get("outcome") != "approved"
@@ -2014,7 +2222,7 @@ class MemoryStore:
         version = taxonomy.get("version")
         status = taxonomy.get("status")
         if (
-            not isinstance(taxonomy_id, str)
+            not issubclass(type(taxonomy_id), str)
             or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", taxonomy_id)
             or type(version) is not int
             or version < 1
@@ -2083,7 +2291,7 @@ class MemoryStore:
             f"{MEMORY_ROOT}ledger/HEAD.json": canonical_json_bytes(head_data),
             f"{MEMORY_ROOT}catalogue/current.json": canonical_json_bytes(next_catalogue),
         }
-        existing = self.port.read_file(head, taxonomy_path)
+        existing = self._read_port_file(head, taxonomy_path)
         if existing is not None and existing != taxonomy_bytes:
             raise MemoryStoreError("immutable taxonomy snapshot path collision")
         commit_sha = self.port.commit_files(
@@ -2116,7 +2324,7 @@ class MemoryStore:
         """Append a review-state taxonomy version whose parent pins the current snapshot."""
         if not _EVENT_ID_RE.fullmatch(event_id or ""):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
-        if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
+        if actor_type != "user" or not issubclass(type(actor_id), str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
         candidate = dict(taxonomy)
@@ -2125,7 +2333,7 @@ class MemoryStore:
         if candidate.get("created_at") != created_at:
             raise MemoryStoreError("taxonomy created_at must equal the proposal event timestamp")
         taxonomy_id = candidate.get("taxonomy_id")
-        if not isinstance(taxonomy_id, str) or not re.fullmatch(
+        if not issubclass(type(taxonomy_id), str) or not re.fullmatch(
             r"[a-z0-9][a-z0-9._-]{0,127}", taxonomy_id
         ):
             raise MemoryStoreError("taxonomy_id is not a safe stable identifier")
@@ -2153,8 +2361,8 @@ class MemoryStore:
                 if replay is not None:
                     return replay
 
-                catalogue_raw = self.port.read_file(head, f"{MEMORY_ROOT}catalogue/current.json")
-                ledger_raw = self.port.read_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
+                catalogue_raw = self._read_port_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+                ledger_raw = self._read_port_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
                 if catalogue_raw is None or ledger_raw is None:
                     raise MemoryStoreError("memory catalogue or ledger is missing")
                 catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -2166,7 +2374,7 @@ class MemoryStore:
                 current_ref = self._taxonomy_ref(catalogue)
                 current_taxonomy = self._read_current_taxonomy(head, current_ref)
                 parent_ref = candidate.get("parent_taxonomy")
-                current_taxonomy_bytes = self.port.read_file(head, current_ref["path"])
+                current_taxonomy_bytes = self._read_port_file(head, current_ref["path"])
                 if current_taxonomy_bytes is None:
                     raise MemoryStoreError("current taxonomy snapshot is missing")
                 current_taxonomy_digest = content_digest(current_taxonomy_bytes)
@@ -2174,7 +2382,7 @@ class MemoryStore:
                     candidate.get("taxonomy_id") != current_ref["taxonomy_id"]
                     or version != current_ref["version"] + 1
                     or current_taxonomy.get("status") not in {"draft", "active"}
-                    or not isinstance(parent_ref, Mapping)
+                    or not issubclass(type(parent_ref), Mapping)
                     or parent_ref.get("taxonomy_id") != current_ref["taxonomy_id"]
                     or parent_ref.get("version") != current_ref["version"]
                     or parent_ref.get("sha256") != current_taxonomy_digest
@@ -2211,7 +2419,7 @@ class MemoryStore:
         """Activate exactly the current review snapshot with an explicit human approval."""
         if not _EVENT_ID_RE.fullmatch(event_id or ""):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
-        if actor_type != "user" or not isinstance(reviewer, str) or not reviewer.strip():
+        if actor_type != "user" or not issubclass(type(reviewer), str) or not reviewer.strip():
             raise ValueError("taxonomy activation requires an identified human reviewer")
         if actor_id is None:
             actor_id = reviewer
@@ -2238,8 +2446,8 @@ class MemoryStore:
             if replay is not None:
                 return replay
             try:
-                catalogue_raw = self.port.read_file(head, f"{MEMORY_ROOT}catalogue/current.json")
-                ledger_raw = self.port.read_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
+                catalogue_raw = self._read_port_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+                ledger_raw = self._read_port_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
                 if catalogue_raw is None or ledger_raw is None:
                     raise MemoryStoreError("memory catalogue or ledger is missing")
                 catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -2360,7 +2568,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an artifact manifest and immutable payload chunks atomically."""
-        if not isinstance(payload, bytes):
+        if not issubclass(type(payload), bytes):
             raise ValueError("artifact payload must be non-empty bytes")
         payload_size = bytes.__len__(payload)
         if payload_size == 0:
@@ -2382,10 +2590,10 @@ class MemoryStore:
                 ) from None
             raise
         payload_meta = artifact.get("payload")
-        if not isinstance(payload_meta, Mapping):
+        if not issubclass(type(payload_meta), Mapping):
             raise ValueError("artifact payload metadata must be an object")
         media_type = payload_meta.get("media_type")
-        if not isinstance(media_type, str) or not media_type:
+        if not issubclass(type(media_type), str) or not media_type:
             raise ValueError("artifact media_type is required")
 
         parts: list[dict[str, Any]] = []
@@ -2422,8 +2630,9 @@ class MemoryStore:
 
     @staticmethod
     def _parse_time(value: Any) -> datetime:
-        if not isinstance(value, str):
+        if not issubclass(type(value), str):
             raise ValueError("created_at must be an ISO 8601 timestamp")
+        value = str.__str__(value)
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
@@ -2446,14 +2655,14 @@ class MemoryStore:
         if assignment.get("state") not in {"confirmed", "rejected", "disputed"}:
             return
         digests = catalogue.get("facet_assignments")
-        if not isinstance(digests, list) or len(digests) > 5000:
+        if not issubclass(type(digests), list) or len(digests) > 5000:
             raise MemorySchemaError("facet review cannot resolve the bounded assignment catalogue")
         existing: list[Mapping[str, Any]] = []
         for digest in digests:
-            if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            if not issubclass(type(digest), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
                 raise MemorySchemaError("facet review catalogue contains an invalid assignment reference")
             object_path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
-            raw = self.port.read_file(head, object_path)
+            raw = self._read_port_file(head, object_path)
             if raw is None or content_digest(raw) != digest:
                 raise MemorySchemaError("facet review predecessor object is missing or inconsistent")
             previous = self._json_object(raw, "existing facet assignment")
@@ -2484,14 +2693,14 @@ class MemoryStore:
     ) -> None:
         """Validate stable entity revisions and relation endpoints at one exact head."""
         digests = catalogue.get("knowledge_records")
-        if not isinstance(digests, list) or len(digests) > 1000 or len(digests) != len(set(digests)):
+        if not issubclass(type(digests), list) or len(digests) > 1000 or len(digests) != len(set(digests)):
             raise MemorySchemaError("knowledge catalogue is invalid or exceeds the entity registry bound")
         existing: list[dict[str, Any]] = []
         for digest in digests:
-            if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            if not issubclass(type(digest), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
                 raise MemorySchemaError("knowledge catalogue contains an invalid object identity")
             object_path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
-            raw = self.port.read_file(head, object_path)
+            raw = self._read_port_file(head, object_path)
             if raw is None or content_digest(raw) != digest:
                 raise MemorySchemaError("knowledge catalogue references a missing or changed object")
             record = self._json_object(raw, "existing knowledge record")
@@ -2563,7 +2772,7 @@ class MemoryStore:
                 )
 
             for offset, entry in enumerate(page):
-                if not isinstance(entry, tuple) or len(entry) != 2:
+                if not issubclass(type(entry), tuple) or len(entry) != 2:
                     raise MemorySchemaError(
                         "candidate knowledge catalogue page contains a malformed reference"
                     )
@@ -2571,7 +2780,7 @@ class MemoryStore:
                 if (
                     type(sequence) is not int
                     or sequence != start + offset
-                    or not isinstance(digest, str)
+                    or not issubclass(type(digest), str)
                     or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
                 ):
                     raise MemorySchemaError(
@@ -2593,7 +2802,7 @@ class MemoryStore:
                 )
                 raw = read_exact(head, object_path)
                 if (
-                    not isinstance(raw, bytes)
+                    not issubclass(type(raw), bytes)
                     or not raw
                     or len(raw) > MAX_BLOB_BYTES
                     or content_digest(raw) != digest
@@ -2676,17 +2885,26 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
+        if not issubclass(type(record_kind), str):
+            raise ValueError("record_kind is invalid")
+        record_kind = str.__str__(record_kind)
         if record_kind not in _ID_FIELDS:
             raise ValueError("unsupported record_kind")
-        if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+        if not issubclass(type(event_id), str):
+            raise ValueError("event_id must be a stable 1-128 character idempotency key")
+        event_id = str.__str__(event_id)
+        if not _EVENT_ID_RE.fullmatch(event_id):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
         if (
-            actor_type not in {"user", "assistant", "system", "tool"}
-            or not isinstance(actor_id, str)
-            or not actor_id
+            not issubclass(type(actor_type), str)
+            or not issubclass(type(actor_id), str)
         ):
             raise ValueError("actor identity is invalid")
-        if not isinstance(record, Mapping):
+        actor_type = str.__str__(actor_type)
+        actor_id = str.__str__(actor_id)
+        if actor_type not in {"user", "assistant", "system", "tool"} or not actor_id:
+            raise ValueError("actor identity is invalid")
+        if not issubclass(type(record), Mapping):
             raise ValueError("record must be a mapping")
         try:
             record = _copy_bounded_json_value(
@@ -2698,8 +2916,14 @@ class MemoryStore:
             if "configured JSON UTF-8 byte limit" in str(exc):
                 raise MemoryStoreError("record exceeds the single-object size limit") from None
             raise
-        if not isinstance(target_type, str) or not target_type:
+        if not issubclass(type(target_type), str):
             raise ValueError("target_type is required")
+        target_type = str.__str__(target_type)
+        if not target_type:
+            raise ValueError("target_type is required")
+        if not issubclass(type(created_at), str):
+            raise ValueError("created_at must be an ISO 8601 timestamp")
+        created_at = str.__str__(created_at)
         timestamp = self._parse_time(created_at)
         id_field, schema_name, catalogue_key, default_event_type = _ID_FIELDS[record_kind]
         if record_kind == "facet_assignment":
@@ -2713,7 +2937,7 @@ class MemoryStore:
             or any(
                 item.get("entry_type") == "decision"
                 for item in (record.get("entries") or [])
-                if isinstance(item, dict)
+                if issubclass(type(item), dict)
             )
         ):
             event_type = "decision_recorded"
@@ -2734,11 +2958,11 @@ class MemoryStore:
             oversized_chunk_message="artifact chunks must be non-empty bounded byte strings",
         )
         for extra_path, extra_payload in extra_objects.items():
-            if not isinstance(extra_path, str) or not re.fullmatch(
+            if not issubclass(type(extra_path), str) or not re.fullmatch(
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin", extra_path
             ):
                 raise ValueError("additional objects are restricted to content-addressed memory chunks")
-            if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
+            if not issubclass(type(extra_payload), bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
                 raise ValueError("artifact chunks must be non-empty bounded byte strings")
             chunk_namespace = (
                 "interactions"
@@ -2753,7 +2977,7 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
-            prior_event = self.port.read_file(head, event_path)
+            prior_event = self._read_port_file(head, event_path)
             if prior_event is not None:
                 event = self._json_object(prior_event, "existing event")
                 if (
@@ -2775,11 +2999,11 @@ class MemoryStore:
                     or event.get("metadata") != {"record_kind": record_kind}
                 ):
                     raise IdempotencyConflict("event_id already belongs to a different payload or event metadata")
-                observed_object = self.port.read_file(head, object_path)
+                observed_object = self._read_port_file(head, object_path)
                 if observed_object != object_bytes:
                     raise MemoryStoreError("idempotent event points to a missing or inconsistent object")
                 for extra_path, extra_payload in extra_objects.items():
-                    if self.port.read_file(head, extra_path) != extra_payload:
+                    if self._read_port_file(head, extra_path) != extra_payload:
                         raise MemoryStoreError("idempotent artifact event points to a missing or inconsistent chunk")
                 return AppendResult(
                     branch=MEMORY_BRANCH,
@@ -2802,14 +3026,14 @@ class MemoryStore:
                 supplied,
             )
             for extra_path, extra_payload in extra_objects.items():
-                observed_extra = self.port.read_file(head, extra_path)
+                observed_extra = self._read_port_file(head, extra_path)
                 if observed_extra is not None and observed_extra != extra_payload:
                     raise MemoryStoreError("content-addressed artifact chunk collision")
 
             catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
             ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
-            catalogue_raw = self.port.read_file(head, catalogue_path)
-            ledger_raw = self.port.read_file(head, ledger_path)
+            catalogue_raw = self._read_port_file(head, catalogue_path)
+            ledger_raw = self._read_port_file(head, ledger_path)
             if catalogue_raw is None or ledger_raw is None:
                 raise MemoryStoreError("memory catalogue or event head is missing")
             catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -2822,7 +3046,7 @@ class MemoryStore:
                 raise MemoryStoreError("catalogue branch/root identity mismatch")
             if catalogue.get("generation") != ledger.get("sequence"):
                 raise MemoryStoreError("catalogue generation and event sequence diverged")
-            if catalogue_key not in catalogue or not isinstance(catalogue[catalogue_key], list):
+            if catalogue_key not in catalogue or not issubclass(type(catalogue[catalogue_key]), list):
                 raise MemoryStoreError(f"catalogue does not support {record_kind}")
             if record_kind == "facet_assignment":
                 self._validate_facet_assignment_review_append(
@@ -2836,7 +3060,7 @@ class MemoryStore:
             if record_kind == "knowledge_record" and supplied.get("record_kind") in {"entity", "relation"}:
                 self._validate_entity_registry_append(head, catalogue, supplied)
 
-            existing_object = self.port.read_file(head, object_path)
+            existing_object = self._read_port_file(head, object_path)
             if existing_object is not None and existing_object != object_bytes:
                 raise MemoryStoreError("content-addressed object path collision")
 
@@ -2906,6 +3130,7 @@ class MemoryStore:
         raise BranchConflict("memory branch changed during each bounded write attempt")
 
 
+    @_snapshot_candidate_memory_store_port
     def append_record_v2(
         self,
         record: Mapping[str, Any],
@@ -2926,20 +3151,28 @@ class MemoryStore:
         catalogue pages. Candidate facet assignments use taxonomy checks and
         a bounded lineage sidecar. The live v1 Store/Auditor path is unchanged.
         """
+        if not issubclass(type(record_kind), str):
+            raise ValueError("record_kind is invalid")
+        record_kind = str.__str__(record_kind)
         if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact", "facet_assignment"}:
             raise ValueError(
                 "v2 writer supports knowledge_record, interaction_record, computation_artifact, and facet_assignment only"
             )
-        if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+        if not issubclass(type(event_id), str):
+            raise ValueError("event_id must be a stable 1-128 character idempotency key")
+        event_id = str.__str__(event_id)
+        if not _EVENT_ID_RE.fullmatch(event_id):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
         if (
-            not isinstance(actor_type, str)
-            or actor_type not in {"user", "assistant", "system", "tool"}
-            or not isinstance(actor_id, str)
-            or not actor_id
+            not issubclass(type(actor_type), str)
+            or not issubclass(type(actor_id), str)
         ):
             raise ValueError("actor identity is invalid")
-        if not isinstance(record, Mapping):
+        actor_type = str.__str__(actor_type)
+        actor_id = str.__str__(actor_id)
+        if actor_type not in {"user", "assistant", "system", "tool"} or not actor_id:
+            raise ValueError("actor identity is invalid")
+        if not issubclass(type(record), Mapping):
             raise ValueError("record must be a mapping")
         try:
             record = _copy_bounded_json_value(
@@ -2951,7 +3184,10 @@ class MemoryStore:
             if "configured JSON UTF-8 byte limit" in str(exc):
                 raise MemoryStoreError("record exceeds the single-object size limit") from None
             raise
-        if not isinstance(target_type, str) or not target_type:
+        if not issubclass(type(target_type), str):
+            raise ValueError("target_type is required")
+        target_type = str.__str__(target_type)
+        if not target_type:
             raise ValueError("target_type is required")
         expected_target_type = {
             "interaction_record": "interaction",
@@ -2963,8 +3199,9 @@ class MemoryStore:
         if record_kind == "knowledge_record" and record.get("record_kind") in {"entity", "relation"}:
             if target_type != record.get("record_kind"):
                 raise ValueError("entity/relation knowledge events require a matching target_type")
-        if not isinstance(created_at, str):
+        if not issubclass(type(created_at), str):
             raise ValueError("created_at must be an ISO-8601 string")
+        created_at = str.__str__(created_at)
 
         self._parse_time(created_at)
         id_field, schema_name, catalogue_key, default_event_type = _ID_FIELDS[record_kind]
@@ -2973,7 +3210,7 @@ class MemoryStore:
             or any(
                 item.get("entry_type") == "decision"
                 for item in (record.get("entries") or [])
-                if isinstance(item, dict)
+                if issubclass(type(item), dict)
             )
         ):
             event_type = "decision_recorded"
@@ -2989,19 +3226,19 @@ class MemoryStore:
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
-        if additional_objects is not None and not isinstance(additional_objects, Mapping):
+        if additional_objects is not None and not issubclass(type(additional_objects), Mapping):
             raise ValueError("additional_objects must be a path-to-bytes mapping")
         extra_objects = _copy_bounded_additional_objects(
             additional_objects,
             oversized_chunk_message="artifact chunks must be non-empty bounded byte strings",
         )
         for extra_path, extra_payload in extra_objects.items():
-            if not isinstance(extra_path, str) or not re.fullmatch(
+            if not issubclass(type(extra_path), str) or not re.fullmatch(
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin",
                 extra_path,
             ):
                 raise ValueError("additional objects are restricted to content-addressed memory chunks")
-            if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
+            if not issubclass(type(extra_payload), bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
                 raise ValueError("artifact chunks must be non-empty bounded byte strings")
             chunk_namespace = (
                 "interactions"
@@ -3015,11 +3252,9 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         def read_exact(head: str, path: str) -> bytes | None:
-            budgeted_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
-            )
+            # Use the exact reader captured before the optimistic write loop;
+            # never re-resolve a dynamic adapter descriptor for individual paths.
+            budgeted_reader = budgeted_file_reader
             if index_tree_get_budget is not None or index_api_get_budget is not None:
                 if (
                     type(index_tree_get_budget) is not GitTreeRequestBudget
@@ -3031,20 +3266,27 @@ class MemoryStore:
                         "candidate exact-path reads require the exact linked Tree/API budget pair and budget-aware reader"
                     )
                 try:
-                    return budgeted_reader(
-                        head,
-                        path,
-                        tree_get_budget=index_tree_get_budget,
-                        request_budget=index_api_get_budget,
+                    return self._require_exact_adapter_bytes(
+                        budgeted_reader(
+                            head,
+                            path,
+                            tree_get_budget=index_tree_get_budget,
+                            request_budget=index_api_get_budget,
+                        )
                     )
                 except Exception:
                     raise MemoryStoreError(
                         "candidate exact-path read exceeded the shared index GET budget or could not be read"
                     ) from None
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-            if callable(streaming_reader):
-                return streaming_reader(head, path)
-            return self.port.read_file(head, path)
+            if callable(streaming_file_reader):
+                try:
+                    raw = streaming_file_reader(head, path)
+                except Exception:
+                    raise MemoryStoreError(
+                        "GitData adapter streaming exact-path read failed"
+                    ) from None
+                return self._require_exact_adapter_bytes(raw)
+            return self._read_port_file(head, path)
 
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
@@ -3053,14 +3295,14 @@ class MemoryStore:
                 manifest = supplied.get("transcript_payload")
                 if manifest is not None:
                     if (
-                        not isinstance(manifest, Mapping)
+                        not issubclass(type(manifest), Mapping)
                         or set(manifest) != {"media_type", "sha256", "byte_size", "parts"}
                         or manifest.get("media_type") != "application/vnd.sfra.interaction-entries+json"
-                        or not isinstance(manifest.get("sha256"), str)
+                        or not issubclass(type(manifest.get("sha256")), str)
                         or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", manifest["sha256"])
                         or type(manifest.get("byte_size")) is not int
                         or not 1 <= manifest["byte_size"] <= _MAX_ARTIFACT_BYTES
-                        or not isinstance(manifest.get("parts"), list)
+                        or not issubclass(type(manifest.get("parts")), list)
                         or not manifest["parts"]
                         or supplied.get("entries") != []
                     ):
@@ -3068,9 +3310,9 @@ class MemoryStore:
                     chunks: list[bytes] = []
                     for part in manifest["parts"]:
                         if (
-                            not isinstance(part, Mapping)
+                            not issubclass(type(part), Mapping)
                             or set(part) != {"path", "sha256", "byte_size"}
-                            or not isinstance(part.get("sha256"), str)
+                            or not issubclass(type(part.get("sha256")), str)
                             or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", part["sha256"])
                             or type(part.get("byte_size")) is not int
                             or not 1 <= part["byte_size"] <= MAX_BLOB_BYTES
@@ -3086,7 +3328,7 @@ class MemoryStore:
                         if chunk is None:
                             chunk = read_exact(head, expected_path)
                         if (
-                            not isinstance(chunk, bytes)
+                            type(chunk) is not bytes
                             or len(chunk) != part["byte_size"]
                             or content_digest(chunk) != part["sha256"]
                         ):
@@ -3101,24 +3343,24 @@ class MemoryStore:
             elif record_kind == "computation_artifact":
                 manifest = supplied.get("payload")
                 if (
-                    not isinstance(manifest, Mapping)
+                    not issubclass(type(manifest), Mapping)
                     or set(manifest) != {"media_type", "sha256", "byte_size", "parts"}
-                    or not isinstance(manifest.get("media_type"), str)
+                    or not issubclass(type(manifest.get("media_type")), str)
                     or not manifest["media_type"]
-                    or not isinstance(manifest.get("sha256"), str)
+                    or not issubclass(type(manifest.get("sha256")), str)
                     or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", manifest["sha256"])
                     or type(manifest.get("byte_size")) is not int
                     or not 1 <= manifest["byte_size"] <= _MAX_ARTIFACT_BYTES
-                    or not isinstance(manifest.get("parts"), list)
+                    or not issubclass(type(manifest.get("parts")), list)
                     or not manifest["parts"]
                 ):
                     raise MemoryStoreError("computation artifact payload manifest is malformed")
                 chunks = []
                 for part in manifest["parts"]:
                     if (
-                        not isinstance(part, Mapping)
+                        not issubclass(type(part), Mapping)
                         or set(part) != {"path", "sha256", "byte_size"}
-                        or not isinstance(part.get("sha256"), str)
+                        or not issubclass(type(part.get("sha256")), str)
                         or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", part["sha256"])
                         or type(part.get("byte_size")) is not int
                         or not 1 <= part["byte_size"] <= MAX_BLOB_BYTES
@@ -3134,7 +3376,7 @@ class MemoryStore:
                     if chunk is None:
                         chunk = read_exact(head, expected_path)
                     if (
-                        not isinstance(chunk, bytes)
+                        type(chunk) is not bytes
                         or len(chunk) != part["byte_size"]
                         or content_digest(chunk) != part["sha256"]
                     ):
@@ -3165,19 +3407,95 @@ class MemoryStore:
         # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
         # reads. Reuse one pair across all exact-path reads and fast-forward
         # retries so one append cannot reset its read ceiling by retrying.
-        budgeted_file_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
+        marker_values: list[object] = []
+        marker_lookup_failed = False
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                marker_values.append(getattr(self.port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+
+        marker_values_invalid = any(
+            value is not None and type(value) is not bool
+            for value in marker_values
         )
-        network_backed = (
-            isinstance(self.port, GitHubGitDataPort)
-            or any(
-                getattr(self.port, marker, False) is True
-                for marker in ("network_backed", "is_network_backed")
+        known_network_backed = (
+            issubclass(type(self.port), GitHubGitDataPort)
+            or marker_lookup_failed
+            or marker_values_invalid
+            or any(value is True for value in marker_values)
+        )
+        explicitly_local = (
+            not known_network_backed
+            and any(value is False for value in marker_values)
+        )
+        capability_lookup_failed = False
+
+        def capture_network_capability(name: str) -> Any:
+            nonlocal capability_lookup_failed
+            try:
+                return getattr(self.port, name, None)
+            except Exception:
+                capability_lookup_failed = True
+                return None
+
+        if explicitly_local:
+            # Do not touch optional REST/Tree capabilities on an adapter that
+            # has explicitly opted into the trusted local path.
+            budgeted_file_reader = None
+            branch_head_reader = None
+            iter_entries_reader = None
+            blob_entry_reader = None
+            network_backed = False
+        elif known_network_backed:
+            # A positive, malformed or unreadable network marker (or the
+            # concrete GitHub port type) already decides classification.
+            # Candidate V2 appends never enumerate physical file entries, so
+            # do not resolve those optional inventory getters at all.
+            budgeted_file_reader = capture_network_capability(
+                "read_file_streaming_with_budget"
             )
-            or callable(getattr(self.port, "branch_head_with_budget", None))
-        )
+            branch_head_reader = capture_network_capability(
+                "branch_head_with_budget"
+            )
+            iter_entries_reader = None
+            blob_entry_reader = None
+            network_backed = True
+        else:
+            # An unmarked adapter needs every GitData signal to be classified
+            # fail-closed. Capture each descriptor once; a lookup failure is
+            # treated as network-backed by the capability_lookup_failed flag.
+            budgeted_file_reader = capture_network_capability(
+                "read_file_streaming_with_budget"
+            )
+            branch_head_reader = capture_network_capability(
+                "branch_head_with_budget"
+            )
+            iter_entries_reader = capture_network_capability("iter_file_entries")
+            blob_entry_reader = capture_network_capability("read_blob_entry")
+            network_backed = (
+                capability_lookup_failed
+                or any(
+                    callable(capability)
+                    for capability in (
+                        budgeted_file_reader,
+                        branch_head_reader,
+                        iter_entries_reader,
+                        blob_entry_reader,
+                    )
+                )
+            )
+
+        if network_backed:
+            streaming_file_reader = None
+        else:
+            try:
+                streaming_file_reader = self._read_port_capability(
+                    "read_file_streaming"
+                )
+            except MemoryStoreError:
+                streaming_file_reader = None
         if network_backed and not callable(budgeted_file_reader):
             raise MemoryStoreError(
                 "network-backed candidate index reads require read_file_streaming_with_budget()"
@@ -3198,26 +3516,26 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             if index_api_get_budget is not None:
-                budgeted_branch_head = getattr(
-                    self.port,
-                    "branch_head_with_budget",
-                    None,
-                )
+                budgeted_branch_head = branch_head_reader
                 if not callable(budgeted_branch_head):
                     raise MemoryStoreError(
                         "budgeted candidate index reads require branch_head_with_budget()"
                     )
                 try:
-                    head = budgeted_branch_head(
-                        MEMORY_BRANCH,
-                        request_budget=index_api_get_budget,
+                    head = self._require_exact_branch_head(
+                        budgeted_branch_head(
+                            MEMORY_BRANCH,
+                            request_budget=index_api_get_budget,
+                        )
                     )
                 except Exception:
                     raise MemoryStoreError(
                         "candidate memory branch head could not be read within the shared GET budget"
                     ) from None
             else:
-                head = self.port.branch_head(MEMORY_BRANCH)
+                head = self._require_exact_branch_head(
+                    self.port.branch_head(MEMORY_BRANCH)
+                )
             self._schema_validate(
                 head,
                 schema_name,
@@ -3238,7 +3556,7 @@ class MemoryStore:
             catalogue = self._json_object(catalogue_raw, "catalogue")
             try:
                 canonical_catalogue_raw = canonical_json_bytes(catalogue)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 raise MemoryStoreError("candidate v2 catalogue is not canonical JSON") from None
             if canonical_catalogue_raw != catalogue_raw:
                 raise MemoryStoreError("candidate v2 catalogue is not canonical JSON")
@@ -3254,7 +3572,15 @@ class MemoryStore:
                 schema = json.loads(schema_path.read_text(encoding="utf-8"))
                 Draft202012Validator.check_schema(schema)
                 Draft202012Validator(schema, format_checker=FormatChecker()).validate(catalogue)
-            except (OSError, json.JSONDecodeError, SchemaError, ValidationError, TypeError, ValueError) as exc:
+            except (
+                OSError,
+                json.JSONDecodeError,
+                SchemaError,
+                ValidationError,
+                TypeError,
+                ValueError,
+                RecursionError,
+            ) as exc:
                 raise MemorySchemaError(
                     f"catalogue failed validation against catalogue-v2.schema.json: {type(exc).__name__}"
                 ) from None
@@ -3265,7 +3591,7 @@ class MemoryStore:
                 raise MemoryStoreError("catalogue generation is invalid")
 
             indexes = catalogue.get("catalogue_indexes")
-            if not isinstance(indexes, Mapping) or set(indexes) != family_names:
+            if not issubclass(type(indexes), Mapping) or set(indexes) != family_names:
                 raise MemoryStoreError("v2 catalogue index roots are missing or malformed")
 
             # Parse all four immutable root descriptors without opening a
@@ -3278,7 +3604,7 @@ class MemoryStore:
             for family in sorted(family_names):
                 family_pointer = indexes.get(family)
                 if (
-                    not isinstance(family_pointer, Mapping)
+                    not issubclass(type(family_pointer), Mapping)
                     or set(family_pointer) != {"count", "path", "sha256"}
                 ):
                     raise MemoryStoreError(
@@ -3442,7 +3768,7 @@ class MemoryStore:
                 else None
             )
             if (
-                not isinstance(legacy_head, Mapping)
+                not issubclass(type(legacy_head), Mapping)
                 or set(legacy_head) != {
                     "event_id",
                     "event_sha256",
@@ -3519,20 +3845,20 @@ class MemoryStore:
                     or (
                         not empty_event_ledger
                         and (
-                            not isinstance(event_id_digest, str)
+                            not issubclass(type(event_id_digest), str)
                             or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", event_id_digest)
-                            or not isinstance(event_sha, str)
+                            or not issubclass(type(event_sha), str)
                             or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", event_sha)
                         )
                     )
                     or (
                         previous_event_sha is not None
                         and (
-                            not isinstance(previous_event_sha, str)
+                            not issubclass(type(previous_event_sha), str)
                             or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_event_sha)
                         )
                     )
-                    or not isinstance(root_sha, str)
+                    or not issubclass(type(root_sha), str)
                     or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", root_sha)
                     or event_ledger_head.get("root_path") != event_ledger_root_path(root_sha)
                     or canonical_json_bytes(event_ledger_head) != event_ledger_head_raw
@@ -3562,7 +3888,7 @@ class MemoryStore:
                     else:
                         tail_event_bytes = read_exact(head, event_record_path(event_sha))
                         if (
-                            not isinstance(tail_event_bytes, bytes)
+                            type(tail_event_bytes) is not bytes
                             or content_digest(tail_event_bytes) != event_sha
                         ):
                             raise MemoryStoreError("current event ledger references a missing or corrupt tail event")
@@ -3575,14 +3901,14 @@ class MemoryStore:
                             or tail_event.get("schema_version") != 1
                             or type(tail_event.get("sequence")) is not int
                             or tail_event.get("sequence") != event_count
-                            or not isinstance(tail_event_id, str)
+                            or not issubclass(type(tail_event_id), str)
                             or event_id_key(tail_event_id) != event_id_digest
                             or tail_event.get("previous_event_sha256") != previous_event_sha
                         ):
                             raise MemoryStoreError("v2 event-ledger tail event does not match HEAD")
                         event_pair.verify_event(tail_event_id, event_sha, event_count)
                         if (
-                            not isinstance(catalogue_event_head, Mapping)
+                            not issubclass(type(catalogue_event_head), Mapping)
                             or set(catalogue_event_head) != {"event_id", "event_sha256", "sequence"}
                             or catalogue_event_head.get("sequence") != event_count
                             or catalogue_event_head.get("event_id") != tail_event_id
@@ -3619,8 +3945,8 @@ class MemoryStore:
                     head,
                     root_bytes,
                     read_path_streaming=(
-                        callable(getattr(self.port, "read_file_streaming", None))
-                        or callable(getattr(self.port, "read_file_streaming_with_budget", None))
+                        callable(streaming_file_reader)
+                        or callable(budgeted_file_reader)
                     ),
                     tree_get_budget=index_tree_get_budget,
                     request_budget=index_api_get_budget,
@@ -3677,7 +4003,7 @@ class MemoryStore:
             if prior_event_sha is not None:
                 prior_event_bytes = read_exact(head, event_record_path(prior_event_sha))
                 if (
-                    not isinstance(prior_event_bytes, bytes)
+                    type(prior_event_bytes) is not bytes
                     or content_digest(prior_event_bytes) != prior_event_sha
                 ):
                     raise MemoryStoreError("idempotent event record is missing or corrupt")
@@ -3711,7 +4037,7 @@ class MemoryStore:
                         raise MemoryStoreError("idempotent event points to a missing or inconsistent chunk")
                 validate_payload_chunks(head)
                 try:
-                    if record_kind == "interaction_record" and isinstance(supplied.get("transcript_payload"), Mapping):
+                    if record_kind == "interaction_record" and issubclass(type(supplied.get("transcript_payload")), Mapping):
                         for part in supplied["transcript_payload"]["parts"]:
                             event_pair.verify_payload_chunk("interactions", part["sha256"])
                     elif record_kind == "computation_artifact":
@@ -3810,7 +4136,7 @@ class MemoryStore:
                 raise MemoryStoreError("new event unexpectedly resolved as an idempotent replay")
 
             try:
-                if record_kind == "interaction_record" and isinstance(supplied.get("transcript_payload"), Mapping):
+                if record_kind == "interaction_record" and issubclass(type(supplied.get("transcript_payload")), Mapping):
                     for part in supplied["transcript_payload"]["parts"]:
                         event_pair.verify_payload_chunk("interactions", part["sha256"])
                 elif record_kind == "computation_artifact":
@@ -3918,7 +4244,7 @@ class MemoryStore:
                 maximum_bytes_error="interaction transcript exceeds the configured total size limit",
             )
         except (RecursionError, ValueError) as exc:
-            if isinstance(exc, ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
+            if issubclass(type(exc), ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
                 raise MemoryStoreError(
                     "interaction transcript exceeds the configured total size limit"
                 ) from None
@@ -3971,7 +4297,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a computation artifact and its chunks atomically in v2."""
-        if not isinstance(payload, bytes):
+        if not issubclass(type(payload), bytes):
             raise ValueError("artifact payload must be non-empty bytes")
         payload_size = bytes.__len__(payload)
         if payload_size == 0:
@@ -3992,10 +4318,10 @@ class MemoryStore:
                 ) from None
             raise
         payload_meta = artifact.get("payload")
-        if not isinstance(payload_meta, Mapping):
+        if not issubclass(type(payload_meta), Mapping):
             raise ValueError("artifact payload metadata must be an object")
         media_type = payload_meta.get("media_type")
-        if not isinstance(media_type, str) or not media_type:
+        if not issubclass(type(media_type), str) or not media_type:
             raise ValueError("artifact media_type is required")
 
         parts: list[dict[str, Any]] = []
@@ -4095,7 +4421,7 @@ class MemoryStore:
                 maximum_bytes_error="interaction transcript exceeds the configured total size limit",
             )
         except (RecursionError, ValueError) as exc:
-            if isinstance(exc, ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
+            if issubclass(type(exc), ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
                 raise MemoryStoreError(
                     "interaction transcript exceeds the configured total size limit"
                 ) from None
@@ -4136,7 +4462,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a candidate V3 computation artifact and its payload chunks."""
-        if not isinstance(payload, bytes):
+        if not issubclass(type(payload), bytes):
             raise ValueError("artifact payload must be non-empty bytes")
         payload_size = bytes.__len__(payload)
         if payload_size == 0:
@@ -4158,10 +4484,10 @@ class MemoryStore:
                 ) from None
             raise
         payload_metadata = artifact.get("payload")
-        if not isinstance(payload_metadata, Mapping):
+        if not issubclass(type(payload_metadata), Mapping):
             raise ValueError("artifact payload metadata must be an object")
         media_type = payload_metadata.get("media_type")
-        if not isinstance(media_type, str) or not media_type.strip():
+        if not issubclass(type(media_type), str) or not media_type.strip():
             raise ValueError("artifact media_type is required")
 
         manifest, additional_objects = _build_candidate_v3_payload_manifest(

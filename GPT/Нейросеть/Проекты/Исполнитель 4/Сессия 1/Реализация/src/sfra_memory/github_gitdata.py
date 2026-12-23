@@ -115,6 +115,30 @@ def _rate_limit_backoff_guidance(error: HTTPError) -> str:
     )
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("GitHub response JSON contains duplicate object keys")
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_json_constant(token: str) -> None:
+    raise ValueError(
+        f"GitHub response JSON contains a non-standard numeric constant: {token}"
+    )
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            "GitHub response JSON contains a non-finite floating-point number"
+        )
+    return value
+
+
 class GitDataError(RuntimeError):
     """A GitHub Git-data operation failed safely."""
 
@@ -605,9 +629,16 @@ class GitHubGitDataPort:
         if not raw and method == "DELETE":
             return {}
         try:
-            value = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise GitDataError("GitHub returned an invalid JSON response") from None
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_non_finite_json_constant,
+                parse_float=_parse_finite_json_float,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise GitDataError(
+                "GitHub returned an invalid JSON response or exceeded parser bounds"
+            ) from None
         if not _safe_isinstance(value, dict):
             raise GitDataError("GitHub returned an unexpected response shape")
         return value
@@ -654,9 +685,16 @@ class GitHubGitDataPort:
         except (URLError, TimeoutError, OSError):
             raise GitDataError("GitHub GraphQL request failed or timed out") from None
         try:
-            value = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise GitDataError("GitHub returned an invalid GraphQL response") from None
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_non_finite_json_constant,
+                parse_float=_parse_finite_json_float,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise GitDataError(
+                "GitHub returned an invalid GraphQL response or exceeded parser bounds"
+            ) from None
         if not _safe_isinstance(value, dict):
             raise GitDataError("GitHub returned an unexpected GraphQL response shape")
         errors = value.get("errors")
@@ -2216,36 +2254,62 @@ class GitHubGitDataPort:
         return dict(sorted(changes.items()))
 
 
-def is_network_backed_gitdata_port(port: object) -> bool:
+def is_network_backed_gitdata_port(
+    port: object,
+    *,
+    marker_values: tuple[object, ...] | None = None,
+    capability_values: tuple[object, ...] | None = None,
+    marker_lookup_failed: bool = False,
+    capability_lookup_failed: bool = False,
+) -> bool:
     """Fail closed for network-capable ports unless a local adapter opts out.
 
-    An explicit ``network_backed=False`` declaration is reserved for trusted
-    in-memory/test adapters. Real GitHub ports and explicit true markers always
-    win. Unmarked ports exposing budget-aware network capabilities are treated
-    as network-backed so callers cannot bypass shared request budgets merely
-    by omitting a marker.
+    Callers that already captured dynamic descriptors pass their snapshots here,
+    avoiding a second getter invocation during classification. Explicit local
+    markers are checked before network-only capabilities and remain a trusted
+    opt-out when no budgets are requested.
     """
-    if isinstance(port, GitHubGitDataPort):
+    if issubclass(type(port), GitHubGitDataPort):
         return True
 
-    marker_values: list[object] = []
-    for marker in ("network_backed", "is_network_backed"):
-        try:
-            marker_values.append(getattr(port, marker, None))
-        except Exception:
-            # An unreadable marker cannot be used to claim a port is local.
-            return True
+    if marker_values is None:
+        captured_markers: list[object] = []
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                captured_markers.append(getattr(port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+        marker_values = tuple(captured_markers)
 
+    if marker_lookup_failed:
+        return True
+    if type(marker_values) is not tuple or len(marker_values) != 2:
+        return True
+    # A local opt-out is valid only when every supplied marker is an exact
+    # boolean. Malformed declarations must not weaken the network GET budget.
+    if any(value is not None and type(value) is not bool for value in marker_values):
+        return True
     if any(value is True for value in marker_values):
         return True
     if any(value is False for value in marker_values):
         return False
 
-    for capability in ("read_file_streaming_with_budget", "branch_head_with_budget"):
-        try:
-            if callable(getattr(port, capability, None)):
-                return True
-        except Exception:
-            # An unreadable capability is ambiguous; retain the fail-closed rule.
-            return True
-    return False
+    if capability_values is None:
+        captured_capabilities: list[object] = []
+        for capability in (
+            "read_file_streaming_with_budget",
+            "branch_head_with_budget",
+            "iter_file_entries",
+            "read_blob_entry",
+        ):
+            try:
+                captured_capabilities.append(getattr(port, capability, None))
+            except Exception:
+                capability_lookup_failed = True
+                break
+        capability_values = tuple(captured_capabilities)
+
+    if capability_lookup_failed:
+        return True
+    return any(callable(capability) for capability in capability_values)

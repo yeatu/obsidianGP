@@ -1039,6 +1039,10 @@ def test_v3_store_rejects_a_populated_v2_event_ledger_without_migration():
 
 def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
@@ -2320,6 +2324,10 @@ def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomica
     }
 
     class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
         def __len__(self):
             raise AssertionError("bytes subclass length override must not be invoked")
 
@@ -3402,3 +3410,175 @@ def test_v3_store_rejects_branch_budget_only_adapter_before_any_reads() -> None:
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+
+
+@pytest.mark.parametrize("read_mode", ["direct", "streaming", "budgeted"])
+def test_v3_exact_path_reader_rejects_hostile_bytes_from_all_read_modes(
+    read_mode: str,
+) -> None:
+    class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port = _candidate_port()
+    hostile = HostileBytes(b"x")
+    kwargs = {}
+
+    if read_mode == "direct":
+        port.read_file = lambda _commit_sha, _path: hostile
+    elif read_mode == "streaming":
+        port.read_file_streaming = lambda _commit_sha, _path: hostile
+    else:
+        def hostile_budgeted_read(
+            _commit_sha,
+            _path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            return hostile
+
+        port.read_file_streaming_with_budget = hostile_budgeted_read
+        api_budget = GitHubGetRequestBudget(
+            limit=8,
+            purpose="hostile exact-byte V3 budgeted read regression",
+        )
+        tree_budget = GitTreeRequestBudget(
+            limit=8,
+            purpose="hostile exact-byte V3 budgeted read regression",
+            parent=api_budget,
+        )
+        kwargs = {
+            "tree_get_budget": tree_budget,
+            "request_budget": api_budget,
+        }
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 exact-path read did not return exact bytes",
+    ):
+        v3_store_module._read_exact(
+            MemoryStore(port),
+            HEAD_1,
+            v3_store_module._CATALOGUE_PATH,
+            **kwargs,
+        )
+
+
+def test_v3_exact_path_reader_skips_unused_budgeted_getter_for_explicit_local_port() -> None:
+    class ExplicitLocalPortWithUnavailableBudgetReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_calls.append((commit_sha, exact_path))
+            return b"{}"
+
+    port = ExplicitLocalPortWithUnavailableBudgetReader()
+    raw = v3_store_module._read_exact(
+        MemoryStore(port),
+        HEAD_1,
+        v3_store_module._CATALOGUE_PATH,
+    )
+
+    assert raw == b"{}"
+    assert port.budgeted_reader_getter_reads == 0
+    assert port.read_calls == [(HEAD_1, v3_store_module._CATALOGUE_PATH)]
+
+
+
+def test_v3_empty_ledger_inventory_classifies_from_captured_one_shot_iterator() -> None:
+    delegate = _candidate_port()
+
+    class OneShotIteratorPort:
+        def __init__(self) -> None:
+            self.iterator_lookups = 0
+            self.iterator_calls = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "iter_file_entries":
+                self.iterator_lookups += 1
+                if self.iterator_lookups == 1:
+                    def iterate(*args, **kwargs):
+                        self.iterator_calls.append((args, kwargs))
+                        return []
+                    return iterate
+                return None
+            if name in {
+                "read_file_streaming_with_budget",
+                "branch_head_with_budget",
+                "read_blob_entry",
+            }:
+                return None
+            return getattr(delegate, name)
+
+    port = OneShotIteratorPort()
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed empty EventLedger namespace inventory requires the shared Tree/API GET budget pair",
+    ):
+        v3_store_module._verify_empty_ledger_namespace_inventory(
+            MemoryStore(port),
+            HEAD_1,
+            None,
+            None,
+        )
+
+    assert port.iterator_lookups == 1
+    assert port.iterator_calls == []
+
+
+def test_v3_writer_reuses_one_shot_branch_head_capability_snapshot() -> None:
+    delegate = _candidate_port()
+    original_head = delegate.head
+
+    class OneShotBranchHeadPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.branch_head_lookups = 0
+
+        def __getattr__(self, name):
+            if name == "branch_head_with_budget":
+                self.branch_head_lookups += 1
+                if self.branch_head_lookups == 1:
+                    return delegate.branch_head_with_budget
+                return None
+            return getattr(delegate, name)
+
+    port = OneShotBranchHeadPort()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-one-shot-branch-head", sample_interaction(), {})
+    )
+
+    assert result.event_id == "store-v3-one-shot-branch-head"
+    assert port.branch_head_lookups >= 1
+    assert delegate.budgeted_branch_head_reads
+    assert delegate.commits == 1
+    assert delegate.head != original_head
+

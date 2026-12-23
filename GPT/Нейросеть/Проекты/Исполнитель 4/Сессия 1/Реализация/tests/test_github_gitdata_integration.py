@@ -339,6 +339,51 @@ def make_port(monkeypatch, fake):
     )
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(
+            b'{"value":1,"value":1}',
+            id="duplicate-json-key",
+        ),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+@pytest.mark.parametrize("transport", ["rest", "graphql"])
+def test_gitdata_response_parser_rejects_ambiguous_and_over_limit_json(
+    monkeypatch,
+    raw: bytes,
+    transport: str,
+) -> None:
+    fake = FakeGitHubApi()
+    response = FakeResponse({})
+    response.raw = raw
+    monkeypatch.setattr(fake, "urlopen", lambda _request, timeout: response)
+    port = make_port(monkeypatch, fake)
+
+    expected_message = (
+        "GitHub returned an invalid GraphQL response or exceeded parser bounds"
+        if transport == "graphql"
+        else "GitHub returned an invalid JSON response or exceeded parser bounds"
+    )
+    with pytest.raises(GitDataError, match=expected_message):
+        if transport == "graphql":
+            port._graphql_request("query Synthetic { viewer { login } }", {})
+        else:
+            port._request("GET", "/synthetic/parser-bound")
+
+
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
@@ -3867,6 +3912,91 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
     assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
     assert is_network_backed_gitdata_port(ContradictoryPort()) is True
 
+
+
+@pytest.mark.parametrize(
+    "capability",
+    ["iter_file_entries", "read_blob_entry"],
+)
+def test_unmarked_tree_or_blob_capabilities_classify_port_as_network_backed(
+    capability: str,
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class UnmarkedPort:
+        def __init__(self) -> None:
+            self.capability_calls = 0
+
+        def __getattr__(self, name: str):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == capability:
+                def unused(*args, **kwargs):
+                    self.capability_calls += 1
+                    raise AssertionError("classification must not invoke capabilities")
+                return unused
+            return None
+
+    port = UnmarkedPort()
+    assert is_network_backed_gitdata_port(port) is True
+    assert port.capability_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_non_boolean_network_markers_fail_closed_even_with_local_opt_out(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+    assert is_network_backed_gitdata_port(InvalidMarkerPort()) is True
+
+
+@pytest.mark.parametrize(
+    "captured_markers",
+    [
+        [False, False],
+        (False,),
+        (False, False, None),
+    ],
+)
+def test_network_marker_snapshot_requires_exact_two_value_tuple(
+    captured_markers: object,
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class ExplicitLocalPort:
+        network_backed = False
+        is_network_backed = False
+
+    assert is_network_backed_gitdata_port(
+        ExplicitLocalPort(),
+        marker_values=captured_markers,  # type: ignore[arg-type]
+    ) is True
+
+
+def test_network_backed_classification_does_not_read_caller_controlled_class_attribute() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class HostileLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+    assert is_network_backed_gitdata_port(HostileLocalPort()) is False
 
 
 def test_effective_git_tree_cache_methods_snapshot_hostile_sha_before_lookup(monkeypatch):
