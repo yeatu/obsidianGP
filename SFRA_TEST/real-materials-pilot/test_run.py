@@ -2588,6 +2588,31 @@ def test_required_context_is_exempt_from_task_markers_but_not_path_exclusions(
 
 
 
+def test_retrieval_candidate_projection_rejects_unknown_inclusion_reason() -> None:
+    project = _RUNNER_NAMESPACE["_retrieval_candidate_projection_items"]
+    for inclusion_reason in ("unknown", None, [], "required_parent"):
+        with pytest.raises(PilotFailure, match="unsupported inclusion reason"):
+            project(
+                [{
+                    "node_id": "untrusted-node",
+                    "source_path": "Projects/Other.md",
+                    "inclusion_reason": inclusion_reason,
+                    "raw_text": "No task marker",
+                }]
+            )
+
+
+def test_retrieval_candidate_projection_keeps_only_validated_context_reasons() -> None:
+    project = _RUNNER_NAMESPACE["_retrieval_candidate_projection_items"]
+    items = [
+        {"node_id": "retrieval", "inclusion_reason": "retrieval_candidate"},
+        {"node_id": "dependency", "inclusion_reason": "required_dependency"},
+        {"node_id": "parent", "inclusion_reason": "required_parent_context"},
+    ]
+
+    assert [item["node_id"] for item in project(items)] == ["retrieval"]
+
+
 def test_prior_unfiltered_exclusion_requires_visibility_on_search_b1_and_w1() -> None:
     require = _RUNNER_NAMESPACE["require_prior_unfiltered_hit"]
     target = "Хоггвартс/Устройство Хогвартса.md"
