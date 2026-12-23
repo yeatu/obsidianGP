@@ -2879,6 +2879,11 @@ class MemoryStore:
             if catalogue_key not in catalogue or not isinstance(catalogue[catalogue_key], list):
                 raise MemoryStoreError(f"catalogue does not support {record_kind}")
             if record_kind == "facet_assignment":
+                # Validate the exact pinned taxonomy and every referenced
+                # persisted assignment before either a proposal or a review
+                # can advance the event head. This also enforces canonical
+                # bytes on the taxonomy read path.
+                self._validate_facet_assignment(head, supplied)
                 self._validate_facet_assignment_review_append(
                     head,
                     catalogue,
