@@ -391,39 +391,63 @@ The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsid
 
 ### Canonical P0 candidate
 
-[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical **Ready for review** candidate at exact HEAD `9099f63e764351eb85c2d069d40a4636a596004a`, based on main `8722e1cf32c73b2883a41ab904c5bfa0ec364edd`: **26 commits ahead / 0 behind**, exactly 21 changed paths. The non-force sync preserves prior code HEAD `68d6579...` as first parent and current main as second parent; the 21 P0 code/test paths are unchanged. The current head includes the read-only pilot report-redaction correction in `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
+[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical **Ready for review** candidate at exact HEAD `fe29ad9edc618a5118ada2d3de4cb403ef8572db`, based on current main `29e57aec9be2ffac3da39eb04100ec5e4562af5f`, with 21 changed paths. It integrates the current E2 canonical path rules, B1 context filtering, W1 SearchVault → Read → bounded response checks, production/synthetic Issue isolation, final live Issue re-reads and privacy-redacted pilot reporting.
 
 The 21 paths combine:
 - W1 semantic SearchVault → B1 Context Pack → W1 bounded response acceptance;
 - E2 canonical relative POSIX source-path validation;
 - B1 required dependency/parent context and task-marker filter behavior;
-- production-vs-synthetic Issue isolation, including the reserved synthetic-title deny rule in workflow admission and parser paths, plus final live Issue number/title/body re-reads before core work;
+- production-vs-synthetic Issue isolation, including the reserved synthetic-title deny rule in workflow admission and parser paths;
+- an early live Issue preflight plus a final Core-consumed IssueReaderPort re-read of live Issue number/title/body identity before terminal work;
 - recovery, ephemeral snapshot, handler, delivery and workflow-contract regressions.
 
 The former production/synthetic guard [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) is carried into #2041. #1640 is a source candidate, not a second merge target. The older candidate [PR #2034](https://github.com/yeatu/obsidianGP/pull/2034) is superseded by this current-main restack and is not the canonical merge target.
 
 ### Pilot report privacy boundary
 
-The current #2041 head removes literal source-derived heading names, subheadings, content terms, expected task bullets and sampled collision-document paths from the public success report. Exact semantic, identity and hash comparisons still run in memory before the report is produced.
+The exact #2041 head removes literal source-derived heading names, subheadings, content terms, expected task bullets and sampled collision-document paths from the public success report. Exact semantic, identity and hash comparisons still run in memory before the report is produced.
 
-The public JSON and both Step Summary tables now use an allowlist projection: source paths, Node IDs, query text, excluded/prior-visible paths, source-derived semantic content and topic-bearing source labels are kept in-memory for validation but are not retained. Completed reads retain a neutral case ID (`case-01` … `case-08`), a composite source-identity SHA-256, counts, byte sizes, statuses and verification flags. A sentinel regression confirms that topic-bearing labels such as `hogwarts-profile-and-faculties` do not appear in public JSON or either Step Summary. No source excerpts or per-item identifiers are emitted.
+The public JSON and both Step Summary tables use an allowlist projection: source paths, Node IDs, query text, excluded/prior-visible paths, source-derived semantic content and topic-bearing source labels are kept in-memory for validation but are not retained. Completed reads retain a neutral case ID (`case-01` … `case-08`), a composite source-identity SHA-256, counts, byte sizes, statuses and verification flags. Sentinel regressions confirm that topic-bearing labels do not appear in public JSON or either Step Summary.
 
-### Exact-head checks for `9099f63e764351eb85c2d069d40a4636a596004a`
+### Exact-head checks for `fe29ad9edc618a5118ada2d3de4cb403ef8572db`
 
 | Check | Run | Latest recorded state |
 |---|---:|---|
-| B1 Context Builder | [#51257947266](https://github.com/yeatu/obsidianGP/actions/runs/51257947266) | SUCCESS |
-| E3 V2.1 application service | [#51257946989](https://github.com/yeatu/obsidianGP/actions/runs/51257946989) | SUCCESS |
-| E3 V2.2 Issue core | [#51257946979](https://github.com/yeatu/obsidianGP/actions/runs/51257946979) | SUCCESS |
-| Synthetic gold benchmark | [#51257946982](https://github.com/yeatu/obsidianGP/actions/runs/51257946982) | SUCCESS |
-| W1 Web-adapter fixture | [#51257947415](https://github.com/yeatu/obsidianGP/actions/runs/51257947415) | SUCCESS |
-| W1 synthetic Issue round-trip | [#51257947452](https://github.com/yeatu/obsidianGP/actions/runs/51257947452) | SUCCESS (`synthetic-issue` skipped on PR) |
-| SearchKernel synthetic | [#51257947310](https://github.com/yeatu/obsidianGP/actions/runs/51257947310) | SUCCESS |
-| Synthetic Producer Integration | [#51257947628](https://github.com/yeatu/obsidianGP/actions/runs/51257947628) | SUCCESS |
-| E2 lexical benchmark | [#51257947409](https://github.com/yeatu/obsidianGP/actions/runs/51257947409) | SUCCESS |
-| Read-only pilot workflow | [#51257947558](https://github.com/yeatu/obsidianGP/actions/runs/51257947558) | SUCCESS (PR harness; actual source job SKIPPED) |
+| SearchKernel synthetic | [#51259582516](https://github.com/yeatu/obsidianGP/actions/runs/51259582516) | SUCCESS |
+| E2 lexical benchmark | [#51259582467](https://github.com/yeatu/obsidianGP/actions/runs/51259582467) | SUCCESS |
+| Synthetic Producer Integration | [#51259582463](https://github.com/yeatu/obsidianGP/actions/runs/51259582463) | SUCCESS |
+| E3 V2.1 application service | [#51259582550](https://github.com/yeatu/obsidianGP/actions/runs/51259582550) | SUCCESS |
+| E3 V2.2 Issue core | [#51259582491](https://github.com/yeatu/obsidianGP/actions/runs/51259582491) | SUCCESS |
+| B1 Context Builder | [#51259582478](https://github.com/yeatu/obsidianGP/actions/runs/51259582478) | SUCCESS |
+| W1 Web-adapter fixture | [#51259582540](https://github.com/yeatu/obsidianGP/actions/runs/51259582540) | SUCCESS |
+| W1 synthetic Issue round-trip | [#51259582493](https://github.com/yeatu/obsidianGP/actions/runs/51259582493) | SUCCESS (`synthetic-tests`; live `synthetic-issue` SKIPPED) |
+| Synthetic Gold | [#51259582484](https://github.com/yeatu/obsidianGP/actions/runs/51259582484) | SUCCESS |
+| Read-only pilot PR wrapper | [#51259582499](https://github.com/yeatu/obsidianGP/actions/runs/51259582499) | SUCCESS (`harness-tests`; actual `real-materials-pilot` SKIPPED) |
 
-All nine product suites are **SUCCESS** on this exact SHA: SearchKernel, E2 lexical, Producer Integration, E3 V2.1, E3 V2.2, B1, W1 fixture, W1 synthetic round-trip and Synthetic Gold. The live `synthetic-issue` job is skipped on PR events. The PR-event pilot wrapper is SUCCESS as a harness, but its actual `real-materials-pilot` job is SKIPPED by design. No manual source pilot or full P0 acceptance is established.
+All nine product suites are **SUCCESS** on this exact SHA. The pilot wrapper proves only the isolated PR harness; its actual `real-materials-pilot` job is SKIPPED and is not source acceptance. The W1 round-trip's live `synthetic-issue` job is also skipped on PR events.
+
+### Release gates still open
+
+- No independent APPROVED review exists on exact #2041 HEAD `fe29ad9...`; the recorded submissions are COMMENTED, and no reviewer has been requested. The required independent security review must cover workflow permissions, event parsing, source boundary, REST client, final Core-consumed Issue re-read, response projection and rejection/recovery.
+- A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. Current source-snapshot candidate: main commit `29e57aec9be2ffac3da39eb04100ec5e4562af5f`; its `ГП/` subtree SHA is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`, identical to the earlier `8722e1cf32c73b2883a41ab904c5bfa0ec364edd` baseline. Re-verify reachability and subtree SHA immediately before dispatch.
+- The manual pilot uses anchored non-cone sparse checkout with exactly `/ГП/`; verify `git sparse-checkout list` equals that literal path and the source workspace root contains only `.git` and `ГП`.
+- Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention are **UNVERIFIED**. Do not infer settings from workflow YAML or old comments.
+- Dry-run, clean rebuild/recovery rehearsal, three-outcome monitored canary, stop conditions and verified rollback must be recorded before release.
+
+### Three required canary outcomes
+
+- [ ] **Meaningful successful answer:** query a source known from the manual pilot; verify relevance and exact SearchVault/B1/W1 path, heading, Node ID and content hash continuity.
+- [ ] **No-result or unsupported request:** return no fabricated answer or source fragment; record the safe fixed status and confirm the worker does not cross the bounded contract.
+- [ ] **Duplicate/retry/interruption recovery:** preserve first-seen digest and Issue identity; verify no duplicate terminal publication and no cross-Issue comment/result.
+
+Attach the three outcomes, exact SHAs, run IDs, originating Issue/request IDs, hashes, byte bounds, cleanup, latency/monitoring and rollback evidence to #2035. No manual current-main/source-SHA pilot, live production Issue, source Vault write, worker activation or canary is claimed in this checkpoint.
+
+### Current P0 merge and release sequence
+
+1. Obtain independent review of the exact #2041 SHA and integrate it into current `main` with expected-head protection;
+2. Run the separate manual read-only pilot against the merged main code SHA and explicit canonical source SHA;
+3. Complete dry-run/rebuild/recovery, verify current settings and retention, then run the bounded three-outcome canary under monitoring;
+4. Verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
 
 ### User request and response contract
 
