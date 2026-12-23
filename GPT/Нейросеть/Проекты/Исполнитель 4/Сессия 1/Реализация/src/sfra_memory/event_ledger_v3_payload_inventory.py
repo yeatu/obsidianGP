@@ -273,15 +273,16 @@ def audit_event_ledger_v3_payload_locations(
             "v3 payload inventory Tree GET budget must be a positive integer "
             f"no greater than {MAX_V3_PAYLOAD_AUDIT_TREE_GETS}"
         )
+    network_backed = is_network_backed_gitdata_port(port)
     if tree_get_budget is None:
-        if request_budget is None:
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise EventLedgerV3PayloadInventoryError(
+                "v3 payload inventory requires an exact GitHubGetRequestBudget"
+            )
+        if network_backed and request_budget is None:
             request_budget = GitHubGetRequestBudget(
                 MAX_EVENT_LEDGER_AUDIT_API_GETS,
                 purpose="v3 payload inventory API GETs",
-            )
-        elif type(request_budget) is not GitHubGetRequestBudget:
-            raise EventLedgerV3PayloadInventoryError(
-                "v3 payload inventory requires an exact GitHubGetRequestBudget"
             )
         tree_get_budget = GitTreeRequestBudget(
             max_tree_gets,
@@ -298,12 +299,20 @@ def audit_event_ledger_v3_payload_locations(
         )
     if request_budget is None:
         request_budget = tree_get_budget.parent
-    if (
+    if network_backed:
+        if (
+            type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+        ):
+            raise EventLedgerV3PayloadInventoryError(
+                "network-backed v3 payload inventory requires one exact linked API/Tree GET budget pair"
+            )
+    elif request_budget is not None and (
         type(request_budget) is not GitHubGetRequestBudget
         or tree_get_budget.parent is not request_budget
     ):
         raise EventLedgerV3PayloadInventoryError(
-            "v3 payload inventory requires one exact linked API/Tree GET budget pair"
+            "local v3 payload inventory received an unlinked API GET budget"
         )
     if tree_get_budget.used > tree_get_budget.limit:
         raise EventLedgerV3PayloadInventoryError("v3 payload inventory Tree GET budget state is invalid")
