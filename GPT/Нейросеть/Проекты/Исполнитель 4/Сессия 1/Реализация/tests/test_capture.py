@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sqlite3
+import stat
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -2430,4 +2431,77 @@ def test_capture_mapping_preflights_multibyte_string_value_before_copy(
         capture_module._snapshot_json_mapping(supplied, label="synthetic mapping")
 
     assert supplied.lookups == 1
+
+
+
+def test_write_to_inbox_rejects_dangling_symlink_root(tmp_path: Path) -> None:
+    real_root = tmp_path / "real-inbox"
+    dangling = tmp_path / "dangling-inbox"
+    dangling.symlink_to(real_root, target_is_directory=True)
+
+    request = build_computation_artifact_request(
+        request_id="dangling-inbox-root",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=b"synthetic",
+        media_type="application/octet-stream",
+    )
+
+    with pytest.raises(CaptureError, match="could not be created or opened safely"):
+        write_computation_artifact_to_inbox(dangling, request, b"synthetic")
+
+    assert not real_root.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="FIFO substitution test requires POSIX")
+def test_existing_payload_reader_rejects_fifo_swap_without_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    if not hasattr(os, "mkfifo") or not hasattr(os, "O_NONBLOCK"):
+        pytest.skip("non-blocking FIFO opens are unavailable")
+
+    payload = b"synthetic"
+    first_request = build_computation_artifact_request(
+        request_id="fifo-swap-first",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    inbox = tmp_path / "fifo-inbox"
+    write_computation_artifact_to_inbox(inbox, first_request, payload)
+
+    payload_name = first_request["payload_ref"]["path"].split("/", 1)[1]
+    payload_path = inbox / "payloads" / payload_name
+    second_request = build_computation_artifact_request(
+        request_id="fifo-swap-second",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+
+    original_open = capture_module.os.open
+    replaced = False
+
+    def replace_with_fifo_before_open(path_value, flags, *args, **kwargs):
+        nonlocal replaced
+        if path_value == payload_name and not replaced:
+            payload_path.unlink()
+            os.mkfifo(payload_path)
+            replaced = True
+        return original_open(path_value, flags, *args, **kwargs)
+
+    monkeypatch.setattr(capture_module.os, "open", replace_with_fifo_before_open)
+    with pytest.raises(CaptureError, match="inbox file is unstable or outside"):
+        write_computation_artifact_to_inbox(inbox, second_request, payload)
+
+    assert replaced is True
+    assert stat.S_ISFIFO(payload_path.stat().st_mode)
 
