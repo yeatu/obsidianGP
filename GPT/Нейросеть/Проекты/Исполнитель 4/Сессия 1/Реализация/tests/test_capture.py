@@ -438,23 +438,121 @@ def test_digest_reference_normalization_is_ordered_and_deduplicated_in_linear_pa
     ]
 
 
-def test_capture_reference_sequences_are_rejected_before_iteration(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_builtin_reference_sequences_are_rejected_before_iteration(monkeypatch: pytest.MonkeyPatch) -> None:
     import sfra_memory.capture as capture_module
-    from collections.abc import Sequence
 
     monkeypatch.setattr(capture_module, "_MAX_CAPTURE_REFERENCE_ITEMS", 2)
+    digest = "sha256:" + "a" * 64
+    node_ref = {"node_id": "node-1", "content_hash": digest}
 
-    class OversizedSequence(Sequence):
-        def __len__(self) -> int:
-            return 3
+    with pytest.raises(CaptureError, match="reference item limit"):
+        capture_module._digest_refs([digest, digest, digest], "interaction_refs")
+    with pytest.raises(CaptureError, match="reference item limit"):
+        capture_module._node_refs((node_ref, node_ref, node_ref))
+
+
+@pytest.mark.parametrize("normalizer", ["digest", "node"])
+def test_custom_reference_sequences_do_not_call_caller_len(
+    normalizer: str,
+) -> None:
+    from collections.abc import Sequence
+
+    digest = "sha256:" + "a" * 64
+    supplied_value = (
+        digest
+        if normalizer == "digest"
+        else {"node_id": "node-1", "content_hash": digest}
+    )
+
+    class OpaqueSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("custom Sequence.__len__ must not run")
 
         def __getitem__(self, index):
-            raise AssertionError("oversized sequence must be rejected before iteration")
+            if index == 0:
+                return supplied_value
+            raise IndexError
 
-    with pytest.raises(CaptureError, match="reference item limit"):
-        capture_module._digest_refs(OversizedSequence(), "interaction_refs")
-    with pytest.raises(CaptureError, match="reference item limit"):
-        capture_module._node_refs(OversizedSequence())
+    if normalizer == "digest":
+        assert _digest_refs(OpaqueSequence(), "interaction_refs") == [digest]
+    else:
+        assert _node_refs(OpaqueSequence()) == [
+            {"node_id": "node-1", "content_hash": digest}
+        ]
+
+
+@pytest.mark.parametrize("normalizer", ["digest", "node"])
+@pytest.mark.parametrize("failure_phase", ["iter", "next"])
+def test_reference_helpers_normalize_custom_sequence_iteration_errors(
+    normalizer: str,
+    failure_phase: str,
+) -> None:
+    from collections.abc import Sequence
+
+    digest = "sha256:" + "a" * 64
+    supplied_value = (
+        digest
+        if normalizer == "digest"
+        else {"node_id": "node-1", "content_hash": digest}
+    )
+
+    class BrokenSequence(Sequence):
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            if index == 0:
+                return supplied_value
+            raise IndexError
+
+        def __iter__(self):
+            if failure_phase == "iter":
+                raise RuntimeError("caller iterator setup failed")
+
+            def values():
+                yield supplied_value
+                raise RuntimeError("caller iterator failed during traversal")
+
+            return values()
+
+    with pytest.raises(CaptureError, match="sequence could not be enumerated safely"):
+        if normalizer == "digest":
+            _digest_refs(BrokenSequence(), "interaction_refs")
+        else:
+            _node_refs(BrokenSequence())
+
+
+@pytest.mark.parametrize("failure_phase", ["iter", "next", "getitem"])
+def test_source_binding_normalizes_custom_mapping_access_errors(
+    failure_phase: str,
+) -> None:
+    from collections.abc import Mapping
+
+    fields = _source_binding()
+
+    class BrokenMapping(Mapping):
+        def __len__(self):
+            return len(fields)
+
+        def __iter__(self):
+            if failure_phase == "iter":
+                raise RuntimeError("caller mapping iterator setup failed")
+
+            def keys():
+                yield "repository"
+                if failure_phase == "next":
+                    raise RuntimeError("caller mapping iterator failed during traversal")
+                yield from tuple(fields)[1:]
+
+            return keys()
+
+        def __getitem__(self, key):
+            if failure_phase == "getitem":
+                raise RuntimeError("caller mapping lookup failed")
+            return fields[key]
+
+    with pytest.raises(CaptureError, match="source_binding fields cannot be read safely"):
+        capture_module._source_binding(BrokenMapping())
 
 
 def test_capture_reference_iteration_is_still_bounded_when_sequence_lies_about_length(
@@ -477,6 +575,40 @@ def test_capture_reference_iteration_is_still_bounded_when_sequence_lies_about_l
 
     with pytest.raises(CaptureError, match="reference item limit"):
         capture_module._digest_refs(UnderreportedSequence(), "interaction_refs")
+
+
+def test_computation_artifact_builder_and_preview_reject_hostile_bytes_before_hooks() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("caller-controlled bytes truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled bytes length must not run")
+
+    payload = b'{"fixture":"safe"}'
+    common = {
+        "request_id": "capture-hostile-payload",
+        "artifact_kind": "other",
+        "source_binding": _source_binding(),
+        "producer": {"component": "fixture", "version": "1.0.0"},
+        "media_type": "application/json",
+    }
+
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        build_computation_artifact_request(
+            **common,
+            payload_bytes=HostileBytes(payload),
+        )
+
+    valid_request = build_computation_artifact_request(
+        **common,
+        payload_bytes=payload,
+    )
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        capture_module.preview_computation_artifact(
+            valid_request,
+            HostileBytes(payload),
+        )
 
 
 def test_node_reference_text_fields_have_explicit_bounds() -> None:
