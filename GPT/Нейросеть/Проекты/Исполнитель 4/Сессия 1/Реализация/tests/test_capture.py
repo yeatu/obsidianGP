@@ -1890,3 +1890,150 @@ def test_sqlite_snapshot_rejects_bytes_subclasses_before_caller_methods(monkeypa
             HostileBytes(b"SQLite format 3\x00"),
             set(),
         )
+
+
+
+
+@pytest.mark.parametrize(
+    "manifest_raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_e1_snapshot_rejects_non_finite_manifest_numbers_before_verifier(
+    tmp_path,
+    manifest_raw: bytes,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "manifest.json").write_bytes(manifest_raw)
+    (state / "structure.sqlite3").write_bytes(b"synthetic sqlite snapshot")
+    verifier_calls: list[Path] = []
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 manifest is not valid unique-key UTF-8 JSON",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-nonfinite-manifest",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(Path(root)) or {},
+        )
+
+    assert verifier_calls == []
+
+
+
+
+@pytest.mark.parametrize(
+    "manifest_raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1_500 + b"0" + b"]" * 1_500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5_000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(
+            b'{"format_version":1,"format_version":1}',
+            id="duplicate-json-key",
+        ),
+    ],
+)
+def test_e1_snapshot_adapter_normalizes_manifest_json_parser_bounds(
+    tmp_path,
+    manifest_raw: bytes,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "manifest.json").write_bytes(manifest_raw)
+    (state / "structure.sqlite3").write_bytes(b"synthetic sqlite snapshot")
+    verifier_calls: list[Path] = []
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 manifest is not valid unique-key UTF-8 JSON",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-parser-bound",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(Path(root)) or {},
+        )
+
+    assert verifier_calls == []
+
+
+def test_e1_snapshot_adapter_bounds_manifest_bytes_before_verifier_callback(tmp_path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "manifest.json").write_bytes(b" " * (512 * 1024 + 1))
+    (state / "structure.sqlite3").write_bytes(b"synthetic sqlite snapshot")
+    verifier_calls: list[Path] = []
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 state manifest or database is unreadable or oversized or changed",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-manifest",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(Path(root)) or {},
+        )
+
+    assert verifier_calls == []
+
+
+def test_e1_snapshot_adapter_bounds_database_bytes_before_body_read(tmp_path, monkeypatch) -> None:
+    import sfra_memory.capture as capture_module
+
+    state = tmp_path / "state"
+    state.mkdir()
+    database_path = state / "structure.sqlite3"
+    database_path.write_bytes(b"x" * 65)
+    database_stat = database_path.stat()
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(b"x" * 65),
+        "sqlite_schema_version": 2,
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "executor-1/session",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    (state / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+
+    original_read = capture_module.os.read
+    database_body_reads: list[int] = []
+
+    def observe_read(descriptor: int, size: int) -> bytes:
+        opened = capture_module.os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) == (
+            database_stat.st_dev,
+            database_stat.st_ino,
+        ):
+            database_body_reads.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(capture_module.os, "read", observe_read)
+    with pytest.raises(
+        CaptureError,
+        match="E1 state manifest or database is unreadable or oversized or changed",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-database",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda _root: manifest,
+        )
+
+    assert database_body_reads == []
