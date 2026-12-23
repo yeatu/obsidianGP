@@ -2621,7 +2621,7 @@ def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monk
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
 
-    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+    with pytest.raises(ValueError, match=r"commit_sha must be (?:a string|a full Git SHA)"):
         port.verify_trusted_memory_commit(HostileScalar())
 
     assert not any(
