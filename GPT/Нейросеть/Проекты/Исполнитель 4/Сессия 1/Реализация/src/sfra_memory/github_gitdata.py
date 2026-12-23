@@ -1106,6 +1106,7 @@ class GitHubGitDataPort:
             raise ValueError("at least one memory file update is required")
 
         trie: dict[str, Any] = {}
+        missing = object()
         for path, expected in updates.items():
             self._validate_memory_path(path)
             if not isinstance(expected, bytes) or not expected:
@@ -1113,22 +1114,18 @@ class GitHubGitDataPort:
             parts = path.split("/")
             node = trie
             for part in parts[:-1]:
-                existing = node.get(part)
-                if existing is None:
-                    raise GitDataError("memory read-back paths conflict as file and directory")
-                if existing is None:
-                    raise GitDataError("memory read-back paths conflict as file and directory")
-                if part not in node:
+                existing = node.get(part, missing)
+                if existing is missing:
                     child: dict[str, Any] = {}
                     node[part] = child
                     node = child
+                elif isinstance(existing, dict):
+                    node = existing
                 else:
-                    child = node[part]
-                    if not isinstance(child, dict):
-                        raise GitDataError("memory read-back paths conflict as file and directory")
-                    node = child
+                    raise GitDataError("memory read-back paths conflict as file and directory")
             leaf = parts[-1]
-            if leaf in node:
+            existing = node.get(leaf, missing)
+            if existing is not missing:
                 raise GitDataError("memory read-back paths contain a duplicate or file/directory conflict")
             node[leaf] = None
 
@@ -1376,8 +1373,6 @@ class GitHubGitDataPort:
             raise ValueError("require_trusted_memory_commit must be boolean")
         if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
-        if require_trusted_memory_commit:
-            self._require_trusted_memory_writer_identity()
         if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
         if require_trusted_memory_commit and not isinstance(request_budget, GitHubGetRequestBudget):
@@ -1394,6 +1389,11 @@ class GitHubGitDataPort:
                 raise ValueError("Git blobs must be non-empty bytes")
             if len(content) > MAX_BLOB_BYTES:
                 raise ValueError("memory blob exceeds the configured size limit")
+
+        # Check the writer identity only after local argument validation but
+        # before GET-budget admission, ref reads, staging refs or mutations.
+        if require_trusted_memory_commit:
+            self._require_trusted_memory_writer_identity()
 
         if request_budget is not None:
             tree_prefixes = {
