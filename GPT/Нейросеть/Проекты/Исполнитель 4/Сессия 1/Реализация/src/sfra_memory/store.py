@@ -329,10 +329,16 @@ def _copy_bounded_additional_objects(
         if chunk_size > _MAX_ARTIFACT_BYTES - total_bytes:
             raise ValueError("additional objects exceed the configured total payload size limit")
         total_bytes += chunk_size
-        # The builtin descriptor bypasses caller-defined __bytes__, __len__,
-        # __bool__, __iter__ and __getitem__ implementations and returns a
-        # detached exact builtin bytes object even for hostile subclasses.
-        copied[path] = bytes.__bytes__(chunk)
+        # The buffer protocol bypasses caller-defined __bytes__, __len__,
+        # __bool__, __iter__ and __getitem__ hooks and produces an exact
+        # detached builtin bytes object even for hostile subclasses.
+        try:
+            detached = memoryview(chunk).tobytes()
+        except (TypeError, ValueError):
+            raise ValueError(oversized_chunk_message) from None
+        if type(detached) is not bytes:
+            raise ValueError(oversized_chunk_message)
+        copied[path] = detached
     return copied
 
 
