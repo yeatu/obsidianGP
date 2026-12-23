@@ -2284,3 +2284,21 @@ def test_timestamp_rejects_str_subclasses_before_custom_length_or_replace_hooks(
 
     with pytest.raises(CaptureError, match="bounded ISO 8601"):
         capture_module._timestamp(HostileTimestamp("2026-12-20T12:00:00Z"))
+
+
+def test_bounded_capture_json_accounts_for_json_escaping_before_encoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized escaped JSON must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module._bounded_json_snapshot(
+            {"value": chr(1) * 4},
+            label="synthetic report",
+            maximum_bytes=24,
+        )
+
