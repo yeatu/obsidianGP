@@ -1241,6 +1241,14 @@ class _VisibleSemanticHTMLParser(HTMLParser):
             for state in self._details_stack
         )
 
+    def _block_structural_line_if_empty(self) -> None:
+        """Keep a hidden/block HTML prefix from promoting its same-line suffix."""
+        if not self._hide_code or self._structural_line_has_visible_text:
+            return
+        if not self._structural_line_blocked:
+            self._visible_parts.append("\x00")
+        self._structural_line_blocked = True
+
     def handle_starttag(self, tag: str, attrs) -> None:
         attribute_values = {
             name.casefold(): value
@@ -1351,8 +1359,8 @@ class _VisibleSemanticHTMLParser(HTMLParser):
             or (tag == "code" and self._hide_code)
             or (hidden_element and not void_element)
         ):
-            if self._hide_code and not self._structural_line_has_visible_text:
-                self._structural_line_blocked = True
+            if self._hide_code:
+                self._block_structural_line_if_empty()
             if not self._hide_code and not self._hidden_tags and not self._is_content_hidden():
                 self._visible_parts.append("\n")
             self._hidden_tags.append(tag)
@@ -1398,8 +1406,7 @@ class _VisibleSemanticHTMLParser(HTMLParser):
             if self._hidden_tags[index] == tag:
                 del self._hidden_tags[index:]
                 if self._hide_code:
-                    if not self._structural_line_has_visible_text:
-                        self._structural_line_blocked = True
+                    self._block_structural_line_if_empty()
                 elif not self._is_content_hidden():
                     self._visible_parts.append("\n")
                 return
@@ -1410,7 +1417,7 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                     if self._block_tags[index] == tag:
                         del self._block_tags[index:]
                         break
-                self._structural_line_blocked = True
+                self._block_structural_line_if_empty()
                 self._structural_line_has_visible_text = False
             elif not self._is_content_hidden():
                 self._visible_parts.append("\n")
@@ -1566,7 +1573,15 @@ def _mask_markdown_code_spans_from_structural_checks(text: str) -> str:
             position = run_end
             continue
         span = text[position:close_end]
-        parts.append(re.sub(r"[^\r\n]", "\x00", span))
+        if "\r" in span or "\n" in span:
+            # Multiline code spans must remain visible to semantic checks but
+            # cannot contribute Markdown heading/task structure from their
+            # interior lines.
+            parts.append(re.sub(r"[^\r\n]", "\x00", span))
+        else:
+            # Single-line code spans are visible inline content. Preserve them,
+            # then escape their literal HTML before feeding the HTML parser.
+            parts.append(span)
         position = close_end
     return "".join(parts)
 
@@ -1683,6 +1698,7 @@ def _visible_markdown_lines_for_structural_checks(raw_text):
     markdown_text = "\n".join(markdown_lines)
     masked_code = _mask_markdown_code_spans_from_structural_checks(markdown_text)
     projected = _strip_markdown_link_destinations(masked_code)
+    projected = _protect_markdown_code_spans_from_html_parsing(projected)
     parser = _VisibleSemanticHTMLParser(hide_code=True)
     parser.feed(projected)
     parser.close()
