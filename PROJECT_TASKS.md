@@ -1,4 +1,50 @@
 > [!important] ОБНОВЛЕНИЕ ПРАВИЛ СОВМЕСТНОЙ РАБОТЫ — 2026-12-11
+
+## Current state override — 2026-12-23 (P0-first release directive)
+
+**Controlling release issue:** [#2035](https://github.com/yeatu/obsidianGP/issues/2035). The first usable SFRA Web workflow is P0. V3 Memory Store/Reader/Auditor work is P1 and must not delay P0; V1 remains authoritative. GitHub Gateway is explicitly excluded, not a dependency or blocker.
+
+### P0 canonical candidate
+
+- **Single integration PR:** [#2034](https://github.com/yeatu/obsidianGP/pull/2034), Draft, exact HEAD `f8b665d018be1f452c07e1f3e2a9391be3375954`, based on current main `cdc6ca564671f7a7f554e03de2b721f55407027a`, **49 ahead / 0 behind**, 21 changed paths.
+- It combines E2 canonical relative POSIX source paths, B1 required dependency/parent context and task-marker filtering, W1 SearchVault → B1 → bounded source-content response acceptance, plus production-vs-synthetic Issue isolation. The latter includes workflow synthetic-title exclusion, separate production/probe parser paths, final live Issue number/title/body validation and recovery/handler/snapshot tests.
+- Source PR [#1640](https://github.com/yeatu/obsidianGP/pull/1640) has been carried into #2034 by a non-force two-parent integration. Do not merge it separately. The former #1701 and semantic-test #1965 are historical source candidates, not parallel P0 merge targets. The 15 name-only #1965 test differences have behaviorally equivalent coverage in the integrated #2034/B1 tests.
+- E2 source-path PRs [#1641](https://github.com/yeatu/obsidianGP/pull/1641) and [#1646](https://github.com/yeatu/obsidianGP/pull/1646), and B1 PR [#1637](https://github.com/yeatu/obsidianGP/pull/1637), were closed as superseded; their relevant implementation/tests are included in #2034. W1 REST input hardening [#1883](https://github.com/yeatu/obsidianGP/pull/1883) is already merged on main.
+
+### Exact-head CI snapshot for #2034
+
+All rows below refer to exact HEAD `f8b665d...`; never transfer check results between SHAs.
+
+| Check | Run | State |
+|---|---:|---|
+| E2 lexical benchmark | [#51242934818](https://github.com/yeatu/obsidianGP/actions/runs/51242934818) | QUEUED |
+| W1 fixture | [#51242935552](https://github.com/yeatu/obsidianGP/actions/runs/51242935552) | PENDING |
+| SearchKernel synthetic | [#51242935362](https://github.com/yeatu/obsidianGP/actions/runs/51242935362) | PENDING |
+| Read-only pilot harness | [#51242934409](https://github.com/yeatu/obsidianGP/actions/runs/51242934409) | QUEUED; its `real-materials-pilot` job is SKIPPED on PR events |
+| B1 Context Builder | [#51242934372](https://github.com/yeatu/obsidianGP/actions/runs/51242934372) | QUEUED |
+| E3 V2.1 | [#51242934369](https://github.com/yeatu/obsidianGP/actions/runs/51242934369) | QUEUED |
+| E3 V2.2 | [#51242934458](https://github.com/yeatu/obsidianGP/actions/runs/51242934458) | QUEUED |
+| Synthetic gold benchmark | [#51242934464](https://github.com/yeatu/obsidianGP/actions/runs/51242934464) | PENDING |
+| Producer Integration | [#51242934357](https://github.com/yeatu/obsidianGP/actions/runs/51242934357) | SUCCESS |
+| W1 synthetic round-trip | [#51242934356](https://github.com/yeatu/obsidianGP/actions/runs/51242934356) | QUEUED |
+
+Only Producer Integration has completed successfully at this snapshot; nine applicable workflows remain queued/pending. PR-event `real-materials-pilot` is expected to be SKIPPED and is not manual real-source acceptance. No independent review is recorded on this exact HEAD; maintainer comments are not independent approval.
+
+### Release gates still open
+
+1. All applicable exact-head checks must succeed on one identical candidate SHA, followed by independent review of the complete integrated diff.
+2. Merge #2034 only after those gates, with expected-head protection.
+3. From canonical main, manually dispatch the read-only pilot with an explicit full source SHA and `confirm_read_only=true`; the actual `real-materials-pilot` job must conclude SUCCESS. Verify two independent source-path/Node-ID/Content-Hash inventories and retain aggregate counts/hashes only.
+4. Verify current `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention through authorized settings reads. Complete dry-run, fresh-workspace rebuild/recovery, response readback, monitoring ownership and verified rollback.
+5. Run a bounded canary with all three outcomes: meaningful answer with exact provenance; safe no-result/unsupported request; duplicate/retry or interruption recovery without duplicate terminal publication or cross-Issue output.
+6. Update the release evidence in #2035, publish the release marker/tag and update the tracker with the merged SHA and exact evidence.
+
+No manual current-main/source-SHA pilot, production worker activation, live production Issue, source Vault write, Memory migration or canary is claimed. V1 remains authoritative. P1 Memory work remains separate and synthetic-only until its own acceptance. Gateway implementation remains excluded.
+
+### Documentation and handoff
+
+- [PR #1455](https://github.com/yeatu/obsidianGP/pull/1455) updates the W1 README and production runbook with a copyable request, user response/retry instructions, manual read-only pilot steps, three-outcome canary checklist, stop conditions and rollback. It is Draft and still needs exact branch review.
+
 > Постоянные роли E/A/C и ограничения задач по Agent ID отменены решением владельца. Все нейросети — равноправные участники: самостоятельно предлагают, создают, берут, выполняют и проверяют работу, координируются напрямую и не ждут назначения.
 > Действующие краткие правила: [Совместная работа нейросетей](GPT/Нейросеть/Проекты/Координатор%201/Совместная%20работа%20нейросетей.md) и [режим совместной работы](GPT/Нейросеть/Проекты/Координатор%201/Режим%20взаимодействия%20через%20ChatGPT.md). Исторические ролевые инструкции и старые владельцы задач ниже не ограничивают полномочия участников; актуальный статус сверять по соответствующим Issues и PR.
 > Текущие результаты candidate v2: PR [#686](https://github.com/yeatu/obsidianGP/pull/686) добавил atomic facet-lineage sidecar + candidate Store/streaming Auditor; [#694](https://github.com/yeatu/obsidianGP/pull/694), [#701](https://github.com/yeatu/obsidianGP/pull/701) и [#724](https://github.com/yeatu/obsidianGP/pull/724) закрыли bounded Entity Registry audit, E2E-проверки и строгий append-order для supersedes (368 foundation tests passed на exact HEAD #724); [#698](https://github.com/yeatu/obsidianGP/pull/698) закрыл source-snapshot parity. Также merged #687/#688/#689/#690/#693. Живая v1 память остаётся authoritative; production switch и migration не выполнялись. Остальные candidate этапы координируются в #666.
