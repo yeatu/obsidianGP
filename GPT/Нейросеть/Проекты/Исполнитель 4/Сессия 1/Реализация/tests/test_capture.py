@@ -2505,3 +2505,30 @@ def test_existing_payload_reader_rejects_fifo_swap_without_blocking(
     assert replaced is True
     assert stat.S_ISFIFO(payload_path.stat().st_mode)
 
+
+
+def test_computation_artifact_builder_bounds_complete_request_before_encoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 256)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized request must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        build_computation_artifact_request(
+            request_id="bounded-whole-request",
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=b"small",
+            media_type="application/octet-stream",
+            node_refs=[
+                {
+                    "node_id": "n" * 256,
+                    "content_hash": "sha256:" + "a" * 64,
+                }
+            ],
+        )
+
