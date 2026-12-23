@@ -8,6 +8,7 @@ by the authoritative V1 MemoryAuditor and the candidate V2 EventLedger audit.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Mapping
 
 from .entity_registry import (
@@ -42,6 +43,42 @@ class _RelationRef:
     position: int
 
 
+def _validate_facet_assignment_registry_target(
+    target: Any,
+    audit: "EntityRegistryStreamAudit",
+) -> None:
+    """Require typed Entity/Relation assignment targets to exist earlier in the stream.
+
+    Only builtin dictionaries and exact builtin string keys/values are accepted
+    at this trust boundary. Non-Registry target types remain governed by their
+    event-time taxonomy and are not looked up in the Entity Registry.
+    """
+    if type(target) is not dict:
+        raise EventLedgerStreamAuditError("facet-assignment target must be a builtin object")
+
+    target_values: dict[str, Any] = {}
+    seen: set[str] = set()
+    for key, value in dict.items(target):
+        if not isinstance(key, str):
+            continue
+        if str.__eq__(key, "target_type") is True or str.__eq__(key, "target_id") is True:
+            if type(key) is not str:
+                raise EventLedgerStreamAuditError("facet-assignment target keys must be builtin strings")
+            if key in seen:
+                raise EventLedgerStreamAuditError("facet-assignment target contains duplicate identity keys")
+            seen.add(key)
+            target_values[key] = value
+
+    target_type = target_values.get("target_type")
+    target_id = target_values.get("target_id")
+    if type(target_type) is not str or type(target_id) is not str or not target_id:
+        raise EventLedgerStreamAuditError("facet-assignment target identity is malformed")
+    if target_type == "entity" and not audit.contains_entity(target_id):
+        raise EventLedgerStreamAuditError("entity target is missing from prior Entity Registry events")
+    if target_type == "relation" and not audit.contains_relation(target_id):
+        raise EventLedgerStreamAuditError("relation target is missing from prior Entity Registry events")
+
+
 class EntityRegistryStreamAudit:
     """Collect bounded identity descriptors and validate final registry lineage.
 
@@ -53,6 +90,10 @@ class EntityRegistryStreamAudit:
     def __init__(self) -> None:
         self._entities: list[_RevisionRef] = []
         self._relations: list[_RelationRef] = []
+        self._entity_ids: set[str] = set()
+        self._relation_ids: set[str] = set()
+        self._entity_revision_digests: set[tuple[str, str]] = set()
+        self._relation_revision_digests: set[tuple[str, str]] = set()
         # One shared position preserves EventLedger order across entity and relation records.
         self._next_position = 0
         self._validated = False
@@ -65,8 +106,18 @@ class EntityRegistryStreamAudit:
     def relation_revision_count(self) -> int:
         return len(self._relations)
 
-    def add_knowledge_record(self, record: Mapping[str, Any]) -> None:
-        """Validate and retain only registry metadata from one Knowledge record."""
+    def add_knowledge_record(
+        self,
+        record: Mapping[str, Any],
+        *,
+        object_sha256: str | None = None,
+    ) -> None:
+        """Validate Registry metadata and optionally retain its immutable object digest."""
+        if object_sha256 is not None and (
+            type(object_sha256) is not str
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", object_sha256)
+        ):
+            raise EntityRegistryStreamAuditError("Entity Registry object digest is malformed")
         if self._validated:
             raise EntityRegistryStreamAuditError(
                 "cannot append Entity Registry records after final validation"
@@ -136,14 +187,18 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"entity identity record is invalid: {exc}"
                 ) from exc
+            stable_id = str(descriptor["entity_id"])
             self._entities.append(
                 _RevisionRef(
-                    stable_id=str(descriptor["entity_id"]),
+                    stable_id=stable_id,
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     position=self._next_position,
                 )
             )
+            self._entity_ids.add(stable_id)
+            if object_sha256 is not None:
+                self._entity_revision_digests.add((stable_id, object_sha256))
             self._next_position += 1
         elif record_kind_hint == "relation":
             if len(self._relations) >= _MAX_RELATIONS:
@@ -156,9 +211,10 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"relation identity record is invalid: {exc}"
                 ) from exc
+            stable_id = str(descriptor["relation_id"])
             self._relations.append(
                 _RelationRef(
-                    stable_id=str(descriptor["relation_id"]),
+                    stable_id=stable_id,
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     source_entity_id=str(descriptor["source_entity_id"]),
@@ -166,7 +222,39 @@ class EntityRegistryStreamAudit:
                     position=self._next_position,
                 )
             )
+            self._relation_ids.add(stable_id)
+            if object_sha256 is not None:
+                self._relation_revision_digests.add((stable_id, object_sha256))
             self._next_position += 1
+
+    def contains_entity(self, entity_id: str) -> bool:
+        """Return whether a builtin stable Entity ID appeared earlier in the event stream."""
+        return type(entity_id) is str and entity_id in self._entity_ids
+
+    def contains_relation(self, relation_id: str) -> bool:
+        """Return whether a builtin stable Relation ID appeared earlier in the event stream."""
+        return type(relation_id) is str and relation_id in self._relation_ids
+
+    def contains_target_revision(
+        self,
+        target_type: str,
+        target_id: str,
+        content_hash: str,
+    ) -> bool:
+        """Check exact content-addressed membership in a typed Registry revision chain."""
+        if (
+            type(target_type) is not str
+            or type(target_id) is not str
+            or not target_id
+            or type(content_hash) is not str
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash)
+        ):
+            return False
+        if target_type == "entity":
+            return (target_id, content_hash) in self._entity_revision_digests
+        if target_type == "relation":
+            return (target_id, content_hash) in self._relation_revision_digests
+        return False
 
     @staticmethod
     def _latest_revisions(

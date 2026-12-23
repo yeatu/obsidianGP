@@ -135,7 +135,41 @@ class FakeGitDataPort:
                         "capture_mode": {"enum": ["full_transcript","structured","summary","decision_log","mixed"]},
                         "created_at": {"type": "string", "format":"date-time"},
                         "participants": {"type":"array", "minItems":1},
-                        "entries": {"type":"array"},
+                        "entries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["entry_id", "entry_type", "created_at", "content"],
+                                "properties": {
+                                    "entry_id": {"type": "string"},
+                                    "entry_type": {"enum": [
+                                        "message", "summary", "decision", "open_question", "intent",
+                                        "constraint", "correction", "tool_event", "attachment_ref",
+                                    ]},
+                                    "created_at": {"type": "string", "format": "date-time"},
+                                    "speaker_id": {"type": ["string", "null"]},
+                                    "content": {"type": "string"},
+                                    "content_format": {"enum": ["plain_text", "markdown", "json", "reference"]},
+                                    "reply_to": {"type": ["string", "null"]},
+                                    "attachments": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "required": ["media_type", "reference"],
+                                            "properties": {
+                                                "media_type": {"type": "string"},
+                                                "reference": {"type": "string"},
+                                                "sha256": {"type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+                                                "byte_size": {"type": ["integer", "null"], "minimum": 0},
+                                            },
+                                            "additionalProperties": False,
+                                        },
+                                    },
+                                    "tags": {"type": "array", "items": {"type": "string"}},
+                                },
+                                "additionalProperties": False,
+                            },
+                        },
                         "state": {"enum":["open","closed","superseded","archived"]},
                         "interaction_id": {"type":"string"}
                     }
@@ -145,8 +179,10 @@ class FakeGitDataPort:
         self.commits = 0
         self.force_used = False
 
-    def branch_head(self, branch=BRANCH):
+    def branch_head(self, branch=BRANCH, *, request_budget=None):
         assert branch == BRANCH
+        # This fixture is wholly in-memory: accept the shared API budget
+        # capability without charging a GitHub GET that never occurs.
         return self.head
 
     def read_file(self, commit_sha, path):
@@ -155,9 +191,16 @@ class FakeGitDataPort:
     def read_file_streaming(self, commit_sha, path):
         return self.read_file(commit_sha, path)
 
-    def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
-        # This in-memory fixture performs no network Tree GET. It implements
-        # the explicit budget-aware capability without charging a fictitious request.
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        # This in-memory fixture performs no network API or Tree GET. It
+        # accepts both linked budget capabilities without charging fictitious requests.
         return self.read_file_streaming(commit_sha, path)
 
     def iter_paths(self, commit_sha, prefix):
@@ -165,13 +208,23 @@ class FakeGitDataPort:
             if path.startswith(prefix):
                 yield path
 
-    def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+    def commit_files(
+        self,
+        updates,
+        *,
+        expected_head,
+        message,
+        branch=BRANCH,
+        remove_paths=(),
+    ):
         assert branch == BRANCH
         if expected_head != self.head:
             raise BranchConflict("stale")
         next_sha = f"{self.commits + 1:040x}"
         current = dict(self.snapshots[self.head])
         current.update(updates)
+        for path in remove_paths:
+            current.pop(path, None)
         self.snapshots[next_sha] = current
         self.head = next_sha
         self.commits += 1
@@ -1253,7 +1306,15 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
             super().__init__()
             self.fail_once = True
 
-        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+        def commit_files(
+            self,
+            updates,
+            *,
+            expected_head,
+            message,
+            branch=BRANCH,
+            remove_paths=(),
+        ):
             if self.fail_once:
                 self.fail_once = False
                 raise BranchConflict("synthetic expected-head race")
@@ -1262,6 +1323,7 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
                 expected_head=expected_head,
                 message=message,
                 branch=branch,
+                remove_paths=remove_paths,
             )
 
     port = make_v2_fake_port(ConflictOncePort())
@@ -1456,6 +1518,67 @@ def seed_candidate_assignment_environment(port: FakeGitDataPort) -> str:
     }
     snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
     return taxonomy_sha
+
+
+def seed_auditable_candidate_assignment_environment(port: FakeGitDataPort) -> str:
+    """Install a valid v1 draft, then propose and activate v2 through real Store events."""
+    seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+
+    draft = candidate_assignment_taxonomy()
+    draft["status"] = "draft"
+    draft["review"] = None
+    draft_raw = canonical_json_bytes(draft)
+    draft_sha = content_digest(draft_raw)
+    draft_path = "memory/v1/taxonomy/core-v1.json"
+    snapshot[draft_path] = draft_raw
+
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"] = {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "path": draft_path,
+        "sha256": draft_sha,
+        "status": "draft",
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    proposal_time = "2026-12-09T09:45:00Z"
+    proposed_taxonomy = dict(draft)
+    proposed_taxonomy.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": draft_sha,
+        },
+        "review": None,
+    })
+    store.propose_taxonomy(
+        proposed_taxonomy,
+        event_id="facet-taxonomy-v2-proposed",
+        actor_type="user",
+        actor_id="owner",
+        created_at=proposal_time,
+    )
+    activation_time = "2026-12-09T09:50:00Z"
+    store.activate_taxonomy(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="owner",
+        reviewed_at=activation_time,
+        event_id="facet-taxonomy-v2-activated",
+        actor_type="user",
+        actor_id="owner",
+        created_at=activation_time,
+    )
+    final_snapshot = port.snapshots[port.head]
+    final_catalogue = json.loads(final_snapshot[CATALOGUE])
+    active_ref = final_catalogue["taxonomy"]
+    return content_digest(final_snapshot[active_ref["path"]])
 
 
 def make_candidate_assignment(value="artifact.kind.one", *, state="proposed", origin="model",
@@ -2685,16 +2808,17 @@ def test_v2_idempotent_replay_requires_identical_event_metadata():
     assert len(port.snapshots) == 2
 
 
-def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage() -> None:
+def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(monkeypatch) -> None:
     from sfra_memory.facet_assignment_lineage import (
         FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         FacetAssignmentLineageIndex,
     )
 
     port = make_v2_fake_port()
-    taxonomy_sha = seed_candidate_assignment_environment(port)
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
     store = MemoryStore(port)
     proposal = make_candidate_assignment()
+    proposal["taxonomy"]["version"] = 2
     proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
     proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
 
@@ -2708,12 +2832,13 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
         target_type="facet_assignment",
     )
     first_snapshot = port.snapshots[proposed.commit_sha]
-    assert proposed.sequence == 1
+    assert proposed.sequence == 3
     assert first_snapshot[proposed.object_path] == canonical_json_bytes(proposal)
     assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in first_snapshot
     first_lineage_head = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     first_v2_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
-    assert first_lineage_head["event_count"] == 1
+    assert first_lineage_head["event_count"] == 3
+    assert first_lineage_head["assignment_event_count"] == 1
     assert first_lineage_head["event_ledger_root_sha256"] == first_v2_head["root_sha256"]
 
     review_time = "2026-12-09T10:15:00Z"
@@ -2740,11 +2865,11 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
         target_type="facet_assignment",
     )
     second_snapshot = port.snapshots[reviewed.commit_sha]
-    assert reviewed.sequence == 2
+    assert reviewed.sequence == 4
     assert json.loads(second_snapshot[event_record_path(reviewed.event_sha256)])["event_type"] == "facet_assignment_reviewed"
     sidecar_head = json.loads(second_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     v2_head = json.loads(second_snapshot[EVENT_LEDGER_HEAD_PATH])
-    assert sidecar_head["event_count"] == 2
+    assert sidecar_head["event_count"] == 4
     assert sidecar_head["assignment_event_count"] == 2
     assert sidecar_head["event_ledger_root_sha256"] == v2_head["root_sha256"]
 
@@ -2753,7 +2878,35 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     successor = lineage.get_reviewed_successor_reference(proposal["assignment_id"])
     assert successor is not None
     assert successor.assignment_sha256 == reviewed.object_sha256
-    assert successor.sequence == 2
+    assert successor.sequence == 4
+
+    from sfra_memory import event_ledger
+    cardinality_calls = []
+    original_validator = event_ledger.validate_cardinality_one_assignment
+
+    def track_cardinality_mode(*args, **kwargs):
+        cardinality_calls.append(dict(kwargs))
+        return original_validator(*args, **kwargs)
+
+    monkeypatch.setattr(event_ledger, "validate_cardinality_one_assignment", track_cardinality_mode)
+    audited = event_ledger.audit_event_ledger_stream(
+        port,
+        reviewed.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.facet_assignment_cardinality_groups_verified == 1
+    assert cardinality_calls
+    assert all(call.get("candidate_v3", False) is False for call in cardinality_calls)
+    assert all("current_sequence" not in call for call in cardinality_calls)
+
+
 
 
 def test_v2_writer_rejects_cardinality_conflict_and_second_review_successor() -> None:
@@ -3377,3 +3530,145 @@ def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+
+
+def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment("artifact.kind.one")
+    proposal["taxonomy"]["version"] = 2
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-first-proposal",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    review_time = "2026-12-09T10:15:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    reviewed = store.append_record_v2(
+        rejected,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-rejected-successor",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+        target_type="facet_assignment",
+    )
+    assert reviewed.sequence == 4
+
+    replacement = make_candidate_assignment(
+        "artifact.kind.two",
+        created_at="2026-12-09T10:20:00Z",
+    )
+    replacement["taxonomy"]["version"] = 2
+    replacement["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    replacement["assignment_id"] = logical_record_id(replacement, "assignment_id")
+    appended = store.append_record_v2(
+        replacement,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-valid-replacement",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=replacement["created_at"],
+        target_type="facet_assignment",
+    )
+    assert appended.sequence == 5
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 5
+    assert audited.facet_assignment_events_verified == 3
+    assert audited.facet_assignment_reviews_verified == 1
+
+
+def test_v2_writer_releases_cardinality_slot_only_after_all_parallel_proposals_are_rejected():
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+
+    def append(record, event_id, actor_type="assistant", actor_id="model"):
+        record["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+        record["assignment_id"] = logical_record_id(record, "assignment_id")
+        return store.append_record_v2(
+            record,
+            record_kind="facet_assignment",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=record["created_at"],
+            target_type="facet_assignment",
+        )
+
+    def reject(proposal, timestamp, event_id):
+        child = dict(proposal)
+        child.update({
+            "state": "rejected",
+            "origin": "reviewer",
+            "created_at": timestamp,
+            "supersedes": proposal["assignment_id"],
+            "review": {
+                "reviewer": "owner",
+                "reviewed_at": timestamp,
+                "outcome": "rejected",
+            },
+        })
+        return append(child, event_id, actor_type="user", actor_id="owner")
+
+    first = make_candidate_assignment(
+        "artifact.kind.one",
+        created_at="2026-12-09T10:00:00Z",
+    )
+    second = make_candidate_assignment(
+        "artifact.kind.one",
+        created_at="2026-12-09T10:01:00Z",
+    )
+    append(first, "facet-cardinality-release-first")
+    append(second, "facet-cardinality-release-second")
+
+    reject(first, "2026-12-09T10:02:00Z", "facet-cardinality-release-reject-first")
+
+    different = make_candidate_assignment(
+        "artifact.kind.two",
+        created_at="2026-12-09T10:03:00Z",
+    )
+    before_conflict_head = port.head
+    before_conflict_snapshots = len(port.snapshots)
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        append(different, "facet-cardinality-release-blocked")
+    assert port.head == before_conflict_head
+    assert len(port.snapshots) == before_conflict_snapshots
+
+    reject(second, "2026-12-09T10:04:00Z", "facet-cardinality-release-reject-second")
+    released = append(different, "facet-cardinality-release-accepted")
+
+    assert released.sequence == 5
+    assert len(port.snapshots) == 6
