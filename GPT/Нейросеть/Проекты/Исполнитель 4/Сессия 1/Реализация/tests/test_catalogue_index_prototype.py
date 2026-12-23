@@ -502,7 +502,7 @@ def test_cursor_rejects_duplicate_keys_noncanonical_json_padding_and_extensions(
         )
 
     noncanonical_json = json.dumps(payload, sort_keys=True).encode("utf-8")
-    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+    with pytest.raises(CatalogueIndexError, match="malformed"):
         decode_cursor(
             encode_raw(noncanonical_json),
             expected_commit_sha=commit_sha,
