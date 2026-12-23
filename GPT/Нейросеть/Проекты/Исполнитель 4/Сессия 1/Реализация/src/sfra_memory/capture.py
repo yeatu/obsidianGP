@@ -313,7 +313,7 @@ def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
         if (
             type(node_id) is not str
             or not node_id.strip()
-            or len(node_id) > _MAX_NODE_ID_CHARS
+            or str.__len__(node_id) > _MAX_NODE_ID_CHARS
         ):
             raise CaptureError("node_ref.node_id must be a bounded non-empty string")
         if type(digest) is not str or not _SHA256_RE.fullmatch(digest):
@@ -321,7 +321,7 @@ def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
         if role is not None and (
             type(role) is not str
             or not role.strip()
-            or len(role) > _MAX_REFERENCE_ROLE_CHARS
+            or str.__len__(role) > _MAX_REFERENCE_ROLE_CHARS
         ):
             raise CaptureError("node_ref.role must be a bounded non-empty string when present")
         key = (node_id, digest, role)
