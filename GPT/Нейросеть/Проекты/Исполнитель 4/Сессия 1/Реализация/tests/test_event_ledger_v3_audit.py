@@ -1051,8 +1051,12 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
         tree_get_budget=None,
         request_budget=None,
     ):
-        if tree_get_budget is not None or request_budget is not None:
-            raise AssertionError("synthetic blob inventory must not consume network GET budgets")
+        if request_budget is not None:
+            raise AssertionError("synthetic blob inventory must not consume network API GET budgets")
+        # A local immutable snapshot iterator may still receive a Tree budget
+        # for bounded enumeration, but it does not consume an API request.
+        if tree_get_budget is not None:
+            tree_get_budget.consume()
         if commit_sha not in port.snapshots:
             raise AssertionError("synthetic blob listing escaped its immutable commit")
         for path, raw in sorted(port.snapshots[commit_sha].items()):
