@@ -81,6 +81,34 @@ def assignment(
     }
 
 
+def append_assignment_event(
+    index: FacetAssignmentLineageIndex,
+    record: dict,
+    records: dict[str, dict],
+    sequence: int,
+) -> None:
+    """Append one deterministic synthetic event and retain its assignment object."""
+    raw = canonical_json_bytes(record)
+    digest = content_digest(raw)
+    predecessor = (
+        record.get("supersedes")
+        if record.get("state") in {"confirmed", "rejected", "disputed"}
+        else None
+    )
+    index.append_assignment_event(
+        sequence=sequence,
+        event_sha256=sha(f"synthetic-lineage-event-{sequence}".encode("ascii")),
+        assignment_sha256=digest,
+        assignment_id=record["assignment_id"],
+        predecessor_assignment_id=predecessor,
+        cardinality_group_key=cardinality_group_key_for_assignment(
+            record,
+            cardinality_one=True,
+        ),
+    )
+    records[digest] = record
+
+
 def test_domain_separated_keys_and_target_facet_grouping() -> None:
     assert facet_assignment_sequence_key(17) == facet_assignment_sequence_key(17)
     assert facet_assignment_sequence_key(17) != facet_assignment_sequence_key(18)
@@ -598,7 +626,7 @@ def test_network_backed_reference_read_rejects_unbudgeted_fallback(marker: str) 
     root_bytes, _root_sha = persist(index, port)
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="network-backed facet-assignment lineage requires an invocation",
+        match="network-backed lineage reader marker is invalid",
     ):
         # Do not opt in manually: the reader must recognize network-backed
         # adapters and fail before opening any of the four B+ roots.
@@ -866,7 +894,7 @@ def test_lineage_persisted_reference_rejects_hostile_bytes_before_length_or_hash
 
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="missing, non-exact or corrupt",
+        match="lineage reference object is missing or corrupt",
     ):
         reopened.get_assignment_reference(assignment_id)
 
