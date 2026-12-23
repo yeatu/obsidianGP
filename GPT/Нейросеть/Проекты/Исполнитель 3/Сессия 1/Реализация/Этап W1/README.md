@@ -391,7 +391,7 @@ The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsid
 
 ### Canonical P0 implementation
 
-[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is **MERGED**. Exact candidate code HEAD: `6640daf866db0f2824d476a10c9940e455e348b2`. Expected-head merge commit and current canonical `main`: `d873128e82a3b33f5103f3e690331d4314d49d75`. The effective PR diff contained exactly 21 intended E2/SearchVault, B1, W1, pilot, workflow and test paths. No `ГП/`, Gateway, persistent-state, production-setting or documentation path was changed by the code PR.
+[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is **MERGED**. Exact candidate code HEAD: `6640daf866db0f2824d476a10c9940e455e348b2`. Expected-head P0 code integration merge commit: `d873128e82a3b33f5103f3e690331d4314d49d75`. The effective PR diff contained exactly 21 intended E2/SearchVault, B1, W1, pilot, workflow and test paths. No `ГП/`, Gateway, persistent-state, production-setting or documentation path was changed by the code PR.
 
 The integrated behavior includes canonical relative source-path validation, B1 dependency/context and task-marker filtering, W1 Search → Read response/provenance checks, production/synthetic Issue isolation, final Issue re-reads, bounded REST/output handling, report privacy allowlisting, semantic path/heading/content acceptance and hidden-HTML/Markdown false-positive regressions. The semantic acceptance implementation tracked by [Issue #1610](https://github.com/yeatu/obsidianGP/issues/1610) is merged; #1610 remains open only for actual source acceptance and inventory parity.
 
@@ -421,7 +421,7 @@ Post-merge push check [#51294557707](https://github.com/yeatu/obsidianGP/actions
 
 ### Source and release gates still open
 
-- **Source tree identity:** the `ГП/` subtree SHA at merged main is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`, verified directly from the merge commit's Git tree. The full-corpus two-build source-path/Node-ID/Content-Hash inventory parity still needs the manual pilot.
+- **Source tree identity:** the `ГП/` subtree SHA at the P0 code merge commit is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`, verified directly from the merge commit's Git tree. The full-corpus two-build source-path/Node-ID/Content-Hash inventory parity still needs the manual pilot.
 - **Manual real-source pilot:** dispatch `.github/workflows/sfra-w1-real-materials-pilot.yml` from canonical `main`, pin the exact full code SHA and exact full `source_sha`, set `confirm_read_only=true`, and require the actual `real-materials-pilot` job to finish SUCCESS. A PR event with the source job skipped does not count.
 - **Settings:** `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention remain **UNVERIFIED**. Do not infer settings from workflow YAML or historical comments.
 - **Review:** PR #2041 contains a transparent owner-authorized C1 emergency self-audit, not an independent APPROVED review. Obtain an independent security review before a monitored canary.
@@ -446,7 +446,7 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 
 ### Current P0 merge and release sequence
 
-1. Code is merged. Current main is `d873128e82a3b33f5103f3e690331d4314d49d75`; exact candidate tests and the single post-merge push check are linked above.
+1. Code is merged. P0 code integration commit is `d873128e82a3b33f5103f3e690331d4314d49d75`; exact candidate tests and the single post-merge push check are linked above.
 2. Run the separate manual read-only pilot against merged main using exact code/source SHAs; require actual source job SUCCESS and matching two-build source identity inventories.
 3. Verify current settings/retention, then complete dry-run/rebuild/recovery, response readback, independent security review and monitoring ownership.
 4. Perform the bounded three-outcome canary only after all gates pass; verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
