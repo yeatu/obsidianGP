@@ -8,47 +8,62 @@
 
 # SFRA — оперативная панель проекта
 
-## Current release override — 2026-12-23 (exact P0 head fe29ad9)
+## Current release override — 2026-12-23 (exact P0 head 4b2633c)
 
 This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow is the controlling **P0**. V3 Memory Store/Reader/Auditor remains **P1**, V1 remains authoritative, and Gateway implementation is explicitly excluded.
 
 ### Single P0 integration candidate
 
-- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical **Ready for review** P0 candidate at exact HEAD `fe29ad9edc618a5118ada2d3de4cb403ef8572db`, based on current main `29e57aec9be2ffac3da39eb04100ec5e4562af5f`. It changes 21 paths and integrates E2 canonical relative POSIX paths, B1 context/task-marker filtering, W1 Search → Read response/provenance checks, production/synthetic Issue isolation, final live Issue checks and the read-only pilot report allowlist.
-- The current exact head retains neutral case IDs (`case-01` … `case-08`), counts, statuses, byte sizes and composite source-identity SHA-256 values in public JSON/Step Summary. Per-case source paths, Node IDs, query strings, excluded/prior-visible paths, semantic source text and topic-bearing labels stay in-memory for validation and are not retained. Sentinel regressions cover the JSON and both Step Summary surfaces.
-- #2041 has no independent APPROVED review on exact HEAD `fe29ad9...`; the recorded review submissions are COMMENTED and no reviewer is requested. Static inspection is not independent approval.
-- The exact source snapshot candidate is current main `29e57aec9be2ffac3da39eb04100ec5e4562af5f`. Its `ГП/` tree SHA is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`, identical to the earlier candidate `8722e1cf32c73b2883a41ab904c5bfa0ec364edd`. This proves that subtree was unchanged between those two commits; re-check reachability and tree SHA immediately before manual dispatch.
-- PR-event source/worker paths remain synthetic/read-only. No manual real-source pilot, live Issue, source Vault write, production worker activation or canary is claimed.
+- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical **Ready for review** P0 candidate at exact HEAD `4b2633c2d1cc495ddbea19220330e21a684b4a46`, based on current main `0e6781639d720bbc907cecf39c787ad588768bfe`. Compare is **32 ahead / 0 behind**, exactly **21 runtime/workflow/test paths**.
+- The integration contains E2 canonical relative POSIX paths, B1 context/task-marker filtering, W1 Search → Read response/provenance checks, production/synthetic Issue isolation, final live Issue checks and read-only pilot report allowlisting. The diff contains no `ГП/` source, documentation, Gateway or persistent-state path.
+- Public pilot JSON/Step Summary retain neutral case IDs, aggregate counts/statuses/byte sizes and composite source-identity SHA-256 digests. Per-case source paths, Node IDs, original queries, excluded/prior-visible paths and semantic source content remain in-memory for checks and are not retained.
+- PR #2041 has no independent APPROVED review on exact HEAD `4b2633c...`. The five recorded submissions are owner-authored COMMENTs on older SHAs; no reviewer is requested. Static inspection is not independent approval.
+- The source snapshot candidate is current main `0e6781639d720bbc907cecf39c787ad588768bfe`; its recorded `ГП/` tree SHA is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. Re-check reachability and tree SHA immediately before the manual pilot.
+- No manual source pilot, live Issue, source Vault write, production worker activation, canary or rollback rehearsal is claimed.
 
-### Exact-head CI for #2041 — `fe29ad9...`
+### Exact-head CI for #2041 — `4b2633c...`
 
-| Check | Run | State |
-|---|---:|---|
-| SearchKernel synthetic | [#51259582516](https://github.com/yeatu/obsidianGP/actions/runs/51259582516) | SUCCESS |
-| E2 lexical benchmark | [#51259582467](https://github.com/yeatu/obsidianGP/actions/runs/51259582467) | SUCCESS |
-| Synthetic Producer Integration | [#51259582463](https://github.com/yeatu/obsidianGP/actions/runs/51259582463) | SUCCESS |
-| E3 V2.1 application service | [#51259582550](https://github.com/yeatu/obsidianGP/actions/runs/51259582550) | SUCCESS |
-| E3 V2.2 Issue core | [#51259582491](https://github.com/yeatu/obsidianGP/actions/runs/51259582491) | SUCCESS |
-| B1 Context Builder | [#51259582478](https://github.com/yeatu/obsidianGP/actions/runs/51259582478) | SUCCESS |
-| W1 Web-adapter fixture | [#51259582540](https://github.com/yeatu/obsidianGP/actions/runs/51259582540) | SUCCESS |
-| W1 synthetic Issue round-trip | [#51259582493](https://github.com/yeatu/obsidianGP/actions/runs/51259582493) | SUCCESS (`synthetic-tests`; live `synthetic-issue` SKIPPED) |
-| Synthetic Gold | [#51259582484](https://github.com/yeatu/obsidianGP/actions/runs/51259582484) | SUCCESS |
-| Read-only pilot PR wrapper | [#51259582499](https://github.com/yeatu/obsidianGP/actions/runs/51259582499) | SUCCESS (`harness-tests`; actual `real-materials-pilot` SKIPPED) |
+Two independent complete PR-event batches passed all nine product suites on this same SHA:
 
-All nine product suites are **SUCCESS** on this exact SHA. The pilot wrapper is a harness-only pass; its actual source job is **SKIPPED** on PR events. The W1 round-trip's live Issue job is also skipped by the PR-event guard. Neither establishes real-source acceptance.
+| Product suite | Batch 1 | Batch 2 |
+|---|---|---|
+| SearchKernel | [#51286953414](https://github.com/yeatu/obsidianGP/actions/runs/51286953414) SUCCESS | [#51287514561](https://github.com/yeatu/obsidianGP/actions/runs/51287514561) SUCCESS |
+| E2 lexical | [#51286953380](https://github.com/yeatu/obsidianGP/actions/runs/51286953380) SUCCESS | [#51287514635](https://github.com/yeatu/obsidianGP/actions/runs/51287514635) SUCCESS |
+| Producer Integration | [#51286953399](https://github.com/yeatu/obsidianGP/actions/runs/51286953399) SUCCESS | [#51287514519](https://github.com/yeatu/obsidianGP/actions/runs/51287514519) SUCCESS |
+| E3 V2.1 | [#51286953429](https://github.com/yeatu/obsidianGP/actions/runs/51286953429) SUCCESS | [#51287514697](https://github.com/yeatu/obsidianGP/actions/runs/51287514697) SUCCESS |
+| E3 V2.2 | [#51286953415](https://github.com/yeatu/obsidianGP/actions/runs/51286953415) SUCCESS | [#51287514755](https://github.com/yeatu/obsidianGP/actions/runs/51287514755) SUCCESS |
+| B1 Context Builder | [#51286953423](https://github.com/yeatu/obsidianGP/actions/runs/51286953423) SUCCESS | [#51287514525](https://github.com/yeatu/obsidianGP/actions/runs/51287514525) SUCCESS |
+| W1 fixture | [#51286953388](https://github.com/yeatu/obsidianGP/actions/runs/51286953388) SUCCESS | [#51287514531](https://github.com/yeatu/obsidianGP/actions/runs/51287514531) SUCCESS |
+| W1 synthetic Issue round-trip | [#51286953389](https://github.com/yeatu/obsidianGP/actions/runs/51286953389) SUCCESS | [#51287514634](https://github.com/yeatu/obsidianGP/actions/runs/51287514634) SUCCESS |
+| Synthetic Gold | [#51286953400](https://github.com/yeatu/obsidianGP/actions/runs/51286953400) SUCCESS | [#51287514559](https://github.com/yeatu/obsidianGP/actions/runs/51287514559) SUCCESS |
 
-### Release gates
+| Additional PR-event wrapper | Batch 1 | Batch 2 |
+|---|---|---|
+| PR-event pilot wrapper | [#51286953402](https://github.com/yeatu/obsidianGP/actions/runs/51286953402) harness SUCCESS; `real-materials-pilot` SKIPPED | [#51287514542](https://github.com/yeatu/obsidianGP/actions/runs/51287514542) harness SUCCESS; `real-materials-pilot` SKIPPED |
 
-1. Obtain independent security review of exact #2041 HEAD `fe29ad9...`, including workflow permissions, event parsing, immutable source boundary, REST client, final Core-consumed Issue re-read, output redaction and rejection/recovery behavior.
-2. Merge only after that review and exact-head checks are accepted, using expected-head protection.
-3. From canonical main, manually run the read-only pilot with a full source SHA and `confirm_read_only=true`; require the actual `real-materials-pilot` job to finish SUCCESS.
-4. Verify two independent source-path/Node-ID/Content-Hash inventories and retain aggregate counts/hashes only. No source mutation or Issue/comment write is permitted.
-5. Verify `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention through authorized settings reads. Complete dry-run, fresh-workspace recovery/rebuild, response readback, monitoring ownership and verified rollback.
-6. Only then perform the bounded three-outcome canary: meaningful success, safe no-result/unsupported handling, and duplicate/retry/interruption recovery.
-7. Attach exact code/source SHAs, run IDs and evidence to #2035, publish the P0 release marker/tag and complete the tracker.
+Both W1 round-trip runs: `synthetic-tests` SUCCESS; live `synthetic-issue` SKIPPED. Both pilot wrapper runs: `harness-tests` SUCCESS; actual `real-materials-pilot` SKIPPED. Neither skip is real-source acceptance.
 
-The real-source pilot, independent approval, settings/retention verification and canary remain outstanding. V1 remains authoritative. P1 Memory stays deferred and synthetic-only. Gateway is not a dependency or blocker.
+### Release gate status
 
+| Gate | Status | Next action |
+|---|---|---|
+| Code integration | **READY** | Independent review, then expected-head merge of #2041. |
+| Exact-head product CI | **PASS** | Two complete 9/9 batches on `4b2633c2d1cc495ddbea19220330e21a684b4a46`; do not rerun without a code change. |
+| Independent APPROVED review | **BLOCKED** | Obtain an independent review of the exact current SHA; owner-authored COMMENTs do not satisfy it. |
+| Manual real-source pilot | **NOT STARTED** | After merge, manually dispatch from canonical main using exact code/source SHAs and `confirm_read_only=true`; actual source job must be SUCCESS. |
+| Production variable and Actions retention | **UNVERIFIED** | Read `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization retention through authorized settings access. |
+| Dry-run, recovery, monitoring, canary and rollback | **NOT STARTED** | Complete rehearsal and three bounded canary outcomes only after every preceding gate passes. |
+| Release marker/tag | **NOT STARTED** | Publish only after evidence is attached to #2035 and P0 is accepted. |
+
+### P0 next sequence
+
+1. Obtain independent review of exact #2041 HEAD `4b2633c2d1cc495ddbea19220330e21a684b4a46`.
+2. Merge #2041 into `0e6781639d720bbc907cecf39c787ad588768bfe` with expected-head protection.
+3. Re-verify the source commit is reachable from main and `ГП/` tree SHA is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`; manually run the read-only pilot and require actual job SUCCESS.
+4. Verify current production variable and Actions retention; complete dry-run, fresh-workspace recovery, response readback and monitoring ownership.
+5. Run the three-outcome monitored canary, verify rollback and attach all evidence to [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035); then publish the P0 release marker/tag.
+
+P1 Memory/migration remains deferred and V1 authoritative. Gateway remains outside scope and is not a dependency or blocker.
 ## Historical live-state snapshot — 2026-12-23 03:47 UTC
 
 This is the newest operational checkpoint and supersedes the older live-state summaries below. Older entries remain historical evidence; their workflow statuses must not be carried forward to newer SHAs.
