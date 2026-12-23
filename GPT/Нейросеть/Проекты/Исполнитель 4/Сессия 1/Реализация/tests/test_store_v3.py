@@ -3780,7 +3780,7 @@ def test_v3_typed_assignment_content_hash_must_resolve_exact_registry_revision()
 
     with pytest.raises(
         MemorySchemaError,
-        match="content hash is malformed",
+        match="content hash must identify an exact immutable revision",
     ):
         validate_target("entity", entity_id, "not-a-sha256")
 
