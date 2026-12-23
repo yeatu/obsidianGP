@@ -104,7 +104,7 @@ def _bounded_json_snapshot(
         # key before invoking that Mapping's value lookup. Only after the full
         # detached graph has passed this preflight do we allocate encoded bytes.
         exact_size_budget = [0, 0]
-        normalized = _check_unicode(value, budget=exact_size_budget)
+        normalized = _check_unicode(value, budget=exact_size_budget, maximum_bytes=maximum_bytes)
         if exact_size_budget[1] > maximum_bytes:
             raise CaptureError(
                 f"{label} exceeds the configured JSON byte limit"
