@@ -391,7 +391,7 @@ The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsid
 
 ### Canonical P0 candidate
 
-[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft candidate at exact HEAD `d0d64cecdcac3afe4ea8957ec7b348a520b0078f`, based directly on current `main` `8926aa4e0a1122bb84b094559b42d80cc2622501`: **21 commits ahead / 0 behind**, exactly 21 changed paths. The current head includes the read-only pilot report-redaction correction in `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
+[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft candidate at exact HEAD `7178bbf2627d1fae9982e1fc29177c6bf817ec28`, based directly on current `main` `8926aa4e0a1122bb84b094559b42d80cc2622501`: **23 commits ahead / 0 behind**, exactly 21 changed paths. The current head includes the read-only pilot report-redaction correction in `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
 
 The 21 paths combine:
 - W1 semantic SearchVault → B1 Context Pack → W1 bounded response acceptance;
@@ -406,22 +406,22 @@ The former production/synthetic guard [PR #1640](https://github.com/yeatu/obsidi
 
 The current #2041 head removes literal source-derived heading names, subheadings, content terms, expected task bullets and sampled collision-document paths from the public success report. Exact semantic, identity and hash comparisons still run in memory before the report is produced.
 
-One P0 report-contract item remains open: the public JSON and Step Summary still serialize per-case query text, matched/target paths, Node IDs and per-item identifiers. Runbook §13 requires retained report evidence to be counts and hashes only. Keep full identities in memory for E2 → B1 → W1 validation, but do not run the manual source pilot until the external report and Step Summary are reduced to aggregate counts/digests and non-identifying outcomes. No source excerpts are currently emitted.
+The public JSON and both Step Summary tables now use an allowlist projection: source paths, Node IDs, query text, excluded/prior-visible paths and literal semantic text are kept in-memory for validation but are not retained in the report. Completed reads retain a composite source-identity SHA-256 plus counts, byte sizes, statuses and verification flags. One small output-review item remains: case labels still use source-topic names and should be normalized to neutral case IDs before §13 evidence is fully closed. No source excerpts are emitted.
 
-### Exact-head checks for `d0d64cecdcac3afe4ea8957ec7b348a520b0078f`
+### Exact-head checks for `7178bbf2627d1fae9982e1fc29177c6bf817ec28`
 
 | Check | Run | Latest recorded state |
 |---|---:|---|
-| B1 Context Builder | [#51245357538](https://github.com/yeatu/obsidianGP/actions/runs/51245357538) | QUEUED |
-| E3 V2.1 application service | [#51245357620](https://github.com/yeatu/obsidianGP/actions/runs/51245357620) | QUEUED |
-| E3 V2.2 Issue core | [#51245357712](https://github.com/yeatu/obsidianGP/actions/runs/51245357712) | QUEUED |
-| Synthetic gold benchmark | [#51245357643](https://github.com/yeatu/obsidianGP/actions/runs/51245357643) | QUEUED |
-| W1 Web-adapter fixture | [#51245357746](https://github.com/yeatu/obsidianGP/actions/runs/51245357746) | PENDING |
-| W1 synthetic Issue round-trip | [#51245357713](https://github.com/yeatu/obsidianGP/actions/runs/51245357713) | PENDING |
-| SearchKernel synthetic | [#51245357680](https://github.com/yeatu/obsidianGP/actions/runs/51245357680) | QUEUED |
-| Synthetic Producer Integration | [#51245357539](https://github.com/yeatu/obsidianGP/actions/runs/51245357539) | QUEUED |
-| E2 lexical benchmark | [#51245357644](https://github.com/yeatu/obsidianGP/actions/runs/51245357644) | QUEUED |
-| Read-only pilot workflow | [#51245357573](https://github.com/yeatu/obsidianGP/actions/runs/51245357573) | QUEUED; actual PR-event `real-materials-pilot` is SKIPPED |
+| B1 Context Builder | [#51245872391](https://github.com/yeatu/obsidianGP/actions/runs/51245872391) | QUEUED |
+| E3 V2.1 application service | [#51245872387](https://github.com/yeatu/obsidianGP/actions/runs/51245872387) | QUEUED |
+| E3 V2.2 Issue core | [#51245872407](https://github.com/yeatu/obsidianGP/actions/runs/51245872407) | QUEUED |
+| Synthetic gold benchmark | [#51245872468](https://github.com/yeatu/obsidianGP/actions/runs/51245872468) | QUEUED |
+| W1 Web-adapter fixture | [#51245872422](https://github.com/yeatu/obsidianGP/actions/runs/51245872422) | PENDING |
+| W1 synthetic Issue round-trip | [#51245872417](https://github.com/yeatu/obsidianGP/actions/runs/51245872417) | PENDING |
+| SearchKernel synthetic | [#51245872381](https://github.com/yeatu/obsidianGP/actions/runs/51245872381) | QUEUED |
+| Synthetic Producer Integration | [#51245872376](https://github.com/yeatu/obsidianGP/actions/runs/51245872376) | QUEUED |
+| E2 lexical benchmark | [#51245872427](https://github.com/yeatu/obsidianGP/actions/runs/51245872427) | QUEUED |
+| Read-only pilot workflow | [#51245872374](https://github.com/yeatu/obsidianGP/actions/runs/51245872374) | QUEUED; actual PR-event `real-materials-pilot` is SKIPPED |
 
 No exact-head pass is established yet. The previous ten-check batches on `584b108...` and `aebe9d...` do not transfer. No independent approval is recorded on this exact HEAD.
 
@@ -436,7 +436,7 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 ### Release gates still open
 
 - All ten exact-head PR-event checks above must complete successfully on the same SHA; the actual PR-event `real-materials-pilot` job is expected to be SKIPPED and is not acceptance.
-- The aggregate-only public report/Step Summary requirement in runbook §13 must be satisfied without weakening the in-memory path/Node-ID/hash comparisons.
+- Normalize source-topic case labels to neutral identifiers in the retained report, then rerun the exact-head checks. Full path/Node-ID/hash comparisons must remain in-memory and unchanged.
 - An independent review of the exact integrated code/workflow/source/response boundary remains required.
 - A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. It must read only `ГП/`, use `contents: read`, produce identical independent source-path/Node-ID/Content-Hash inventories and perform no Issue/comment write or source mutation.
 - Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention are **UNVERIFIED**. Do not infer settings from workflow YAML or old comments.
@@ -452,7 +452,7 @@ Attach the three outcomes, exact SHAs, run IDs, originating Issue/request IDs, h
 
 ### Current P0 merge and release sequence
 
-1. Complete exact-head checks and independent review for #2041; close the aggregate-only report gap, rerun on the new exact SHA, then integrate only after every required check succeeds on one identical SHA.
+1. Complete case-label normalization, exact-head checks and independent review for #2041;
 2. Run the separate manual read-only pilot against the merged main code SHA and explicit canonical source SHA.
 3. Complete dry-run/rebuild/recovery, verify current settings and retention, then run the bounded three-outcome canary under monitoring.
 4. Verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
