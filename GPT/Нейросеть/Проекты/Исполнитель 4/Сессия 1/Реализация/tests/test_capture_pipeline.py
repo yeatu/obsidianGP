@@ -517,7 +517,7 @@ def test_stage_rejects_unbounded_preview_mapping_before_creating_output_director
     assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
 
 
-def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
+def test_bundle_loader_preflights_aggregate_payload_cap_before_any_payload_read(
     tmp_path,
     monkeypatch,
 ) -> None:
@@ -544,10 +544,9 @@ def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
     with pytest.raises(CaptureError, match="aggregate.*byte limit"):
         capture_pipeline._load_capture_bundle(bundle)
 
-    # The first payload body is read with the complete remaining allowance.
-    # The second request JSON declares an 8-byte payload while only seven bytes
-    # remain, so the loader rejects the reference before opening its .bin file.
-    assert payload_read_limits == [16]
+    # Both request documents are validated and their declared sizes summed
+    # before the first payload body is opened.
+    assert payload_read_limits == []
 
 
 
