@@ -1138,9 +1138,11 @@ def validate_cardinality_one_assignment(
                 or predecessor_assignment.get("state") != "proposed"
                 or child.get("supersedes") != predecessor_id
                 or child.get("state") not in _REVIEWED_STATES
-                or cardinality_group_key_for_assignment(
-                    child,
-                    cardinality_one=True,
+                or not isinstance(child.get("target"), Mapping)
+                or facet_assignment_cardinality_group_key(
+                    child["target"].get("target_type"),
+                    child["target"].get("target_id"),
+                    child.get("facet_id"),
                 ) != group_key
                 or child.get("taxonomy") != predecessor_assignment.get("taxonomy")
                 or child.get("value") != predecessor_assignment.get("value")
