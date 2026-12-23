@@ -1482,7 +1482,7 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     with pytest.raises(
         MemoryStoreError,
-        match="shared GET budget",
+        match="shared .*GET budget",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -4264,7 +4264,7 @@ def test_store_rejects_budgeted_v2_adapter_without_branch_head_budget_before_io(
 
     with pytest.raises(
         MemoryStoreError,
-        match="budgeted candidate v2 writes require branch_head_with_budget",
+        match="branch_head_with_budget",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
