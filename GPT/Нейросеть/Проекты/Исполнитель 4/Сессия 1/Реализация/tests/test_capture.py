@@ -585,6 +585,9 @@ def test_computation_artifact_builder_and_preview_reject_hostile_bytes_before_ho
         def __len__(self):
             raise AssertionError("caller-controlled bytes length must not run")
 
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-controlled bytes decoder must not run")
+
     payload = b'{"fixture":"safe"}'
     common = {
         "request_id": "capture-hostile-payload",
