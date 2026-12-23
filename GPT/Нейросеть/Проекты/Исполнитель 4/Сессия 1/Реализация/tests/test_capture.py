@@ -1511,3 +1511,38 @@ def test_sqlite_snapshot_rejects_bytes_subclasses_before_caller_methods(monkeypa
             HostileBytes(b"SQLite format 3\x00"),
             set(),
         )
+
+
+def test_computation_artifact_builder_and_preview_reject_hostile_bytes_before_hooks() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("caller-controlled bytes truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled bytes length must not run")
+
+    payload = b'{"fixture":"safe"}'
+    common = {
+        "request_id": "capture-hostile-payload",
+        "artifact_kind": "other",
+        "source_binding": _source_binding(),
+        "producer": {"component": "fixture", "version": "1.0.0"},
+        "media_type": "application/json",
+    }
+
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        build_computation_artifact_request(
+            **common,
+            payload_bytes=HostileBytes(payload),
+        )
+
+    valid_request = build_computation_artifact_request(
+        **common,
+        payload_bytes=payload,
+    )
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        capture_module.preview_computation_artifact(
+            valid_request,
+            HostileBytes(payload),
+        )
+
