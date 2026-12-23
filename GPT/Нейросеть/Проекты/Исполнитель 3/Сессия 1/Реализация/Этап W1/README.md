@@ -415,7 +415,7 @@ The public JSON and both Step Summary tables now use an allowlist projection: so
 | B1 Context Builder | [#51245872391](https://github.com/yeatu/obsidianGP/actions/runs/51245872391) | QUEUED |
 | E3 V2.1 application service | [#51245872387](https://github.com/yeatu/obsidianGP/actions/runs/51245872387) | QUEUED |
 | E3 V2.2 Issue core | [#51245872407](https://github.com/yeatu/obsidianGP/actions/runs/51245872407) | QUEUED |
-| Synthetic gold benchmark | [#51245872468](https://github.com/yeatu/obsidianGP/actions/runs/51245872468) | QUEUED |
+| Synthetic gold benchmark | [#51245872468](https://github.com/yeatu/obsidianGP/actions/runs/51245872468) | SUCCESS |
 | W1 Web-adapter fixture | [#51245872422](https://github.com/yeatu/obsidianGP/actions/runs/51245872422) | PENDING |
 | W1 synthetic Issue round-trip | [#51245872417](https://github.com/yeatu/obsidianGP/actions/runs/51245872417) | PENDING |
 | SearchKernel synthetic | [#51245872381](https://github.com/yeatu/obsidianGP/actions/runs/51245872381) | QUEUED |
@@ -423,7 +423,7 @@ The public JSON and both Step Summary tables now use an allowlist projection: so
 | E2 lexical benchmark | [#51245872427](https://github.com/yeatu/obsidianGP/actions/runs/51245872427) | QUEUED |
 | Read-only pilot workflow | [#51245872374](https://github.com/yeatu/obsidianGP/actions/runs/51245872374) | QUEUED; actual PR-event `real-materials-pilot` is SKIPPED |
 
-One exact-head check, synthetic gold benchmark [51245872468](https://github.com/yeatu/obsidianGP/actions/runs/51245872468), is SUCCESS on this SHA; the other nine remain queued/pending. A full exact-head acceptance is not established yet. The previous ten-check batches on `584b108...` and `aebe9d...` do not transfer. No independent approval is recorded on this exact HEAD.
+One exact-head check, synthetic gold benchmark [#51245872468](https://github.com/yeatu/obsidianGP/actions/runs/51245872468), is SUCCESS on this SHA; the other nine remain queued/pending. A full exact-head acceptance is not established yet. The previous ten-check batches on `584b108...` and `aebe9d...` do not transfer. No independent approval is recorded on this exact HEAD.
 
 ### User request and response contract
 
