@@ -577,7 +577,7 @@ def test_capture_reference_iteration_is_still_bounded_when_sequence_lies_about_l
         capture_module._digest_refs(UnderreportedSequence(), "interaction_refs")
 
 
-def test_computation_artifact_builder_and_preview_reject_hostile_bytes_before_hooks() -> None:
+def test_computation_artifact_builder_and_preview_reject_hostile_bytes_before_hooks(tmp_path) -> None:
     class HostileBytes(bytes):
         def __bool__(self):
             raise AssertionError("caller-controlled bytes truthiness must not run")
