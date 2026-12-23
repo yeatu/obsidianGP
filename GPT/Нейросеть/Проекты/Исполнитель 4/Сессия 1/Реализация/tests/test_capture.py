@@ -2397,3 +2397,37 @@ def test_digest_refs_preflight_oversized_values_before_regex_validation(
     with pytest.raises(CaptureError, match="configured JSON byte limit"):
         _digest_refs(["x" * 128], "interaction_refs")
 
+
+
+def test_capture_mapping_preflights_multibyte_string_value_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 16)
+
+    class UntrustedMapping(Mapping):
+        def __init__(self) -> None:
+            self.lookups = 0
+
+        def __iter__(self):
+            yield "value"
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            return "é" * 8
+
+    supplied = UntrustedMapping()
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized UTF-8 value must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module._snapshot_json_mapping(supplied, label="synthetic mapping")
+
+    assert supplied.lookups == 1
+
