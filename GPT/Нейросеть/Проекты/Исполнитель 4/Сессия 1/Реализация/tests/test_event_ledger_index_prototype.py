@@ -7202,6 +7202,13 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
     assert read_summary["last_event"] is True
 
 
+@pytest.mark.parametrize(
+    ("target_type", "target_id"),
+    [
+        pytest.param("entity", "ent:" + "a" * 64, id="missing-entity"),
+        pytest.param("relation", "rel:" + "b" * 64, id="missing-relation"),
+    ],
+)
 def test_streaming_event_audit_rejects_typed_assignment_without_prior_registry_event(
     target_type: str,
     target_id: str,
