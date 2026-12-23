@@ -95,26 +95,16 @@ def _bounded_json_snapshot(
     label: str,
     maximum_bytes: int,
 ) -> tuple[Any, bytes]:
-    """Copy untrusted JSON under item/depth/byte bounds before encoding it."""
+    """Copy untrusted JSON with exact encoded-size preflight before encoding."""
     if type(maximum_bytes) is not int or maximum_bytes < 1:
         raise CaptureError(f"{label} byte limit must be a positive integer")
     try:
-        # Store owns the shared iterative JSON snapshot contract. Import lazily:
-        # Store does not depend on Capture, and producer-only use need not load
-        # the full writer stack until an untrusted nested JSON value is present.
-        from .store import _copy_bounded_json_value
-
-        normalized = _copy_bounded_json_value(
-            value,
-            label=label,
-            maximum_bytes=maximum_bytes,
-        )
-        # The shared copier's early byte accounting is a safe lower bound.
-        # Canonical JSON escaping can expand control characters (for example
-        # U+0001 becomes a six-byte \\u0001 escape), so measure the exact
-        # canonical representation before allocating the encoded byte buffer.
+        # The canonical snapshotter performs an iterative, callback-aware copy.
+        # Its byte budget counts JSON escapes exactly and checks each Mapping
+        # key before invoking that Mapping's value lookup. Only after the full
+        # detached graph has passed this preflight do we allocate encoded bytes.
         exact_size_budget = [0, 0]
-        _check_unicode(normalized, budget=exact_size_budget)
+        normalized = _check_unicode(value, budget=exact_size_budget)
         if exact_size_budget[1] > maximum_bytes:
             raise CaptureError(
                 f"{label} exceeds the configured JSON byte limit"
@@ -128,7 +118,10 @@ def _bounded_json_snapshot(
     except CaptureError:
         raise
     except ValueError as exc:
-        if "configured JSON UTF-8 byte limit" in str(exc):
+        if (
+            "configured canonical JSON byte limit" in str(exc)
+            or "configured JSON UTF-8 byte limit" in str(exc)
+        ):
             raise CaptureError(
                 f"{label} exceeds the configured JSON byte limit"
             ) from None
