@@ -391,8 +391,9 @@ The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsid
 
 ### Canonical P0 candidate
 
-[PR #2034](https://github.com/yeatu/obsidianGP/pull/2034) is Draft at exact HEAD `f8b665d018be1f452c07e1f3e2a9391be3375954`, based on current `main` `cdc6ca564671f7a7f554e03de2b721f55407027a`. Its 21 changed paths combine:
+[PR #2034](https://github.com/yeatu/obsidianGP/pull/2034) is Draft at exact HEAD `584b10826a36211f4c458917cd3a221be9984a55`. The branch is still based on main `cdc6ca564671f7a7f554e03de2b721f55407027a`; latest observed main is `8926aa4e0a1122bb84b094559b42d80cc2622501`. It is 50 commits ahead / 3 behind latest main, with 21 changed paths. The three main commits touch only `PROJECT_TASKS.md` and V3 `tests/test_store_v3.py`; no P0 implementation path overlaps. Restack is deferred until the current exact-head check batch completes so we do not invalidate running checks.
 
+The 21 paths combine:
 - W1 semantic SearchVault → B1 Context Pack → W1 bounded response acceptance;
 - E2 canonical relative POSIX source-path validation;
 - B1 required dependency/parent context and task-marker filter behavior;
@@ -401,22 +402,24 @@ The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsid
 
 The production/synthetic guard previously tracked by [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) has been carried into #2034 through a non-force integration. #1640 is a source candidate, not a second merge target. Old #1701 and separate E2/B1 component PRs are not the P0 integration path.
 
-### Exact-head checks for `f8b665d018be1f452c07e1f3e2a9391be3375954`
+The previous exact HEAD `f8b665d...` had W1 synthetic round-trip #51242934356 fail **232 passed / 2 failed**. Both failures were `NameError` in the two integrated production-isolation contract tests because `_w1_adapter_source_root()` was missing from their merged test module. The helper is restored on current HEAD `584b108...`; no runtime code change was needed for that test-only correction.
+
+### Exact-head checks for `584b10826a36211f4c458917cd3a221be9984a55`
 
 | Check | Run | Latest recorded state |
 |---|---:|---|
-| E2 lexical benchmark | [#51242934818](https://github.com/yeatu/obsidianGP/actions/runs/51242934818) | QUEUED |
-| W1 Web-adapter fixture | [#51242935552](https://github.com/yeatu/obsidianGP/actions/runs/51242935552) | PENDING |
-| SearchKernel synthetic | [#51242935362](https://github.com/yeatu/obsidianGP/actions/runs/51242935362) | PENDING |
-| Read-only pilot workflow | [#51242934409](https://github.com/yeatu/obsidianGP/actions/runs/51242934409) | QUEUED; PR-event `real-materials-pilot` is SKIPPED |
-| B1 Context Builder | [#51242934372](https://github.com/yeatu/obsidianGP/actions/runs/51242934372) | QUEUED |
-| E3 V2.1 application service | [#51242934369](https://github.com/yeatu/obsidianGP/actions/runs/51242934369) | QUEUED |
-| E3 V2.2 Issue core | [#51242934458](https://github.com/yeatu/obsidianGP/actions/runs/51242934458) | QUEUED |
-| Synthetic gold benchmark | [#51242934464](https://github.com/yeatu/obsidianGP/actions/runs/51242934464) | PENDING |
-| Synthetic Producer Integration | [#51242934357](https://github.com/yeatu/obsidianGP/actions/runs/51242934357) | PENDING |
-| W1 synthetic Issue round-trip | [#51242934356](https://github.com/yeatu/obsidianGP/actions/runs/51242934356) | PENDING |
+| E2 lexical benchmark | [#51243845806](https://github.com/yeatu/obsidianGP/actions/runs/51243845806) | QUEUED |
+| W1 Web-adapter fixture | [#51243845802](https://github.com/yeatu/obsidianGP/actions/runs/51243845802) | PENDING |
+| SearchKernel synthetic | [#51243845817](https://github.com/yeatu/obsidianGP/actions/runs/51243845817) | PENDING |
+| Read-only pilot workflow | [#51243845883](https://github.com/yeatu/obsidianGP/actions/runs/51243845883) | QUEUED; PR-event `real-materials-pilot` is SKIPPED |
+| B1 Context Builder | [#51243845840](https://github.com/yeatu/obsidianGP/actions/runs/51243845840) | QUEUED |
+| E3 V2.1 application service | [#51243845807](https://github.com/yeatu/obsidianGP/actions/runs/51243845807) | QUEUED |
+| E3 V2.2 Issue core | [#51243845921](https://github.com/yeatu/obsidianGP/actions/runs/51243845921) | QUEUED |
+| Synthetic gold benchmark | [#51243845794](https://github.com/yeatu/obsidianGP/actions/runs/51243845794) | IN_PROGRESS |
+| Synthetic Producer Integration | [#51243845910](https://github.com/yeatu/obsidianGP/actions/runs/51243845910) | QUEUED |
+| W1 synthetic Issue round-trip | [#51243845957](https://github.com/yeatu/obsidianGP/actions/runs/51243845957) | QUEUED |
 
-Producer Integration [#51242934357](https://github.com/yeatu/obsidianGP/actions/runs/51242934357) has now concluded **SUCCESS** on this exact SHA. The other nine applicable exact-head checks remain queued/pending; prior-SHA results do not transfer. No independent review is recorded on this exact HEAD.
+No exact-head pass is established yet. The earlier Producer Integration success belonged to `f8b665d...` and does not transfer. No independent review is recorded on this exact HEAD.
 
 ### User request and response contract
 
@@ -446,7 +449,7 @@ V1 remains authoritative until the separately gated migration is accepted. V3/mi
 
 ### Current P0 merge and release sequence
 
-1. Complete exact-head checks and independent review for #2034; integrate only after every required check succeeds on `f8b665d...`.
+1. Complete exact-head checks and independent review for #2034; non-force restack on the latest main after the current check batch, then integrate only after every required check succeeds on one identical SHA.
 2. Run the separate manual read-only pilot against the merged main code SHA and explicit canonical source SHA.
 3. Complete dry-run/rebuild/recovery, verify current settings and retention, then run the bounded three-outcome canary under monitoring.
 4. Verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
