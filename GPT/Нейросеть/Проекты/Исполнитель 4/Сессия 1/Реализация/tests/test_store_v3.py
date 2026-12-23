@@ -1459,6 +1459,26 @@ def test_v3_payload_preparation_allows_exact_indexed_flat_chunk_reuse():
         port=read_port,
         _read_exact_candidate_file=read_port.read_file_streaming,
     )
+    from jsonschema import Draft202012Validator
+
+    entry_schema = {
+        "type": "object",
+        "required": ["entry_id", "entry_type", "created_at", "content"],
+        "properties": {
+            "entry_id": {"type": "string"},
+            "entry_type": {"enum": [
+                "message", "summary", "decision", "open_question", "intent",
+                "constraint", "correction", "tool_event", "attachment_ref",
+            ]},
+            "created_at": {"type": "string"},
+            "content": {"type": "string"},
+        },
+        "additionalProperties": False,
+    }
+    record_validator = Draft202012Validator({
+        "type": "object",
+        "properties": {"entries": {"type": "array", "items": entry_schema}},
+    })
     prepared = _prepare_payload(
         store,
         HEAD_1,
@@ -1466,6 +1486,7 @@ def test_v3_payload_preparation_allows_exact_indexed_flat_chunk_reuse():
         "interaction_record",
         record,
         None,
+        record_schema_validator=record_validator,
     )
 
     assert prepared.manifest is not None
