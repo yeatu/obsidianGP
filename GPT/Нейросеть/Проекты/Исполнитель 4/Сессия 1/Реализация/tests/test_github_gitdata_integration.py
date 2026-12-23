@@ -632,13 +632,6 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
 
 
 
-@pytest.mark.parametrize(
-    "api_limit,tree_limit,expected_message",
-    [
-        (3, 32, "cannot reserve the shared GET budget"),
-        (64, 1, "cannot reserve the shared Tree GET budget"),
-    ],
-)
 def test_gitdata_trusted_commit_does_not_publish_when_readback_differs(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
@@ -677,6 +670,13 @@ def test_gitdata_trusted_commit_does_not_publish_when_readback_differs(monkeypat
     )
 
 
+@pytest.mark.parametrize(
+    "api_limit,tree_limit,expected_message",
+    [
+        (3, 32, "cannot reserve the shared GET budget"),
+        (64, 1, "cannot reserve the shared Tree GET budget"),
+    ],
+)
 def test_gitdata_trusted_commit_preflights_readback_budgets_before_staging(
     monkeypatch,
     api_limit,
