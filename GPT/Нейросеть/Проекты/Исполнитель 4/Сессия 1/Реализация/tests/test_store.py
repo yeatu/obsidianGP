@@ -4103,9 +4103,9 @@ def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -
             target_type="interaction",
         )
 
-    # Counters are cumulative across both appends. Record the first append's
-    # completed reads, then assert the second attempt adds no node reads before
-    # the exact-child attestation and reads only the four Catalogue descriptors.
+    # Counters are cumulative across both appends. The missing exact-child
+    # attestation is rejected before any further Catalogue descriptor or index
+    # node reads, so a failed trust check does not hydrate the child snapshot.
     first_append_node_reads = len(port.index_node_reads)
     first_append_root_descriptors = len(port.catalogue_root_descriptor_reads)
     first_append_read_count = len(port.read_paths)
@@ -4118,7 +4118,7 @@ def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -
     assert port.all_index_node_reads_before_attestation == [0, first_append_node_reads]
     assert port.catalogue_root_descriptors_before_attestation == [
         4,
-        first_append_root_descriptors + 4,
+        first_append_root_descriptors,
     ]
     second_paths = port.read_paths_before_attestation[1][first_append_read_count:]
     assert EVENT_LEDGER_HEAD_PATH not in second_paths
