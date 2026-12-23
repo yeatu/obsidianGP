@@ -46,7 +46,7 @@ The workflow checks that each expected note is retrieved, the exact node and ful
 - The dormant production worker is not enabled.
 - The workflow summary contains only counts, relative source paths, IDs/hashes, statuses and timings. W1 source-response bodies are inspected only in runner memory and never printed or uploaded.
 
-The workflow has one source-reading entry path: an explicit `workflow_dispatch` from the default `main` branch. Use it only after the gq-030 retrieval fix has been integrated and the accepted synthetic checks are green.
+The workflow has one source-reading entry path: an explicit `workflow_dispatch` from the default `main` branch. The semantic and resource-hardening code is now integrated in canonical main at merge commit `d873128e82a3b33f5103f3e690331d4314d49d75`; the `ГП/` subtree identity at that commit is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. The exact candidate-head product suites passed, but the PR-event wrapper skipped the actual source-reading job. This is not a pilot result: the manual run still must succeed on exact code/source SHAs.
 
 - The dispatcher must supply the exact 40-character lowercase `source_sha` and explicitly set `confirm_read_only=true`.
 - The runtime code SHA is pinned to the workflow-dispatch commit (`github.sha`); arbitrary refs such as `main` are rejected for the source snapshot.
