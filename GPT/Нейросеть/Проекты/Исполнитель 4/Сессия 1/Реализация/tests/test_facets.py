@@ -1,5 +1,6 @@
-import pytest
 from typing import Any
+
+import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.facet_engine import (
