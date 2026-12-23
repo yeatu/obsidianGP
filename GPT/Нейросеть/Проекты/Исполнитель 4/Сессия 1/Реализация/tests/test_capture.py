@@ -610,6 +610,15 @@ def test_computation_artifact_builder_and_preview_reject_hostile_bytes_before_ho
             HostileBytes(payload),
         )
 
+    inbox_root = tmp_path / "hostile-payload-inbox"
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        write_computation_artifact_to_inbox(
+            inbox_root,
+            valid_request,
+            HostileBytes(payload),
+        )
+    assert not inbox_root.exists()
+
 
 def test_node_reference_text_fields_have_explicit_bounds() -> None:
     import sfra_memory.capture as capture_module
