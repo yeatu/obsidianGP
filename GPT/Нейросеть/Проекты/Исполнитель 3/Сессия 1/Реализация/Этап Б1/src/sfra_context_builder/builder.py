@@ -138,9 +138,16 @@ class ContextBuilder:
             snapshot=snapshot,
             verify_resolved_hash=lambda item: content_hash(item.raw_text) == item.content_hash,
             diagnostics=diagnostics,
+            # Literal task markers qualify retrieval hits, not the
+            # parent/dependency context needed to complete their required
+            # atomic group. Path exclusions remain a hard boundary for every
+            # resolver-added node.
             allow_resolved_candidate=lambda item: (
                 candidate_filter_reason(
-                    item.source_path, item.raw_text, normalized_request
+                    item.source_path,
+                    item.raw_text,
+                    normalized_request,
+                    check_literal_markers=False,
                 ) is None
             ),
         )
