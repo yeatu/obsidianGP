@@ -201,16 +201,13 @@ class MemoryAuditor:
 
         # Keep the persisted schema's local definitions and identity so item
         # references resolve against the same immutable schema document.
-        wrapper: dict[str, Any] = {
-            "$schema": schema.get("$schema", "https://json-schema.org/draft/2020-12/schema"),
-            "type": "object",
-            "required": ["entry"],
-            "properties": {"entry": item_schema},
-            "additionalProperties": False,
-        }
-        for key in ("$id", "$defs", "definitions"):
-            if key in schema:
-                wrapper[key] = schema[key]
+        wrapper: dict[str, Any] = dict(schema)
+        wrapper["type"] = "object"
+        wrapper["required"] = ["entry"]
+        wrapper_properties = dict(properties)
+        wrapper_properties["entry"] = item_schema
+        wrapper["properties"] = wrapper_properties
+        wrapper["additionalProperties"] = False
         try:
             Draft202012Validator.check_schema(wrapper)
             return Draft202012Validator(wrapper, format_checker=FormatChecker())
