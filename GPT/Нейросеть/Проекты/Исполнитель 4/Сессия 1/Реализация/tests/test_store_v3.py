@@ -2411,3 +2411,52 @@ def test_v3_direct_record_append_rejects_deep_mutation_of_revisited_json_contain
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize(
+    ("container_kind", "deepest"),
+    [
+        ("mapping", {"first": "a", "second": "b"}),
+        ("list", ["a", "b"]),
+        ("tuple", ("a", "b")),
+    ],
+)
+def test_v3_direct_append_rejects_max_depth_container_before_graph_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    container_kind: str,
+    deepest: object,
+) -> None:
+    import sfra_memory.store as store_module
+
+    # The V3 public writer enters the same bounded JSON graph preflight as V1/V2.
+    # At depth 4 the deepest container is invalid. The 18-item budget is large
+    # enough to reach it, but too small to enumerate its two children. Therefore
+    # the expected nesting error proves depth is checked before child capture.
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_DEPTH", 4)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 18)
+
+    record = sample_interaction(content="")
+    nested: object = {"wrapped": deepest}
+    record["entries"][0]["content"] = nested
+
+    port = _candidate_port()
+    original_head = port.head
+    original_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured JSON nesting limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id=f"store-v3-depth-before-capture-{container_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == original_snapshots
