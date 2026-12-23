@@ -3257,6 +3257,9 @@ def test_query_summary_rows_render_filter_only_cases_without_read_fields() -> No
     content_case = {
         "case": "search-and-read",
         "matched_path": "tasks/open.md",
+        "source_identity_sha256": "sha256:" + "a" * 64,
+        "identity_verified_across_search_b1_w1_read": True,
+        "search_candidate_count": 1,
         "read_outcome": "COMPLETED",
         "node_read_status": "ok",
         "document_read_status": "ok",
@@ -3273,22 +3276,29 @@ def test_query_summary_rows_render_filter_only_cases_without_read_fields() -> No
     content_row = format_query_summary_row(content_case)
 
     assert "| structured-explicit-task-marker-search | filter-only | not run | not run |" in filter_row
-    assert "excluded paths, task markers; B1=2; W1=2" in filter_row
-    assert "| search-and-read | tasks/open.md | ok | ok | ok (1 / 0) | True |" == content_row
+    assert "source-path exclusion, task-marker exclusion; B1=2; W1=2" in filter_row
+    identity = "sha256:" + "a" * 64
     assert (
-        "| structured-explicit-task-marker-search | COMPLETED | NOT_RUN_FILTER_ONLY | n/a | included |"
+        "| search-and-read | COMPLETED (1 candidates) | ok | ok | ok (1 / 0) | "
+        + identity + " |"
+    ) == content_row
+    assert "tasks/open.md" not in content_row
+    assert (
+        "| structured-explicit-task-marker-search | COMPLETED | NOT_RUN_FILTER_ONLY | n/a | included | n/a |"
         == format_w1_offline_summary_row(filter_only)
     )
     assert (
-        "| search-and-read | COMPLETED | COMPLETED | 123 | included |"
-        == format_w1_offline_summary_row(content_case)
-    )
+        "| search-and-read | COMPLETED | COMPLETED | 123 | included | "
+        + identity + " |"
+    ) == format_w1_offline_summary_row(content_case)
 
 
 def test_query_summary_row_escapes_markdown_table_delimiters() -> None:
     item = {
-        "case": "content",
+        "case": "content|case",
         "matched_path": "tasks/a|b.md",
+        "source_identity_sha256": "sha256:" + "b" * 64,
+        "identity_verified_across_search_b1_w1_read": True,
         "read_outcome": "COMPLETED",
         "node_read_status": "ok",
         "document_read_status": "ok",
@@ -3298,7 +3308,10 @@ def test_query_summary_row_escapes_markdown_table_delimiters() -> None:
         "stable_node_id_on_fresh_build": True,
     }
 
-    assert "tasks/a\\|b.md" in format_query_summary_row(item)
+    row = format_query_summary_row(item)
+    assert "content\|case" in row
+    assert "tasks/a|b.md" not in row
+    assert "sha256:" + "b" * 64 in row
 
 
 
@@ -3659,3 +3672,89 @@ def test_full_corpus_preflight_summary_emits_aggregates_not_source_paths() -> No
     assert private_source_path not in repr(summary)
     assert "colliding_documents" not in summary
 
+
+
+def test_query_report_projection_redacts_source_paths_and_node_ids_but_retains_identity_hash():
+    project = _RUNNER_NAMESPACE["project_query_case_for_report"]
+    private_path = "ГП/Закрытая папка/Unique source marker.md"
+    private_heading = "Distinctive private heading marker"
+    private_node_id = "node_" + "f" * 64
+    identity_hash = "sha256:" + "e" * 64
+    item = {
+        "case": "semantic-source-read",
+        "target_path": private_path,
+        "matched_path": private_path,
+        "target_node_id_in_b1_included": private_node_id,
+        "target_node_id_in_w1_search_projection": private_node_id,
+        "excluded_paths": [private_path],
+        "excluded_source_filter_prior_visible_path": private_path,
+        "marker_filter_prior_non_task_node_path": private_path,
+        "source_identity_sha256": identity_hash,
+        "identity_verified_across_search_b1_w1_read": True,
+        "expected_search_content": {
+            "heading_depth": 2,
+            "task_bullet_count": 3,
+            "required_subheading_count": 1,
+            "exact_task_bullets_verified": True,
+            "verified_content_term_count": 4,
+        },
+        "search_outcome": "COMPLETED",
+        "search_candidate_count": 7,
+        "read_outcome": "COMPLETED",
+        "node_read_status": "ok",
+        "document_read_status": "ok",
+        "context_pack_status": "ok",
+        "included": 1,
+        "deferred": 0,
+        "stable_node_id_on_fresh_build": True,
+        "read_source_bytes": 2048,
+        "search_projection_content_status": "included",
+        "comments_written_to_github": False,
+    }
+
+    projected = project(item)
+    report = json.dumps(
+        {
+            "queries": [projected],
+            "w1_offline": {"cases": [projected]},
+        },
+        ensure_ascii=False,
+    )
+    query_summary = format_query_summary_row(item)
+    w1_summary = format_w1_offline_summary_row(item)
+
+    for private_value in (private_path, private_heading, private_node_id):
+        assert private_value not in report
+        assert private_value not in query_summary
+        assert private_value not in w1_summary
+    assert identity_hash in report
+    assert identity_hash in query_summary
+    assert identity_hash in w1_summary
+    assert projected["identity_verified_across_search_b1_w1_read"] is True
+    assert projected["expected_search_content"] == {
+        "heading_depth": 2,
+        "task_bullet_count": 3,
+        "required_subheading_count": 1,
+        "exact_task_bullets_verified": True,
+        "verified_content_term_count": 4,
+    }
+    assert "matched_path" not in projected
+    assert "target_path" not in projected
+    assert "target_node_id_in_b1_included" not in projected
+    assert "excluded_paths" not in projected
+
+
+def test_source_identity_sha256_binds_path_heading_node_id_and_content_hash():
+    digest = _RUNNER_NAMESPACE["source_identity_sha256"]
+    path = "ГП/Docs/verified.md"
+    headings = ("Main section", "Verified subsection")
+    node_id = "node_" + "a" * 64
+    content_hash = "sha256:" + "b" * 64
+
+    baseline = digest(path, headings, node_id, content_hash)
+    assert baseline.startswith("sha256:")
+    assert digest(path, headings, node_id, content_hash) == baseline
+    assert digest("ГП/Docs/other.md", headings, node_id, content_hash) != baseline
+    assert digest(path, ("Main section", "Other subsection"), node_id, content_hash) != baseline
+    assert digest(path, headings, "node_" + "c" * 64, content_hash) != baseline
+    assert digest(path, headings, node_id, "sha256:" + "d" * 64) != baseline

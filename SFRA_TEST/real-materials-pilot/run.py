@@ -2380,10 +2380,44 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         if (
             projected_fragment.get("node_id") != candidate.node_id
             or projected_fragment.get("source_path") != spec["expected_path"]
+            or tuple(projected_fragment.get("heading_path") or ())
+                != tuple(candidate.heading_path or ())
             or projected_fragment.get("content_hash") != candidate.content_hash
             or sha256_text(projected_fragment.get("raw_text", "")) != candidate.content_hash
         ):
             raise PilotFailure(spec["label"] + ": W1 read_source projection provenance mismatch")
+
+        identity_hashes = {
+            "search": source_identity_sha256(
+                candidate.source_path,
+                candidate.heading_path,
+                candidate.node_id,
+                candidate.content_hash,
+            ),
+            "b1": source_identity_sha256(
+                _projection_item_value(target_b1_item, "source_path"),
+                _projection_item_value(target_b1_item, "heading_path"),
+                _projection_item_value(target_b1_item, "node_id"),
+                _projection_item_value(target_b1_item, "content_hash"),
+            ),
+            "w1": source_identity_sha256(
+                _projection_item_value(target_w1_item, "source_path"),
+                _projection_item_value(target_w1_item, "heading_path"),
+                _projection_item_value(target_w1_item, "node_id"),
+                _projection_item_value(target_w1_item, "content_hash"),
+            ),
+            "read_source": source_identity_sha256(
+                projected_fragment.get("source_path"),
+                projected_fragment.get("heading_path"),
+                projected_fragment.get("node_id"),
+                projected_fragment.get("content_hash"),
+            ),
+        }
+        if len(set(identity_hashes.values())) != 1:
+            raise PilotFailure(
+                spec["label"] + ": source path, heading, Node ID and Content Hash changed across Search/B1/W1/read"
+            )
+        verified_source_identity_sha256 = identity_hashes["search"]
 
         snapshot.verify_current()
         selected_identities = _verified_content_identities((candidate,))
@@ -2432,6 +2466,8 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             "target_path_in_w1_search_projection": bool(projected_target),
             "target_node_id_in_b1_included": candidate.node_id,
             "target_node_id_in_w1_search_projection": candidate.node_id,
+            "source_identity_sha256": verified_source_identity_sha256,
+            "identity_verified_across_search_b1_w1_read": True,
             "expected_search_content": expected_content,
             "search_projection_content_status": search_projection.get("content_status"),
             "search_projection_items": len(search_projection.get("items", [])),
@@ -2629,27 +2665,159 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     }
 
 
+def source_identity_sha256(
+    source_path, heading_path, node_id, content_hash
+):
+    """Hash the verified source identity tuple without publishing its identifiers."""
+    if type(source_path) is not str or not source_path:
+        raise PilotFailure("verified source identity is missing its path")
+    if type(heading_path) not in (list, tuple) or any(
+        type(item) is not str for item in heading_path
+    ):
+        raise PilotFailure("verified source identity has an invalid heading path")
+    if type(node_id) is not str or not node_id:
+        raise PilotFailure("verified source identity is missing its Node ID")
+    if (
+        type(content_hash) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash) is None
+    ):
+        raise PilotFailure("verified source identity has an invalid Content Hash")
+    identity = {
+        "content_hash": content_hash,
+        "heading_path": list(heading_path),
+        "node_id": node_id,
+        "source_path": source_path,
+    }
+    encoded = json.dumps(
+        identity,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return sha256_text(encoded)
+
+
+_QUERY_REPORT_FIELDS = (
+    "case",
+    "search_outcome",
+    "search_candidate_count",
+    "search_batch_complete",
+    "search_truncated_by_limit",
+    "search_scope",
+    "excluded_paths_absent_from_candidates",
+    "excluded_paths_absent_from_b1",
+    "excluded_paths_absent_from_w1",
+    "excluded_paths_absent_from_b1_deferred",
+    "excluded_source_filter_prior_visible_on_all_surfaces",
+    "excluded_source_filter_raw_hits_removed",
+    "literal_marker_constraint_verified",
+    "marker_filter_checked_sources",
+    "marker_filter_rejected_sources",
+    "marker_match_candidates",
+    "marker_filter_prior_non_task_node_visible_on_all_surfaces",
+    "marker_filter_prior_non_task_node_absent_from_search_candidates",
+    "marker_filter_prior_non_task_node_absent_from_b1_retrieval_candidates",
+    "marker_filter_prior_non_task_node_absent_from_w1_retrieval_candidates",
+    "b1_included_count",
+    "w1_projected_item_count",
+    "b1_filter_checked_count",
+    "b1_deferred_filter_checked_count",
+    "w1_filter_checked_count",
+    "b1_retrieval_marker_checked_count",
+    "w1_retrieval_marker_checked_count",
+    "b1_non_retrieval_context_count",
+    "w1_non_retrieval_context_count",
+    "target_path_in_b1_included",
+    "target_path_in_w1_search_projection",
+    "source_identity_sha256",
+    "identity_verified_across_search_b1_w1_read",
+    "expected_search_content",
+    "search_projection_content_status",
+    "search_projection_items",
+    "read_outcome",
+    "read_source_status",
+    "read_projection_content_status",
+    "read_projection_items",
+    "read_source_bytes",
+    "read_source_hash_verified",
+    "node_read_status",
+    "node_bytes",
+    "document_read_status",
+    "document_bytes",
+    "document_hash_verified",
+    "context_pack_status",
+    "included",
+    "deferred",
+    "stable_node_id_on_fresh_build",
+    "relevance_tier",
+    "search_comment_bytes",
+    "read_comment_bytes",
+    "comments_written_to_github",
+)
+
+
+def project_query_case_for_report(item):
+    """Allowlist report fields; keep source paths and identities only in-process."""
+    if type(item) is not dict:
+        raise PilotFailure("pilot report case must be an exact dictionary")
+    projected = {
+        key: item[key]
+        for key in _QUERY_REPORT_FIELDS
+        if key in item and key != "expected_search_content"
+    }
+    expected_content = item.get("expected_search_content")
+    if expected_content is not None:
+        if type(expected_content) is not dict:
+            raise PilotFailure("pilot report semantic evidence must be aggregate metadata")
+        allowed_evidence = (
+            "heading_depth",
+            "task_bullet_count",
+            "required_subheading_count",
+            "exact_task_bullets_verified",
+            "verified_content_term_count",
+        )
+        projected["expected_search_content"] = {
+            key: expected_content[key]
+            for key in allowed_evidence
+            if key in expected_content
+        }
+        if len(projected["expected_search_content"]) != len(expected_content):
+            raise PilotFailure("pilot report semantic evidence contains non-aggregate fields")
+    if item.get("read_outcome") == "COMPLETED":
+        digest = item.get("source_identity_sha256")
+        if (
+            type(digest) is not str
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
+            or item.get("identity_verified_across_search_b1_w1_read") is not True
+        ):
+            raise PilotFailure("completed pilot report has no verified source identity digest")
+    return projected
+
+
 def format_query_summary_row(item):
-    """Render both content-retrieval and filter-only pilot cases safely."""
+    """Render a case summary without emitting source paths or raw identifiers."""
+    public = project_query_case_for_report(item)
+
     def cell(value):
         if value is None:
             return "—"
         return str(value).replace("|", r"\|").replace("\r", " ").replace("\n", " ")
 
-    case = cell(item.get("case", "unknown"))
-    if item.get("read_outcome") == "NOT_RUN_FILTER_ONLY":
+    case = cell(public.get("case", "unknown"))
+    if public.get("read_outcome") == "NOT_RUN_FILTER_ONLY":
         filters = []
         if item.get("excluded_paths"):
-            filters.append("excluded paths")
+            filters.append("source-path exclusion")
         if item.get("literal_line_markers"):
-            filters.append("task markers")
+            filters.append("task-marker exclusion")
         filter_label = ", ".join(filters) or "filter-only"
         context = (
             filter_label
             + "; B1="
-            + str(item.get("b1_included_count", 0))
+            + str(public.get("b1_included_count", 0))
             + "; W1="
-            + str(item.get("w1_projected_item_count", 0))
+            + str(public.get("w1_projected_item_count", 0))
         )
         return (
             "| " + case + " | filter-only | not run | not run | "
@@ -2657,59 +2825,69 @@ def format_query_summary_row(item):
         )
 
     required = (
-        "matched_path",
         "node_read_status",
         "document_read_status",
         "context_pack_status",
         "stable_node_id_on_fresh_build",
+        "source_identity_sha256",
     )
-    if any(key not in item for key in required):
+    if any(key not in public for key in required):
         raise PilotFailure("content pilot result is missing summary fields")
-    if not isinstance(item["matched_path"], str) or not item["matched_path"]:
-        raise PilotFailure("content pilot result has no matched source path")
     context = (
-        str(item["context_pack_status"])
+        str(public["context_pack_status"])
         + " ("
-        + str(item.get("included", 0))
+        + str(public.get("included", 0))
         + " / "
-        + str(item.get("deferred", 0))
+        + str(public.get("deferred", 0))
         + ")"
+    )
+    search = (
+        str(public.get("search_outcome", "unknown"))
+        + " ("
+        + str(public.get("search_candidate_count", 0))
+        + " candidates)"
     )
     return (
         "| " + case
-        + " | " + cell(item["matched_path"])
-        + " | " + cell(item["node_read_status"])
-        + " | " + cell(item["document_read_status"])
+        + " | " + cell(search)
+        + " | " + cell(public["node_read_status"])
+        + " | " + cell(public["document_read_status"])
         + " | " + cell(context)
-        + " | " + cell(item["stable_node_id_on_fresh_build"])
+        + " | " + cell(public["source_identity_sha256"])
         + " |"
     )
 
 
 def format_w1_offline_summary_row(item):
-    """Render W1 search/read rows when filter-only cases intentionally skip reads."""
+    """Render a W1 summary with only aggregate values and a composite identity digest."""
+    public = project_query_case_for_report(item)
+
     def cell(value):
         if value is None:
             return "—"
         return str(value).replace("|", r"\|").replace("\r", " ").replace("\n", " ")
 
     required = ("case", "search_outcome", "read_outcome", "search_projection_content_status")
-    if any(key not in item for key in required):
+    if any(key not in public for key in required):
         raise PilotFailure("W1 offline result is missing summary fields")
-    if item["read_outcome"] == "NOT_RUN_FILTER_ONLY":
+    if public["read_outcome"] == "NOT_RUN_FILTER_ONLY":
         read_bytes = "n/a"
+        identity_digest = "n/a"
     else:
-        read_bytes = item.get("read_source_bytes")
+        read_bytes = public.get("read_source_bytes")
         if isinstance(read_bytes, bool) or not isinstance(read_bytes, int) or read_bytes < 0:
             raise PilotFailure("W1 content result has no valid read-source byte count")
+        identity_digest = public["source_identity_sha256"]
     return (
-        "| " + cell(item["case"])
-        + " | " + cell(item["search_outcome"])
-        + " | " + cell(item["read_outcome"])
+        "| " + cell(public["case"])
+        + " | " + cell(public["search_outcome"])
+        + " | " + cell(public["read_outcome"])
         + " | " + cell(read_bytes)
-        + " | " + cell(item["search_projection_content_status"])
+        + " | " + cell(public["search_projection_content_status"])
+        + " | " + cell(identity_digest)
         + " |"
     )
+
 
 
 def count_completed_search_read_pairs(results):
@@ -3008,7 +3186,7 @@ def main():
                 "second_manifest_sha256": snapshot2.ref.manifest_sha256,
                 "second_database_sha256": sha256_file_streaming(snapshot2.database_path),
             },
-            "queries": results,
+            "queries": [project_query_case_for_report(item) for item in results],
             "w1_offline": {
                 "network_requests": 0,
                 "github_issue_comments_written": 0,
@@ -3017,7 +3195,7 @@ def main():
                     1 for item in w1_results
                     if item.get("read_outcome") == "NOT_RUN_FILTER_ONLY"
                 ),
-                "cases": w1_results,
+                "cases": [project_query_case_for_report(item) for item in w1_results],
             },
             "read_only": {
                 "source_head_unchanged": True,
@@ -3046,8 +3224,8 @@ def main():
                 + str(report["full_corpus_preflight"]["unresolved_collision_count"]),
             "Passages: " + str(report["source"]["passages_saved"]),
             "Elapsed seconds: " + str(report["elapsed_seconds"]), "",
-            "| Test | Retrieved note | Node read | Document read | Context Pack | Stable ID |",
-            "|---|---|---:|---:|---|---:|",
+            "| Test | Search candidates | Node read | Document read | Context Pack | Source identity SHA-256 |",
+            "|---|---:|---|---|---|---|",
         ]
         for item in results:
             rows.append(format_query_summary_row(item))
@@ -3055,8 +3233,8 @@ def main():
             "",
             "## W1 in-memory Issue flow",
             "",
-            "| Case | Search | Read source | Read bytes | W1 search content |",
-            "|---|---|---|---:|---|",
+            "| Case | Search | Read source | Read bytes | W1 search content | Source identity SHA-256 |",
+            "|---|---|---|---:|---|---|",
         ])
         for item in w1_results:
             rows.append(format_w1_offline_summary_row(item))
