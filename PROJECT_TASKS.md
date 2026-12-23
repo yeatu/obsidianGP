@@ -27,14 +27,14 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 | E3 V2.1 application service | [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) | QUEUED |
 | E3 V2.2 Issue core | [#51246778712](https://github.com/yeatu/obsidianGP/actions/runs/51246778712) | QUEUED |
 | Synthetic gold benchmark | [#51246778838](https://github.com/yeatu/obsidianGP/actions/runs/51246778838) | QUEUED |
-| W1 fixture | [#51246778704](https://github.com/yeatu/obsidianGP/actions/runs/51246778704) | PENDING |
-| W1 synthetic Issue round-trip | [#51246778771](https://github.com/yeatu/obsidianGP/actions/runs/51246778771) | PENDING |
-| SearchKernel synthetic | [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653) | QUEUED |
-| Synthetic Producer Integration | [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) | QUEUED |
-| E2 lexical benchmark | [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) | QUEUED |
+| W1 fixture | [#51246778704](https://github.com/yeatu/obsidianGP/actions/runs/51246778704) | QUEUED |
+| W1 synthetic Issue round-trip | [#51246778771](https://github.com/yeatu/obsidianGP/actions/runs/51246778771) | QUEUED |
+| SearchKernel synthetic | [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653) | SUCCESS |
+| Synthetic Producer Integration | [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) | SUCCESS |
+| E2 lexical benchmark | [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) | SUCCESS |
 | Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | SUCCESS (PR harness; actual source job SKIPPED) |
 
-The PR-event pilot wrapper [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) is SUCCESS, but its actual source job is SKIPPED by design. The other nine checks remain queued/pending; no manual source pilot or full exact-head acceptance is established.
+SearchKernel [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653), E2 lexical [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) and Producer Integration [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) are SUCCESS on this SHA. The PR-event pilot wrapper [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) is SUCCESS, but its actual source job is SKIPPED by design. The other six checks remain queued; no manual source pilot or full exact-head acceptance is established.
 
 ### Release gates
 
