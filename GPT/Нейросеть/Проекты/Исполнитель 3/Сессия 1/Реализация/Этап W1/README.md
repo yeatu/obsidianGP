@@ -357,7 +357,7 @@ only fixed success/failure codes and aggregate counts, never source text.
 
 The workflow's pull-request job runs the E1, E2, B1, E3, V2.2 and W1 synthetic
 test suites. The Issue job runs only for the exact owner/title/event guard.
-The generic production worker also receives `issues.opened` events independently of this synthetic probe workflow. On current `main`, its `[SFRA]` prefix guard can match the synthetic title as well. [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) adds an explicit negative `[SFRA] [SYNTHETIC-TEST]` title guard to both production admission and worker jobs. Until that PR passes exact-head checks, review and is integrated into `main`, do not treat this Issue-based synthetic probe as isolated when the repository variable is enabled or its current value is unknown.
+The generic production worker also receives `issues.opened` events independently of this synthetic probe workflow. The original `[SFRA]` prefix guard on `main` could also match the reserved synthetic title. The explicit negative `[SFRA] [SYNTHETIC-TEST]` title guard in workflow admission and the application parser is carried by canonical P0 candidate [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041), including final live Issue number/title/body re-reads. Exact-head W1 fixture and synthetic round-trip checks pass on the candidate SHA, but this protection is not yet on `main`; keep the production worker dormant until #2041 is merged after independent review and the remaining release gates pass.
 
 This lane proves a connected GitHub Issue → Actions → strict W1 request
 validation → real E1/E2/E3/B1/V2.2 services over disposable synthetic data →
@@ -381,7 +381,7 @@ answer quality. The probe does not itself run a real-source pilot or establish p
 
 ## Current E2/W1 source-path boundary
 
-The E2 canonical relative POSIX source-path validator is included in the canonical P0 candidate [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041). It rejects absolute/traversal paths, ASCII drive-letter prefixes, edge whitespace, backslashes, C0/C1/DEL controls and unpaired surrogates; it requires an exact built-in `str` and enforces the 4096-byte UTF-8 ceiling before path normalization. Regression coverage includes hostile `str` subclasses, oversized and multibyte values, Windows drive paths and valid POSIX colon-containing names. The former standalone [PR #1641](https://github.com/yeatu/obsidianGP/pull/1641) and stacked [PR #1646](https://github.com/yeatu/obsidianGP/pull/1646) were closed as superseded; their behavior is carried once in #2034 and remains subject to that candidate's exact-head checks and independent review.
+The E2 canonical relative POSIX source-path validator is included in the canonical P0 candidate [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041). It rejects absolute/traversal paths, ASCII drive-letter prefixes, edge whitespace, backslashes, C0/C1/DEL controls and unpaired surrogates; it requires an exact built-in `str` and enforces the 4096-byte UTF-8 ceiling before path normalization. Regression coverage includes hostile `str` subclasses, oversized and multibyte values, Windows drive paths and valid POSIX colon-containing names. The former standalone [PR #1641](https://github.com/yeatu/obsidianGP/pull/1641) and stacked [PR #1646](https://github.com/yeatu/obsidianGP/pull/1646) were closed as superseded; their behavior is carried once in canonical P0 candidate #2041 and validated by its exact-head checks.
 
 
 
