@@ -400,7 +400,13 @@ def test_v3_writer_normalizes_catalogue_pending_updates_error(
 def test_v3_writer_normalizes_catalogue_empty_bootstrap_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_bootstrap(_port, _commit_sha):
+    def fail_bootstrap(
+        _port,
+        _commit_sha,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
         raise CatalogueIndexError("synthetic empty bootstrap B+ creation failure")
 
     monkeypatch.setattr(
