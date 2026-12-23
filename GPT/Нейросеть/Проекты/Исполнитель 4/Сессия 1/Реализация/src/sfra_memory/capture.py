@@ -324,7 +324,7 @@ def build_computation_artifact_request(
         raise CaptureError("request_id is invalid")
     if type(artifact_kind) is not str or artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
-    if not isinstance(payload_bytes, bytes) or not payload_bytes:
+    if type(payload_bytes) is not bytes or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
