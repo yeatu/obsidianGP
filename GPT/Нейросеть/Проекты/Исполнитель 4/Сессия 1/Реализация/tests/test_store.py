@@ -145,8 +145,10 @@ class FakeGitDataPort:
         self.commits = 0
         self.force_used = False
 
-    def branch_head(self, branch=BRANCH):
+    def branch_head(self, branch=BRANCH, *, request_budget=None):
         assert branch == BRANCH
+        # This fixture is wholly in-memory: accept the shared API budget
+        # capability without charging a GitHub GET that never occurs.
         return self.head
 
     def read_file(self, commit_sha, path):
@@ -155,9 +157,16 @@ class FakeGitDataPort:
     def read_file_streaming(self, commit_sha, path):
         return self.read_file(commit_sha, path)
 
-    def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
-        # This in-memory fixture performs no network Tree GET. It implements
-        # the explicit budget-aware capability without charging a fictitious request.
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        # This in-memory fixture performs no network API or Tree GET. It
+        # accepts both linked budget capabilities without charging fictitious requests.
         return self.read_file_streaming(commit_sha, path)
 
     def iter_paths(self, commit_sha, prefix):
