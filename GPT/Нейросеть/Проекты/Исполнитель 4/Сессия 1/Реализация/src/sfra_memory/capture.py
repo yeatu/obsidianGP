@@ -342,7 +342,13 @@ def _digest_refs(values: Sequence[str], label: str) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
     for value in _bounded_reference_values(values, label):
-        if type(value) is not str or not _SHA256_RE.fullmatch(value):
+        if type(value) is not str:
+            raise CaptureError(f"{label} entries must be SHA-256 references")
+        # A digest has one canonical length. Reject oversized input before the
+        # regex engine scans it, even when the caller supplied a huge string.
+        if str.__len__(value) + 2 > MAX_REQUEST_BYTES:
+            raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+        if not _SHA256_RE.fullmatch(value):
             raise CaptureError(f"{label} entries must be SHA-256 references")
         if value in seen:
             continue
