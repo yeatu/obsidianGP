@@ -396,6 +396,15 @@ def stage_capture_bundle(
 ) -> dict[str, Any]:
     """Atomically stage a validated bundle through one pinned temporary root."""
     artifacts = _snapshot_artifact_batch(artifacts)
+    aggregate_payload_bytes = 0
+    for _request, payload in artifacts:
+        payload_size = len(payload)
+        if payload_size > MAX_CAPTURE_BATCH_PAYLOAD_BYTES - aggregate_payload_bytes:
+            raise CaptureError(
+                "capture batch exceeds the aggregate payload byte limit of "
+                f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
+            )
+        aggregate_payload_bytes += payload_size
     computed_preview = preview_computation_artifact_batch(artifacts)
     if preview is not None:
         try:
@@ -751,7 +760,7 @@ def _load_capture_bundle(
             remaining_declared_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - declared_payload_bytes
             if payload_byte_size > remaining_declared_bytes:
                 raise CaptureError(
-                    "capture bundle payload reference exceeds the remaining aggregate byte limit"
+                    "capture bundle payload reference exceeds the remaining aggregate payload byte limit"
                 )
             if remaining_declared_bytes <= 0:
                 raise CaptureError(
