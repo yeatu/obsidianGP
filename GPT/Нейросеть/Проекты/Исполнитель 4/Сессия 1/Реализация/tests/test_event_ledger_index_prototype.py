@@ -1674,11 +1674,16 @@ def append_candidate_taxonomy_event(
     reviewer: str | None = None,
     reviewed_at: str | None = None,
     actor_id: str = "yeatu",
+    snapshot_raw: bytes | None = None,
 ) -> str:
     from sfra_memory.event_ledger import prepare_event_ledger_commit
 
     pair = load_pair_from_atomic_port(port)
-    snapshot_bytes = canonical_json_bytes(snapshot)
+    snapshot_bytes = (
+        canonical_json_bytes(snapshot) if snapshot_raw is None else snapshot_raw
+    )
+    if type(snapshot_bytes) is not bytes or not snapshot_bytes:
+        raise ValueError("taxonomy snapshot bytes must be non-empty builtin bytes")
     snapshot_digest = content_digest(snapshot_bytes)
     taxonomy_id = snapshot["taxonomy_id"]
     version = snapshot["version"]
@@ -7285,3 +7290,93 @@ def test_streaming_event_audit_rejects_typed_assignment_without_prior_registry_e
             page_size=1,
             scan_orphan_facet_assignment_references=True,
         )
+
+
+def test_streaming_event_audit_rejects_noncanonical_record_schema_bytes() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    exact_head = port.head
+    schema_path = "memory/v1/schemas/interaction-record.schema.json"
+    raw = port.snapshots[exact_head][schema_path]
+    # The JSON remains valid and has unique keys, but a leading space is not
+    # part of the canonical serializer output accepted by Store.
+    port.snapshots[exact_head][schema_path] = b" " + raw
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="required interaction_record schema is invalid",
+    ):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_taxonomy_schema() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    raw = port.snapshots[port.head][schema_path]
+    assert b'"type":"object"' in raw
+    # json.loads() would keep the final "object" value and validate this schema.
+    port.snapshots[port.head][schema_path] = raw.replace(
+        b'"type":"object"',
+        b'"type":"array","type":"object"',
+        1,
+    )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="facet taxonomy schema is invalid"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_initial_taxonomy_snapshot() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    initial_path = "memory/v1/taxonomy/core-v1.json"
+    raw = port.snapshots[port.head][initial_path]
+    assert b'"version":1' in raw
+    port.snapshots[port.head][initial_path] = raw.replace(
+        b'"version":1',
+        b'"version":2,"version":1',
+        1,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="initial facet taxonomy snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_historical_taxonomy_snapshot() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Synthetic duplicate-key review proposal.",
+    })
+    raw = canonical_json_bytes(proposed)
+    assert b'"version":2' in raw
+    raw = raw.replace(
+        b'"version":2',
+        b'"version":3,"version":2',
+        1,
+    )
+    append_candidate_taxonomy_event(
+        port,
+        proposed,
+        event_id="taxonomy-proposal-duplicate-key",
+        event_type="facet_taxonomy_proposed",
+        created_at=created_at,
+        snapshot_raw=raw,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="taxonomy event snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)

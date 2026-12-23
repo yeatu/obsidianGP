@@ -5804,3 +5804,85 @@ def test_v3_direct_append_rejects_max_depth_container_before_graph_capture(
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == original_snapshots
+
+
+def test_v3_writer_rejects_duplicate_keys_in_candidate_catalogue_before_write() -> None:
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+    first = store.append_record_v3(
+        **_append_args("store-v3-canonical-catalogue-first", record, chunks)
+    )
+    assert first.sequence == 1
+
+    snapshot = port.snapshots[first.commit_sha]
+    catalogue_path = "memory/v1/catalogue/current.json"
+    raw = snapshot[catalogue_path]
+    assert b'"generation":1' in raw
+    snapshot[catalogue_path] = raw.replace(
+        b'"generation":1',
+        b'"generation":2,"generation":1',
+        1,
+    )
+
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+    next_record, next_chunks = _chunked_interaction()
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v2 catalogue is not canonical JSON",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                "store-v3-canonical-catalogue-second",
+                next_record,
+                next_chunks,
+            )
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+
+def test_v3_writer_rejects_duplicate_keys_in_existing_event_ledger_head_before_write() -> None:
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+    first = store.append_record_v3(
+        **_append_args("store-v3-canonical-head-first", record, chunks)
+    )
+    assert first.sequence == 1
+
+    snapshot = port.snapshots[first.commit_sha]
+    raw = snapshot[EVENT_LEDGER_HEAD_PATH]
+    assert b'"sequence":1' in raw
+    # The parser would retain sequence=1 and accept the logical fields, but
+    # these bytes are ambiguous and cannot be a canonical V2/V3 EventLedger HEAD.
+    snapshot[EVENT_LEDGER_HEAD_PATH] = raw.replace(
+        b'"sequence":1',
+        b'"sequence":2,"sequence":1',
+        1,
+    )
+
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+    next_record, next_chunks = _chunked_interaction()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate EventLedger HEAD is not canonical JSON",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                "store-v3-canonical-head-second",
+                next_record,
+                next_chunks,
+            )
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count

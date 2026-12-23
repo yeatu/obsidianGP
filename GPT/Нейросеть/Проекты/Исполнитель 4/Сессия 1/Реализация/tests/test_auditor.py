@@ -267,10 +267,10 @@ class AuditPort:
         taxonomy_raw = canonical_json_bytes(taxonomy)
         self.head = INITIAL_HEAD
         files = {
-            path: (json.dumps(schema, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            path: canonical_json_bytes(schema)
             for path, schema in _schema_bundle().items()
         }
-        taxonomy_raw = (json.dumps(taxonomy, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        taxonomy_raw = canonical_json_bytes(taxonomy)
         files[TAXONOMY_PATH] = taxonomy_raw
         files[CATALOGUE_PATH] = (json.dumps({
             "format": "sfra.memory.catalogue.v1",

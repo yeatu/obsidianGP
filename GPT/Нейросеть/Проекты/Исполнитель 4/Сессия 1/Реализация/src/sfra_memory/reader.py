@@ -448,6 +448,11 @@ class MemoryReader:
             ) from None
         if not isinstance(value, dict):
             raise MemoryReadError(f"{label} must be a JSON object")
+        try:
+            if canonical_json_bytes(value) != raw:
+                raise MemoryReadError(f"{label} is not canonical JSON")
+        except (TypeError, ValueError, RecursionError):
+            raise MemoryReadError(f"{label} is not canonical JSON") from None
         return value
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
