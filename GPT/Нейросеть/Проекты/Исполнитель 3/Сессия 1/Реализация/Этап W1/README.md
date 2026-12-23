@@ -520,3 +520,8 @@ Canonical `main` is `cdc6ca564671f7a7f554e03de2b721f55407027a`.
 - **Semantic acceptance follow-up:** [PR #1965](https://github.com/yeatu/obsidianGP/pull/1965) remains open Draft. Fifteen named tests in its branch are absent by name from #1701; equivalent coverage has not been fully mapped. Keep it open until the integrated suite explicitly covers those behaviors.
 
 `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain unverified. A manual read-only pilot on a current-main/source-SHA pair has not been evidenced. No production worker activation, live Issue processing, source Vault write, Memory migration or deployment is claimed. V1 remains authoritative pending the required independent review and operational gates. Gateway is out of scope.
+
+
+### W1 semantic-acceptance coverage note — 23 December 2026
+
+The 15 test functions missing *by name* from #1701 were compared by assertions and mapped to equivalent renamed/combined tests in #1701 or B1's `tests/test_validation.py`. This includes the typed payload contract, exact-node continuity, hidden/fenced marker handling, closed-details/HTML-comment behavior, required-context exception and a same-count substituted-bullet negative case. #1965 is not needed solely to preserve the old names; keep it open only until #1701's current exact-head CI and acceptance/review gates complete. Details and the mapping are recorded in the PR #1701 and #1965 comments. This is not a live pilot or independent review.
