@@ -32,6 +32,7 @@ from sfra_memory.github_gitdata import (
     BranchConflict,
     GitDataError,
     GitHubGetRequestBudget,
+    GitTreeRequestBudget,
     GitHubGitDataPort,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -499,6 +500,37 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
     )
 
 
+def test_gitdata_does_not_publish_when_trusted_readback_budget_is_exhausted(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    # The first three GETs establish the old HEAD, staging HEAD and signed
+    # commit provenance. The remaining budget is deliberately too small to
+    # resolve and read the complete nested path from the unpublished commit.
+    budget = GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(GitDataError, match="GitHub GET budget"):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=original_head,
+            message="insufficient read-back budget must not publish",
+            require_trusted_memory_commit=True,
+            request_budget=budget,
+        )
+
+    assert budget.used == budget.limit
+    assert fake.branch_head == original_head
+    assert list(fake.refs) == [MEMORY_BRANCH]
+    assert not any(
+        method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
+    assert not any(
+        method == "GET" and "/git/blobs/" in route
+        for method, route, *_ in fake.calls
+    )
+
+
 def test_gitdata_trusted_write_requires_the_authenticated_actions_bot_before_creating_staging_ref(monkeypatch):
     fake = FakeGitHubApi()
     fake.graphql_viewer_login = "yeatu"
@@ -871,6 +903,146 @@ def test_gitdata_exact_path_reader_rejects_unlinked_api_budget_before_http(monke
     # Linkage is validated before commit metadata, tree or blob requests.
     assert api_budget.used == 0
     assert tree_budget.used == 0
+    assert fake.calls == []
+
+
+def test_gitdata_public_readers_reject_budget_subclasses_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    class HostileApiBudget(module.GitHubGetRequestBudget):
+        def consume(self):
+            raise AssertionError("budget subclasses must not run caller-controlled consume()")
+
+    class HostileTreeBudget(module.GitTreeRequestBudget):
+        def consume(self):
+            raise AssertionError("budget subclasses must not run caller-controlled consume()")
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+
+    api_budget = module.GitHubGetRequestBudget(limit=5)
+    hostile_tree_budget = HostileTreeBudget(limit=5, parent=api_budget)
+    with pytest.raises(ValueError, match="exact built-in Tree budgets"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=hostile_tree_budget,
+            request_budget=api_budget,
+        )
+
+    with pytest.raises(ValueError, match="exact built-in API budget"):
+        module.GitHubGetRequestBudget(
+            limit=5,
+            parent=HostileApiBudget(limit=5),
+        )
+    with pytest.raises(ValueError, match="exact built-in request budget"):
+        module.GitTreeRequestBudget(
+            limit=5,
+            parent=HostileTreeBudget(limit=5, parent=api_budget),
+        )
+
+    # Mutable budget objects must still be revalidated at every read boundary.
+    # An exact Tree leaf cannot inherit an overridable intermediate parent.
+    hostile_tree_parent = HostileTreeBudget(limit=5, parent=api_budget)
+    linked_tree_budget = module.GitTreeRequestBudget(
+        limit=5,
+        parent=api_budget,
+    )
+    linked_tree_budget.parent = hostile_tree_parent
+    with pytest.raises(ValueError, match="exact built-in Tree budgets"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=linked_tree_budget,
+            request_budget=api_budget,
+        )
+
+    # The API budget may also have been mutated after construction to insert
+    # a parent whose consume() bypasses the aggregate request counter.
+    hostile_api_parent = HostileApiBudget(limit=5)
+    mutated_api_budget = module.GitHubGetRequestBudget(limit=5)
+    mutated_api_budget.parent = hostile_api_parent
+    api_linked_tree_budget = module.GitTreeRequestBudget(
+        limit=5,
+        parent=mutated_api_budget,
+    )
+    with pytest.raises(ValueError, match="exact built-in API budgets"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=api_linked_tree_budget,
+            request_budget=mutated_api_budget,
+        )
+
+    with pytest.raises(ValueError, match="exact built-in API budgets"):
+        port.verify_trusted_memory_commit(
+            fake.branch_head,
+            request_budget=HostileApiBudget(limit=5),
+        )
+
+    # Revalidate mutable budget state before any network request.
+    invalid_api_budget = module.GitHubGetRequestBudget(limit=5)
+    invalid_api_budget.used = -1
+    with pytest.raises(ValueError, match="GitHub GET request budget state is invalid"):
+        port.verify_trusted_memory_commit(
+            fake.branch_head,
+            request_budget=invalid_api_budget,
+        )
+
+    invalid_api_limit = module.GitHubGetRequestBudget(limit=5)
+    invalid_api_limit.limit = True
+    with pytest.raises(ValueError, match="GitHub GET request budget state is invalid"):
+        port.branch_head(request_budget=invalid_api_limit)
+
+    invalid_tree_budget = module.GitTreeRequestBudget(limit=5)
+    invalid_tree_budget.used = -1
+    with pytest.raises(ValueError, match="Git tree request budget state is invalid"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=invalid_tree_budget,
+        )
+
+    invalid_api_parent = module.GitHubGetRequestBudget(limit=5)
+    invalid_api_parent.used = 6
+    linked_invalid_tree = module.GitTreeRequestBudget(limit=5, parent=invalid_api_parent)
+    with pytest.raises(ValueError, match="GitHub GET request budget state is invalid"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=linked_invalid_tree,
+            request_budget=invalid_api_parent,
+        )
+
+    cyclic_tree_budget = module.GitTreeRequestBudget(limit=5)
+    cyclic_tree_budget.parent = cyclic_tree_budget
+    with pytest.raises(ValueError, match="Git tree budget chain contains a cycle"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=cyclic_tree_budget,
+        )
+
+    cyclic_api_budget = module.GitHubGetRequestBudget(limit=5)
+    cyclic_api_budget.parent = cyclic_api_budget
+    api_linked_tree = module.GitTreeRequestBudget(
+        limit=5,
+        parent=cyclic_api_budget,
+    )
+    with pytest.raises(ValueError, match="GitHub GET budget chain contains a cycle"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=api_linked_tree,
+            request_budget=cyclic_api_budget,
+        )
+
     assert fake.calls == []
 
 

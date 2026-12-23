@@ -56,6 +56,7 @@ from .entity_registry_stream import (
 )
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
     FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
@@ -469,19 +470,32 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger linked Tree/API budgets require streaming persisted reads"
             )
+        network_backed = is_network_backed_gitdata_port(port)
+        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
-                    "event-ledger request budget requires its exact linked Tree GET budget"
+                    "event-ledger request requires its exact linked Tree/API GET budget pair"
                 )
-        elif (
-            type(tree_get_budget) is not GitTreeRequestBudget
-            or type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
-        ):
-            raise EventLedgerIndexError(
-                "event-ledger reader requires an exact linked Tree/API GET budget pair"
-            )
+        else:
+            if type(tree_get_budget) is not GitTreeRequestBudget:
+                raise EventLedgerIndexError("event-ledger Tree GET budget has an invalid type")
+            if not callable(budgeted_reader):
+                raise EventLedgerIndexError(
+                    "budgeted EventLedger reads require read_file_streaming_with_budget()"
+                )
+            try:
+                from .github_gitdata import _validate_tree_request_budget_chain
+
+                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+            except ValueError:
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires an exact linked Tree/API GET budget pair"
+                ) from None
+            if network_backed and request_budget is None:
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires an exact linked Tree/API GET budget pair"
+                )
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
@@ -1014,26 +1028,35 @@ def _prepare_payload_chunk_refs(
         else None
     )
     if tree_get_budget is not None:
+        network_backed = is_network_backed_gitdata_port(read_port)
         if (
             type(tree_get_budget) is not GitTreeRequestBudget
-            or type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
             or not callable(budgeted_reader)
         ):
             raise EventLedgerIndexError(
-                "payload chunk reuse requires the exact linked Tree/API GET budget pair and budgeted reader"
+                "payload chunk reuse requires a bounded Tree GET reader"
+            )
+        try:
+            from .github_gitdata import _validate_tree_request_budget_chain
+
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError:
+            raise EventLedgerIndexError(
+                "payload chunk reuse requires the exact linked Tree/API GET budget pair"
+            ) from None
+        if network_backed and request_budget is None:
+            raise EventLedgerIndexError(
+                "payload chunk reuse requires the exact linked Tree/API GET budget pair"
             )
         def read_exact(exact_commit_sha: str, exact_path: str) -> bytes | None:
             if exact_commit_sha != expected_head_sha:
                 raise EventLedgerIndexError(
                     "payload chunk reuse attempted to leave the exact EventLedger commit"
                 )
-            return budgeted_reader(
-                exact_commit_sha,
-                exact_path,
-                tree_get_budget=tree_get_budget,
-                request_budget=request_budget,
-            )
+            kwargs = {"tree_get_budget": tree_get_budget}
+            if request_budget is not None:
+                kwargs["request_budget"] = request_budget
+            return budgeted_reader(exact_commit_sha, exact_path, **kwargs)
     else:
         streaming_reader = (
             getattr(read_port, "read_file_streaming", None)
@@ -1153,20 +1176,36 @@ def prepare_event_ledger_commit(
                 None,
             )
             if sidecar_tree_budget is not None:
+                network_backed = is_network_backed_gitdata_port(exact_port)
                 if (
                     type(sidecar_tree_budget) is not GitTreeRequestBudget
-                    or type(sidecar_api_budget) is not GitHubGetRequestBudget
-                    or sidecar_tree_budget.parent is not sidecar_api_budget
                     or not callable(budgeted_sidecar_reader)
                 ):
                     raise EventLedgerIndexError(
+                        "facet-assignment sidecar read requires a bounded Tree GET reader"
+                    )
+                try:
+                    from .github_gitdata import _validate_tree_request_budget_chain
+
+                    _validate_tree_request_budget_chain(
+                        sidecar_tree_budget,
+                        sidecar_api_budget,
+                    )
+                except ValueError:
+                    raise EventLedgerIndexError(
+                        "facet-assignment sidecar read requires the exact linked Tree/API GET budget pair"
+                    ) from None
+                if network_backed and sidecar_api_budget is None:
+                    raise EventLedgerIndexError(
                         "facet-assignment sidecar read requires the exact linked Tree/API GET budget pair"
                     )
+                sidecar_kwargs = {"tree_get_budget": sidecar_tree_budget}
+                if sidecar_api_budget is not None:
+                    sidecar_kwargs["request_budget"] = sidecar_api_budget
                 existing_sidecar_head = budgeted_sidecar_reader(
                     expected_head_sha,
                     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-                    tree_get_budget=sidecar_tree_budget,
-                    request_budget=sidecar_api_budget,
+                    **sidecar_kwargs,
                 )
             else:
                 network_backed = is_network_backed_gitdata_port(exact_port)
@@ -2111,7 +2150,7 @@ def audit_event_ledger_stream(
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     api_request_budget = (
         GitHubGetRequestBudget(max_api_gets, purpose="EventLedger audit")
-        if network_backed
+        if network_backed or callable(budgeted_exact_read)
         else None
     )
     bootstrap_tree_get_budget = GitTreeRequestBudget(
@@ -2298,7 +2337,11 @@ def audit_event_ledger_stream(
     # namespace child; local synthetic v2 adapters retain their legacy path reads.
     payload_tree_get_budget = (
         bootstrap_tree_get_budget
-        if payload_root_contract.schema_version == 3 or network_backed
+        if (
+            payload_root_contract.schema_version == 3
+            or network_backed
+            or callable(budgeted_exact_read)
+        )
         else None
     )
     # Exact-path descriptor resolution and manifest-part reads are separate
@@ -2576,7 +2619,11 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 lineage_root_bytes,
-                tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
+                tree_get_budget=(
+                    bootstrap_tree_get_budget
+                    if network_backed or callable(budgeted_exact_read)
+                    else None
+                ),
                 request_budget=api_request_budget,
                 network_backed=network_backed,
             )
@@ -5021,23 +5068,30 @@ def empty_event_ledger_pair_for_commit(
     budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     network_backed = is_network_backed_gitdata_port(port)
     if tree_get_budget is None:
-        if request_budget is not None:
+        if request_budget is not None or network_backed:
             raise EventLedgerIndexError(
-                "event-ledger bootstrap API request budget requires its exact linked Tree GET budget"
+                "event-ledger bootstrap requires its exact linked Tree/API GET budget pair"
             )
-        if network_backed:
+    else:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or not callable(budgeted_reader)
+        ):
             raise EventLedgerIndexError(
-                "network-backed event-ledger bootstrap requires linked Tree/API GET budgets"
+                "event-ledger bootstrap requires a bounded Tree GET reader"
             )
-    elif (
-        type(tree_get_budget) is not GitTreeRequestBudget
-        or type(request_budget) is not GitHubGetRequestBudget
-        or tree_get_budget.parent is not request_budget
-        or not callable(budgeted_reader)
-    ):
-        raise EventLedgerIndexError(
-            "event-ledger bootstrap requires an exact linked Tree/API GET budget pair"
-        )
+        try:
+            from .github_gitdata import _validate_tree_request_budget_chain
+
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap requires an exact linked Tree/API GET budget pair"
+            ) from None
+        if network_backed and request_budget is None:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap requires an exact linked Tree/API GET budget pair"
+            )
     pair, _root_bytes = build_event_ledger_indexes(
         [],
         leaf_capacity=leaf_capacity,
