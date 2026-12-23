@@ -381,17 +381,17 @@ answer quality. The probe does not itself run a real-source pilot or establish p
 
 ## Current E2/W1 source-path boundary
 
-The E2 canonical relative POSIX source-path validator is now included in the unified P0 candidate [PR #2034](https://github.com/yeatu/obsidianGP/pull/2034). It rejects absolute/traversal paths, ASCII drive-letter prefixes, edge whitespace, backslashes, C0/C1/DEL controls and unpaired surrogates; it requires an exact built-in `str` and enforces the 4096-byte UTF-8 ceiling before path normalization. Regression coverage includes hostile `str` subclasses, oversized and multibyte values, Windows drive paths and valid POSIX colon-containing names. The former standalone [PR #1641](https://github.com/yeatu/obsidianGP/pull/1641) and stacked [PR #1646](https://github.com/yeatu/obsidianGP/pull/1646) were closed as superseded; their behavior is carried once in #2034 and remains subject to that candidate's exact-head checks and independent review.
+The E2 canonical relative POSIX source-path validator is included in the canonical P0 candidate [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041). It rejects absolute/traversal paths, ASCII drive-letter prefixes, edge whitespace, backslashes, C0/C1/DEL controls and unpaired surrogates; it requires an exact built-in `str` and enforces the 4096-byte UTF-8 ceiling before path normalization. Regression coverage includes hostile `str` subclasses, oversized and multibyte values, Windows drive paths and valid POSIX colon-containing names. The former standalone [PR #1641](https://github.com/yeatu/obsidianGP/pull/1641) and stacked [PR #1646](https://github.com/yeatu/obsidianGP/pull/1646) were closed as superseded; their behavior is carried once in #2034 and remains subject to that candidate's exact-head checks and independent review.
 
 
 
-## P0 release status — 23 December 2026
+## P0 release status — 23 December 2026 (04:18 UTC)
 
 The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The canonical code integration is one PR, not a collection of parallel merge targets.
 
 ### Canonical P0 candidate
 
-[PR #2034](https://github.com/yeatu/obsidianGP/pull/2034) is Draft at exact HEAD `584b10826a36211f4c458917cd3a221be9984a55`. The branch is still based on main `cdc6ca564671f7a7f554e03de2b721f55407027a`; latest observed main is `8926aa4e0a1122bb84b094559b42d80cc2622501`. It is 50 commits ahead / 3 behind latest main, with 21 changed paths. The three main commits touch only `PROJECT_TASKS.md` and V3 `tests/test_store_v3.py`; no P0 implementation path overlaps. Restack is deferred until the current exact-head check batch completes so we do not invalidate running checks.
+[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft candidate at exact HEAD `d0d64cecdcac3afe4ea8957ec7b348a520b0078f`, based directly on current `main` `8926aa4e0a1122bb84b094559b42d80cc2622501`: **21 commits ahead / 0 behind**, exactly 21 changed paths. The current head includes the read-only pilot report-redaction correction in `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
 
 The 21 paths combine:
 - W1 semantic SearchVault → B1 Context Pack → W1 bounded response acceptance;
@@ -400,26 +400,30 @@ The 21 paths combine:
 - production-vs-synthetic Issue isolation, including the reserved synthetic-title deny rule in workflow admission and parser paths, plus final live Issue number/title/body re-reads before core work;
 - recovery, ephemeral snapshot, handler, delivery and workflow-contract regressions.
 
-The production/synthetic guard previously tracked by [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) has been carried into #2034 through a non-force integration. #1640 is a source candidate, not a second merge target. Old #1701 and separate E2/B1 component PRs are not the P0 integration path.
+The former production/synthetic guard [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) is carried into #2041. #1640 is a source candidate, not a second merge target. The older candidate [PR #2034](https://github.com/yeatu/obsidianGP/pull/2034) is superseded by this current-main restack and is not the canonical merge target.
 
-The previous exact HEAD `f8b665d...` had W1 synthetic round-trip #51242934356 fail **232 passed / 2 failed**. Both failures were `NameError` in the two integrated production-isolation contract tests because `_w1_adapter_source_root()` was missing from their merged test module. The helper is restored on current HEAD `584b108...`; no runtime code change was needed for that test-only correction.
+### Pilot report privacy boundary
 
-### Exact-head checks for `584b10826a36211f4c458917cd3a221be9984a55`
+The current #2041 head removes literal source-derived heading names, subheadings, content terms, expected task bullets and sampled collision-document paths from the public success report. Exact semantic, identity and hash comparisons still run in memory before the report is produced.
+
+One P0 report-contract item remains open: the public JSON and Step Summary still serialize per-case query text, matched/target paths, Node IDs and per-item identifiers. Runbook §13 requires retained report evidence to be counts and hashes only. Keep full identities in memory for E2 → B1 → W1 validation, but do not run the manual source pilot until the external report and Step Summary are reduced to aggregate counts/digests and non-identifying outcomes. No source excerpts are currently emitted.
+
+### Exact-head checks for `d0d64cecdcac3afe4ea8957ec7b348a520b0078f`
 
 | Check | Run | Latest recorded state |
 |---|---:|---|
-| E2 lexical benchmark | [#51243845806](https://github.com/yeatu/obsidianGP/actions/runs/51243845806) | QUEUED |
-| W1 Web-adapter fixture | [#51243845802](https://github.com/yeatu/obsidianGP/actions/runs/51243845802) | PENDING |
-| SearchKernel synthetic | [#51243845817](https://github.com/yeatu/obsidianGP/actions/runs/51243845817) | PENDING |
-| Read-only pilot workflow | [#51243845883](https://github.com/yeatu/obsidianGP/actions/runs/51243845883) | QUEUED; PR-event `real-materials-pilot` is SKIPPED |
-| B1 Context Builder | [#51243845840](https://github.com/yeatu/obsidianGP/actions/runs/51243845840) | QUEUED |
-| E3 V2.1 application service | [#51243845807](https://github.com/yeatu/obsidianGP/actions/runs/51243845807) | QUEUED |
-| E3 V2.2 Issue core | [#51243845921](https://github.com/yeatu/obsidianGP/actions/runs/51243845921) | QUEUED |
-| Synthetic gold benchmark | [#51243845794](https://github.com/yeatu/obsidianGP/actions/runs/51243845794) | IN_PROGRESS |
-| Synthetic Producer Integration | [#51243845910](https://github.com/yeatu/obsidianGP/actions/runs/51243845910) | QUEUED |
-| W1 synthetic Issue round-trip | [#51243845957](https://github.com/yeatu/obsidianGP/actions/runs/51243845957) | QUEUED |
+| B1 Context Builder | [#51245357538](https://github.com/yeatu/obsidianGP/actions/runs/51245357538) | QUEUED |
+| E3 V2.1 application service | [#51245357620](https://github.com/yeatu/obsidianGP/actions/runs/51245357620) | QUEUED |
+| E3 V2.2 Issue core | [#51245357712](https://github.com/yeatu/obsidianGP/actions/runs/51245357712) | QUEUED |
+| Synthetic gold benchmark | [#51245357643](https://github.com/yeatu/obsidianGP/actions/runs/51245357643) | QUEUED |
+| W1 Web-adapter fixture | [#51245357746](https://github.com/yeatu/obsidianGP/actions/runs/51245357746) | PENDING |
+| W1 synthetic Issue round-trip | [#51245357713](https://github.com/yeatu/obsidianGP/actions/runs/51245357713) | PENDING |
+| SearchKernel synthetic | [#51245357680](https://github.com/yeatu/obsidianGP/actions/runs/51245357680) | QUEUED |
+| Synthetic Producer Integration | [#51245357539](https://github.com/yeatu/obsidianGP/actions/runs/51245357539) | QUEUED |
+| E2 lexical benchmark | [#51245357644](https://github.com/yeatu/obsidianGP/actions/runs/51245357644) | QUEUED |
+| Read-only pilot workflow | [#51245357573](https://github.com/yeatu/obsidianGP/actions/runs/51245357573) | QUEUED; actual PR-event `real-materials-pilot` is SKIPPED |
 
-No exact-head pass is established yet. The earlier Producer Integration success belonged to `f8b665d...` and does not transfer. No independent review is recorded on this exact HEAD.
+No exact-head pass is established yet. The previous ten-check batches on `584b108...` and `aebe9d...` do not transfer. No independent approval is recorded on this exact HEAD.
 
 ### User request and response contract
 
@@ -432,8 +436,9 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 ### Release gates still open
 
 - All ten exact-head PR-event checks above must complete successfully on the same SHA; the actual PR-event `real-materials-pilot` job is expected to be SKIPPED and is not acceptance.
-- A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. It must read only `ГП/`, use `contents: read`, produce identical independent source-path/Node-ID/Content-Hash inventories and perform no Issue/comment write or source mutation.
+- The aggregate-only public report/Step Summary requirement in runbook §13 must be satisfied without weakening the in-memory path/Node-ID/hash comparisons.
 - An independent review of the exact integrated code/workflow/source/response boundary remains required.
+- A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. It must read only `ГП/`, use `contents: read`, produce identical independent source-path/Node-ID/Content-Hash inventories and perform no Issue/comment write or source mutation.
 - Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention are **UNVERIFIED**. Do not infer settings from workflow YAML or old comments.
 - Dry-run, clean rebuild/recovery rehearsal, three-outcome monitored canary, stop conditions and verified rollback must be recorded before release.
 
@@ -443,13 +448,11 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 - [ ] **No-result or unsupported request:** return no fabricated answer or source fragment; record the safe fixed status and confirm the worker does not cross the bounded contract.
 - [ ] **Duplicate/retry/interruption recovery:** preserve first-seen digest and Issue identity; verify no duplicate terminal publication and no cross-Issue comment/result.
 
-Attach the three outcomes, exact SHAs, run IDs, originating Issue/request IDs, hashes, byte bounds, cleanup, latency/monitoring and rollback evidence to #2035. No live canary, production worker activation, current-main manual pilot or production settings verification is claimed in this checkpoint.
-
-V1 remains authoritative until the separately gated migration is accepted. V3/migration and Gateway are not P0 blockers; Gateway remains out of scope.
+Attach the three outcomes, exact SHAs, run IDs, originating Issue/request IDs, hashes, byte bounds, cleanup, latency/monitoring and rollback evidence to #2035. No manual current-main/source-SHA pilot, live production Issue, source Vault write, worker activation or canary is claimed in this checkpoint.
 
 ### Current P0 merge and release sequence
 
-1. Complete exact-head checks and independent review for #2034; non-force restack on the latest main after the current check batch, then integrate only after every required check succeeds on one identical SHA.
+1. Complete exact-head checks and independent review for #2041; close the aggregate-only report gap, rerun on the new exact SHA, then integrate only after every required check succeeds on one identical SHA.
 2. Run the separate manual read-only pilot against the merged main code SHA and explicit canonical source SHA.
 3. Complete dry-run/rebuild/recovery, verify current settings and retention, then run the bounded three-outcome canary under monitoring.
 4. Verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
