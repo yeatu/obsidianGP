@@ -720,7 +720,7 @@ def test_facet_assignment_target_guard_rejects_unsupported_and_hostile_values() 
         {"target_type": "entity", "target_id": HostileString("id")},
         HostileMapping({"target_type": "entity", "target_id": "id"}),
     ):
-        with pytest.raises(EventLedgerStreamAuditError):
+        with pytest.raises(EntityRegistryStreamAuditError):
             _validate_facet_assignment_registry_target(target, audit)
 
     # Non-Registry target classes are validated by the event-time taxonomy and
@@ -757,7 +757,7 @@ def test_typed_facet_assignment_targets_require_prior_registry_events() -> None:
     relation_id = edge["body"]["relation"]["relation_id"]
 
     with pytest.raises(
-        EventLedgerStreamAuditError,
+        EntityRegistryStreamAuditError,
         match="entity target is missing from prior Entity Registry events",
     ):
         _validate_facet_assignment_registry_target(
@@ -773,7 +773,7 @@ def test_typed_facet_assignment_targets_require_prior_registry_events() -> None:
 
     audit.add_knowledge_record(bob)
     with pytest.raises(
-        EventLedgerStreamAuditError,
+        EntityRegistryStreamAuditError,
         match="relation target is missing from prior Entity Registry events",
     ):
         _validate_facet_assignment_registry_target(
@@ -794,7 +794,7 @@ def test_typed_facet_assignment_targets_require_prior_registry_events() -> None:
 )
 def test_typed_facet_assignment_target_guard_rejects_malformed_or_missing_identity(target) -> None:
     audit = EntityRegistryStreamAudit()
-    with pytest.raises(EventLedgerStreamAuditError):
+    with pytest.raises(EntityRegistryStreamAuditError):
         _validate_facet_assignment_registry_target(target, audit)
 
 
