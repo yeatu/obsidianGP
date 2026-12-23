@@ -1314,7 +1314,7 @@ def test_github_rest_ports_compose_real_sfra_search_and_cross_runner_read(tmp_pa
 
     assert search_execution.outcome == "COMPLETED"
     assert search_execution.source_commit_sha == source_sha
-    assert client.issue_reads == [901, 901]
+    assert client.issue_reads == [901, 901, 901]
     assert len(client.by_issue[901]) == 2
     search_comments = client.by_issue[901]
     search_body_digest = hashlib.sha256(search_issue.body.encode("utf-8")).hexdigest()
@@ -1365,7 +1365,7 @@ def test_github_rest_ports_compose_real_sfra_search_and_cross_runner_read(tmp_pa
     assert read_execution.outcome == "COMPLETED"
     assert read_execution.source_commit_sha == source_sha
     assert read_execution.snapshot_id != search_execution.snapshot_id
-    assert client.issue_reads == [901, 901, 902, 902]
+    assert client.issue_reads == [901, 901, 901, 902, 902, 902]
     assert len(client.by_issue[902]) == 2
     read_comments = client.by_issue[902]
     read_body_digest = hashlib.sha256(read_issue.body.encode("utf-8")).hexdigest()
@@ -1534,7 +1534,7 @@ def test_w1_actions_entrypoint_runs_exact_sha_with_fake_rest_and_cleans_temp_wor
     assert execution.source_commit_sha == source_sha
     assert execution.snapshot_id
     assert factory_calls == [("synthetic-token-never-sent-to-network", "yeatu/obsidianGP")]
-    assert client.issue_reads == [912, 912]
+    assert client.issue_reads == [912, 912, 912]
     assert len(client.by_issue[912]) == 2
     started = str(client.by_issue[912][0]["body"])
     final = str(client.by_issue[912][-1]["body"])
@@ -1715,7 +1715,7 @@ def test_w1_actions_entrypoint_cleans_partial_workspace_after_failure(
     workspace = runner_temp / "sfra-w1-30001-attempt-1"
     assert not workspace.exists()
     assert list(runner_temp.iterdir()) == []
-    assert client.issue_reads == [913]
+    assert client.issue_reads == ([913, 913] if failure_stage == "worker" else [913])
     assert len(client.by_issue[913]) == 1
     assert "state=STARTED" in str(client.by_issue[913][0]["body"])
     assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""

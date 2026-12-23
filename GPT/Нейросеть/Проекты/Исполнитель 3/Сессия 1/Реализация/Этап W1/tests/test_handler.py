@@ -16,6 +16,146 @@ def payload(body='{"protocol_version":"sfra.issue.v1","request_id":"6f2f5b1e-6ab
             "issue": {"number": 21, "title": "[SFRA] synthetic", "body": body,
                       "user": {"login": "yeatu"}}}
 
+def test_handler_rejects_reserved_synthetic_probe_title_before_ledger_or_worker():
+    from sfra_web_adapter.event import EventRejection
+
+    event = payload()
+    event["issue"]["title"] = "[SFRA] [SYNTHETIC-TEST] isolated probe"
+
+    class NoLedgerAccess(Comments):
+        def list_comments(self, issue_number):
+            raise AssertionError("reserved synthetic issue must be rejected before ledger read")
+
+        def create_comment(self, issue_number, body):
+            raise AssertionError("reserved synthetic issue must be rejected before ledger write")
+
+    comments, worker = NoLedgerAccess(), Worker()
+
+    with pytest.raises(EventRejection, match="synthetic_issue_not_allowed"):
+        handle_opened_event(
+            event,
+            event_name="issues",
+            action="opened",
+            comments=comments,
+            worker=worker,
+            snapshot=object(),
+            worker_commit_sha="a" * 40,
+        )
+
+    assert comments.items == []
+    assert worker.calls == 0
+
+
+def test_synthetic_probe_handler_requires_explicit_synthetic_preparation():
+    from sfra_web_adapter.event import EventRejection
+    from sfra_web_adapter.handler import (
+        prepare_opened_event,
+        prepare_synthetic_probe_opened_event,
+    )
+
+    event = payload()
+    event["issue"]["title"] = "[SFRA] [SYNTHETIC-TEST] isolated probe"
+    comments, worker = Comments(), Worker()
+
+    with pytest.raises(EventRejection, match="synthetic_issue_not_allowed"):
+        prepare_opened_event(
+            event,
+            event_name="issues",
+            action="opened",
+            comments=comments,
+        )
+    assert comments.items == []
+
+    prepared = prepare_synthetic_probe_opened_event(
+        event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+    )
+    assert prepared.synthetic_probe is True
+    assert "state=STARTED" in comments.items[0]["body"]
+
+    outcome = handle_opened_event(
+        event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+        worker=worker,
+        snapshot=object(),
+        worker_commit_sha="a" * 40,
+        prepared=prepared,
+    )
+
+    assert outcome == "COMPLETED"
+    assert worker.calls == 1
+    assert any("state=COMPLETED" in item["body"] for item in comments.items)
+
+
+def test_issue_event_parser_rejects_hostile_string_subclasses_before_string_methods():
+    from sfra_web_adapter.event import EventRejection, parse_opened_issue_event
+
+    class HostileString(str):
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def encode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined encode must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined equality must not run")
+
+    def parse(event, **kwargs):
+        return parse_opened_issue_event(
+            event,
+            event_name="issues",
+            action="opened",
+            **kwargs,
+        )
+
+    event = payload()
+    event["issue"]["title"] = HostileString("[SFRA] hostile title")
+    with pytest.raises(EventRejection, match="wrong_title_prefix"):
+        parse(event)
+
+    event = payload()
+    event["issue"]["body"] = HostileString('{"protocol_version":"sfra.issue.v1"}')
+    with pytest.raises(EventRejection, match="invalid_body_type"):
+        parse(event)
+
+    event = payload()
+    event["repository"]["full_name"] = HostileString("yeatu/obsidianGP")
+    with pytest.raises(EventRejection, match="wrong_repository"):
+        parse(event)
+
+    event = payload()
+    event["issue"]["user"]["login"] = HostileString("yeatu")
+    with pytest.raises(EventRejection, match="author_not_allowed"):
+        parse(event)
+
+    event = payload()
+    event["sender"]["login"] = HostileString("yeatu")
+    with pytest.raises(EventRejection, match="sender_not_allowed"):
+        parse(event)
+
+    with pytest.raises(EventRejection, match="invalid_policy"):
+        parse(payload(), allowed_author=HostileString("yeatu"))
+    with pytest.raises(EventRejection, match="invalid_policy"):
+        parse(payload(), expected_repository=HostileString("yeatu/obsidianGP"))
+
+    with pytest.raises(EventRejection, match="unsupported_event"):
+        parse_opened_issue_event(
+            payload(),
+            event_name=HostileString("issues"),
+            action="opened",
+        )
+    with pytest.raises(EventRejection, match="unsupported_event"):
+        parse_opened_issue_event(
+            payload(),
+            event_name="issues",
+            action=HostileString("opened"),
+        )
+
+
 class Comments:
     def __init__(self):
         self.items = []
@@ -755,3 +895,77 @@ def test_github_worker_rejects_current_issue_body_change_before_snapshot_build(m
     assert {marker.body_sha256 for marker in markers} == {
         hashlib.sha256(event["issue"]["body"].encode("utf-8")).hexdigest()
     }
+
+def test_handler_accepts_only_digest_bound_live_title_rejection_from_core():
+    from sfra_web_adapter.handler import _bind_status_to_event, prepare_opened_event
+
+    event = payload()
+    comments = Comments()
+    prepared = prepare_opened_event(
+        event,
+        event_name="issues",
+        action="opened",
+        comments=comments,
+    )
+    request = prepared.request
+    worker_sha = "a" * 40
+    digest = "sha256:" + request.body_sha256
+    rejected = {
+        "status_schema_version": 2,
+        "issue_number": request.issue_number,
+        "request_id": None,
+        "operation": None,
+        "transport_status": "REJECTED",
+        "request_body_sha256": digest,
+        "worker_commit_sha": worker_sha,
+        "error_code": "wrong_title_prefix",
+        "result": None,
+    }
+
+    _bind_status_to_event(rejected, request, worker_sha)
+
+    changed_body = dict(rejected, request_body_sha256="sha256:" + "0" * 64)
+    with pytest.raises(ValueError, match="body digest differs"):
+        _bind_status_to_event(changed_body, request, worker_sha)
+
+    result_bearing = dict(
+        rejected,
+        result={"operation": "search_vault"},
+    )
+    with pytest.raises(ValueError):
+        _bind_status_to_event(result_bearing, request, worker_sha)
+
+    # Every adapter/core preflight rejection is terminal and carries no
+    # request projection. Only request_body_changed may bind a different digest.
+    invalid_issue = dict(rejected, error_code="invalid_issue_record")
+    _bind_status_to_event(invalid_issue, request, worker_sha)
+
+    changed_invalid_issue = dict(
+        invalid_issue,
+        request_body_sha256="sha256:" + "0" * 64,
+    )
+    with pytest.raises(ValueError, match="body digest differs"):
+        _bind_status_to_event(changed_invalid_issue, request, worker_sha)
+
+    for field, value in (
+        ("request_id", "forged-request"),
+        ("operation", "search_vault"),
+        ("result", {"operation": "search_vault"}),
+    ):
+        nonterminal_invalid_issue = dict(invalid_issue, **{field: value})
+        with pytest.raises(ValueError, match="preflight rejection"):
+            _bind_status_to_event(nonterminal_invalid_issue, request, worker_sha)
+
+    body_changed = dict(
+        invalid_issue,
+        error_code="request_body_changed",
+        request_body_sha256="sha256:" + "0" * 64,
+    )
+    _bind_status_to_event(body_changed, request, worker_sha)
+
+    result_bearing_body_change = dict(
+        body_changed,
+        result={"operation": "search_vault"},
+    )
+    with pytest.raises(ValueError, match="preflight rejection"):
+        _bind_status_to_event(result_bearing_body_change, request, worker_sha)
