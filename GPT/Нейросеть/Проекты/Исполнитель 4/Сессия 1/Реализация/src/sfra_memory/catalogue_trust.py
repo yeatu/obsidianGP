@@ -316,10 +316,26 @@ class TrustedSignerPolicy:
             or not re.fullmatch(r"[1-9][0-9]{0,19}", self.repository_owner_id)
         ):
             raise CatalogueTrustError("trusted signer repository-owner ID must be a positive decimal identifier")
-        if type(self.signer_workflow) is not str or not self.signer_workflow.startswith(
-            self.repository + "/"
+        workflow_path, separator, workflow_ref = (
+            self.signer_workflow.partition("@")
+            if type(self.signer_workflow) is str
+            else ("", "", "")
+        )
+        workflow_parts = workflow_path.split("/")
+        if (
+            not separator
+            or workflow_ref != "refs/heads/main"
+            or not workflow_path.startswith(self.repository + "/.github/workflows/")
+            or any(part in {"", ".", ".."} for part in workflow_parts)
+            or "@" in workflow_path
+            or chr(92) in workflow_path
+            or any(character.isspace() for character in workflow_path)
+            or any(ord(character) < 33 or ord(character) == 127 for character in workflow_path)
+            or not workflow_path.endswith((".yml", ".yaml"))
         ):
-            raise CatalogueTrustError("trusted signer workflow must be pinned to the repository")
+            raise CatalogueTrustError(
+                "trusted signer workflow must pin an exact repository workflow path and refs/heads/main"
+            )
         if type(self.signer_digest) is not str or not _GIT_SHA_RE.fullmatch(
             self.signer_digest
         ):
@@ -579,6 +595,13 @@ class GhAttestationVerifier:
                 raise CatalogueTrustError(
                     "GitHub attestation verifier returned an unexpected or oversized result list"
                 )
+            if (
+                bundle is None
+                and len(results) >= MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+            ):
+                raise CatalogueTrustError(
+                    "GitHub attestation lookup reached its bounded result ceiling; exact uniqueness cannot be established"
+                )
 
             matches: list[VerifiedArtifactAttestation] = []
             for item in results:
@@ -605,6 +628,10 @@ class GhAttestationVerifier:
                 if type(certificate) is not dict or type(timestamps) is not list or not timestamps:
                     continue
                 if any(type(timestamp) is not dict for timestamp in timestamps):
+                    continue
+                signer_san = certificate.get("subjectAlternativeName")
+                expected_signer_san = f"https://github.com/{policy.signer_workflow}"
+                if type(signer_san) is not str or signer_san != expected_signer_san:
                     continue
                 repository_id = certificate.get("sourceRepositoryIdentifier")
                 repository_owner_id = certificate.get("sourceRepositoryOwnerIdentifier")
@@ -4284,8 +4311,11 @@ def _verify_successor_event_ledger_transition(
         or child_event.get("event_type") not in event_types_by_record_kind.get(record_kind, set())
         or type(child_current.get("event_head")) is not dict
         or child_current["event_head"].get("event_id") != child_event["event_id"]
+        or child_current.get("updated_at") != child_event.get("created_at")
     ):
-        raise CatalogueTrustError("successor tail event does not match its exact EventLedger and Catalogue heads")
+        raise CatalogueTrustError(
+            "successor tail event does not match its EventLedger event timestamp or exact Catalogue heads"
+        )
 
     event_index_delta = _verify_event_ledger_index_append_delta(
         port,
