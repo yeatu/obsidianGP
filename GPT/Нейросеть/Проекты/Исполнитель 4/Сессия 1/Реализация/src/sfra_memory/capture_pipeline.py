@@ -656,6 +656,7 @@ def _load_capture_bundle(
         if (
             set(manifest) != {"format", "schema_version", "artifacts"}
             or manifest.get("format") != _MANIFEST_FORMAT
+            or type(manifest.get("schema_version")) is not int
             or manifest.get("schema_version") != 1
             or not isinstance(manifest.get("artifacts"), list)
             or not 1 <= len(manifest["artifacts"]) <= 100
@@ -675,11 +676,11 @@ def _load_capture_bundle(
             if (
                 type(request_file) is not str
                 or re.fullmatch(
-                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.json",
+                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
                     request_file,
                 ) is None
                 or type(payload_file) is not str
-                or re.fullmatch(r"payloads/[0-9a-f]{64}\\.bin", payload_file) is None
+                or re.fullmatch(r"payloads/[0-9a-f]{64}\.bin", payload_file) is None
             ):
                 raise CaptureError(
                     "capture bundle request_file and payload_file must use their content-addressed inbox layouts"
