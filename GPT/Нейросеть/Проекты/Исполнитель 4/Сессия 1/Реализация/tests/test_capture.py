@@ -2602,7 +2602,7 @@ def test_write_to_inbox_removes_request_and_payload_when_payload_directory_is_de
 
     monkeypatch.setattr(capture_module.os, "open", replace_payload_directory_before_request_open)
 
-    with pytest.raises(CaptureError, match="inbox directory changed"):
+    with pytest.raises(CaptureError, match="inbox directory entry changed during write"):
         write_computation_artifact_to_inbox(inbox, request, payload)
 
     assert swapped is True
