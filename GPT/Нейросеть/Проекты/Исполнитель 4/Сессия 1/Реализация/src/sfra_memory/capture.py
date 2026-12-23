@@ -257,24 +257,50 @@ def _producer(value: Mapping[str, Any]) -> dict[str, Any]:
 def _bounded_reference_sequence(values: Sequence[Any], label: str) -> Sequence[Any]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise CaptureError(f"{label} must be a sequence")
-    try:
-        declared_length = len(values)
-    except Exception:
-        raise CaptureError(f"{label} length cannot be determined safely") from None
+    # Only inspect exact builtin containers before iteration. A custom
+    # Sequence.__len__ is caller code and may be hostile or under-report;
+    # custom sequences are instead bounded by _bounded_reference_values().
+    if type(values) is list:
+        declared_length = list.__len__(values)
+    elif type(values) is tuple:
+        declared_length = tuple.__len__(values)
+    else:
+        return values
     if declared_length > _MAX_CAPTURE_REFERENCE_ITEMS:
         raise CaptureError(f"{label} exceeds the configured reference item limit")
     return values
 
 
-def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
-    values = _bounded_reference_sequence(values, "node_refs")
-    result: list[dict[str, str]] = []
-    seen: set[tuple[str, str, str | None]] = set()
+def _bounded_reference_values(values: Sequence[Any], label: str):
+    """Iterate a bounded Sequence while normalizing caller iterator failures."""
+    values = _bounded_reference_sequence(values, label)
+    try:
+        iterator = iter(values)
+    except CaptureError:
+        raise
+    except Exception:
+        raise CaptureError(f"{label} sequence could not be enumerated safely") from None
+
     visited = 0
-    for item in values:
+    while True:
+        try:
+            value = next(iterator)
+        except StopIteration:
+            break
+        except CaptureError:
+            raise
+        except Exception:
+            raise CaptureError(f"{label} sequence could not be enumerated safely") from None
         visited += 1
         if visited > _MAX_CAPTURE_REFERENCE_ITEMS:
-            raise CaptureError("node_refs exceeds the configured reference item limit")
+            raise CaptureError(f"{label} exceeds the configured reference item limit")
+        yield value
+
+
+def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    result: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str | None]] = set()
+    for item in _bounded_reference_values(values, "node_refs"):
         item_fields = _snapshot_mapping_fields(
             item,
             allowed_fields={"node_id", "content_hash", "role"},
@@ -310,14 +336,9 @@ def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
 
 
 def _digest_refs(values: Sequence[str], label: str) -> list[str]:
-    values = _bounded_reference_sequence(values, label)
     result: list[str] = []
     seen: set[str] = set()
-    visited = 0
-    for value in values:
-        visited += 1
-        if visited > _MAX_CAPTURE_REFERENCE_ITEMS:
-            raise CaptureError(f"{label} exceeds the configured reference item limit")
+    for value in _bounded_reference_values(values, label):
         if type(value) is not str or not _SHA256_RE.fullmatch(value):
             raise CaptureError(f"{label} entries must be SHA-256 references")
         if value in seen:
