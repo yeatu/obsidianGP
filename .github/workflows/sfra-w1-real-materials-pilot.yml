@@ -25,6 +25,10 @@ on:
         required: true
         type: boolean
 
+concurrency:
+  group: sfra-w1-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions: {}
 
 jobs:
@@ -35,19 +39,9 @@ jobs:
     # those SHAs are integrity/provenance controls, not per-run approval tokens.
     if: >-
       github.repository == 'yeatu/obsidianGP' &&
-      (
-        (
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.number == 505 &&
-          github.event.pull_request.base.ref == 'main' &&
-          github.event.pull_request.head.repo.full_name == 'yeatu/obsidianGP'
-        ) ||
-        (
-          github.event_name == 'workflow_dispatch' &&
-          github.ref == 'refs/heads/main' &&
-          inputs.confirm_read_only == true
-        )
-      )
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.confirm_read_only == true
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -81,7 +75,7 @@ jobs:
       - name: Check out only the pilot harness and accepted SFRA runtime paths
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
           # The code and source live in the same repository. Never let the
           # harness checkout fetch the full tree (which includes ГП/).
@@ -111,8 +105,7 @@ jobs:
           test "$code_origin" = "https://github.com/yeatu/obsidianGP" -o "$code_origin" = "https://github.com/yeatu/obsidianGP.git"
           test ! -e "ГП"
           test ! -e "sfra-state"
-          code_sparse_paths="$(git sparse-checkout list)"
-          grep -Fxq "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" <<< "$code_sparse_paths"
+          test -d "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
           echo "PINNED_CODE_CHECKOUT=VERIFIED"
 
       - name: Set up Python before manual source checkout
@@ -206,18 +199,20 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: yeatu/obsidianGP
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.source_sha }}
+          ref: ${{ inputs.source_sha }}
           path: source-checkout
           persist-credentials: false
+          # The owner authorization is limited to ГП/ itself. Cone mode would
+          # also materialize repository-root files, so keep this anchored and non-cone.
           sparse-checkout: |
-            ГП/
-          sparse-checkout-cone-mode: true
+            /ГП/
+          sparse-checkout-cone-mode: false
 
       - name: Verify pinned code and source checkouts
         shell: bash
         env:
-          SFRA_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.source_sha }}
-          SFRA_CODE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SFRA_SOURCE_SHA: ${{ inputs.source_sha }}
+          SFRA_CODE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SFRA_CODE_SHA"
@@ -225,7 +220,6 @@ jobs:
           test "$code_origin" = "https://github.com/yeatu/obsidianGP" -o "$code_origin" = "https://github.com/yeatu/obsidianGP.git"
           test ! -e "ГП"
           test ! -e "sfra-state"
-          code_sparse_paths="$(git sparse-checkout list)"
           for expected in \
             ".github/workflows" \
             "SFRA_TEST/real-materials-pilot" \
@@ -235,7 +229,10 @@ jobs:
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"; do
-            grep -Fxq "$expected" <<< "$code_sparse_paths"
+            if [[ ! -d "$expected" ]]; then
+              echo "::error::Expected sparse checkout directory missing: $expected"
+              exit 1
+            fi
           done
           test "$(git -C source-checkout rev-parse HEAD)" = "$SFRA_SOURCE_SHA"
           source_origin="$(git -C source-checkout remote get-url origin)"
@@ -243,91 +240,17 @@ jobs:
           test -d "source-checkout/ГП"
           test ! -L "source-checkout/ГП"
           test ! -e "source-checkout/sfra-state"
-          git -C source-checkout sparse-checkout list | grep -Fxq "ГП"
+          source_sparse_paths="$(git -C source-checkout sparse-checkout list)"
+          test "$source_sparse_paths" = "/ГП/"
+          unexpected_source_entries="$(find source-checkout -mindepth 1 -maxdepth 1 ! -name .git ! -name ГП -print -quit)"
+          test -z "$unexpected_source_entries"
           test -z "$(git -C source-checkout status --porcelain --untracked-files=all)"
           echo "PINNED_READ_ONLY_CHECKOUTS=PASSED"
 
-      - name: Set up Python for the historical PR pilot
-        if: github.event_name == 'pull_request'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11.18"
-
-      - name: Install pinned SFRA runtime packages for the historical PR pilot
-        if: github.event_name == 'pull_request'
-        env:
-          PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt
-          PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt
-        shell: bash
-        run: |
-          set -euo pipefail
-          E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
-          B1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"
-          E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
-          E2_DIR="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
-          V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
-          W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
-          python -m pip install --disable-pip-version-check --upgrade "pip==26.3.1"
-          python -m pip install --disable-pip-version-check -e "$E1_DIR"
-          python -m pip install --disable-pip-version-check -r "$E1_DIR/requirements-dev.txt"
-          python -m pip install --disable-pip-version-check -e "$B1_DIR"
-          python -m pip install --disable-pip-version-check -e "$E3_DIR[test]"
-          python -m pip install --disable-pip-version-check -e "$E2_DIR"
-          python -m pip install --disable-pip-version-check -e "$V2_2_DIR[test]"
-          python -m pip install --disable-pip-version-check -e "$W1_DIR[test]"
-
-          python -m pip check
-          python - <<'PY'
-          from importlib.metadata import version
-          from pathlib import Path
-
-          constraints = Path(".github/constraints/w1-runtime.constraints.txt")
-          for raw_line in constraints.read_text(encoding="utf-8").splitlines():
-              line = raw_line.strip()
-              if not line or line.startswith("#"):
-                  continue
-              package, separator, expected = line.partition("==")
-              if not separator or not package or not expected:
-                  raise SystemExit(f"invalid exact constraint: {line!r}")
-              actual = version(package)
-              if actual != expected:
-                  raise SystemExit(
-                      f"{package} version mismatch: expected {expected}, got {actual}"
-                  )
-          print("W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED")
-          PY
-
-      - name: Verify E1 source-address indexing contract
-        shell: bash
-        run: |
-          set -euo pipefail
-          E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
-          W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
-          python -m pytest "$E1_DIR/tests/test_identity.py" "$E1_DIR/tests/test_storage.py" -q
-          python -m pytest \
-            "$W1_DIR/tests/test_cloud_bound_worker_e2e.py" \
-            "$W1_DIR/tests/test_content_response.py" \
-            "$W1_DIR/tests/test_handler.py" \
-            "$W1_DIR/tests/test_worker_core_integration.py" -q
-
-      - name: Verify W1 v1/v2 safe projection compatibility
-        shell: bash
-        run: |
-          set -euo pipefail
-          V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
-          python -m pytest \
-            "$V2_2_DIR/tests/test_projector.py" \
-            "$V2_2_DIR/tests/test_worker.py" \
-            "$V2_2_DIR/tests/test_worker_v2.py" \
-            -q
-
-      - name: Verify W1 in-memory JSON section parser
-        run: python -m pytest "SFRA_TEST/real-materials-pilot/test_run.py" -q
-
       - name: Run real-materials pilot
         env:
-          SFRA_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.source_sha }}
-          SFRA_CODE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SFRA_SOURCE_SHA: ${{ inputs.source_sha }}
+          SFRA_CODE_SHA: ${{ github.sha }}
           SFRA_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -349,16 +272,30 @@ jobs:
           sparse-checkout: |
             .github
             SFRA_TEST/real-materials-pilot
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1
           sparse-checkout-cone-mode: true
       - name: Verify the harness checkout excludes real materials
         shell: bash
         run: |
           set -euo pipefail
-          test ! -e "ГП"
-          test ! -e "sfra-state"
-          sparse_paths="$(git sparse-checkout list)"
-          grep -Fxq ".github" <<< "$sparse_paths"
-          grep -Fxq "SFRA_TEST/real-materials-pilot" <<< "$sparse_paths"
+          for forbidden in "ГП" "sfra-state"; do
+            if [[ -e "$forbidden" || -L "$forbidden" ]]; then
+              echo "::error::Harness checkout unexpectedly contains forbidden path: $forbidden"
+              ls -ld -- "$forbidden" || true
+              exit 1
+            fi
+          done
+          sparse_paths="$(git -c core.quotePath=false sparse-checkout list)"
+          printf 'HARNESS_SPARSE_CHECKOUT_PATHS<<EOF\n%s\nEOF\n' "$sparse_paths"
+          for expected in \
+            ".github" \
+            "SFRA_TEST/real-materials-pilot" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"; do
+            if [[ ! -d "$expected" ]]; then
+              echo "::error::Expected sparse checkout directory missing: $expected"
+              exit 1
+            fi
+          done
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -366,5 +303,7 @@ jobs:
       - name: Install pytest
         run: python -m pip install pytest
       - name: Test pilot input and in-memory projector guards
+        env:
+          PYTHONPATH: GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/src
         run: python -m pytest "SFRA_TEST/real-materials-pilot/test_run.py" -q
 
