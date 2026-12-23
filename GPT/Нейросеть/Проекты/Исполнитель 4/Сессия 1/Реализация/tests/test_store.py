@@ -174,6 +174,7 @@ class FakeGitDataPort:
         self.force_used = False
         self.budgeted_reads = []
         self.budgeted_branch_head_reads = []
+        self.commit_request_budgets = []
         self.provenance_reads = []
         self.trusted_memory_commit = True
         self.catalogue_root_attestation_mode = "valid"
@@ -374,6 +375,8 @@ class FakeGitDataPort:
         assert branch == BRANCH
         if expected_head != self.head:
             raise BranchConflict("stale")
+        if request_budget is not None:
+            self.commit_request_budgets.append(request_budget)
         next_sha = f"{self.commits + 1:040x}"
         if require_trusted_memory_commit:
             assert self.trusted_memory_commit is True
@@ -1683,8 +1686,6 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
             require_trusted_memory_commit=False,
             request_budget=None,
         ):
-            if request_budget is not None:
-                self.commit_request_budgets.append(request_budget)
             if self.fail_once:
                 self.fail_once = False
                 raise BranchConflict("synthetic expected-head race")
