@@ -901,7 +901,15 @@ def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict
             self.advance_once = True
             self.commit_expected_heads = []
 
-        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+        def commit_files(
+            self,
+            updates,
+            *,
+            expected_head,
+            message,
+            branch=BRANCH,
+            remove_paths=(),
+        ):
             self.commit_expected_heads.append(expected_head)
             if self.advance_once:
                 self.advance_once = False
@@ -917,6 +925,7 @@ def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict
                 expected_head=expected_head,
                 message=message,
                 branch=branch,
+                remove_paths=remove_paths,
             )
 
     port = _candidate_port(AdvanceHeadOncePort())
