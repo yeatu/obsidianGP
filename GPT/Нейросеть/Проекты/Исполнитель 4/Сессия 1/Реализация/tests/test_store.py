@@ -3515,3 +3515,67 @@ def test_v2_auditor_rejects_new_value_after_rejected_proposal(monkeypatch) -> No
             scan_orphan_facet_assignment_references=True,
             scan_catalogue_objects=True,
         )
+
+
+def test_v2_writer_releases_cardinality_slot_only_after_all_parallel_proposals_are_rejected():
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+
+    def append(record, event_id, actor_type="assistant", actor_id="model"):
+        record["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+        record["assignment_id"] = logical_record_id(record, "assignment_id")
+        return store.append_record_v2(
+            record,
+            record_kind="facet_assignment",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=record["created_at"],
+            target_type="facet_assignment",
+        )
+
+    def reject(proposal, timestamp, event_id):
+        child = dict(proposal)
+        child.update({
+            "state": "rejected",
+            "origin": "reviewer",
+            "created_at": timestamp,
+            "supersedes": proposal["assignment_id"],
+            "review": {
+                "reviewer": "owner",
+                "reviewed_at": timestamp,
+                "outcome": "rejected",
+            },
+        })
+        return append(child, event_id, actor_type="user", actor_id="owner")
+
+    first = make_candidate_assignment(
+        "artifact.kind.one",
+        created_at="2026-12-09T10:00:00Z",
+    )
+    second = make_candidate_assignment(
+        "artifact.kind.one",
+        created_at="2026-12-09T10:01:00Z",
+    )
+    append(first, "facet-cardinality-release-first")
+    append(second, "facet-cardinality-release-second")
+
+    reject(first, "2026-12-09T10:02:00Z", "facet-cardinality-release-reject-first")
+
+    different = make_candidate_assignment(
+        "artifact.kind.two",
+        created_at="2026-12-09T10:03:00Z",
+    )
+    before_conflict_head = port.head
+    before_conflict_snapshots = len(port.snapshots)
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        append(different, "facet-cardinality-release-blocked")
+    assert port.head == before_conflict_head
+    assert len(port.snapshots) == before_conflict_snapshots
+
+    reject(second, "2026-12-09T10:04:00Z", "facet-cardinality-release-reject-second")
+    released = append(different, "facet-cardinality-release-accepted")
+
+    assert released.sequence == 5
+    assert len(port.snapshots) == 6
