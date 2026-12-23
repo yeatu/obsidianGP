@@ -135,7 +135,41 @@ class FakeGitDataPort:
                         "capture_mode": {"enum": ["full_transcript","structured","summary","decision_log","mixed"]},
                         "created_at": {"type": "string", "format":"date-time"},
                         "participants": {"type":"array", "minItems":1},
-                        "entries": {"type":"array"},
+                        "entries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["entry_id", "entry_type", "created_at", "content"],
+                                "properties": {
+                                    "entry_id": {"type": "string"},
+                                    "entry_type": {"enum": [
+                                        "message", "summary", "decision", "open_question", "intent",
+                                        "constraint", "correction", "tool_event", "attachment_ref",
+                                    ]},
+                                    "created_at": {"type": "string", "format": "date-time"},
+                                    "speaker_id": {"type": ["string", "null"]},
+                                    "content": {"type": "string"},
+                                    "content_format": {"enum": ["plain_text", "markdown", "json", "reference"]},
+                                    "reply_to": {"type": ["string", "null"]},
+                                    "attachments": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "required": ["media_type", "reference"],
+                                            "properties": {
+                                                "media_type": {"type": "string"},
+                                                "reference": {"type": "string"},
+                                                "sha256": {"type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+                                                "byte_size": {"type": ["integer", "null"], "minimum": 0},
+                                            },
+                                            "additionalProperties": False,
+                                        },
+                                    },
+                                    "tags": {"type": "array", "items": {"type": "string"}},
+                                },
+                                "additionalProperties": False,
+                            },
+                        },
                         "state": {"enum":["open","closed","superseded","archived"]},
                         "interaction_id": {"type":"string"}
                     }
@@ -1484,6 +1518,67 @@ def seed_candidate_assignment_environment(port: FakeGitDataPort) -> str:
     }
     snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
     return taxonomy_sha
+
+
+def seed_auditable_candidate_assignment_environment(port: FakeGitDataPort) -> str:
+    """Install a valid v1 draft, then propose and activate v2 through real Store events."""
+    seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+
+    draft = candidate_assignment_taxonomy()
+    draft["status"] = "draft"
+    draft["review"] = None
+    draft_raw = canonical_json_bytes(draft)
+    draft_sha = content_digest(draft_raw)
+    draft_path = "memory/v1/taxonomy/core-v1.json"
+    snapshot[draft_path] = draft_raw
+
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"] = {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "path": draft_path,
+        "sha256": draft_sha,
+        "status": "draft",
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    proposal_time = "2026-12-09T09:45:00Z"
+    proposed_taxonomy = dict(draft)
+    proposed_taxonomy.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": draft_sha,
+        },
+        "review": None,
+    })
+    store.propose_taxonomy(
+        proposed_taxonomy,
+        event_id="facet-taxonomy-v2-proposed",
+        actor_type="user",
+        actor_id="owner",
+        created_at=proposal_time,
+    )
+    activation_time = "2026-12-09T09:50:00Z"
+    store.activate_taxonomy(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="owner",
+        reviewed_at=activation_time,
+        event_id="facet-taxonomy-v2-activated",
+        actor_type="user",
+        actor_id="owner",
+        created_at=activation_time,
+    )
+    final_snapshot = port.snapshots[port.head]
+    final_catalogue = json.loads(final_snapshot[CATALOGUE])
+    active_ref = final_catalogue["taxonomy"]
+    return content_digest(final_snapshot[active_ref["path"]])
 
 
 def make_candidate_assignment(value="artifact.kind.one", *, state="proposed", origin="model",
