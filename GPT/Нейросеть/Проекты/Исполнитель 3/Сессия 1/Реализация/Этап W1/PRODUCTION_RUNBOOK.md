@@ -439,3 +439,21 @@ A maintainer-side static review and a later maintainer checkpoint are present, b
 - Before any production operation, retain the exact-source read-only pilot, independent security review, dry-run, backup/restore or rebuild rehearsal, reconciliation, idempotence/recovery evidence, canary/monitoring and verified rollback.
 - #1701 must be restacked onto current main, all combined-head checks rerun, and its outstanding #1965 acceptance cases reconciled. #1640 is restacked and awaits its three new exact-head checks plus independent review.
 - Gateway implementation remains explicitly out of scope.
+
+
+## W1 semantic-acceptance test reconciliation — 23 December 2026
+
+A behavior-level comparison of all 15 test functions that were absent by name from the integrated #1701 `test_run.py` found behavioral equivalents for all 15. The earlier name-only note should not be read as 15 missing behavior gaps. Representative mappings:
+
+- requested path/heading/terms: `test_find_candidate_selects_expected_heading_and_content_within_expected_path` + `test_find_candidate_uses_visible_semantic_projection_for_expected_terms`;
+- wrong heading on the same path: `test_find_candidate_rejects_same_path_when_expected_heading_is_absent`;
+- typed structured payload: `test_build_search_vault_payload_preserves_typed_filters_and_budget`;
+- valid/invalid task-marker projections: `test_structured_search_filter_projection_accepts_only_allowed_marker_nodes`, `...rejects_false_positives`, and `...preflights_filter_inputs_even_for_empty_results`;
+- same exact SearchVault/E2/B1/W1 node and content: `test_require_expected_search_content_verifies_same_node_in_e2_b1_and_w1`;
+- missing digest / truncation: `...rejects_missing_content_digests` and `...rejects_truncated_w1_task_register`;
+- same-count, substituted bullet list: `test_require_expected_search_content_rejects_hidden_subheadings_and_task_bullets` supplies one visible bullet while expecting a different one; exact-list equality catches the mismatch despite equal counts;
+- closed details, hidden HTML/Markdown, HTML comments and inline `<code>`: the corresponding scanner/semantic tests are present in #1701;
+- fenced and hidden task markers: B1 `tests/test_validation.py` tests the actual `has_literal_task_marker` implementation, including fenced code, HTML comments and raw-HTML hidden blocks;
+- required context and unknown inclusion reasons: `test_required_context_is_exempt_from_task_markers_but_not_path_exclusions`, `test_retrieval_candidate_projection_rejects_unknown_inclusion_reason` and `...keeps_only_validated_context_reasons`.
+
+#1965 is therefore no longer needed solely to preserve the earlier test names. It may be closed as superseded after #1701 current exact-head CI and acceptance/review gates complete. This comparison is not an independent review or real-materials acceptance.
