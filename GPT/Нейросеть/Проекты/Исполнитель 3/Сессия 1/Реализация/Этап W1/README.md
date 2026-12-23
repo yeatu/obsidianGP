@@ -385,13 +385,13 @@ The E2 canonical relative POSIX source-path validator is included in the canonic
 
 
 
-## P0 release status — 23 December 2026 (04:42 UTC)
+## P0 release status — 23 December 2026 (05:04 UTC)
 
 The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The canonical code integration is one PR, not a collection of parallel merge targets.
 
 ### Canonical P0 candidate
 
-[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft candidate at exact HEAD `f6cd730e1df9e23140aa1c68d2f9b4e0d74c4396`, based directly on current `main` `8926aa4e0a1122bb84b094559b42d80cc2622501`: **23 commits ahead / 0 behind**, exactly 21 changed paths. The current head includes the read-only pilot report-redaction correction in `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
+[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft candidate at exact HEAD `f6cd730e1df9e23140aa1c68d2f9b4e0d74c4396`, based directly on current `main` `8926aa4e0a1122bb84b094559b42d80cc2622501`: **24 commits ahead / 0 behind**, exactly 21 changed paths. The current head includes the read-only pilot report-redaction correction in `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
 
 The 21 paths combine:
 - W1 semantic SearchVault → B1 Context Pack → W1 bounded response acceptance;
