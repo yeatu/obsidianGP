@@ -418,6 +418,72 @@ def build_computation_artifact_request(
     return request
 
 
+def _preflight_computation_artifact_request(
+    request: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, str, bytes]:
+    """Validate all request-only fields before any bundle payload body is read.
+
+    This deliberately excludes payload byte verification. A bundle loader can
+    therefore validate every request identity, source binding, producer,
+    artifact semantic and aggregate declared size before opening the first
+    payload file.
+    """
+    try:
+        normalized = _snapshot_write_request(request)
+        Draft202012Validator(
+            _schema(),
+            format_checker=FormatChecker(),
+        ).validate(normalized)
+        _scan_sensitive_value(normalized)
+    except (MemoryWriteRequestError, ValidationError) as exc:
+        raise CaptureError("request failed memory-writer validation") from exc
+
+    record = normalized.get("record")
+    payload_ref = normalized.get("payload_ref")
+    if type(record) is not dict or type(payload_ref) is not dict:
+        raise CaptureError("computation request record or payload reference is invalid")
+    if (
+        type(normalized.get("record_kind")) is not str
+        or normalized["record_kind"] != "computation_artifact"
+        or type(normalized.get("target_type")) is not str
+        or normalized["target_type"] != "artifact"
+    ):
+        raise CaptureError("request is not a computation-artifact request")
+    if (
+        type(record.get("format")) is not str
+        or record["format"] != "sfra.computation-artifact.v1"
+        or type(record.get("schema_version")) is not int
+        or record["schema_version"] != 1
+    ):
+        raise CaptureError("request record is not a computation-artifact v1 object")
+    if record.get("created_at") != normalized.get("created_at"):
+        raise CaptureError("request and artifact timestamps differ")
+
+    binding = _source_binding(record.get("source_binding"))
+    producer = _producer(record.get("producer"))
+    artifact_kind = record.get("artifact_kind")
+    if type(artifact_kind) is not str or artifact_kind not in _ARTIFACT_KINDS:
+        raise CaptureError("artifact_kind is unsupported")
+    payload_meta = record.get("payload")
+    if type(payload_meta) is not dict:
+        raise CaptureError("artifact payload metadata is invalid")
+    media_type = payload_meta.get("media_type")
+    if (
+        type(media_type) is not str
+        or not _MEDIA_TYPE_RE.fullmatch(media_type)
+        or payload_ref.get("media_type") != media_type
+    ):
+        raise CaptureError("artifact and request media types differ")
+
+    try:
+        request_bytes = canonical_json_bytes(normalized)
+    except (TypeError, ValueError, UnicodeError):
+        raise CaptureError("write request cannot be represented as canonical JSON") from None
+    if len(request_bytes) + 1 > MAX_REQUEST_BYTES:
+        raise CaptureError("write request exceeds the configured size limit")
+    return normalized, dict(binding), dict(producer), artifact_kind, media_type, request_bytes
+
+
 def preview_computation_artifact(
     request: Mapping[str, Any],
     payload_bytes: bytes,
