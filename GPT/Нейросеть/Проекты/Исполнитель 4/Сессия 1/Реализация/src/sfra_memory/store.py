@@ -1424,8 +1424,13 @@ class MemoryStore:
             event_pair.event_digests,
             event_pair.payload_chunks,
         ):
-            tree.nodes.clear()
-            tree.refs.clear()
+            # Persisted indexes have a pinned exact-commit read port and can
+            # reload immutable nodes after cache eviction. Draft/in-memory
+            # indexes have no such loader; clearing them would destroy their
+            # only copy and make the next bounded page unreadable.
+            if getattr(tree, "_read_port", None) is not None:
+                tree.nodes.clear()
+                tree.refs.clear()
 
     def _candidate_event_history_has_facet_assignments(
         self,
