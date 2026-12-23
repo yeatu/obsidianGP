@@ -2516,6 +2516,95 @@ def test_taxonomy_continuity_rejects_changed_value_descriptor_fields() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("old_enabled", "new_enabled"),
+    [(True, 1), (1, 1.0)],
+    ids=("boolean-to-integer", "integer-to-float"),
+)
+def test_taxonomy_continuity_rejects_json_type_change_in_facet_metadata(
+    old_enabled: Any,
+    new_enabled: Any,
+) -> None:
+    previous = taxonomy(status="active")
+    previous["facets"][0]["custom_policy"] = {"enabled": old_enabled}
+    previous_sha = taxonomy_digest(previous)
+    current = {
+        **previous,
+        "version": 2,
+        "status": "review",
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": previous_sha,
+        },
+        "facets": [
+            {
+                **previous["facets"][0],
+                "custom_policy": {"enabled": new_enabled},
+            },
+            previous["facets"][1],
+        ],
+    }
+    current_sha = taxonomy_digest(current)
+
+    with pytest.raises(FacetValidationError, match="definition changed"):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+
+@pytest.mark.parametrize(
+    ("old_priority", "new_priority"),
+    [(True, 1), (1, 1.0)],
+    ids=("boolean-to-integer", "integer-to-float"),
+)
+def test_taxonomy_continuity_rejects_json_type_change_in_value_metadata(
+    old_priority: Any,
+    new_priority: Any,
+) -> None:
+    previous = taxonomy(status="active")
+    previous["facets"][0]["values"][0]["custom_metadata"] = {"priority": old_priority}
+    previous_sha = taxonomy_digest(previous)
+    current = {
+        **previous,
+        "version": 2,
+        "status": "review",
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": previous_sha,
+        },
+        "facets": [
+            {
+                **previous["facets"][0],
+                "values": [
+                    {
+                        **previous["facets"][0]["values"][0],
+                        "custom_metadata": {"priority": new_priority},
+                    }
+                ],
+            },
+            previous["facets"][1],
+        ],
+    }
+    current_sha = taxonomy_digest(current)
+
+    with pytest.raises(FacetValidationError, match="changed a value"):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+
 def test_taxonomy_continuity_rejects_mapping_mutation_during_snapshot() -> None:
     from collections.abc import Mapping
     from sfra_memory.facet_engine import (
