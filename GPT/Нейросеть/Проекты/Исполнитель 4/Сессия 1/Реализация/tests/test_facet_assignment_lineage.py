@@ -907,3 +907,153 @@ def test_candidate_v3_cardinality_scan_rejects_mismatched_assignment_id_key() ->
             load_assignment=lambda _digest: existing,
             candidate_v3=True,
         )
+
+
+def test_rejected_cardinality_one_review_releases_group_when_no_other_proposal_remains():
+    index = make_index()
+    records = {}
+    proposal = assignment(
+        assignment_id=sha(b"rejected-proposal-id"),
+        value="author",
+    )
+    append_assignment_event(index, proposal, records, 1)
+
+    rejected = assignment(
+        assignment_id=sha(b"rejected-review-id"),
+        state="rejected",
+        value="author",
+    )
+    rejected["supersedes"] = proposal["assignment_id"]
+    append_assignment_event(index, rejected, records, 2)
+
+    replacement = assignment(
+        assignment_id=sha(b"replacement-proposal-id"),
+        value="editor",
+    )
+    validate_cardinality_one_assignment(
+        index,
+        replacement,
+        cardinality_one=True,
+        load_assignment=records.__getitem__,
+    )
+
+
+def test_rejected_cardinality_one_review_keeps_slot_reserved_by_parallel_same_value_proposal():
+    index = make_index()
+    records = {}
+    first = assignment(
+        assignment_id=sha(b"parallel-proposal-first"),
+        value="author",
+    )
+    second = assignment(
+        assignment_id=sha(b"parallel-proposal-second"),
+        value="author",
+    )
+    append_assignment_event(index, first, records, 1)
+    append_assignment_event(index, second, records, 2)
+
+    rejected_first = assignment(
+        assignment_id=sha(b"parallel-review-first"),
+        state="rejected",
+        value="author",
+    )
+    rejected_first["supersedes"] = first["assignment_id"]
+    append_assignment_event(index, rejected_first, records, 3)
+
+    different_value = assignment(
+        assignment_id=sha(b"parallel-proposal-different"),
+        value="editor",
+    )
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="different active value",
+    ):
+        validate_cardinality_one_assignment(
+            index,
+            different_value,
+            cardinality_one=True,
+            load_assignment=records.__getitem__,
+        )
+
+    rejected_second = assignment(
+        assignment_id=sha(b"parallel-review-second"),
+        state="rejected",
+        value="author",
+    )
+    rejected_second["supersedes"] = second["assignment_id"]
+    append_assignment_event(index, rejected_second, records, 4)
+
+    validate_cardinality_one_assignment(
+        index,
+        different_value,
+        cardinality_one=True,
+        load_assignment=records.__getitem__,
+    )
+
+
+def test_confirmed_cardinality_one_review_continues_to_reserve_its_value():
+    index = make_index()
+    records = {}
+    proposal = assignment(
+        assignment_id=sha(b"confirmed-proposal-id"),
+        value="author",
+    )
+    append_assignment_event(index, proposal, records, 1)
+
+    confirmed = assignment(
+        assignment_id=sha(b"confirmed-review-id"),
+        state="confirmed",
+        value="author",
+    )
+    confirmed["supersedes"] = proposal["assignment_id"]
+    append_assignment_event(index, confirmed, records, 2)
+
+    different_value = assignment(
+        assignment_id=sha(b"confirmed-different-value"),
+        value="editor",
+    )
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="different active value",
+    ):
+        validate_cardinality_one_assignment(
+            index,
+            different_value,
+            cardinality_one=True,
+            load_assignment=records.__getitem__,
+        )
+
+
+def test_cardinality_review_history_scan_fails_closed_above_bound():
+    class OversizedLineage:
+        assignment_event_count = 5001
+
+        def get_cardinality_representative(self, _group_key):
+            return FacetAssignmentLineageReference(
+                sequence=1,
+                event_sha256=sha(b"oversized-history-event"),
+                assignment_sha256=sha(b"oversized-history-assignment"),
+            )
+
+    current = assignment(
+        assignment_id=sha(b"oversized-history-current"),
+        value="editor",
+    )
+    reads = []
+
+    def unexpected_read(digest):
+        reads.append(digest)
+        raise AssertionError("bounded history rejection must happen before object reads")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="history exceeds the bounded review scan limit",
+    ):
+        validate_cardinality_one_assignment(
+            OversizedLineage(),
+            current,
+            cardinality_one=True,
+            load_assignment=unexpected_read,
+        )
+
+    assert reads == []
