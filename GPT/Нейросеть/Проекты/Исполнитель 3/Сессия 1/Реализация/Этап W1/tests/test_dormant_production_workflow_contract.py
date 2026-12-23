@@ -8,6 +8,24 @@ def _repo_root() -> Path:
     raise AssertionError("repository root with .github directory was not found")
 
 
+
+
+
+def _w1_adapter_source_root():
+    return (
+        _repo_root()
+        / "GPT"
+        / "Нейросеть"
+        / "Проекты"
+        / "Исполнитель 3"
+        / "Сессия 1"
+        / "Реализация"
+        / "Этап W1"
+        / "src"
+        / "sfra_web_adapter"
+    )
+
+
 def test_production_worker_workflow_is_dedicated_and_default_off():
     workflow_path = _repo_root() / ".github" / "workflows" / "sfra-w1-issue-worker.yml"
     text = workflow_path.read_text(encoding="utf-8")
