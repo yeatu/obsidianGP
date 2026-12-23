@@ -14,27 +14,27 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 
 ### Single P0 integration candidate
 
-- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft P0 candidate at exact HEAD `7178bbf2627d1fae9982e1fc29177c6bf817ec28`, based directly on current main `8926aa4e0a1122bb84b094559b42d80cc2622501`: 23 ahead / 0 behind, exactly 21 changed paths.
+- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft P0 candidate at exact HEAD `f6cd730e1df9e23140aa1c68d2f9b4e0d74c4396`, based directly on current main `8926aa4e0a1122bb84b094559b42d80cc2622501`: 23 ahead / 0 behind, exactly 21 changed paths.
 - #2041 integrates E2 canonical relative POSIX paths, B1 context/task-marker filtering, W1 Search → Read response/provenance checks, and production/synthetic Issue isolation from #1640. The older #2034 candidate is superseded by this main-aligned restack and is not a second merge target.
-- The current `7178bbf` report allowlist removes per-case source paths, Node IDs, query strings, excluded/prior-visible paths and literal source-derived semantic text from JSON and Step Summary. It retains non-identifying outcomes, counts, byte sizes and a composite source-identity SHA-256 while exact path/Node-ID/hash checks remain in-memory. One minor §13 review item remains: case labels still use source-topic names and should be replaced with neutral case IDs before manual source acceptance.
+- The current `f6cd730` report allowlist removes per-case source paths, Node IDs, query strings, excluded/prior-visible paths, source-derived semantic text and topic-bearing labels from JSON and Step Summary. It retains neutral case IDs, non-identifying outcomes, counts, byte sizes and composite source-identity SHA-256 while exact path/Node-ID/hash checks remain in-memory. Sentinel regressions cover JSON and both rendered summary surfaces.
 - P0 source/worker workflow paths remain synthetic/read-only in PR events. No manual real-source pilot, live Issue, source Vault write, production worker activation or canary is claimed.
 
-### Exact-head CI for #2041 — `7178bbf...`
+### Exact-head CI for #2041 — `f6cd730...`
 
 | Check | Run | State |
 |---|---:|---|
-| B1 Context Builder | [#51245872391](https://github.com/yeatu/obsidianGP/actions/runs/51245872391) | QUEUED |
-| E3 V2.1 application service | [#51245872387](https://github.com/yeatu/obsidianGP/actions/runs/51245872387) | QUEUED |
-| E3 V2.2 Issue core | [#51245872407](https://github.com/yeatu/obsidianGP/actions/runs/51245872407) | QUEUED |
-| Synthetic gold benchmark | [#51245872468](https://github.com/yeatu/obsidianGP/actions/runs/51245872468) | SUCCESS |
-| W1 fixture | [#51245872422](https://github.com/yeatu/obsidianGP/actions/runs/51245872422) | PENDING |
-| W1 synthetic Issue round-trip | [#51245872417](https://github.com/yeatu/obsidianGP/actions/runs/51245872417) | PENDING |
-| SearchKernel synthetic | [#51245872381](https://github.com/yeatu/obsidianGP/actions/runs/51245872381) | QUEUED |
-| Synthetic Producer Integration | [#51245872376](https://github.com/yeatu/obsidianGP/actions/runs/51245872376) | QUEUED |
-| E2 lexical benchmark | [#51245872427](https://github.com/yeatu/obsidianGP/actions/runs/51245872427) | QUEUED |
-| Read-only pilot workflow | [#51245872374](https://github.com/yeatu/obsidianGP/actions/runs/51245872374) | QUEUED; actual PR-event source job is expected SKIPPED |
+| B1 Context Builder | [#51246778788](https://github.com/yeatu/obsidianGP/actions/runs/51246778788) | QUEUED |
+| E3 V2.1 application service | [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) | QUEUED |
+| E3 V2.2 Issue core | [#51246778712](https://github.com/yeatu/obsidianGP/actions/runs/51246778712) | QUEUED |
+| Synthetic gold benchmark | [#51246778838](https://github.com/yeatu/obsidianGP/actions/runs/51246778838) | QUEUED |
+| W1 fixture | [#51246778704](https://github.com/yeatu/obsidianGP/actions/runs/51246778704) | PENDING |
+| W1 synthetic Issue round-trip | [#51246778771](https://github.com/yeatu/obsidianGP/actions/runs/51246778771) | PENDING |
+| SearchKernel synthetic | [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653) | QUEUED |
+| Synthetic Producer Integration | [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) | QUEUED |
+| E2 lexical benchmark | [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) | QUEUED |
+| Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | QUEUED; actual PR-event source job is expected SKIPPED |
 
-Synthetic gold benchmark [#51245872468](https://github.com/yeatu/obsidianGP/actions/runs/51245872468) is SUCCESS on this SHA; the remaining nine checks are queued/pending. Full exact-head acceptance is not established. The prior ten-check batches on #2034 `584b108...` and pre-restack #2041 `8371ed...` are historical and do not transfer. Independent approval on exact #2041 HEAD remains outstanding.
+No exact-head workflow has completed on this SHA yet. Synthetic gold SUCCESS on prior SHA `7178bbf...` does not transfer. All ten current-head checks are queued/pending; full exact-head acceptance is not established.
 
 ### Release gates
 
