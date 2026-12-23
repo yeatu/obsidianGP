@@ -19,6 +19,7 @@ from sfra_memory.event_ledger import (
 from sfra_memory.entity_registry_stream import (
     EntityRegistryStreamAudit,
     EntityRegistryStreamAuditError,
+    _validate_facet_assignment_registry_target,
 )
 
 
