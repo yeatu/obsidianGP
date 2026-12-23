@@ -41,6 +41,7 @@ from .capture import (
     _verify_pinned_directory_path,
     _write_new_file_at,
     _snapshot_write_request,
+    _preflight_computation_artifact_request,
 )
 from .write_request import (
     MAX_PAYLOAD_BYTES,
@@ -661,27 +662,41 @@ def _load_capture_bundle(
         ):
             raise CaptureError("capture bundle manifest does not match the v1 contract")
 
-        artifacts: list[tuple[dict[str, Any], bytes]] = []
-        seen_request_files: set[str] = set()
-        total_payload_bytes = 0
+        # Phase 0: validate the entire manifest path inventory before opening
+        # any request or payload file. A malformed later entry must not cause
+        # an earlier entry to be partially consumed.
+        manifest_entries: list[tuple[str, str]] = []
+        manifest_request_files: set[str] = set()
         for item in manifest["artifacts"]:
-            if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
+            if type(item) is not dict or set(item) != {"request_file", "payload_file"}:
                 raise CaptureError("capture bundle manifest entry is malformed")
             request_file = item["request_file"]
             payload_file = item["payload_file"]
             if (
                 type(request_file) is not str
                 or re.fullmatch(
-                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
+                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.json",
                     request_file,
                 ) is None
                 or type(payload_file) is not str
-                or re.fullmatch(r"payloads/[0-9a-f]{64}\.bin", payload_file) is None
+                or re.fullmatch(r"payloads/[0-9a-f]{64}\\.bin", payload_file) is None
             ):
                 raise CaptureError(
                     "capture bundle request_file and payload_file must use their content-addressed inbox layouts"
                 )
+            if request_file in manifest_request_files:
+                raise CaptureError("capture bundle manifest contains duplicate request paths")
+            manifest_request_files.add(request_file)
+            manifest_entries.append((request_file, payload_file))
 
+        # Phase 1 reads only bounded request JSON. Validate every request's
+        # exact artifact schema, source binding, producer metadata and payload
+        # descriptor before opening any payload body.
+        preflight_entries: list[tuple[dict[str, Any], str, int, str]] = []
+        seen_request_files: set[str] = set()
+        seen_payload_sizes: dict[str, int] = {}
+        declared_payload_bytes = 0
+        for request_file, payload_file in manifest_entries:
             request_raw = _read_regular_file(
                 root / request_file,
                 root,
@@ -725,21 +740,63 @@ def _load_capture_bundle(
                     "capture bundle payload reference is not a canonical, bounded content address"
                 )
 
-            remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
-            if payload_byte_size > remaining_payload_bytes:
+            prior_payload_size = seen_payload_sizes.get(payload_file)
+            if prior_payload_size is not None and prior_payload_size != payload_byte_size:
+                raise CaptureError(
+                    "capture bundle repeats a content-addressed payload with conflicting declared byte sizes"
+                )
+            seen_payload_sizes[payload_file] = payload_byte_size
+
+            remaining_declared_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - declared_payload_bytes
+            if payload_byte_size > remaining_declared_bytes:
                 raise CaptureError(
                     "capture bundle payload reference exceeds the remaining aggregate byte limit"
                 )
-            if remaining_payload_bytes <= 0:
+            if remaining_declared_bytes <= 0:
                 raise CaptureError(
                     "capture bundle exceeds the aggregate payload byte limit of "
                     f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
                 )
+
+            (
+                normalized_request,
+                _binding,
+                _producer,
+                _artifact_kind,
+                _media_type,
+                _request_bytes,
+            ) = _preflight_computation_artifact_request(request)
+
+            declared_payload_bytes += payload_byte_size
+            preflight_entries.append(
+                (normalized_request, payload_file, payload_byte_size, payload_sha256)
+            )
+
+        # A request or directory mutation during the complete request pass
+        # must fail before the first payload file is opened.
+        _verify_pinned_read_directories(
+            root,
+            root_descriptor,
+            root_signature,
+            parent_descriptors,
+            parent_signatures,
+        )
+
+        # Phase 2 reads payload bodies only after all request paths, identities,
+        # request schemas and aggregate declared sizes have passed preflight.
+        artifacts: list[tuple[dict[str, Any], bytes]] = []
+        loaded_payload_bytes = 0
+        for request, payload_file, payload_byte_size, payload_sha256 in preflight_entries:
+            remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - loaded_payload_bytes
             try:
                 payload = _read_regular_file(
                     root / payload_file,
                     root,
-                    max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+                    max_bytes=min(
+                        MAX_PAYLOAD_BYTES,
+                        remaining_payload_bytes,
+                        payload_byte_size,
+                    ),
                     root_descriptor=root_descriptor,
                     expected_root_signature=root_signature,
                     parent_descriptors=parent_descriptors,
@@ -757,7 +814,7 @@ def _load_capture_bundle(
                 raise CaptureError(
                     "capture bundle payload bytes do not match their declared size and SHA-256"
                 )
-            total_payload_bytes += len(payload)
+            loaded_payload_bytes += len(payload)
             artifacts.append((request, payload))
 
         preview = preview_computation_artifact_batch(artifacts)
