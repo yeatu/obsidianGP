@@ -232,10 +232,15 @@ def _producer(value: Mapping[str, Any]) -> dict[str, Any]:
 def _bounded_reference_sequence(values: Sequence[Any], label: str) -> Sequence[Any]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise CaptureError(f"{label} must be a sequence")
-    try:
-        declared_length = len(values)
-    except Exception:
-        raise CaptureError(f"{label} length cannot be determined safely") from None
+    # Only inspect exact builtin containers before iteration. A custom
+    # Sequence.__len__ is caller code and may be hostile or under-report;
+    # custom sequences are instead bounded by _bounded_reference_values().
+    if type(values) is list:
+        declared_length = list.__len__(values)
+    elif type(values) is tuple:
+        declared_length = tuple.__len__(values)
+    else:
+        return values
     if declared_length > _MAX_CAPTURE_REFERENCE_ITEMS:
         raise CaptureError(f"{label} exceeds the configured reference item limit")
     return values
