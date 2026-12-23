@@ -123,7 +123,7 @@ python -m sfra_memory.cli preview-batch \\
   --manifest-file capture-manifest.json
 ```
 
-The batch is bounded to 1–100 items. It rejects duplicate request IDs and unsafe paths, validates every request/payload pair before emitting a report, and returns a deterministic aggregate digest, total byte size and counts by artifact kind. Like the single-item preview, it is read-only and metadata-only.
+The batch is bounded to 1–100 items, **64 MiB total payload bytes**, and the existing per-artifact payload ceiling. The aggregate cap applies both when the in-memory batch is snapshotted and when a staged bundle is loaded: each next payload is opened with only the remaining byte allowance, so an oversized later file is rejected before its body is read into memory. The loader also pins one bundle-root directory descriptor across the manifest, request and payload reads. It rejects duplicate request IDs and unsafe paths, validates every request/payload pair before emitting a report, and returns a deterministic aggregate digest, total byte size and counts by artifact kind. Like the single-item preview, it is read-only and metadata-only.
 
 ### Local E1/E2/B1 producer capture
 
