@@ -103,8 +103,19 @@ def _bounded_json_snapshot(
         # Its byte budget counts JSON escapes exactly and checks each Mapping
         # key before invoking that Mapping's value lookup. Only after the full
         # detached graph has passed this preflight do we allocate encoded bytes.
+        from .store import _copy_bounded_json_value
+
+        normalized = _copy_bounded_json_value(
+            value,
+            label=label,
+            maximum_bytes=maximum_bytes,
+        )
         exact_size_budget = [0, 0]
-        normalized = _check_unicode(value, budget=exact_size_budget, maximum_bytes=maximum_bytes)
+        normalized = _check_unicode(
+            normalized,
+            budget=exact_size_budget,
+            maximum_bytes=maximum_bytes,
+        )
         if exact_size_budget[1] > maximum_bytes:
             raise CaptureError(
                 f"{label} exceeds the configured JSON byte limit"
@@ -119,7 +130,7 @@ def _bounded_json_snapshot(
         raise
     except ValueError as exc:
         if (
-            "configured canonical JSON byte limit" in str(exc)
+            "canonical JSON byte limit" in str(exc)
             or "configured JSON UTF-8 byte limit" in str(exc)
         ):
             raise CaptureError(
@@ -1314,6 +1325,11 @@ def write_computation_artifact_to_inbox(
     payload_bytes: bytes,
 ) -> tuple[Path, Path]:
     """Append a request and payload locally using pinned descriptor-relative writes."""
+    # Reject hostile caller payloads and snapshot caller-owned request fields
+    # before creating even the local Inbox root. A malformed request must not
+    # leave empty directories as a side effect of validation.
+    request_snapshot = _snapshot_write_request(request)
+    preview_computation_artifact(request_snapshot, payload_bytes)
     root = Path(inbox_root).expanduser()
     root_descriptor = _open_or_create_pinned_directory_path(root)
     requests_descriptor = -1
@@ -1332,7 +1348,7 @@ def write_computation_artifact_to_inbox(
             root_descriptor,
             requests_descriptor,
             payloads_descriptor,
-            request,
+            request_snapshot,
             payload_bytes,
         )
     except CaptureError:
