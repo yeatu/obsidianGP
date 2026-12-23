@@ -1540,3 +1540,155 @@ def test_bundle_loader_preflights_full_request_contract_before_any_payload_read(
         "requests/full-preflight-second.json",
     ]
     assert payload_reads == []
+
+
+def test_stage_bundle_bounds_underreported_sequence_even_with_supplied_preview(
+    tmp_path,
+) -> None:
+    from collections.abc import Sequence
+
+    items = [
+        _artifact(
+            f"bounded-stage-{index}",
+            "E2",
+            "other",
+            f"payload-{index}".encode("ascii"),
+        )
+        for index in range(101)
+    ]
+
+    class UnderreportedBatch(Sequence):
+        def __init__(self) -> None:
+            self.iterated = 0
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, index):
+            raise AssertionError("bounded batch traversal must use one iterator")
+
+        def __iter__(self):
+            for item in items:
+                self.iterated += 1
+                yield item
+
+    batch = UnderreportedBatch()
+    preview = preview_computation_artifact_batch([items[0]])
+    output = tmp_path / "too-many-artifacts"
+
+    with pytest.raises(CaptureError, match="configured item limit"):
+        stage_capture_bundle(output, batch, preview)
+
+    assert batch.iterated == 101
+    assert not output.exists()
+
+
+def test_stage_bundle_rejects_aggregate_payload_limit_before_creating_output(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    monkeypatch.setattr(capture_pipeline, "MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 10)
+    artifacts = [
+        _artifact("aggregate-stage-one", "E1", "other", b"123456"),
+        _artifact("aggregate-stage-two", "E2", "other", b"abcdef"),
+    ]
+    output = tmp_path / "oversized-aggregate"
+
+    with pytest.raises(CaptureError, match="aggregate payload byte limit"):
+        stage_capture_bundle(output, artifacts)
+
+    assert not output.exists()
+
+
+def test_submit_bundle_rejects_aggregate_payload_limit_before_inbox_writes(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifacts = [
+        _artifact("aggregate-submit-one", "E1", "other", b"123456"),
+        _artifact("aggregate-submit-two", "E2", "other", b"abcdef"),
+    ]
+    bundle = tmp_path / "bundle"
+    stage_capture_bundle(bundle, artifacts)
+    inbox = tmp_path / "inbox"
+
+    monkeypatch.setattr(capture_pipeline, "MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 10)
+    observed_limits: list[int] = []
+    original_reader = capture_pipeline._read_regular_file
+
+    def recording_reader(path, root, **kwargs):
+        if path.suffix == ".bin":
+            observed_limits.append(kwargs["max_bytes"])
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+
+    with pytest.raises(CaptureError, match="aggregate payload byte limit"):
+        submit_capture_bundle(bundle, inbox)
+
+    assert observed_limits == []
+    assert not inbox.exists()
+
+
+def test_submit_replay_uses_bounded_no_follow_readers_for_existing_files(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifacts = [
+        _artifact("bounded-replay-request", "E2", "other", b"bounded-payload"),
+    ]
+    bundle = tmp_path / "bundle"
+    stage_capture_bundle(bundle, artifacts)
+    inbox = tmp_path / "inbox"
+
+    first = submit_capture_bundle(bundle, inbox)
+    assert first["requests_added"] == 1
+
+    original_bundle_reader = capture_pipeline._read_regular_file
+    original_inbox_reader = capture_pipeline._read_regular_file_at
+    observed_bundle_reads = []
+    observed_inbox_reads = []
+
+    def recording_bundle_reader(path, root, **kwargs):
+        observed_bundle_reads.append((Path(path).name, kwargs["max_bytes"]))
+        return original_bundle_reader(path, root, **kwargs)
+
+    def recording_inbox_reader(parent_descriptor, name, *, max_bytes):
+        observed_inbox_reads.append((name, max_bytes))
+        return original_inbox_reader(
+            parent_descriptor,
+            name,
+            max_bytes=max_bytes,
+        )
+
+    def forbidden_path_read(_path):
+        raise AssertionError("submit replay must not use unbounded Path.read_bytes")
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_bundle_reader)
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file_at", recording_inbox_reader)
+    monkeypatch.setattr(Path, "read_bytes", forbidden_path_read)
+
+    replay = submit_capture_bundle(bundle, inbox)
+
+    assert replay["idempotent_replays"] == 1
+    assert replay["requests_added"] == 0
+    assert any(
+        name == "bounded-replay-request.json" and limit == capture_pipeline.MAX_REQUEST_BYTES
+        for name, limit in observed_inbox_reads
+    )
+    assert any(
+        name.endswith(".bin") and limit == capture_pipeline.MAX_PAYLOAD_BYTES
+        for name, limit in observed_inbox_reads
+    )
+    assert any(
+        name == "capture-manifest.json" and limit == capture_pipeline.MAX_REQUEST_BYTES
+        for name, limit in observed_bundle_reads
+    )
+
