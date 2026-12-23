@@ -508,3 +508,15 @@ The consolidated read-only pilot is now tracked in [PR #1701](https://github.com
 - [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) now has exact-head fixture, synthetic round-trip and harness successes on **1e958c5a8ced842f9ce4097652624b17b7a66f09**; its real-materials job was skipped on the PR event and independent review remains outstanding.
 
 This is synthetic/harness evidence only. It does not activate the worker, verify repository settings, authorize a live Issue, constitute real-materials acceptance, or change the Gateway exclusion. V1 remains authoritative until the migration gates pass.
+
+
+## Current W1 integration and production-isolation checkpoint — 23 December 2026
+
+Canonical `main` is `cdc6ca564671f7a7f554e03de2b721f55407027a`.
+
+- **Merged:** [PR #1883](https://github.com/yeatu/obsidianGP/pull/1883) brings strict REST Issue-ID and bounded comment-body validation into main. Its fixture/synthetic checks passed; its PR-event read-only pilot harness passed while the actual `real-materials-pilot` and `synthetic-issue` jobs were skipped.
+- **Unified W1/E2/B1 pilot:** [PR #1701](https://github.com/yeatu/obsidianGP/pull/1701) is Draft at `858ae0c830c2a5e598ec58c06448a35812780d82`, 133 ahead / 35 behind current main. Ten checks on its preceding SHA `1b9c51d...` passed, but all ten checks for the current HEAD are queued. It must be restacked onto current main before integration; its PR-event real-materials and live Issue jobs remain skipped by design.
+- **Production synthetic-Issue isolation:** [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) is at `a11f6cd4b01a8e70d5931dbe5c15b6dbdc7d2acb`, restacked onto current main. Three exact-head checks are queued; predecessor checks passed but do not transfer to this new SHA. Independent review is still required.
+- **Semantic acceptance follow-up:** [PR #1965](https://github.com/yeatu/obsidianGP/pull/1965) remains open Draft. Fifteen named tests in its branch are absent by name from #1701; equivalent coverage has not been fully mapped. Keep it open until the integrated suite explicitly covers those behaviors.
+
+`SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain unverified. A manual read-only pilot on a current-main/source-SHA pair has not been evidenced. No production worker activation, live Issue processing, source Vault write, Memory migration or deployment is claimed. V1 remains authoritative pending the required independent review and operational gates. Gateway is out of scope.
