@@ -3915,14 +3915,6 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
 
 
 @pytest.mark.parametrize(
-    ("network_marker", "is_network_marker"),
-    [
-        (False, 1),
-        (False, "false"),
-        (0, False),
-    ],
-)
-@pytest.mark.parametrize(
     "capability",
     ["iter_file_entries", "read_blob_entry"],
 )
@@ -3950,6 +3942,14 @@ def test_unmarked_tree_or_blob_capabilities_classify_port_as_network_backed(
     assert port.capability_calls == 0
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
 def test_non_boolean_network_markers_fail_closed_even_with_local_opt_out(
     network_marker: object,
     is_network_marker: object,
