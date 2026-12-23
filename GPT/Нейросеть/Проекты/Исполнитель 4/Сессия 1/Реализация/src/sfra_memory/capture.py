@@ -623,54 +623,168 @@ def preview_computation_artifact(
 def _snapshot_artifact_batch(
     artifacts: Sequence[tuple[Mapping[str, Any], bytes]],
 ) -> tuple[tuple[Mapping[str, Any], bytes], ...]:
-    """Take one bounded snapshot so callers never trust a Sequence's reported length."""
+    """Take a bounded batch snapshot and reject pair/container mutation."""
     if isinstance(artifacts, (str, bytes)) or not isinstance(artifacts, Sequence):
         raise CaptureError("artifacts must be a sequence")
-    try:
-        declared_length = len(artifacts)
-    except Exception:
-        raise CaptureError("artifact batch length cannot be determined safely") from None
-    if not 1 <= declared_length <= 100:
-        raise CaptureError("artifact batch must contain between 1 and 100 items")
 
-    snapshot = []
-    total_payload_bytes = 0
-    for index, item in enumerate(artifacts):
-        if len(snapshot) >= 100:
-            raise CaptureError("artifact batch exceeds the configured item limit")
+    def pair_fields(item: Any, index: int) -> tuple[Any, Any, tuple[Any, Any, Any]]:
         if type(item) is tuple:
             if tuple.__len__(item) != 2:
-                raise CaptureError(f"artifact batch item {index} must contain a request and payload")
+                raise CaptureError(
+                    f"artifact batch item {index} must contain a request and payload"
+                )
             request = tuple.__getitem__(item, 0)
             payload = tuple.__getitem__(item, 1)
         elif type(item) is list:
             if list.__len__(item) != 2:
-                raise CaptureError(f"artifact batch item {index} must contain a request and payload")
+                raise CaptureError(
+                    f"artifact batch item {index} must contain a request and payload"
+                )
             request = list.__getitem__(item, 0)
             payload = list.__getitem__(item, 1)
         else:
             raise CaptureError(
                 f"artifact batch item {index} must be a built-in tuple or list"
             )
-        # Detach each request before advancing the caller's iterator. A later
-        # __next__ callback must not be able to mutate an earlier yielded record
-        # or payload reference before preview validation sees it.
+        return request, payload, (item, request, payload)
+
+    def verify_pair_guards(
+        guards: Sequence[tuple[Any, Any, Any]],
+    ) -> None:
+        for item, expected_request, expected_payload in guards:
+            if type(item) is tuple:
+                stable = (
+                    tuple.__len__(item) == 2
+                    and tuple.__getitem__(item, 0) is expected_request
+                    and tuple.__getitem__(item, 1) is expected_payload
+                )
+            elif type(item) is list:
+                stable = (
+                    list.__len__(item) == 2
+                    and list.__getitem__(item, 0) is expected_request
+                    and list.__getitem__(item, 1) is expected_payload
+                )
+            else:
+                stable = False
+            if not stable:
+                raise CaptureError("artifact batch item changed during preview")
+
+    def snapshot_one(
+        index: int,
+        request: Any,
+        payload: Any,
+        total_payload_bytes: list[int],
+    ) -> tuple[dict[str, Any], bytes]:
         request_snapshot = _snapshot_write_request(request)
         if type(payload) is not bytes:
-            raise CaptureError(f"artifact batch item {index} payload must be built-in bytes")
+            raise CaptureError(
+                f"artifact batch item {index} payload must be built-in bytes"
+            )
         if len(payload) > MAX_PAYLOAD_BYTES:
-            raise CaptureError(f"artifact batch item {index} payload exceeds the per-artifact byte limit")
-        if len(payload) > MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes:
+            raise CaptureError(
+                f"artifact batch item {index} payload exceeds the per-artifact byte limit"
+            )
+        if len(payload) > MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes[0]:
             raise CaptureError(
                 "artifact batch exceeds the aggregate payload byte limit of "
                 f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
             )
-        total_payload_bytes += len(payload)
-        snapshot.append((request_snapshot, payload))
-    if len(snapshot) != declared_length:
+        total_payload_bytes[0] += len(payload)
+        return request_snapshot, payload
+
+    snapshot: list[tuple[dict[str, Any], bytes]] = []
+    total_payload_bytes = [0]
+
+    # Builtin list/tuple batches can be captured without executing caller code.
+    # Pin every pair reference before the first Mapping callback so a callback
+    # cannot replace a not-yet-processed later item and have that replacement
+    # silently accepted as part of the same batch.
+    if type(artifacts) is list or type(artifacts) is tuple:
+        declared_length = (
+            list.__len__(artifacts)
+            if type(artifacts) is list
+            else tuple.__len__(artifacts)
+        )
+        if not 1 <= declared_length <= 100:
+            raise CaptureError("artifact batch must contain between 1 and 100 items")
+        source_items = [
+            list.__getitem__(artifacts, index)
+            if type(artifacts) is list
+            else tuple.__getitem__(artifacts, index)
+            for index in range(declared_length)
+        ]
+        captured = [
+            pair_fields(item, index)
+            for index, item in enumerate(source_items)
+        ]
+        pair_guards = [entry[2] for entry in captured]
+
+        def verify_builtin_batch() -> None:
+            current_length = (
+                list.__len__(artifacts)
+                if type(artifacts) is list
+                else tuple.__len__(artifacts)
+            )
+            if current_length != declared_length:
+                raise CaptureError("artifact batch changed while it was being read")
+            for index, expected_item in enumerate(source_items):
+                current_item = (
+                    list.__getitem__(artifacts, index)
+                    if type(artifacts) is list
+                    else tuple.__getitem__(artifacts, index)
+                )
+                if current_item is not expected_item:
+                    raise CaptureError("artifact batch changed while it was being read")
+            verify_pair_guards(pair_guards)
+
+        for index, (request, payload, _guard) in enumerate(captured):
+            snapshot.append(
+                snapshot_one(index, request, payload, total_payload_bytes)
+            )
+            verify_builtin_batch()
+        return tuple(snapshot)
+
+    # A custom Sequence is traversed exactly once. Its __len__ is only an
+    # optional post-traversal consistency hint; a raising or dishonest value
+    # never controls admission or the item bound. Each yielded request is
+    # detached before asking the iterator for the next pair.
+    try:
+        iterator = iter(artifacts)
+    except Exception:
+        raise CaptureError("artifact batch cannot be enumerated safely") from None
+
+    pair_guards: list[tuple[Any, Any, Any]] = []
+    index = 0
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise CaptureError("artifact batch changed while it was being read") from None
+
+        # The iterator's next() callback may have mutated a pair it yielded
+        # earlier. Verify all already observed pair identities before using
+        # the newly yielded item.
+        verify_pair_guards(pair_guards)
+        if index >= 100:
+            raise CaptureError("artifact batch exceeds the configured item limit")
+        request, payload, guard = pair_fields(item, index)
+        pair_guards.append(guard)
+        snapshot.append(snapshot_one(index, request, payload, total_payload_bytes))
+        verify_pair_guards(pair_guards)
+        index += 1
+
+    if not snapshot:
+        raise CaptureError("artifact batch must contain between 1 and 100 items")
+    try:
+        declared_length = len(artifacts)
+    except Exception:
+        declared_length = None
+    verify_pair_guards(pair_guards)
+    if declared_length is not None and declared_length != len(snapshot):
         raise CaptureError("artifact batch changed while it was being read")
     return tuple(snapshot)
-
 
 def preview_computation_artifact_batch(
     artifacts: Sequence[tuple[Mapping[str, Any], bytes]],
