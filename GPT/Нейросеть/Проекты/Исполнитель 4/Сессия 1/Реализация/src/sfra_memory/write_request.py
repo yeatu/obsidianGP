@@ -419,6 +419,8 @@ def _read_regular_file(
             not stat.S_ISREG(before.st_mode)
             or not stat.S_ISREG(named_before.st_mode)
             or stat.S_ISLNK(named_before.st_mode)
+            or before.st_nlink != 1
+            or named_before.st_nlink != 1
             or _stat_signature(before) != _stat_signature(named_before)
         ):
             raise MemoryWriteRequestError("inbox input is not a stable regular file")
@@ -448,6 +450,8 @@ def _read_regular_file(
         if (
             total_bytes <= 0
             or total_bytes != after.st_size
+            or after.st_nlink != 1
+            or named_after.st_nlink != 1
             or _stat_signature(after) != _stat_signature(before)
             or _stat_signature(named_after) != _stat_signature(before)
         ):
