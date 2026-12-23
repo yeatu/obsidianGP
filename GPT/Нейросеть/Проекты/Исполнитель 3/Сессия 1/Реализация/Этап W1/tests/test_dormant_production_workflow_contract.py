@@ -8,6 +8,24 @@ def _repo_root() -> Path:
     raise AssertionError("repository root with .github directory was not found")
 
 
+
+
+
+def _w1_adapter_source_root():
+    return (
+        _repo_root()
+        / "GPT"
+        / "Нейросеть"
+        / "Проекты"
+        / "Исполнитель 3"
+        / "Сессия 1"
+        / "Реализация"
+        / "Этап W1"
+        / "src"
+        / "sfra_web_adapter"
+    )
+
+
 def test_production_worker_workflow_is_dedicated_and_default_off():
     workflow_path = _repo_root() / ".github" / "workflows" / "sfra-w1-issue-worker.yml"
     text = workflow_path.read_text(encoding="utf-8")
@@ -91,3 +109,91 @@ def test_worker_checkout_pins_event_sha_and_excludes_persisted_state():
     assert "git -c core.quotePath=false sparse-checkout list" in worker_job
     assert 'grep -Fxq "ГП"' in worker_job
     assert "W1_SOURCE_SHA_AND_STATE_GUARDS=PASSED" in worker_job
+
+
+def test_manual_source_pilot_checkout_is_anchored_to_exact_vault_scope():
+    workflow = (
+        _repo_root() / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
+    ).read_text(encoding="utf-8")
+    source_checkout = workflow.index(
+        "- name: Check out canonical source at the exact source SHA"
+    )
+    verify_checkout = workflow.index(
+        "- name: Verify pinned code and source checkouts",
+        source_checkout,
+    )
+    source_step = workflow[source_checkout:verify_checkout]
+    verify_step = workflow[verify_checkout:workflow.index(
+        "- name: Run real-materials pilot", verify_checkout
+    )]
+
+    assert "sparse-checkout: |\n            /ГП/" in source_step
+    assert "sparse-checkout-cone-mode: false" in source_step
+    assert 'source_sparse_paths="$(git -C source-checkout sparse-checkout list)"' in verify_step
+    assert 'test "$source_sparse_paths" = "/ГП/"' in verify_step
+    assert (
+        "find source-checkout -mindepth 1 -maxdepth 1 ! -name .git ! -name ГП -print -quit"
+        in verify_step
+    )
+    assert 'test -z "$unexpected_source_entries"' in verify_step
+    assert 'test ! -e "source-checkout/sfra-state"' in verify_step
+
+def test_synthetic_issue_probe_title_is_excluded_from_production_worker():
+    workflow = (
+        _repo_root() / ".github" / "workflows" / "sfra-w1-issue-worker.yml"
+    ).read_text(encoding="utf-8")
+    header, jobs = workflow.split("\njobs:\n", maxsplit=1)
+    admission_job = jobs.split("  admission:", maxsplit=1)[1].split(
+        "  w1-worker:", maxsplit=1
+    )[0]
+    worker_job = jobs.split("  w1-worker:", maxsplit=1)[1]
+
+    synthetic_workflow = (
+        _repo_root()
+        / ".github"
+        / "workflows"
+        / "sfra-w1-synthetic-issue-probe.yml"
+    ).read_text(encoding="utf-8")
+    synthetic_job = synthetic_workflow.split(
+        "  synthetic-issue:", maxsplit=1
+    )[1]
+    synthetic_prefix = (
+        "startsWith(github.event.issue.title, '[SFRA] [SYNTHETIC-TEST]')"
+    )
+    exclusion = "!" + synthetic_prefix
+    synthetic_title_prefix = synthetic_prefix.split("'", maxsplit=2)[1]
+    adapter_root = _w1_adapter_source_root()
+    event_parser = (adapter_root / "event.py").read_text(encoding="utf-8")
+    synthetic_probe = (adapter_root / "synthetic_issue_probe.py").read_text(encoding="utf-8")
+    assert synthetic_prefix in synthetic_job
+    assert (
+        f'SYNTHETIC_TEST_TITLE_PREFIX = "{synthetic_title_prefix}"'
+        in event_parser
+    )
+    assert f'PROBE_TITLE_PREFIX = "{synthetic_title_prefix}"' in synthetic_probe
+    assert header.count("  issues:\n    types: [opened]") == 1
+    assert exclusion in admission_job
+    assert exclusion in worker_job
+    assert admission_job.index(exclusion) < admission_job.index(
+        "startsWith(github.event.issue.title, '[SFRA]')"
+    )
+    assert worker_job.index(exclusion) < worker_job.index(
+        "startsWith(github.event.issue.title, '[SFRA]')"
+    )
+    assert "vars.SFRA_W1_PRODUCTION_ENABLED == '1'" in admission_job
+    assert "vars.SFRA_W1_PRODUCTION_ENABLED == '1'" in worker_job
+
+def test_synthetic_probe_parser_is_confined_to_explicit_probe_handler_path():
+    root = _w1_adapter_source_root()
+    production_worker = (root / "github_worker.py").read_text(encoding="utf-8")
+    handler = (root / "handler.py").read_text(encoding="utf-8")
+    synthetic_probe = (root / "synthetic_issue_probe.py").read_text(encoding="utf-8")
+
+    assert "parse_synthetic_probe_issue_event" not in production_worker
+    assert "prepare_synthetic_probe_opened_event" not in production_worker
+    assert "prepare_opened_event(" in production_worker
+    assert "prepare_synthetic_probe_opened_event" in handler
+    assert "synthetic_probe=False" in handler
+    assert "synthetic_probe=True" in handler
+    assert "prepare_synthetic_probe_opened_event(" in synthetic_probe
+    assert "prepared=prepared" in synthetic_probe
