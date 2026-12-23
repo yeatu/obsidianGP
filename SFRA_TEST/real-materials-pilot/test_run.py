@@ -1712,8 +1712,8 @@ def test_find_candidate_keeps_inline_code_as_visible_text_without_parsing_its_ht
 def test_find_candidate_does_not_match_reference_link_identifiers_as_content() -> None:
     find = _RUNNER_NAMESPACE["find_candidate"]
     raw_text = (
-        "[visible label][hidden-evidence-token]\\n"
-        "\\n[hidden-evidence-token]: https://example.test/hidden-evidence-token"
+        "[visible label][hidden-evidence-token]\n"
+        "\n[hidden-evidence-token]: https://example.test/hidden-evidence-token"
     )
     candidate = SimpleNamespace(
         source_path="source/note.md",
@@ -1737,8 +1737,8 @@ def test_find_candidate_does_not_match_reference_link_identifiers_as_content() -
 def test_visible_semantic_projection_keeps_reference_label_but_not_its_identifier() -> None:
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     raw_text = (
-        "[Visible reference label][hidden-reference-identifier]\\n"
-        "\\n[hidden-reference-identifier]: https://example.test/hidden-reference-identifier"
+        "[Visible reference label][hidden-reference-identifier]\n"
+        "\n[hidden-reference-identifier]: https://example.test/hidden-reference-identifier"
     )
 
     visible = project(raw_text).casefold()
