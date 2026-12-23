@@ -381,7 +381,7 @@ answer quality. The probe does not itself run a real-source pilot or establish p
 
 ## Current E2/W1 source-path boundary
 
-The E2 importer path validator is being aligned with the canonical relative POSIX path contract used by B1/W1. [PR #1641](https://github.com/yeatu/obsidianGP/pull/1641) adds absolute/traversal, drive-prefix, edge-whitespace and control-character rejection. Its stacked child [PR #1646](https://github.com/yeatu/obsidianGP/pull/1646) additionally snapshots `str` subclasses without invoking caller hooks, bounds both character count and UTF-8 bytes at 4096, and rejects C0/C1 controls and unpaired surrogates. Both remain candidate code until exact-head CI and independent review complete.
+The E2 canonical relative POSIX source-path validator is now included in the unified P0 candidate [PR #2034](https://github.com/yeatu/obsidianGP/pull/2034). It rejects absolute/traversal paths, ASCII drive-letter prefixes, edge whitespace, backslashes, C0/C1/DEL controls and unpaired surrogates; it requires an exact built-in `str` and enforces the 4096-byte UTF-8 ceiling before path normalization. Regression coverage includes hostile `str` subclasses, oversized and multibyte values, Windows drive paths and valid POSIX colon-containing names. The former standalone [PR #1641](https://github.com/yeatu/obsidianGP/pull/1641) and stacked [PR #1646](https://github.com/yeatu/obsidianGP/pull/1646) were closed as superseded; their behavior is carried once in #2034 and remains subject to that candidate's exact-head checks and independent review.
 
 
 
@@ -391,7 +391,7 @@ The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsid
 
 ### Canonical P0 candidate
 
-[PR #2034](https://github.com/yeatu/obsidianGP/pull/2034) is Draft at exact HEAD `f8b665d018be1f452c07e1f3e2a9391be3375954`, based on current `main` `cdc6ca564671f7a7f554e03de2b721f55407027a`. Its 20 intended paths combine:
+[PR #2034](https://github.com/yeatu/obsidianGP/pull/2034) is Draft at exact HEAD `f8b665d018be1f452c07e1f3e2a9391be3375954`, based on current `main` `cdc6ca564671f7a7f554e03de2b721f55407027a`. Its 21 changed paths combine:
 
 - W1 semantic SearchVault → B1 Context Pack → W1 bounded response acceptance;
 - E2 canonical relative POSIX source-path validation;
@@ -416,7 +416,7 @@ The production/synthetic guard previously tracked by [PR #1640](https://github.c
 | Synthetic Producer Integration | [#51242934357](https://github.com/yeatu/obsidianGP/actions/runs/51242934357) | PENDING |
 | W1 synthetic Issue round-trip | [#51242934356](https://github.com/yeatu/obsidianGP/actions/runs/51242934356) | PENDING |
 
-No exact-head check is yet recorded as SUCCESS for this new SHA. Prior SHA results do not transfer. No independent review is recorded on this exact HEAD.
+Producer Integration [#51242934357](https://github.com/yeatu/obsidianGP/actions/runs/51242934357) has now concluded **SUCCESS** on this exact SHA. The other nine applicable exact-head checks remain queued/pending; prior-SHA results do not transfer. No independent review is recorded on this exact HEAD.
 
 ### User request and response contract
 
