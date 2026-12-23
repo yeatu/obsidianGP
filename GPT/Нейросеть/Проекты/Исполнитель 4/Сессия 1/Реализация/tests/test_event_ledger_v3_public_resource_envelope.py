@@ -77,7 +77,10 @@ class StreamingPublicAuditPort:
         return hashlib.sha1(header + raw).hexdigest()
 
     def _bind_budget(self, budget: GitTreeRequestBudget) -> None:
-        root = budget if budget.parent is None else budget.parent
+        root = budget
+        while type(root.parent) is GitTreeRequestBudget:
+            root = root.parent
+        root = root.parent if root.parent is not None else root
         if self._invocation_budget is None:
             self._invocation_budget = root
         elif self._invocation_budget is not root:
