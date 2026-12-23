@@ -411,7 +411,7 @@ def make_policy(profile_sha256: str) -> TrustedSignerPolicy:
         repository_id="1366399016",
         repository_owner_id="80479754",
         signer_workflow=(
-            "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+            "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml@refs/heads/main"
         ),
         signer_digest="a" * 40,
         predicate_type=PREDICATE_TYPE,
@@ -1118,7 +1118,7 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
                 "predicate": {"synthetic": True},
             },
             "signature": {"certificate": {
-                "subjectAlternativeName": "test",
+                "subjectAlternativeName": f"https://github.com/{policy.signer_workflow}",
                 "sourceRepositoryIdentifier": policy.repository_id,
                 "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
             }},
@@ -1173,7 +1173,7 @@ def test_gh_attestation_verifier_supports_bounded_online_lookup():
                 "predicate": {"synthetic": True},
             },
             "signature": {"certificate": {
-                "subjectAlternativeName": "test",
+                "subjectAlternativeName": f"https://github.com/{policy.signer_workflow}",
                 "sourceRepositoryIdentifier": policy.repository_id,
                 "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
             }},
@@ -1231,7 +1231,7 @@ def test_online_root_attestation_binds_current_bytes_signer_and_predicate():
                 "predicate": predicate,
             },
             "signature": {"certificate": {
-                "subjectAlternativeName": "test",
+                "subjectAlternativeName": f"https://github.com/{policy.signer_workflow}",
                 "sourceRepositoryIdentifier": policy.repository_id,
                 "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
             }},
@@ -1273,7 +1273,7 @@ def test_gitdata_catalogue_attestation_rejects_policy_for_another_repository():
         repository_id="1366399017",
         repository_owner_id="80479755",
         signer_workflow=(
-            "another-owner/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+            "another-owner/obsidianGP/.github/workflows/sfra-catalogue-audit.yml@refs/heads/main"
         ),
         signer_digest="a" * 40,
         predicate_type=PREDICATE_TYPE,
@@ -1416,7 +1416,7 @@ def test_gh_attestation_verifier_rejects_same_name_repository_with_different_sta
     profile, _report, _historical = make_audit_evidence(subject)
     policy = make_policy(profile.sha256)
     certificate = {
-        "subjectAlternativeName": "same repository name",
+        "subjectAlternativeName": f"https://github.com/{policy.signer_workflow}",
         "sourceRepositoryIdentifier": policy.repository_id,
         "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
     }
@@ -2042,6 +2042,60 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         policy=parent_policy,
         verifier=verifier,
     )
+
+    class UnexpectedVerifier:
+        def verify(self, *_args, **_kwargs):
+            raise AssertionError("sealed parent attestation must be reused without re-verification")
+
+    reused_parent_predicate = build_successor_predicate(
+        None,
+        parent_subject,
+        child_subject,
+        port=port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        audit_profile=child_audit_profile,
+        audit_report=child_audit_report,
+        historical_index_result=child_historical_audit,
+        policy=parent_policy,
+        verifier=UnexpectedVerifier(),
+        verified_parent_attestation=parent_attestation,
+    )
+    assert reused_parent_predicate == successor_predicate
+
+    unsealed_parent = trust_module.VerifiedCatalogueRootAttestation(
+        subject=parent_attestation.subject,
+        predicate=parent_attestation.predicate,
+        bundle_sha256=parent_attestation.bundle_sha256,
+        bootstrap_bundle_sha256=parent_attestation.bootstrap_bundle_sha256,
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="preverified parent attestation is not a sealed exact-subject result",
+    ):
+        build_successor_predicate(
+            None,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=child_audit_profile,
+            audit_report=child_audit_report,
+            historical_index_result=child_historical_audit,
+            policy=parent_policy,
+            verifier=UnexpectedVerifier(),
+            verified_parent_attestation=unsealed_parent,
+        )
+
     successor_bundle = verifier.sign(
         child_subject.current_bytes,
         parent_policy,
@@ -4042,6 +4096,60 @@ def test_catalogue_path_copy_rejects_budget_pair_without_budgeted_reader_before_
     assert tree_budget.used == 0
 
 
+def test_counting_path_copy_reader_rejects_adapter_removed_after_initialization(
+    monkeypatch,
+) -> None:
+    port = FakeGitDataPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=64,
+        purpose="path-copy adapter mutation regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="path-copy adapter mutation regression",
+        parent=api_budget,
+    )
+
+    def budgeted_reader(
+        _commit_sha: str,
+        _path: str,
+        *,
+        tree_get_budget,
+        request_budget,
+    ) -> bytes:
+        raise AssertionError("adapter is removed before the read")
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        budgeted_reader,
+        raising=False,
+    )
+    reader = trust_module._CountingReadPort(
+        port,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    # Capability may disappear after construction. A budgeted read must fail
+    # closed and must not fall back to ordinary streaming or read_file().
+    monkeypatch.delattr(
+        port,
+        "read_file_streaming_with_budget",
+        raising=False,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="budgeted Catalogue path-copy read requires the exact budget-aware adapter",
+    ):
+        reader.read_file("6" * 40, "memory/v1/events/example.json")
+
+    assert port.read_order == []
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+
+
 def test_exact_commit_reader_rejects_budget_pair_without_budgeted_adapter_before_reads() -> None:
     port = FakeGitDataPort()
     api_budget = GitHubGetRequestBudget(
@@ -4121,3 +4229,311 @@ def test_catalogue_path_copy_rejects_branch_budget_capability_without_file_budge
             inserted_digest=digest_number(10),
         )
     assert port.read_order == []
+
+
+def test_gh_attestation_verifier_rejects_signer_workflow_path_prefix_collision():
+    subject = make_subject("7" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    attestation_bundle = {
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
+        "verificationMaterial": {"synthetic": True},
+        "dsseEnvelope": {"payload": "synthetic-envelope"},
+    }
+    output = [{
+        "attestation": attestation_bundle,
+        "verificationResult": {
+            "statement": {
+                "subject": [{
+                    "name": "current.json",
+                    "digest": {"sha256": subject.subject_sha256},
+                }],
+                "predicateType": policy.predicate_type,
+                "predicate": {"synthetic": True},
+            },
+            "signature": {"certificate": {
+                "subjectAlternativeName": (
+                    f"https://github.com/{policy.signer_workflow.split('@', 1)[0]}-attacker.yml@refs/heads/main"
+                ),
+                "sourceRepositoryIdentifier": policy.repository_id,
+                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+            }},
+            "verifiedTimestamps": [{"kind": "rekor"}],
+        },
+    }]
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="one unambiguous exact subject",
+    ):
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process, []),
+            token="synthetic-github-token",
+        ).verify(
+            None,
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+
+def test_gh_attestation_verifier_rejects_online_lookup_at_result_ceiling():
+    subject = make_subject("7" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    attestation_bundle = {
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
+        "verificationMaterial": {"synthetic": True},
+        "dsseEnvelope": {"payload": "synthetic-envelope"},
+    }
+    exact = {
+        "attestation": attestation_bundle,
+        "verificationResult": {
+            "statement": {
+                "subject": [{
+                    "name": "current.json",
+                    "digest": {"sha256": subject.subject_sha256},
+                }],
+                "predicateType": policy.predicate_type,
+                "predicate": {"synthetic": True},
+            },
+            "signature": {"certificate": {
+                "sourceRepositoryIdentifier": policy.repository_id,
+                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+            }},
+            "verifiedTimestamps": [{"kind": "rekor"}],
+        },
+    }
+    output = [exact] + [{} for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS - 1)]
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="reached its bounded result ceiling",
+    ):
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process, []),
+            token="synthetic-github-token",
+        ).verify(
+            None,
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+
+def test_successor_rejects_catalogue_timestamp_not_bound_to_appended_event():
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "3" * 40
+    child_sha = "4" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 17)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    parent_subject = make_subject(
+        parent_sha,
+        selected_root=parent_root,
+        selected_count=16,
+    )
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+        port=port,
+    )
+
+    child_root, _changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    child_event_bytes, child_event_head = make_synthetic_event("synthetic-event-17")
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=17,
+        generation=1,
+        event_head=child_event_head,
+        updated_at="2026-12-20T12:30:00Z",
+    )
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {"knowledge_records": child_root},
+        event_record_bytes=child_event_bytes,
+    )
+    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(
+        child_subject,
+        port=port,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="does not match its EventLedger event timestamp",
+    ):
+        build_successor_predicate(
+            parent_bundle,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=child_audit_profile,
+            audit_report=child_audit_report,
+            historical_index_result=child_historical_audit,
+            policy=policy,
+            verifier=verifier,
+        )
+
+
+def test_trusted_signer_policy_requires_an_exact_branch_ref() -> None:
+    profile, _report, _historical = make_audit_evidence(
+        make_subject("7" * 40)
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="must pin an exact repository workflow path and refs/heads/main",
+    ):
+        TrustedSignerPolicy(
+            repository="yeatu/obsidianGP",
+            repository_id="1366399016",
+            repository_owner_id="80479754",
+            signer_workflow=(
+                "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+            ),
+            signer_digest="a" * 40,
+            predicate_type=PREDICATE_TYPE,
+            audit_profile_sha256=profile.sha256,
+        )
+
+
+def test_gh_attestation_verifier_rejects_signer_workflow_ref_prefix_collision() -> None:
+    subject = make_subject("7" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    attestation_bundle = {
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
+        "verificationMaterial": {"synthetic": True},
+        "dsseEnvelope": {"payload": "synthetic-envelope"},
+    }
+    output = [{
+        "attestation": attestation_bundle,
+        "verificationResult": {
+            "statement": {
+                "subject": [{
+                    "name": "current.json",
+                    "digest": {"sha256": subject.subject_sha256},
+                }],
+                "predicateType": policy.predicate_type,
+                "predicate": {"synthetic": True},
+            },
+            "signature": {"certificate": {
+                "subjectAlternativeName": (
+                    "https://github.com/"
+                    + policy.signer_workflow.rsplit("@", 1)[0]
+                    + "@refs/heads/main-branch-attacker"
+                ),
+                "sourceRepositoryIdentifier": policy.repository_id,
+                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+            }},
+            "verifiedTimestamps": [{"kind": "rekor"}],
+        },
+    }]
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
+
+    with pytest.raises(CatalogueTrustError, match="one unambiguous exact subject"):
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process, [])
+        ).verify(
+            attestation_bundle,
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+
+def test_gh_attestation_verifier_rejects_wrong_signer_workflow_ref() -> None:
+    subject = make_subject("7" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    attestation_bundle = {
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
+        "verificationMaterial": {"synthetic": True},
+        "dsseEnvelope": {"payload": "synthetic-envelope"},
+    }
+    output = [{
+        "attestation": attestation_bundle,
+        "verificationResult": {
+            "statement": {
+                "subject": [{
+                    "name": "current.json",
+                    "digest": {"sha256": subject.subject_sha256},
+                }],
+                "predicateType": policy.predicate_type,
+                "predicate": {"synthetic": True},
+            },
+            "signature": {"certificate": {
+                "subjectAlternativeName": (
+                    "https://github.com/"
+                    + policy.signer_workflow.rsplit("@", 1)[0]
+                    + "@refs/heads/release"
+                ),
+                "sourceRepositoryIdentifier": policy.repository_id,
+                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+            }},
+            "verifiedTimestamps": [{"kind": "rekor"}],
+        },
+    }]
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
+
+    with pytest.raises(CatalogueTrustError, match="one unambiguous exact subject"):
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process, [])
+        ).verify(
+            attestation_bundle,
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+
+
+@pytest.mark.parametrize(
+    "workflow_path",
+    [
+        "yeatu/obsidianGP/scripts/sfra-catalogue-audit.yml@refs/heads/main",
+        "yeatu/obsidianGP/.github/workflows/../sfra-catalogue-audit.yml@refs/heads/main",
+        "yeatu/obsidianGP/.github/workflows//sfra-catalogue-audit.yml@refs/heads/main",
+        "yeatu/obsidianGP/.github/workflows/" + chr(127) + "audit.yml@refs/heads/main",
+        "yeatu/obsidianGP/.github/workflows/sfra" + chr(92) + "audit.yml@refs/heads/main",
+        "yeatu/obsidianGP/.github/workflows/sfra" + chr(160) + "audit.yml@refs/heads/main",
+    ],
+)
+def test_trusted_signer_policy_rejects_noncanonical_workflow_paths(
+    workflow_path: str,
+) -> None:
+    profile, _report, _historical = make_audit_evidence(
+        make_subject("7" * 40)
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="must pin an exact repository workflow path and refs/heads/main",
+    ):
+        TrustedSignerPolicy(
+            repository="yeatu/obsidianGP",
+            repository_id="1366399016",
+            repository_owner_id="80479754",
+            signer_workflow=workflow_path,
+            signer_digest="a" * 40,
+            predicate_type=PREDICATE_TYPE,
+            audit_profile_sha256=profile.sha256,
+        )
+
+
