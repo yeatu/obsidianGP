@@ -145,8 +145,10 @@ class FakeGitDataPort:
         self.commits = 0
         self.force_used = False
 
-    def branch_head(self, branch=BRANCH):
+    def branch_head(self, branch=BRANCH, *, request_budget=None):
         assert branch == BRANCH
+        # This fixture is wholly in-memory: accept the shared API budget
+        # capability without charging a GitHub GET that never occurs.
         return self.head
 
     def read_file(self, commit_sha, path):
@@ -155,9 +157,16 @@ class FakeGitDataPort:
     def read_file_streaming(self, commit_sha, path):
         return self.read_file(commit_sha, path)
 
-    def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
-        # This in-memory fixture performs no network Tree GET. It implements
-        # the explicit budget-aware capability without charging a fictitious request.
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        # This in-memory fixture performs no network API or Tree GET. It
+        # accepts both linked budget capabilities without charging fictitious requests.
         return self.read_file_streaming(commit_sha, path)
 
     def iter_paths(self, commit_sha, prefix):
@@ -2685,7 +2694,7 @@ def test_v2_idempotent_replay_requires_identical_event_metadata():
     assert len(port.snapshots) == 2
 
 
-def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage() -> None:
+def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(monkeypatch) -> None:
     from sfra_memory.facet_assignment_lineage import (
         FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         FacetAssignmentLineageIndex,
@@ -2754,6 +2763,32 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     assert successor is not None
     assert successor.assignment_sha256 == reviewed.object_sha256
     assert successor.sequence == 2
+
+    from sfra_memory import event_ledger
+    cardinality_calls = []
+    original_validator = event_ledger.validate_cardinality_one_assignment
+
+    def track_cardinality_mode(*args, **kwargs):
+        cardinality_calls.append(dict(kwargs))
+        return original_validator(*args, **kwargs)
+
+    monkeypatch.setattr(event_ledger, "validate_cardinality_one_assignment", track_cardinality_mode)
+    audited = event_ledger.audit_event_ledger_stream(
+        port,
+        reviewed.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.facet_assignment_cardinality_groups_verified == 1
+    assert cardinality_calls
+    assert all(call.get("candidate_v3", False) is False for call in cardinality_calls)
+    assert all("current_sequence" not in call for call in cardinality_calls)
 
 
 def test_v2_writer_rejects_cardinality_conflict_and_second_review_successor() -> None:
@@ -3377,3 +3412,87 @@ def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+
+
+def test_v2_auditor_rejects_new_value_after_rejected_proposal(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.event_ledger import EventLedgerStreamAuditError, audit_event_ledger_stream
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment("artifact.kind.one")
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-first-proposal",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    review_time = "2026-12-09T10:15:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    reviewed = store.append_record_v2(
+        rejected,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-rejected-successor",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+        target_type="facet_assignment",
+    )
+    assert reviewed.sequence == 2
+
+    # Bypass only the V2 writer's cardinality decision; keep every other
+    # Store, schema, taxonomy, event and lineage check in place.
+    monkeypatch.setattr(
+        store_module,
+        "validate_cardinality_one_assignment",
+        lambda *args, **kwargs: False,
+    )
+    replacement = make_candidate_assignment(
+        "artifact.kind.two",
+        created_at="2026-12-09T10:20:00Z",
+    )
+    replacement["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    replacement["assignment_id"] = logical_record_id(replacement, "assignment_id")
+    appended = store.append_record_v2(
+        replacement,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-invalid-replacement",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=replacement["created_at"],
+        target_type="facet_assignment",
+    )
+    assert appended.sequence == 3
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="single-cardinality facet already has a different active value",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            page_size=1,
+            scan_orphan_event_records=True,
+            scan_orphan_facet_assignment_references=True,
+            scan_catalogue_objects=True,
+        )

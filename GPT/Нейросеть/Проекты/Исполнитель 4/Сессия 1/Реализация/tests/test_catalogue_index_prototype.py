@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sys
 
 import pytest
 
@@ -10,6 +11,7 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
+    _strict_json_object,
     INDEX_NODE_PATH_PREFIX,
     PersistentCatalogueIndexReader,
     MAX_BLOB_BYTES,
@@ -364,6 +366,72 @@ def test_integrity_validation_fails_closed_on_missing_or_modified_nodes() -> Non
     modified_tree.nodes[modified_tree.root.sha256] += b" "
     with pytest.raises(CatalogueIndexError, match="missing or corrupt"):
         modified_tree.validate()
+
+
+def test_catalogue_strict_json_parser_enforces_stable_bytes_depth_and_integer_bounds() -> None:
+    previous_digit_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+        accepted_positive = b'{"value":' + b"9" * 4300 + b"}"
+        accepted_negative = b'{"value":-' + b"9" * 4300 + b"}"
+        assert _strict_json_object(accepted_positive, "synthetic catalogue")["value"] > 0
+        assert _strict_json_object(accepted_negative, "synthetic catalogue")["value"] < 0
+
+        for token in (
+            b"9" * 4301,
+            b"-" + b"9" * 4301,
+            b"9" * 5000,
+        ):
+            with pytest.raises(
+                CatalogueIndexError,
+                match="exceeds parser bounds",
+            ):
+                _strict_json_object(b'{"value":' + token + b"}", "synthetic catalogue")
+    finally:
+        sys.set_int_max_str_digits(previous_digit_limit)
+
+    depth_64 = b'{"value":' + b"[" * 63 + b"0" + b"]" * 63 + b"}"
+    depth_65 = b'{"value":' + b"[" * 64 + b"0" + b"]" * 64 + b"}"
+    assert isinstance(_strict_json_object(depth_64, "synthetic catalogue"), dict)
+    with pytest.raises(CatalogueIndexError, match="exceeds parser bounds"):
+        _strict_json_object(depth_65, "synthetic catalogue")
+
+    string_with_delimiters = canonical_json_bytes({
+        "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
+    })
+    assert _strict_json_object(string_with_delimiters, "synthetic catalogue") == {
+        "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+        pytest.param(b'{"value":1,"value":2}', id="duplicate-key"),
+    ],
+)
+def test_catalogue_strict_json_parser_rejects_non_json_values(raw: bytes) -> None:
+    with pytest.raises(CatalogueIndexError):
+        _strict_json_object(raw, "synthetic catalogue")
+
+
+def test_catalogue_strict_json_parser_rejects_bytes_subclasses_before_hooks() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("bytes subclass length must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("bytes subclass decode must not run")
+
+    with pytest.raises(CatalogueIndexError):
+        _strict_json_object(HostileBytes(b'{"value":1}'), "synthetic catalogue")
 
 
 def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
@@ -952,3 +1020,40 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
     monkeypatch.setattr(tree, "_load", unexpected_load)
     with pytest.raises(CatalogueIndexError, match=message):
         tree.get(invalid_key)  # type: ignore[arg-type]
+
+
+
+def test_mapping_replace_path_copies_values_and_preserves_historical_root() -> None:
+    tree = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
+    keys = sorted(digest_for(number) for number in range(17))
+    original_values = {
+        key: digest_for(10_000 + position)
+        for position, key in enumerate(keys)
+    }
+    for key, value in original_values.items():
+        tree.insert(key, value)
+
+    assert tree.height >= 2
+    historical_root = tree.root
+    historical = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
+    historical.root = historical_root
+    historical.nodes = dict(tree.nodes)
+    historical.refs = dict(tree.refs)
+
+    selected_key = keys[8]
+    replacement_value = digest_for(20_000)
+    assert tree.replace(selected_key, replacement_value) is True
+    assert tree.get(selected_key) == replacement_value
+    assert historical.get(selected_key) == original_values[selected_key]
+    assert tree.replace(selected_key, replacement_value) is False
+
+    current_root_sha = tree.root.sha256
+    with pytest.raises(CatalogueIndexError, match="replacement key is missing"):
+        tree.replace(digest_for(100_000), digest_for(20_001))
+    assert tree.root.sha256 == current_root_sha
+
+
+def test_mapping_replace_is_not_available_for_non_mapping_indexes() -> None:
+    tree = PersistentBPlusTree("ordered")
+    with pytest.raises(CatalogueIndexError, match="only by mapping indexes"):
+        tree.replace(digest_for(1), digest_for(2))

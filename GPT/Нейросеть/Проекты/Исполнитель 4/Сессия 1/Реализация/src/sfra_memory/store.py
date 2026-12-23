@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.resources import files as resource_files
@@ -22,6 +24,7 @@ from .catalogue_index import (
 )
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    _validated_event_record,
     EventIdempotencyConflict as EventLedgerIdempotencyConflict,
     EventLedgerIndexError,
     EventLedgerIndexPair,
@@ -47,7 +50,15 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import (
+    BranchConflict,
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+)
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     PayloadChunkManifestPart,
@@ -68,6 +79,12 @@ from .entity_registry import (
 )
 
 _MAX_RETRIES = 4
+# A one-time pre-sidecar scan must never grow into an unbounded legacy ledger replay.
+_MAX_CANDIDATE_FACET_LINEAGE_BOOTSTRAP_EVENTS = 100_000
+# One budget spans all exact-commit object and B+ tree reads in a candidate V3 append.
+# API budget counts actual GitHub GET attempts, including retries, not logical items.
+_MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS = 256
+_MAX_CANDIDATE_V3_APPEND_TREE_GET_ATTEMPTS = 192
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
 _MAX_INLINE_INTERACTION_BYTES = 240 * 1024
@@ -78,6 +95,19 @@ _ID_FIELDS = {
     "computation_artifact": ("artifact_id", "computation-artifact.schema.json", "computation_artifacts", "computation_artifact_added"),
     "facet_assignment": ("assignment_id", "facet-assignment.schema.json", "facet_assignments", "facet_assignment_proposed"),
 }
+
+@dataclass(slots=True)
+class _CandidateV3ReadBudgetContext:
+    port: Any
+    request_budget: GitHubGetRequestBudget
+    tree_get_budget: GitTreeRequestBudget
+
+
+_CANDIDATE_V3_READ_BUDGET: ContextVar[_CandidateV3ReadBudgetContext | None] = ContextVar(
+    "sfra_candidate_v3_read_budget",
+    default=None,
+)
+
 _EVENT_TYPES = {
     "knowledge_record_added",
     "interaction_record_added",
@@ -291,7 +321,7 @@ def _copy_bounded_additional_objects(
     )
     total_bytes = 0
     for path, chunk in copied.items():
-        if not isinstance(chunk, bytes):
+        if type(chunk) is not bytes:
             continue
         chunk_size = bytes.__len__(chunk)
         if chunk_size > MAX_BLOB_BYTES:
@@ -1264,11 +1294,15 @@ class MemoryStore:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        # FileDataPort results are immutable Git blobs, not arbitrary bytes
+        # subclasses. Check exact type before bool/len/decode hooks can run.
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryStoreError(f"{label} is not exact, non-empty, bounded built-in bytes")
         try:
             value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError, OverflowError):
             raise MemoryStoreError(f"{label} is not valid UTF-8 JSON") from None
-        if not isinstance(value, dict):
+        if type(value) is not dict:
             raise MemoryStoreError(f"{label} must contain a JSON object")
         return value
 
@@ -1279,27 +1313,104 @@ class MemoryStore:
         record: dict[str, Any],
         *,
         validate_facet_semantics: bool = True,
-    ) -> None:
+    ) -> Draft202012Validator:
         path = f"{MEMORY_ROOT}schemas/{schema_name}"
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
-        raw_schema = (
-            streaming_reader(head, path)
-            if callable(streaming_reader)
-            else self.port.read_file(head, path)
-        )
+        raw_schema = self._read_exact_candidate_file(head, path)
         if raw_schema is None:
             raise MemorySchemaError(f"required schema is missing: {schema_name}")
         schema = self._json_object(raw_schema, schema_name)
         try:
             Draft202012Validator.check_schema(schema)
-            Draft202012Validator(schema, format_checker=FormatChecker()).validate(record)
-        except (SchemaError, ValidationError, TypeError, ValueError) as exc:
+            validator = Draft202012Validator(schema, format_checker=FormatChecker())
+            validator.validate(record)
+        except (SchemaError, ValidationError, TypeError, ValueError, RecursionError) as exc:
             # Do not echo record values or potentially sensitive content.
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
             self._validate_facet_assignment(head, record)
+        return validator
+
+    @contextmanager
+    def _candidate_v3_read_budget(self) -> Iterator[_CandidateV3ReadBudgetContext | None]:
+        """Install one shared GET/Tree budget for one candidate V3 append call."""
+        port = self.port
+        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        network_backed = getattr(port, "network_backed", False) is True
+        if network_backed and not callable(budgeted_reader):
+            raise MemoryStoreError(
+                "network-backed candidate V3 appends require read_file_streaming_with_budget() "
+                "to enforce a shared GitHub GET request ceiling"
+            )
+
+        context = None
+        if callable(budgeted_reader):
+            request_budget = GitHubGetRequestBudget(
+                limit=_MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS,
+                purpose="candidate V3 Store append",
+            )
+            tree_get_budget = GitTreeRequestBudget(
+                limit=_MAX_CANDIDATE_V3_APPEND_TREE_GET_ATTEMPTS,
+                purpose="candidate V3 Store append Git tree reads",
+                parent=request_budget,
+            )
+            context = _CandidateV3ReadBudgetContext(
+                port=port,
+                request_budget=request_budget,
+                tree_get_budget=tree_get_budget,
+            )
+
+        token = _CANDIDATE_V3_READ_BUDGET.set(context)
+        try:
+            yield context
+        finally:
+            _CANDIDATE_V3_READ_BUDGET.reset(token)
+
+    def _candidate_v3_read_budgets(
+        self,
+    ) -> tuple[GitTreeRequestBudget | None, GitHubGetRequestBudget | None]:
+        context = _CANDIDATE_V3_READ_BUDGET.get()
+        if context is None or context.port is not self.port:
+            return None, None
+        return context.tree_get_budget, context.request_budget
+
+    def _candidate_v3_branch_head(self) -> str:
+        context = _CANDIDATE_V3_READ_BUDGET.get()
+        if context is None or context.port is not self.port:
+            return self.port.branch_head(MEMORY_BRANCH)
+        try:
+            return self.port.branch_head(
+                MEMORY_BRANCH,
+                request_budget=context.request_budget,
+            )
+        except GitDataError as exc:
+            raise MemoryStoreError(
+                f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
+            ) from None
+        except TypeError:
+            raise MemoryStoreError(
+                "budgeted candidate V3 ports must accept request_budget for branch_head()"
+            ) from None
 
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
+        context = _CANDIDATE_V3_READ_BUDGET.get()
+        if context is not None and context.port is self.port:
+            budgeted_reader = getattr(self.port, "read_file_streaming_with_budget", None)
+            if not callable(budgeted_reader):
+                raise MemoryStoreError(
+                    "candidate V3 append lost its budgeted exact-commit reader"
+                )
+            try:
+                return budgeted_reader(
+                    head,
+                    path,
+                    tree_get_budget=context.tree_get_budget,
+                    request_budget=context.request_budget,
+                )
+            except GitDataError as exc:
+                raise MemoryStoreError(
+                    f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
+                ) from None
+
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
             return streaming_reader(head, path)
@@ -1313,36 +1424,83 @@ class MemoryStore:
             event_pair.event_digests,
             event_pair.payload_chunks,
         ):
-            tree.nodes.clear()
-            tree.refs.clear()
+            # Persisted indexes have a pinned exact-commit read port and can
+            # reload immutable nodes after cache eviction. Draft/in-memory
+            # indexes have no such loader; clearing them would destroy their
+            # only copy and make the next bounded page unreadable.
+            if getattr(tree, "_read_port", None) is not None:
+                tree.nodes.clear()
+                tree.refs.clear()
 
     def _candidate_event_history_has_facet_assignments(
         self,
         head: str,
         event_pair: EventLedgerIndexPair,
     ) -> bool:
-        """Search a pre-sidecar candidate ledger pagewise before first assignment bootstrap."""
+        """Validate a bounded legacy EventLedger prefix and detect any assignment marker."""
+        event_count = event_pair.event_count
+        if (
+            type(event_count) is not int
+            or event_count < 0
+            or event_count > _MAX_CANDIDATE_FACET_LINEAGE_BOOTSTRAP_EVENTS
+        ):
+            raise MemoryStoreError(
+                "legacy candidate EventLedger history exceeds the "
+                f"{_MAX_CANDIDATE_FACET_LINEAGE_BOOTSTRAP_EVENTS}-event lineage bootstrap limit"
+            )
+
         page_size = 128
-        for start in range(0, event_pair.event_count, page_size):
-            found = False
-            for sequence, digest in event_pair.page(start, page_size):
+        found_any = False
+        previous_event_sha256: str | None = None
+        for start in range(0, event_count, page_size):
+            try:
+                page_entries = event_pair.page(start, page_size)
+            except (EventLedgerIndexError, CatalogueIndexError) as exc:
+                raise MemoryStoreError(
+                    f"candidate historical EventLedger page {start} is invalid: {exc}"
+                ) from None
+            for sequence, digest in page_entries:
                 raw = self._read_exact_candidate_file(head, event_record_path(digest))
                 if (
-                    not isinstance(raw, bytes)
+                    type(raw) is not bytes
                     or content_digest(raw) != digest
                 ):
                     raise MemoryStoreError(
                         f"candidate event history record {sequence} is missing or corrupt"
                     )
-                event = self._json_object(raw, "candidate historical event")
-                if canonical_json_bytes(event) != raw:
-                    raise MemoryStoreError("candidate historical event is not canonical")
-                if event.get("metadata", {}).get("record_kind") == "facet_assignment":
-                    found = True
+                try:
+                    event = _validated_event_record(raw)
+                except EventLedgerIndexError as exc:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} is invalid: {exc}"
+                    ) from None
+                if event["sequence"] != sequence:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} disagrees with its ordered index position"
+                    )
+                try:
+                    event_pair.verify_event(event["event_id"], digest, sequence)
+                except (EventLedgerIndexError, CatalogueIndexError) as exc:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} does not match all EventLedger indexes: {exc}"
+                    ) from None
+                if event["previous_event_sha256"] != previous_event_sha256:
+                    raise MemoryStoreError(
+                        f"candidate historical event record {sequence} breaks the previous-event hash chain"
+                    )
+                previous_event_sha256 = digest
+
+                metadata_kind = event["metadata"].get("record_kind")
+                event_type = event["event_type"]
+                target_type = event["target"]["target_type"]
+                if (
+                    metadata_kind == "facet_assignment"
+                    or event_type.startswith("facet_assignment_")
+                    or target_type == "facet_assignment"
+                ):
+                    found_any = True
             self._clear_event_pair_caches(event_pair)
-            if found:
-                return True
-        return False
+        return found_any
 
     def _load_candidate_facet_assignment_lineage(
         self,
@@ -1385,16 +1543,20 @@ class MemoryStore:
                 sidecar_head["lineage_root_path"],
             )
             if (
-                not isinstance(root_bytes, bytes)
+                type(root_bytes) is not bytes
                 or content_digest(root_bytes) != sidecar_head["lineage_root_sha256"]
             ):
                 raise FacetAssignmentLineageError(
                     "facet-assignment lineage root is missing or corrupt"
                 )
+            tree_get_budget, request_budget = self._candidate_v3_read_budgets()
             index = FacetAssignmentLineageIndex.from_root_descriptor(
                 self.port,
                 head,
                 root_bytes,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                network_backed=getattr(self.port, "network_backed", False) is True,
             )
             if index.assignment_event_count != sidecar_head["assignment_event_count"]:
                 raise FacetAssignmentLineageError(
@@ -1417,7 +1579,7 @@ class MemoryStore:
             raise MemoryStoreError("candidate assignment reference digest is invalid")
         path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
         raw = self._read_exact_candidate_file(head, path)
-        if not isinstance(raw, bytes) or content_digest(raw) != digest:
+        if type(raw) is not bytes or content_digest(raw) != digest:
             raise MemoryStoreError("candidate assignment object is missing or corrupt")
         assignment = self._json_object(raw, "candidate assignment object")
         if (
@@ -1446,9 +1608,23 @@ class MemoryStore:
         actor_id: str,
         event_created_at: str,
         next_sequence: int,
-    ) -> bool:
-        """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
+        knowledge_index_pair: CatalogueIndexPair | None = None,
+        knowledge_record_count: int | None = None,
+        replay_reference: tuple[int, str, str] | None = None,
+        candidate_v3: bool = False,
+    ) -> bool | tuple[bool, bool]:
+        """Validate one candidate assignment using bounded sidecar and Registry reads."""
         try:
+            state = assignment.get("state")
+            if candidate_v3 and state == "superseded":
+                raise FacetValidationError(
+                    "candidate lineage does not yet support superseded assignment transitions"
+                )
+            if candidate_v3 and state == "proposed" and assignment.get("supersedes") is not None:
+                raise FacetValidationError(
+                    "proposed assignments cannot carry a predecessor edge"
+                )
+
             taxonomy = self._read_current_taxonomy(
                 head,
                 self._taxonomy_ref(catalogue),
@@ -1458,6 +1634,26 @@ class MemoryStore:
                 taxonomy,
                 existing_assignments=(),
             )
+
+            target = assignment.get("target")
+            if (
+                candidate_v3
+                and isinstance(target, Mapping)
+                and target.get("target_type") in {"entity", "relation"}
+            ):
+                if knowledge_index_pair is None or knowledge_record_count is None:
+                    raise MemorySchemaError(
+                        "candidate facet assignment knowledge target cannot be checked without its exact catalogue root"
+                    )
+                self._validate_candidate_entity_registry_append(
+                    head,
+                    knowledge_index_pair,
+                    knowledge_record_count,
+                    None,
+                    self._read_exact_candidate_file,
+                    expected_target=target,
+                )
+
             facet_id = assignment.get("facet_id")
             facet = next(
                 (item for item in taxonomy.get("facets", []) if item.get("facet_id") == facet_id),
@@ -1467,8 +1663,9 @@ class MemoryStore:
                 raise FacetValidationError("assignment facet does not exist in the current taxonomy")
             cardinality_one = facet.get("cardinality") == "one"
 
-            if cardinality_one:
-                validate_cardinality_one_assignment(
+            replace_cardinality_group = False
+            if cardinality_one and replay_reference is None:
+                replace_cardinality_group = validate_cardinality_one_assignment(
                     lineage,
                     assignment,
                     cardinality_one=True,
@@ -1476,9 +1673,10 @@ class MemoryStore:
                         head,
                         digest,
                     ),
+                    candidate_v3=candidate_v3,
                 )
 
-            if assignment.get("state") in {"confirmed", "rejected", "disputed"}:
+            if state in {"confirmed", "rejected", "disputed"}:
                 predecessor_id = assignment.get("supersedes")
                 predecessor_ref = lineage.get_assignment_reference(predecessor_id)
                 if predecessor_ref is None or predecessor_ref.sequence >= next_sequence:
@@ -1490,7 +1688,15 @@ class MemoryStore:
                     predecessor_ref.assignment_sha256,
                     expected_assignment_id=predecessor_id,
                 )
-                if lineage.get_reviewed_successor_reference(predecessor_id) is not None:
+                successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
+                if successor_reference is not None and (
+                    replay_reference is None
+                    or (
+                        successor_reference.sequence,
+                        successor_reference.event_sha256,
+                        successor_reference.assignment_sha256,
+                    ) != replay_reference
+                ):
                     raise FacetValidationError(
                         "a proposed assignment can have only one reviewed successor"
                     )
@@ -1501,7 +1707,13 @@ class MemoryStore:
                     actor_id=actor_id,
                     event_created_at=event_created_at,
                 )
-            return cardinality_one
+            return (
+                (cardinality_one, replace_cardinality_group)
+                if candidate_v3
+                else cardinality_one
+            )
+        except MemoryStoreError:
+            raise
         except (FacetValidationError, FacetAssignmentLineageError) as exc:
             raise MemorySchemaError(
                 f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}"
@@ -2253,27 +2465,46 @@ class MemoryStore:
         head: str,
         index_pair: CatalogueIndexPair,
         existing_count: int,
-        incoming: Mapping[str, Any],
+        incoming: Mapping[str, Any] | None,
         read_exact,
+        *,
+        expected_target: Mapping[str, Any] | None = None,
     ) -> None:
-        """Validate one candidate Entity/Relation write using bounded exact-commit pages.
+        """Validate candidate Entity/Relation history or resolve a typed target.
 
-        The v1 contract caps the complete knowledge catalogue at 1,000 records
-        while enforcing stable entity/relation revision chains and relation
-        endpoint integrity. Candidate v2 keeps those semantics but obtains the
-        append-ordered object references from its immutable B+ index rather
-        than a materialized catalogue array.
+        The exact Knowledge catalogue is consumed in bounded pages. The same
+        pass validates all existing revision chains and relation endpoints,
+        and can additionally prove that a facet assignment targets a current
+        Entity or Relation rather than a generic Knowledge record.
         """
-        incoming_kind = incoming.get("record_kind")
-        if incoming_kind not in {"entity", "relation"}:
+        incoming_kind = incoming.get("record_kind") if incoming is not None else None
+        if (
+            incoming is not None
+            and incoming_kind not in {"entity", "relation"}
+            and expected_target is None
+        ):
             return
-        if type(existing_count) is not int or not 0 <= existing_count < 1000:
+        if (
+            type(existing_count) is not int
+            or existing_count < 0
+            or existing_count > 1000
+            or (
+                incoming_kind in {"entity", "relation"}
+                and existing_count >= 1000
+            )
+        ):
             raise MemorySchemaError(
                 "candidate entity registry exceeds the v1 knowledge-record bound"
             )
 
         existing: list[dict[str, Any]] = []
         record_positions: dict[str, int] = {}
+        # Reader binds typed Entity/Relation assignments to the immutable
+        # Knowledge object digest when target.content_hash is present. Keep
+        # the matching revision identities from this same exact catalogue
+        # snapshot so Writer cannot append an assignment that Reader cannot
+        # later attach to a record.
+        typed_record_digests: set[tuple[str, str, str]] = set()
         page_size = min(MAX_PAGE_ENTRIES, 128)
         for start in range(0, existing_count, page_size):
             expected_count = min(page_size, existing_count - start)
@@ -2319,7 +2550,7 @@ class MemoryStore:
                 )
                 raw = read_exact(head, object_path)
                 if (
-                    not isinstance(raw, bytes)
+                    type(raw) is not bytes
                     or not raw
                     or len(raw) > MAX_BLOB_BYTES
                     or content_digest(raw) != digest
@@ -2343,24 +2574,35 @@ class MemoryStore:
                     )
                 record_positions[record_id] = sequence
                 existing.append(previous)
+                previous_kind = previous.get("record_kind")
+                if previous_kind in {"entity", "relation"}:
+                    previous_body = previous.get("body")
+                    typed_payload = (
+                        previous_body.get(previous_kind)
+                        if isinstance(previous_body, Mapping)
+                        else None
+                    )
+                    stable_target_id = (
+                        typed_payload.get(f"{previous_kind}_id")
+                        if isinstance(typed_payload, Mapping)
+                        else None
+                    )
+                    if type(stable_target_id) is str and stable_target_id:
+                        typed_record_digests.add(
+                            (previous_kind, stable_target_id, digest)
+                        )
 
-            # Bound cached tree material to one page even if this catalogue
-            # later grows to the full v1-compatible Entity Registry ceiling.
             for tree in (index_pair.ordered, index_pair.membership):
                 tree.nodes.clear()
                 tree.refs.clear()
 
-        # The streaming Auditor uses EventLedger order to validate revision
-        # chronology. Catalogue append order is the same sequence in candidate
-        # v2, so the Writer must reject a pre-existing chain whose predecessor
-        # is not strictly earlier before it accepts another revision.
-        for record in existing:
-            if record.get("record_kind") not in {"entity", "relation"}:
+        for previous in existing:
+            if previous.get("record_kind") not in {"entity", "relation"}:
                 continue
-            predecessor_id = record.get("supersedes")
+            predecessor_id = previous.get("supersedes")
             if predecessor_id is None:
                 continue
-            record_position = record_positions[record["record_id"]]
+            record_position = record_positions[previous["record_id"]]
             predecessor_position = record_positions.get(predecessor_id)
             if (
                 predecessor_position is not None
@@ -2372,6 +2614,49 @@ class MemoryStore:
 
         try:
             current = build_entity_registry(existing)
+        except EntityRegistryValidationError:
+            raise MemorySchemaError(
+                "candidate entity registry failed identity, revision or relation validation"
+            ) from None
+
+        if expected_target is not None:
+            target_type = expected_target.get("target_type")
+            target_id = expected_target.get("target_id")
+            if (
+                target_type not in {"entity", "relation"}
+                or not isinstance(target_id, str)
+                or not target_id
+            ):
+                raise MemorySchemaError(
+                    "candidate facet assignment knowledge target identity is malformed"
+                )
+            target_registry = current["entities"] if target_type == "entity" else current["relations"]
+            if target_id not in target_registry:
+                raise MemorySchemaError(
+                    f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
+                )
+
+            target_content_hash = expected_target.get("content_hash")
+            if (
+                type(target_content_hash) is not str
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
+            ):
+                raise MemorySchemaError(
+                    "candidate facet assignment typed Registry content hash must identify an exact immutable revision"
+                )
+            if (
+                target_type,
+                target_id,
+                target_content_hash,
+            ) not in typed_record_digests:
+                raise MemorySchemaError(
+                    "candidate facet assignment typed Registry content hash does not resolve to the exact target revision"
+                )
+
+        if incoming is None:
+            return
+
+        try:
             if incoming_kind == "entity":
                 validate_entity_record(incoming)
                 validate_entity_revision(existing, incoming)
@@ -2464,7 +2749,7 @@ class MemoryStore:
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin", extra_path
             ):
                 raise ValueError("additional objects are restricted to content-addressed memory chunks")
-            if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
+            if type(extra_payload) is not bytes or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
                 raise ValueError("artifact chunks must be non-empty bounded byte strings")
             chunk_namespace = (
                 "interactions"
@@ -2724,7 +3009,7 @@ class MemoryStore:
                 extra_path,
             ):
                 raise ValueError("additional objects are restricted to content-addressed memory chunks")
-            if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
+            if type(extra_payload) is not bytes or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
                 raise ValueError("artifact chunks must be non-empty bounded byte strings")
             chunk_namespace = (
                 "interactions"
@@ -2783,7 +3068,7 @@ class MemoryStore:
                         if chunk is None:
                             chunk = read_exact(head, expected_path)
                         if (
-                            not isinstance(chunk, bytes)
+                            type(chunk) is not bytes
                             or len(chunk) != part["byte_size"]
                             or content_digest(chunk) != part["sha256"]
                         ):
@@ -2831,7 +3116,7 @@ class MemoryStore:
                     if chunk is None:
                         chunk = read_exact(head, expected_path)
                     if (
-                        not isinstance(chunk, bytes)
+                        type(chunk) is not bytes
                         or len(chunk) != part["byte_size"]
                         or content_digest(chunk) != part["sha256"]
                     ):
@@ -3008,7 +3293,7 @@ class MemoryStore:
                     else:
                         tail_event_bytes = read_exact(head, event_record_path(event_sha))
                         if (
-                            not isinstance(tail_event_bytes, bytes)
+                            type(tail_event_bytes) is not bytes
                             or content_digest(tail_event_bytes) != event_sha
                         ):
                             raise MemoryStoreError("current event ledger references a missing or corrupt tail event")
@@ -3123,7 +3408,7 @@ class MemoryStore:
             if prior_event_sha is not None:
                 prior_event_bytes = read_exact(head, event_record_path(prior_event_sha))
                 if (
-                    not isinstance(prior_event_bytes, bytes)
+                    type(prior_event_bytes) is not bytes
                     or content_digest(prior_event_bytes) != prior_event_sha
                 ):
                     raise MemoryStoreError("idempotent event record is missing or corrupt")
@@ -3468,25 +3753,28 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
-        """Append an interaction or artifact to the candidate EventLedger v3 atomically.
+        """Append one supported record to the candidate EventLedger v3 atomically.
 
-        This explicit opt-in path is separate from the authoritative v1 Store
-        and candidate v2 writer. Populated v2 EventLedger roots are never
-        migrated or reinterpreted.
+        Knowledge, Interaction, Computation Artifact and FacetAssignment writes
+        share the candidate V3 catalogue, EventLedger and lineage commit. This
+        explicit opt-in path is separate from the authoritative v1 Store and
+        candidate v2 writer. Populated v2 EventLedger roots are never migrated
+        or reinterpreted.
         """
         from .event_ledger_v3_store import append_record_v3
 
-        return append_record_v3(
-            self,
-            record,
-            record_kind=record_kind,
-            event_id=event_id,
-            actor_type=actor_type,
-            actor_id=actor_id,
-            created_at=created_at,
-            target_type=target_type,
-            additional_objects=additional_objects,
-        )
+        with self._candidate_v3_read_budget():
+            return append_record_v3(
+                self,
+                record,
+                record_kind=record_kind,
+                event_id=event_id,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                created_at=created_at,
+                target_type=target_type,
+                additional_objects=additional_objects,
+            )
 
     def append_interaction_record_v3(
         self,

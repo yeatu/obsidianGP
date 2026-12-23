@@ -1,4 +1,5 @@
 import pytest
+import sys
 
 from sfra_memory.canonical import (
     MAX_CANONICAL_JSON_DEPTH,
@@ -8,6 +9,28 @@ from sfra_memory.canonical import (
     content_digest,
     logical_record_id,
 )
+
+
+def test_canonical_json_large_integer_encoding_ignores_runtime_digit_limit() -> None:
+    previous_digit_limit = sys.get_int_max_str_digits()
+    try:
+        # A lower process-wide setting must not override canonical's stable
+        # byte-format contract for values within the repository limit.
+        sys.set_int_max_str_digits(640)
+        digits = "9" * 4300
+        value = 0
+        for offset in range(0, len(digits), 9):
+            chunk = digits[offset:offset + 9]
+            value = value * (10 ** len(chunk)) + int(chunk)
+
+        assert canonical_json_bytes({"value": value}) == (
+            b'{"value":' + digits.encode("ascii") + b"}"
+        )
+        assert canonical_json_bytes({"value": -value}) == (
+            b'{"value":-' + digits.encode("ascii") + b"}"
+        )
+    finally:
+        sys.set_int_max_str_digits(previous_digit_limit)
 
 
 def test_canonical_json_is_key_order_independent():
