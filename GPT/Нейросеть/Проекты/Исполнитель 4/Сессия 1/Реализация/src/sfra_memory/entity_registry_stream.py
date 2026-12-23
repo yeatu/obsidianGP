@@ -43,6 +43,42 @@ class _RelationRef:
     position: int
 
 
+def _validate_facet_assignment_registry_target(
+    target: Any,
+    audit: "EntityRegistryStreamAudit",
+) -> None:
+    """Require typed Entity/Relation assignment targets to exist earlier in the stream.
+
+    Only builtin dictionaries and exact builtin string keys/values are accepted
+    at this trust boundary. Non-Registry target types remain governed by their
+    event-time taxonomy and are not looked up in the Entity Registry.
+    """
+    if type(target) is not dict:
+        raise EventLedgerStreamAuditError("facet-assignment target must be a builtin object")
+
+    target_values: dict[str, Any] = {}
+    seen: set[str] = set()
+    for key, value in dict.items(target):
+        if not isinstance(key, str):
+            continue
+        if str.__eq__(key, "target_type") is True or str.__eq__(key, "target_id") is True:
+            if type(key) is not str:
+                raise EventLedgerStreamAuditError("facet-assignment target keys must be builtin strings")
+            if key in seen:
+                raise EventLedgerStreamAuditError("facet-assignment target contains duplicate identity keys")
+            seen.add(key)
+            target_values[key] = value
+
+    target_type = target_values.get("target_type")
+    target_id = target_values.get("target_id")
+    if type(target_type) is not str or type(target_id) is not str or not target_id:
+        raise EventLedgerStreamAuditError("facet-assignment target identity is malformed")
+    if target_type == "entity" and not audit.contains_entity(target_id):
+        raise EventLedgerStreamAuditError("entity target is missing from prior Entity Registry events")
+    if target_type == "relation" and not audit.contains_relation(target_id):
+        raise EventLedgerStreamAuditError("relation target is missing from prior Entity Registry events")
+
+
 class EntityRegistryStreamAudit:
     """Collect bounded identity descriptors and validate final registry lineage.
 
