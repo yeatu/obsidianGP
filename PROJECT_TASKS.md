@@ -34,7 +34,7 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 | E2 lexical benchmark | [#51245872427](https://github.com/yeatu/obsidianGP/actions/runs/51245872427) | QUEUED |
 | Read-only pilot workflow | [#51245872374](https://github.com/yeatu/obsidianGP/actions/runs/51245872374) | QUEUED; actual PR-event source job is expected SKIPPED |
 
-No exact-head pass is established. The prior ten-check batches on #2034 `584b108...` and pre-restack #2041 `8371ed...` are historical and do not transfer. Independent approval on exact #2041 HEAD remains outstanding.
+Synthetic gold benchmark [51245872468](https://github.com/yeatu/obsidianGP/actions/runs/51245872468) is SUCCESS on this SHA; the remaining nine checks are queued/pending. Full exact-head acceptance is not established. The prior ten-check batches on #2034 `584b108...` and pre-restack #2041 `8371ed...` are historical and do not transfer. Independent approval on exact #2041 HEAD remains outstanding.
 
 ### Release gates
 
