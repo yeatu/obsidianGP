@@ -3004,18 +3004,6 @@ def _enable_v3_typed_registry_targets(port) -> str:
     return taxonomy_sha
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        pytest.param("actor_id", "x" * MAX_BLOB_BYTES, id="actor-ascii-limit"),
-        pytest.param("actor_id", "é" * (MAX_BLOB_BYTES // 2), id="actor-utf8-limit"),
-        pytest.param("actor_id", chr(1) * (MAX_BLOB_BYTES // 6), id="actor-json-escape-limit"),
-        pytest.param("actor_id", chr(0xD800), id="actor-unpaired-surrogate"),
-        pytest.param("target_type", "x" * MAX_BLOB_BYTES, id="target-ascii-limit"),
-        pytest.param("target_type", chr(1) * (MAX_BLOB_BYTES // 6), id="target-json-escape-limit"),
-        pytest.param("created_at", "2" * MAX_BLOB_BYTES, id="timestamp-ascii-limit"),
-    ],
-)
 def test_v3_event_text_fields_share_one_serialized_blob_budget_before_branch_reads() -> None:
     port = _candidate_port()
     branch_head_calls = []
@@ -3047,6 +3035,18 @@ def test_v3_event_text_fields_share_one_serialized_blob_budget_before_branch_rea
     assert port.commits == 0
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("actor_id", "x" * MAX_BLOB_BYTES, id="actor-ascii-limit"),
+        pytest.param("actor_id", "é" * (MAX_BLOB_BYTES // 2), id="actor-utf8-limit"),
+        pytest.param("actor_id", chr(1) * (MAX_BLOB_BYTES // 6), id="actor-json-escape-limit"),
+        pytest.param("actor_id", chr(0xD800), id="actor-unpaired-surrogate"),
+        pytest.param("target_type", "x" * MAX_BLOB_BYTES, id="target-ascii-limit"),
+        pytest.param("target_type", chr(1) * (MAX_BLOB_BYTES // 6), id="target-json-escape-limit"),
+        pytest.param("created_at", "2" * MAX_BLOB_BYTES, id="timestamp-ascii-limit"),
+    ],
+)
 def test_v3_event_text_fields_are_bounded_before_record_or_branch_reads(
     field: str,
     value: str,
