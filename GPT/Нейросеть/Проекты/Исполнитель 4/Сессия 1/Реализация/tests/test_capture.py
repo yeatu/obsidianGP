@@ -2611,3 +2611,136 @@ def test_write_to_inbox_removes_request_and_payload_when_payload_directory_is_de
     assert not (inbox / "payloads" / payload_name).exists()
     assert not (held_directory / payload_name).exists()
 
+
+
+@pytest.mark.parametrize("mutation_target", ["batch", "pair"])
+def test_preview_artifact_batch_rejects_later_item_replacement_during_earlier_preview(
+    mutation_target: str,
+) -> None:
+    from collections.abc import Mapping
+
+    payload = b"synthetic batch payload"
+
+    def make_request(request_id: str) -> dict[str, object]:
+        return build_computation_artifact_request(
+            request_id=request_id,
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1.0.0"},
+            payload_bytes=payload,
+            media_type="application/octet-stream",
+        )
+
+    original_second = (make_request("batch-second-original"), payload)
+    replacement_second = (make_request("batch-second-replacement"), payload)
+    mutable_pair = list(original_second)
+    batch: list[object] = [
+        None,
+        mutable_pair if mutation_target == "pair" else original_second,
+    ]
+
+    class MutatingRequest(Mapping):
+        def __init__(self, data):
+            self.data = data
+            self.mutated = False
+
+        def __iter__(self):
+            return iter(self.data)
+
+        def __len__(self):
+            return len(self.data)
+
+        def __getitem__(self, key):
+            if not self.mutated:
+                self.mutated = True
+                if mutation_target == "batch":
+                    batch[1] = replacement_second
+                else:
+                    mutable_pair[0] = replacement_second[0]
+            return self.data[key]
+
+    first = (
+        MutatingRequest(make_request("batch-first")),
+        payload,
+    )
+    batch[0] = first
+
+    with pytest.raises(
+        CaptureError,
+        match="artifact batch (item )?changed during preview",
+    ):
+        preview_computation_artifact_batch(batch)
+
+
+def test_preview_artifact_batch_snapshots_pairs_during_custom_sequence_iteration() -> None:
+    from collections.abc import Sequence
+
+    payload = b"synthetic sequence batch payload"
+
+    def make_request(request_id: str) -> dict[str, object]:
+        return build_computation_artifact_request(
+            request_id=request_id,
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1.0.0"},
+            payload_bytes=payload,
+            media_type="application/octet-stream",
+        )
+
+    first_pair = [make_request("sequence-first-original"), payload]
+    second_pair = (make_request("sequence-second"), payload)
+
+    class MutatingSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("custom Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, index):
+            if index == 0:
+                return first_pair
+            if index == 1:
+                return second_pair
+            raise IndexError
+
+        def __iter__(self):
+            yield first_pair
+            first_pair[0] = make_request("sequence-first-replacement")
+            yield second_pair
+
+    with pytest.raises(
+        CaptureError,
+        match="artifact batch item changed during preview",
+    ):
+        preview_computation_artifact_batch(MutatingSequence())
+
+
+def test_bounded_capture_json_caps_post_copy_mapping_revalidation_work() -> None:
+    from collections.abc import Mapping
+
+    earlier: dict[str, object] = {"already_read": "before"}
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "nested"
+
+        def __len__(self):
+            raise AssertionError("custom Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            earlier.update(
+                {f"extra-{index}": "value" for index in range(4096)}
+            )
+            return "value"
+
+    supplied = {
+        "a_previously_copied": earlier,
+        "z_later_callback": Mutator(),
+    }
+    with pytest.raises(
+        CaptureError,
+        match="cannot be snapshotted as bounded JSON",
+    ):
+        capture_module._snapshot_json_mapping(
+            supplied,
+            label="capture mapping growth regression",
+        )
+
