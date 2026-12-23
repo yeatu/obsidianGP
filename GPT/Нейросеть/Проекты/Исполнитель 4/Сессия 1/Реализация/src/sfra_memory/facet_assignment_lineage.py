@@ -422,13 +422,25 @@ class FacetAssignmentLineageIndex:
             GitTreeRequestBudget,
         )
 
-        if type(network_backed) is not bool:
+        try:
+            network_marker = getattr(port, "network_backed", False)
+            alternate_network_marker = getattr(port, "is_network_backed", False)
+            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        except Exception:
+            raise FacetAssignmentLineageError(
+                "lineage reader capability markers could not be inspected safely"
+            ) from None
+        if (
+            type(network_backed) is not bool
+            or type(network_marker) is not bool
+            or type(alternate_network_marker) is not bool
+        ):
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
         network_backed = (
             network_backed
             or isinstance(port, GitHubGitDataPort)
-            or getattr(port, "network_backed", False) is True
-            or getattr(port, "is_network_backed", False) is True
+            or network_marker
+            or alternate_network_marker
         )
         if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise FacetAssignmentLineageError("lineage reader Tree GET budget is invalid")
@@ -447,7 +459,7 @@ class FacetAssignmentLineageIndex:
         if network_backed and (
             tree_get_budget is None
             or request_budget is None
-            or not callable(getattr(port, "read_file_streaming_with_budget", None))
+            or not callable(budgeted_reader)
         ):
             raise FacetAssignmentLineageError(
                 "network-backed facet-assignment lineage requires an invocation Tree GET budget "
@@ -645,7 +657,7 @@ class FacetAssignmentLineageIndex:
                     if callable(streaming_reader)
                     else port.read_file(self.commit_sha, path)
                 )
-        if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
             raise FacetAssignmentLineageError("lineage reference object is missing or corrupt")
         return FacetAssignmentLineageReference.from_bytes(raw)
 
