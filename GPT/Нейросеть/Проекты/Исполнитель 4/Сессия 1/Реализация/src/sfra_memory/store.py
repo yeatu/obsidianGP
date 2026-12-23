@@ -321,8 +321,8 @@ def _copy_bounded_additional_objects(
     )
     total_bytes = 0
     for path, chunk in copied.items():
-        if type(chunk) is not bytes:
-            continue
+        if not isinstance(chunk, bytes):
+            raise ValueError(oversized_chunk_message)
         chunk_size = bytes.__len__(chunk)
         if chunk_size > MAX_BLOB_BYTES:
             raise ValueError(oversized_chunk_message)
@@ -330,7 +330,8 @@ def _copy_bounded_additional_objects(
             raise ValueError("additional objects exceed the configured total payload size limit")
         total_bytes += chunk_size
         # The builtin descriptor bypasses caller-defined __bytes__, __len__,
-        # __bool__, __iter__ and __getitem__ implementations.
+        # __bool__, __iter__ and __getitem__ implementations and returns a
+        # detached exact builtin bytes object even for hostile subclasses.
         copied[path] = bytes.__bytes__(chunk)
     return copied
 
