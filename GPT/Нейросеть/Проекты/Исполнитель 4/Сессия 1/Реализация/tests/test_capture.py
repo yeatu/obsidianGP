@@ -633,6 +633,39 @@ def test_reference_helpers_normalize_custom_sequence_iteration_errors(
             _node_refs(BrokenSequence())
 
 
+@pytest.mark.parametrize("failure_phase", ["iter", "next", "getitem"])
+def test_source_binding_normalizes_custom_mapping_access_errors(
+    failure_phase: str,
+) -> None:
+    from collections.abc import Mapping
+
+    fields = _source_binding()
+
+    class BrokenMapping(Mapping):
+        def __len__(self):
+            return len(fields)
+
+        def __iter__(self):
+            if failure_phase == "iter":
+                raise RuntimeError("caller mapping iterator setup failed")
+
+            def keys():
+                yield "repository"
+                if failure_phase == "next":
+                    raise RuntimeError("caller mapping iterator failed during traversal")
+                yield from tuple(fields)[1:]
+
+            return keys()
+
+        def __getitem__(self, key):
+            if failure_phase == "getitem":
+                raise RuntimeError("caller mapping lookup failed")
+            return fields[key]
+
+    with pytest.raises(CaptureError, match="source_binding fields cannot be read safely"):
+        capture_module._source_binding(BrokenMapping())
+
+
 def test_node_reference_text_fields_have_explicit_bounds() -> None:
     import sfra_memory.capture as capture_module
 
