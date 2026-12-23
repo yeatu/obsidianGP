@@ -8,13 +8,13 @@
 
 # SFRA — оперативная панель проекта
 
-## Current release override — 2026-12-23 (verified after 04:42 UTC)
+## Current release override — 2026-12-23 (verified after 05:04 UTC)
 
 This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow is the controlling **P0**. V3 Memory Store/Reader/Auditor remains **P1**, V1 remains authoritative, and Gateway implementation is explicitly excluded.
 
 ### Single P0 integration candidate
 
-- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft P0 candidate at exact HEAD `f6cd730e1df9e23140aa1c68d2f9b4e0d74c4396`, based directly on current main `8926aa4e0a1122bb84b094559b42d80cc2622501`: 23 ahead / 0 behind, exactly 21 changed paths.
+- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft P0 candidate at exact HEAD `f6cd730e1df9e23140aa1c68d2f9b4e0d74c4396`, based directly on current main `8926aa4e0a1122bb84b094559b42d80cc2622501`: 24 ahead / 0 behind, exactly 21 changed paths.
 - #2041 integrates E2 canonical relative POSIX paths, B1 context/task-marker filtering, W1 Search → Read response/provenance checks, and production/synthetic Issue isolation from #1640. The older #2034 candidate is superseded by this main-aligned restack and is not a second merge target.
 - The current `f6cd730` report allowlist removes per-case source paths, Node IDs, query strings, excluded/prior-visible paths, source-derived semantic text and topic-bearing labels from JSON and Step Summary. It retains neutral case IDs (`case-01` … `case-08`), non-identifying outcomes, counts, byte sizes and composite source-identity SHA-256 while exact path/Node-ID/hash checks remain in-memory. A sentinel regression verifies that a private source-topic label is absent from both JSON and rendered summaries.
 - P0 source/worker workflow paths remain synthetic/read-only in PR events. No manual real-source pilot, live Issue, source Vault write, production worker activation or canary is claimed.
