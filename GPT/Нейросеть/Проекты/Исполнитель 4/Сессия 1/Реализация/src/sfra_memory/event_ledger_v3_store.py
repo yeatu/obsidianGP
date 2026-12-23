@@ -1091,6 +1091,7 @@ def append_record_v3(
                     expected_target={
                         "target_type": knowledge_kind,
                         "target_id": target_id,
+                        "content_hash": object_sha,
                     },
                 )
 
