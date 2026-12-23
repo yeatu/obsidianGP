@@ -1886,12 +1886,21 @@ def test_require_expected_search_content_verifies_same_node_in_e2_b1_and_w1() ->
     )
 
     assert result == {
-        "heading_path": [heading],
+        "heading_depth": 1,
         "task_bullet_count": 2,
-        "subheadings": ["7.1. Alpha", "7.2. Beta"],
+        "required_subheading_count": 2,
         "exact_task_bullets_verified": True,
-        "content_terms": ["first task", "second task"],
+        "verified_content_term_count": 2,
     }
+    emitted_summary = repr(result)
+    for source_value in (
+        heading,
+        "7.1. Alpha",
+        "7.2. Beta",
+        "first task",
+        "second task",
+    ):
+        assert source_value not in emitted_summary
 
 
 @pytest.mark.parametrize(
@@ -3618,3 +3627,35 @@ def test_fenced_code_closes_with_list_and_blockquote_in_either_order(
     assert "visible semantic evidence" in visible
     assert heading_inventory(raw_text) == {"Visible heading"}
     assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
+
+def test_full_corpus_preflight_summary_emits_aggregates_not_source_paths() -> None:
+    summarize = _RUNNER_NAMESPACE["summarize_full_corpus_preflight"]
+    private_source_path = "ГП/Внутренние заметки/Не публиковать.md"
+    summary = summarize(
+        {
+            "documents": 12,
+            "nodes": 480,
+            "base_address_duplicate_count": 3,
+            "disambiguated_node_count": 3,
+            "colliding_documents": [private_source_path],
+            "colliding_document_count": 1,
+            "colliding_documents_truncated": False,
+            "colliding_documents_sha256": "sha256:" + "a" * 64,
+        },
+        {"unique_node_ids": 480},
+    )
+
+    assert summary == {
+        "markdown_documents": 12,
+        "structural_nodes": 480,
+        "base_address_duplicate_count": 3,
+        "disambiguated_node_count": 3,
+        "unresolved_collision_count": 0,
+        "final_unique_node_ids": 480,
+        "colliding_document_count": 1,
+        "colliding_documents_truncated": False,
+        "colliding_documents_sha256": "sha256:" + "a" * 64,
+    }
+    assert private_source_path not in repr(summary)
+    assert "colliding_documents" not in summary
+
