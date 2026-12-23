@@ -1081,6 +1081,9 @@ def test_pipeline_rejects_hostile_scalar_subclasses_before_caller_hooks(tmp_path
         def replace(self, *_args, **_kwargs):
             raise AssertionError("caller-controlled replace must not run")
 
+        def __hash__(self):
+            raise AssertionError("caller-controlled hash must not run")
+
     def build(**overrides):
         arguments = {
             "e1_state_dir": tmp_path / "missing-e1",
