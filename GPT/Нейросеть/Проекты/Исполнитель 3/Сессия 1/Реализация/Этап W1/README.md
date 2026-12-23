@@ -36,6 +36,38 @@ No manual 10-requests/day cap was set for the initial monitored pilot. Expected 
 The approved scope remains: `issues.opened` only; owner-authored `[SFRA]` Issues; worker permissions `contents: read` and `issues: write`; source `yeatu/obsidianGP@main:ГП/` pinned to exact event `GITHUB_SHA`; bounded status/content comments only on the originating Issue; no source writes, persistent index, artifacts, cache, PAT, OIDC or provider.
 
 
+## Submit a supported SearchVault request
+
+Create a new Issue in `yeatu/obsidianGP` with a title beginning `[SFRA]`, for example:
+
+```text
+[SFRA] Поиск актуальных задач и статусов
+```
+
+Paste this JSON as the complete Issue body. Generate a **new UUIDv4** for every new Issue/request; the value below is an example and must not be reused:
+
+```json
+{
+  "protocol_version": "sfra.issue.v1",
+  "request_id": "8f0d7b4e-6a25-4c93-8a11-26bd6bdf14a1",
+  "operation": "search_vault",
+  "payload": {
+    "query": "Какие актуальные задачи проекта указаны в заметках ГП и каков их текущий статус?",
+    "budget_tokens": 1200
+  }
+}
+```
+
+Do not add fields to the envelope or payload, edit the Issue after opening it, or reuse a request ID. The worker re-reads the originating Issue and checks its body against the first-seen digest before it calls the application.
+
+Read the bot-authored terminal response on that **same Issue**:
+- `COMPLETED`: inspect the bounded `SFRA source content v1` block and its source SHA, canonical paths, headings, Node IDs and content hashes. The separate status summary is content-free; source excerpts appear only in the dedicated content block.
+- `REJECTED` or `FAILED`: preserve the Issue and all comments. Read the fixed safe status/diagnostic code and Actions run link; do not edit the body or delete markers. For a fresh attempt, create a linked new `[SFRA]` Issue with a new UUIDv4 and unchanged intent.
+- `STARTED` with no terminal marker: first confirm that the original Actions run was interrupted in a retryable way, then use **Re-run failed jobs** on that run. Keep the original Issue body and first-seen digest unchanged.
+- Queue rejection/cancellation before `STARTED`: preserve the old Issue and create a linked new request with a fresh UUIDv4. Do not treat cancellation as an application result.
+
+This describes the request contract, not a statement that production is currently enabled. Follow [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md); a successful synthetic test or PR-event harness is not real-source or production acceptance.
+
 ## Implemented
 
 - Fail-closed issues.opened gate: exact repository (yeatu/obsidianGP), owner-authored Issue, matching webhook sender, non-PR Issue and [SFRA] title prefix.
