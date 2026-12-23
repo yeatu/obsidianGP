@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -55,6 +56,21 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise MemoryWriteRequestError(_DUPLICATE_KEY_ERROR)
         result[key] = value
     return result
+
+
+def _reject_non_finite_json_constant(token: str) -> None:
+    raise MemoryWriteRequestError(
+        f"JSON input contains a non-standard numeric constant: {token}"
+    )
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise MemoryWriteRequestError(
+            "JSON input contains a non-finite floating-point number"
+        )
+    return value
 
 
 def _scan_sensitive_value(value: Any) -> None:
@@ -329,15 +345,21 @@ def _read_regular_file(
     assert root_descriptor is not None
     parent_descriptor = -1
     file_descriptor = -1
-    parent_signature: tuple[int, int, int, int, int, int] | None = None
+    parent_chain_signatures: list[
+        tuple[str, tuple[int, int, int, int, int, int]]
+    ] = []
     try:
         _verify_pinned_root(root, root_descriptor)
         root_signature = _stat_signature(os.fstat(root_descriptor))
         if expected_root_signature is not None and root_signature != expected_root_signature:
             raise MemoryWriteRequestError("inbox root changed during the operation")
         parent_descriptor = os.dup(root_descriptor)
-        for directory_name in parts[:-1]:
-            if parent_descriptors is not None and directory_name in parent_descriptors:
+        for directory_index, directory_name in enumerate(parts[:-1]):
+            if (
+                directory_index == 0
+                and parent_descriptors is not None
+                and directory_name in parent_descriptors
+            ):
                 child_descriptor = os.dup(parent_descriptors[directory_name])
                 try:
                     opened_directory = os.fstat(child_descriptor)
@@ -362,16 +384,23 @@ def _read_regular_file(
                         raise MemoryWriteRequestError(
                             "pinned inbox input directory changed or is unsafe"
                         )
-                    parent_signature = expected_parent
+                    parent_chain_signatures.append(
+                        (directory_name, _stat_signature(opened_directory))
+                    )
                 except Exception:
                     os.close(child_descriptor)
                     raise
             else:
-                child_descriptor = os.open(
-                    directory_name,
-                    _directory_flags(),
-                    dir_fd=parent_descriptor,
-                )
+                try:
+                    child_descriptor = os.open(
+                        directory_name,
+                        _directory_flags(),
+                        dir_fd=parent_descriptor,
+                    )
+                except OSError:
+                    raise MemoryWriteRequestError(
+                        "inbox input directory changed or is unsafe"
+                    ) from None
                 try:
                     opened_directory = os.fstat(child_descriptor)
                     named_directory = os.stat(
@@ -383,13 +412,15 @@ def _read_regular_file(
                         not stat.S_ISDIR(opened_directory.st_mode)
                         or not stat.S_ISDIR(named_directory.st_mode)
                         or stat.S_ISLNK(named_directory.st_mode)
-                        or (opened_directory.st_dev, opened_directory.st_ino)
-                        != (named_directory.st_dev, named_directory.st_ino)
+                        or _stat_signature(opened_directory)
+                        != _stat_signature(named_directory)
                     ):
                         raise MemoryWriteRequestError(
                             "inbox input directory changed or is unsafe"
                         )
-                    parent_signature = _stat_signature(opened_directory)
+                    parent_chain_signatures.append(
+                        (directory_name, _stat_signature(opened_directory))
+                    )
                 except Exception:
                     os.close(child_descriptor)
                     raise
@@ -457,22 +488,48 @@ def _read_regular_file(
         ):
             raise MemoryWriteRequestError("inbox input changed while it was being read")
 
-        if parent_signature is not None:
-            opened_parent_after = os.fstat(parent_descriptor)
-            named_parent_after = os.stat(
-                parts[0],
-                dir_fd=root_descriptor,
-                follow_symlinks=False,
-            )
-            if (
-                _stat_signature(opened_parent_after) != parent_signature
-                or _stat_signature(named_parent_after) != parent_signature
-                or not stat.S_ISDIR(named_parent_after.st_mode)
-                or stat.S_ISLNK(named_parent_after.st_mode)
-            ):
-                raise MemoryWriteRequestError(
-                    "inbox input directory changed while the file was being read"
-                )
+        # Re-open every intermediate directory from the pinned root after
+        # reading. Keeping only the final parent FD is not enough: an ancestor
+        # can be renamed and replaced while the file descriptor remains valid.
+        verification_parent = os.dup(root_descriptor)
+        try:
+            for directory_name, expected_signature in parent_chain_signatures:
+                child_descriptor = -1
+                try:
+                    child_descriptor = os.open(
+                        directory_name,
+                        _directory_flags(),
+                        dir_fd=verification_parent,
+                    )
+                    opened_directory = os.fstat(child_descriptor)
+                    named_directory = os.stat(
+                        directory_name,
+                        dir_fd=verification_parent,
+                        follow_symlinks=False,
+                    )
+                    if (
+                        not stat.S_ISDIR(opened_directory.st_mode)
+                        or not stat.S_ISDIR(named_directory.st_mode)
+                        or stat.S_ISLNK(named_directory.st_mode)
+                        or _stat_signature(opened_directory) != expected_signature
+                        or _stat_signature(named_directory) != expected_signature
+                    ):
+                        raise MemoryWriteRequestError(
+                            "inbox input directory changed while the file was being read"
+                        )
+                    previous_parent = verification_parent
+                    verification_parent = child_descriptor
+                    child_descriptor = -1
+                    os.close(previous_parent)
+                finally:
+                    if child_descriptor >= 0:
+                        os.close(child_descriptor)
+        except OSError:
+            raise MemoryWriteRequestError(
+                "inbox input directory changed while the file was being read"
+            ) from None
+        finally:
+            os.close(verification_parent)
         if _stat_signature(os.fstat(root_descriptor)) != root_signature:
             raise MemoryWriteRequestError("inbox root changed while the file was being read")
         _verify_pinned_root(root, root_descriptor)
@@ -499,7 +556,14 @@ def _schema() -> dict[str, Any]:
     try:
         value = json.loads(schema_path.read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(value)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        SchemaError,
+        RecursionError,
+        ValueError,
+    ):
         raise MemoryWriteRequestError("write request schema is missing or invalid") from None
     if not isinstance(value, dict):
         raise MemoryWriteRequestError("write request schema must be an object")
@@ -507,10 +571,16 @@ def _schema() -> dict[str, Any]:
 
 
 def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes:
+        raise MemoryWriteRequestError(
+            f"{label} is not exact built-in bytes"
+        )
     try:
         value = json.loads(
             raw.decode("utf-8", errors="strict"),
             object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=_reject_non_finite_json_constant,
+            parse_float=_parse_finite_json_float,
         )
     except MemoryWriteRequestError:
         raise
@@ -549,6 +619,10 @@ def _load_payload(
         parent_descriptors=parent_descriptors,
         parent_signatures=parent_signatures,
     )
+    if type(payload) is not bytes:
+        raise MemoryWriteRequestError(
+            "payload file is not exact built-in bytes"
+        )
     _scan_sensitive_bytes(payload)
     if len(payload) != payload_ref.get("byte_size"):
         raise MemoryWriteRequestError("payload byte size does not match the request manifest")
@@ -754,6 +828,8 @@ def _process_write_request_pinned(
                 entries = json.loads(
                     payload.decode("utf-8", errors="strict"),
                     object_pairs_hook=_reject_duplicate_pairs,
+                    parse_constant=_reject_non_finite_json_constant,
+                    parse_float=_parse_finite_json_float,
                 )
             except MemoryWriteRequestError:
                 raise
