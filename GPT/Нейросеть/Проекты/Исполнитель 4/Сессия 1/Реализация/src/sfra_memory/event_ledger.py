@@ -402,7 +402,7 @@ class EventLedgerIndexPair:
                 expected_path_config=(
                     EVENT_LEDGER_NODE_PATH_PREFIX,
                     True,
-                    ordered._read_tree_get_budget is not None,
+                    ordered._read_path_streaming,
                 ),
             )
         except CatalogueIndexError:
@@ -419,6 +419,10 @@ class EventLedgerIndexPair:
         self.payload_chunks = payload_chunks
         self.commit_sha = commit_sha
         self.root_sha = root_sha
+        # Capture the declared read mode independently of its budget shape:
+        # trusted local adapters may use streaming reads without a GitHub API
+        # budget, while network-backed adapters require the linked pair.
+        self._read_path_streaming = ordered._read_path_streaming
 
     def _validate_snapshot_binding(self) -> None:
         trees = (self.ordered, self.event_ids, self.event_digests, self.payload_chunks)
@@ -432,7 +436,7 @@ class EventLedgerIndexPair:
                 expected_path_config=(
                     EVENT_LEDGER_NODE_PATH_PREFIX,
                     True,
-                    self.ordered._read_tree_get_budget is not None,
+                    self._read_path_streaming,
                 ),
             )
         except CatalogueIndexError:
@@ -2093,9 +2097,16 @@ def audit_event_ledger_stream(
     network_backed = is_network_backed_gitdata_port(port)
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
-    api_request_budget = GitHubGetRequestBudget(
-        max_api_gets,
-        purpose="EventLedger audit",
+    # Only network-backed adapters consume a GitHub REST budget. Local
+    # immutable adapters still receive bounded Tree traversal accounting, but
+    # must not be handed an unlinked API budget or charged for non-HTTP reads.
+    api_request_budget = (
+        GitHubGetRequestBudget(
+            max_api_gets,
+            purpose="EventLedger audit",
+        )
+        if network_backed
+        else None
     )
     bootstrap_tree_get_budget = GitTreeRequestBudget(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
