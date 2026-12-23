@@ -711,7 +711,7 @@ def test_semantic_acceptance_rejects_missing_or_truncated_projection(
     complete = "#### 7.1. One\n- first\n- second\n"
     candidate = SimpleNamespace(
         node_id="node-1",
-        source_path="Хогвартс/Устройство Хогвартса.md",
+        source_path="Хоггвартс/Устройство Хогвартса.md",
         heading_path=(heading,),
         raw_text=complete,
         content_hash="sha256:" + "a" * 64,
