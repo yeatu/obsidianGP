@@ -324,7 +324,7 @@ def test_v3_writer_revalidates_mutated_pair_snapshot_before_direct_reads():
 
     with pytest.raises(
         EventLedgerV3WriterError,
-        match="not bound to one exact built-in EventLedger snapshot",
+        match="EventLedger pair shadows a built-in method or property",
     ):
         writer.location_descriptor_sha256(
             "interactions",
