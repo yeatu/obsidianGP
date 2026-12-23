@@ -2302,3 +2302,98 @@ def test_bounded_capture_json_accounts_for_json_escaping_before_encoding(
             maximum_bytes=24,
         )
 
+
+
+def test_e2_retrieval_report_is_bounded_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized E2 report must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    report = {
+        "runtime": "one-shot-memory",
+        "integrity": {"ok": True},
+        "search": {"results": []},
+        "large_extension": "x" * 128,
+    }
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        build_e2_retrieval_result_request(
+            request_id="bounded-e2-report",
+            search_report=report,
+            source_binding=_source_binding(),
+            producer_version="1.0",
+        )
+
+
+def test_b1_context_pack_is_bounded_before_producer_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+    validator_calls: list[object] = []
+
+    def validator(value):
+        validator_calls.append(value)
+
+    context_pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "Included": [],
+        "Deferred": [],
+        "Known": [],
+        "large_extension": "x" * 128,
+    }
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        build_b1_context_pack_request(
+            request_id="bounded-b1-pack",
+            context_pack=context_pack,
+            source_binding=_source_binding(),
+            producer_version="1.0",
+            validate_context_pack=validator,
+        )
+
+    assert validator_calls == []
+
+
+def test_capture_mapping_preflights_multibyte_key_before_value_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 16)
+
+    class UntrustedMapping(Mapping):
+        def __init__(self) -> None:
+            self.lookups = 0
+
+        def __iter__(self):
+            yield "é" * 7
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            raise AssertionError("oversized UTF-8 key must fail before value lookup")
+
+    supplied = UntrustedMapping()
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module._snapshot_json_mapping(supplied, label="synthetic mapping")
+
+    assert supplied.lookups == 0
+
+
+def test_digest_refs_preflight_oversized_values_before_regex_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 64)
+
+    class UnexpectedRegex:
+        def fullmatch(self, value):
+            raise AssertionError("oversized reference must be rejected before regex validation")
+
+    monkeypatch.setattr(capture_module, "_SHA256_RE", UnexpectedRegex())
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        _digest_refs(["x" * 128], "interaction_refs")
+
