@@ -720,6 +720,204 @@ def test_write_request_file_read_is_capped_after_size_preflight(tmp_path, monkey
     assert max(requested_bytes) <= 64 * 1024
     assert store.calls == []
 
+def test_write_request_json_parser_rejects_hostile_bytes_before_bool_len_or_decode() -> None:
+    from sfra_memory.write_request import _parse_json_object
+
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile write-request bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile write-request bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile write-request bytes decode executed")
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="exact built-in bytes",
+    ):
+        _parse_json_object(HostileBytes(b"{}"), "hostile write request")
+
+
+
+
+
+def test_write_request_payload_loader_rejects_hostile_bytes_before_scan_or_hash(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled payload __class__ must not be read")
+
+        def __bool__(self):
+            raise AssertionError("hostile payload __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile payload __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile payload decode executed")
+
+    hostile = HostileBytes(b"synthetic payload")
+    monkeypatch.setattr(
+        write_request_module,
+        "_read_regular_file",
+        lambda *_args, **_kwargs: hostile,
+    )
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="exact built-in bytes",
+    ):
+        write_request_module._load_payload(
+            {
+                "path": "payloads/" + "a" * 64 + ".bin",
+                "byte_size": len(b"synthetic payload"),
+                "sha256": "sha256:" + "b" * 64,
+            },
+            tmp_path,
+        )
+
+
+
+
+
+
+def test_write_request_schema_loader_normalizes_deep_json_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.write_request as request_module
+
+    class DeepSchemaResource:
+        def with_name(self, _name: str):
+            return self
+
+        def __truediv__(self, _name: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return "[" * 1_500 + "0" + "]" * 1_500
+
+    monkeypatch.setattr(
+        request_module,
+        "Path",
+        lambda _path: DeepSchemaResource(),
+    )
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="write request schema is missing or invalid",
+    ):
+        request_module._schema()
+
+
+def test_write_request_schema_loader_normalizes_recursive_schema_walker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.write_request as request_module
+
+    class SchemaResource:
+        def with_name(self, _name: str):
+            return self
+
+        def __truediv__(self, _name: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return '{"type":"object"}'
+
+    def fail_check_schema(_schema: object) -> None:
+        raise RecursionError("synthetic write-request schema recursion overflow")
+
+    monkeypatch.setattr(
+        request_module,
+        "Path",
+        lambda _path: SchemaResource(),
+    )
+    monkeypatch.setattr(
+        request_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="write request schema is missing or invalid",
+    ):
+        request_module._schema()
+
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_write_request_parser_rejects_non_finite_json_numbers(raw: bytes) -> None:
+    from sfra_memory.write_request import _parse_json_object
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="JSON input contains",
+    ):
+        _parse_json_object(raw, "synthetic request")
+
+
+def test_interaction_transcript_parser_rejects_non_finite_json_numbers(tmp_path) -> None:
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "interaction-nonfinite-number-1",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {
+            "format": "sfra.interaction-record.v1",
+            "schema_version": 1,
+            "created_at": "2026-12-09T12:00:00Z",
+            "entries": [],
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    payload = b'[{"entry_id":"turn-1","content":NaN}]'
+    digest = content_digest(payload)
+    payload_path = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_path.parent.mkdir()
+    payload_path.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    store = FakeStore()
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="JSON input contains a non-standard numeric constant",
+    ):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert store.calls == []
+
 
 def test_write_request_reader_rejects_external_hard_link_before_read_or_dispatch(
     tmp_path,
@@ -880,4 +1078,3 @@ def test_write_request_reader_detects_hard_link_added_during_payload_read(
     assert linked is True
     assert outside.samefile(payload_path)
     assert store.calls == []
-
