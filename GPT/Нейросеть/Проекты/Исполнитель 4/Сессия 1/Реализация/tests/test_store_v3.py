@@ -8,6 +8,7 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexError,
+    EventLedgerStreamAuditError,
     _strict_json_object,
     _validated_event_record,
     event_id_key,
@@ -1447,8 +1448,19 @@ def test_v3_payload_preparation_allows_exact_indexed_flat_chunk_reuse():
 
     from sfra_memory.event_ledger_v3_store import _prepare_payload
 
-    prepared = _prepare_payload(SimpleNamespace(port=ExactReadPort()), HEAD_1, IndexedWriter(),
-                                "interaction_record", record, None)
+    read_port = ExactReadPort()
+    store = SimpleNamespace(
+        port=read_port,
+        _read_exact_candidate_file=read_port.read_file_streaming,
+    )
+    prepared = _prepare_payload(
+        store,
+        HEAD_1,
+        IndexedWriter(),
+        "interaction_record",
+        record,
+        None,
+    )
 
     assert prepared.manifest is not None
     assert prepared.has_decisions is False
