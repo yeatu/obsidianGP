@@ -405,9 +405,10 @@ class EventLedgerIndexPair:
                     ordered._read_tree_get_budget is not None,
                 ),
             )
-        except CatalogueIndexError:
+        except CatalogueIndexError as exc:
             raise EventLedgerIndexError(
-                "event-ledger indexes are not pinned to one exact shared memory snapshot"
+                "event-ledger indexes are not pinned to one exact shared memory snapshot: "
+                f"{exc}"
             ) from None
         if root_sha is not None and (
             not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha)
@@ -435,9 +436,10 @@ class EventLedgerIndexPair:
                     self.ordered._read_tree_get_budget is not None,
                 ),
             )
-        except CatalogueIndexError:
+        except CatalogueIndexError as exc:
             raise EventLedgerIndexError(
-                "event-ledger indexes are not pinned to one exact shared memory snapshot"
+                "event-ledger indexes are not pinned to one exact shared memory snapshot: "
+                f"{exc}"
             ) from None
 
     @classmethod
@@ -2071,9 +2073,12 @@ def audit_event_ledger_stream(
     network_backed = is_network_backed_gitdata_port(port)
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
+    # Local immutable adapters may expose the budget-aware reader so their
+    # B+ trees receive a linked Tree/API pair too. Nested Tree scopes consume
+    # this parent; production network capability checks remain unchanged.
     api_request_budget = (
         GitHubGetRequestBudget(max_api_gets, purpose="EventLedger audit")
-        if network_backed
+        if network_backed or callable(budgeted_exact_read)
         else None
     )
     bootstrap_tree_get_budget = GitTreeRequestBudget(
@@ -2255,12 +2260,16 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "v3 EventLedger auditing requires read_file_streaming_with_budget()"
         )
-    # Every network-backed payload version reuses the invocation budget already
-    # charged for HEAD/root bootstrap. V3 additionally applies the descriptor
-    # namespace child; local synthetic v2 adapters retain their legacy path reads.
+    # Every budget-aware adapter reuses the invocation budget already charged
+    # for HEAD/root bootstrap. V3 additionally applies the descriptor namespace
+    # child; only local v2 adapters with legacy unbudgeted reads stay path-only.
     payload_tree_get_budget = (
         bootstrap_tree_get_budget
-        if payload_root_contract.schema_version == 3 or network_backed
+        if (
+            payload_root_contract.schema_version == 3
+            or network_backed
+            or callable(budgeted_exact_read)
+        )
         else None
     )
     # Exact-path descriptor resolution and manifest-part reads are separate
@@ -2538,7 +2547,11 @@ def audit_event_ledger_stream(
                 port,
                 commit_sha,
                 lineage_root_bytes,
-                tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
+                tree_get_budget=(
+                    bootstrap_tree_get_budget
+                    if network_backed or callable(budgeted_exact_read)
+                    else None
+                ),
                 request_budget=api_request_budget,
                 network_backed=network_backed,
             )
