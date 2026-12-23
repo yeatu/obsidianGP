@@ -385,13 +385,13 @@ The E2 canonical relative POSIX source-path validator is included in the canonic
 
 
 
-## P0 release status — 23 December 2026 (05:15 UTC)
+## P0 release status — 23 December 2026
 
 The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The canonical code integration is one PR, not a collection of parallel merge targets.
 
 ### Canonical P0 candidate
 
-[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft candidate at exact HEAD `68d6579cfde25a5c14d0e677e2d95b4a69a7ae7a`, based directly on current `main` `41d3aa64ee83672a5f4200ade560ab23a9a55a5d`: **25 commits ahead / 0 behind**, exactly 21 changed paths. The only post-`f6cd730` change is the documentation ancestry merged from #1455; the 21 P0 code/test paths are unchanged. The current head includes the read-only pilot report-redaction correction in `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
+[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical **Ready for review** candidate at exact HEAD `68d6579cfde25a5c14d0e677e2d95b4a69a7ae7a`, with recorded PR base main `41d3aa64ee83672a5f4200ade560ab23a9a55a5d`: **25 commits ahead / 1 behind** documentation-baseline main `8722e1cf32c73b2883a41ab904c5bfa0ec364edd`, exactly 21 changed paths. The sole behind commit is docs-only #2042; it changes no P0 runtime/test path. The earlier post-`f6cd730` restack incorporated docs PR #1455, and the 21 P0 code/test paths remain unchanged. The current head includes the read-only pilot report-redaction correction in `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
 
 The 21 paths combine:
 - W1 semantic SearchVault → B1 Context Pack → W1 bounded response acceptance;
@@ -438,7 +438,7 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 - All nine product suites above passed on the same exact SHA. The pilot wrapper proves only the isolated PR harness; its `real-materials-pilot` job is SKIPPED and is not source acceptance.
 - Neutral case IDs (`case-01` … `case-08`) remain in the retained report; preserve the in-memory identity comparisons during independent review.
 - An independent review of the exact integrated code/workflow/source/response boundary remains required.
-- A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. It must read only `ГП/`, use `contents: read`, produce identical independent source-path/Node-ID/Content-Hash inventories and perform no Issue/comment write or source mutation.
+- A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. The currently verified source-snapshot candidate is main commit `8722e1cf32c73b2883a41ab904c5bfa0ec364edd`; the diff from the recorded code-PR base `41d3aa...` contains only documentation files, so `ГП/` was unchanged at this baseline. Re-verify `8722e1c...` remains reachable from main and `ГП/` is unchanged immediately before dispatch. The pilot must read only `ГП/`, use `contents: read`, produce identical independent source-path/Node-ID/Content-Hash inventories and perform no Issue/comment write or source mutation.
 - Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention are **UNVERIFIED**. Do not infer settings from workflow YAML or old comments.
 - Dry-run, clean rebuild/recovery rehearsal, three-outcome monitored canary, stop conditions and verified rollback must be recorded before release.
 
