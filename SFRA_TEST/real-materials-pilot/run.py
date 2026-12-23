@@ -901,11 +901,22 @@ def require_prior_unfiltered_non_task_hit(
 
 
 def _retrieval_candidate_projection_items(items):
-    """Exclude required dependency/parent context from retrieval-only filters."""
-    return [
-        item for item in items
-        if _projection_item_value(item, "inclusion_reason") == "retrieval_candidate"
-    ]
+    """Validate inclusion reasons, then exclude required context from retrieval-only filters."""
+    retrieval_items = []
+    allowed_reasons = {
+        "retrieval_candidate",
+        "required_dependency",
+        "required_parent_context",
+    }
+    for item in items:
+        inclusion_reason = _projection_item_value(item, "inclusion_reason")
+        if type(inclusion_reason) is not str or inclusion_reason not in allowed_reasons:
+            raise PilotFailure(
+                "W1 projection item has an unsupported inclusion reason"
+            )
+        if inclusion_reason == "retrieval_candidate":
+            retrieval_items.append(item)
+    return retrieval_items
 
 
 def _search_diagnostic_details(search_result, code):
