@@ -200,7 +200,7 @@ def _check_unicode(
         serialized_bytes += amount
 
     def charge_string(value: str, path: str) -> None:
-        remaining = MAX_CANONICAL_JSON_BYTES - serialized_bytes
+        remaining = byte_limit - serialized_bytes
         charge_bytes(_canonical_json_string_size(value, path, remaining))
 
     while pending:
@@ -329,7 +329,7 @@ def _check_unicode(
             )
             if int.__lt__(current, 0):
                 decimal_upper_bound += 1
-            remaining = MAX_CANONICAL_JSON_BYTES - serialized_bytes
+            remaining = byte_limit - serialized_bytes
             if decimal_upper_bound > remaining + 1:
                 raise CanonicalizationError(
                     "value exceeds the configured canonical JSON byte limit"
