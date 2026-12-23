@@ -7,6 +7,7 @@ import pytest
 from sfra_memory.capture import build_computation_artifact_request
 from sfra_memory.capture_pipeline import (
     CaptureError,
+    build_capture_from_producers,
     stage_capture_bundle,
     submit_capture_bundle,
 )
@@ -28,6 +29,56 @@ def _artifact(request_id: str, component: str, kind: str, payload: bytes):
         created_at="2026-12-09T18:30:00Z",
     )
     return request, payload
+
+
+def test_pipeline_timestamp_rejects_str_subclasses_before_custom_hooks() -> None:
+    from sfra_memory import capture_pipeline
+
+    class HostileTimestamp(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined replace must not run")
+
+    with pytest.raises(CaptureError, match="bounded ISO 8601"):
+        capture_pipeline._created_at(HostileTimestamp("2026-12-20T12:00:00Z"))
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("query", None, "query must be non-empty"),
+        ("source_commit_sha", None, "source_commit_sha must be a 40-character Git SHA"),
+        ("request_prefix", None, "request_prefix is invalid"),
+    ],
+)
+def test_producer_entry_rejects_str_subclasses_before_string_hooks(
+    tmp_path,
+    field,
+    value,
+    message,
+) -> None:
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def strip(self):
+            raise AssertionError("caller-defined strip must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+    arguments = {
+        "e1_state_dir": tmp_path / "state",
+        "e2_source_database": tmp_path / "source.sqlite",
+        "query": "bounded query",
+        "source_commit_sha": "a" * 40,
+        "request_prefix": "capture",
+    }
+    arguments[field] = HostileString("hostile-value")
+    with pytest.raises(CaptureError, match=message):
+        build_capture_from_producers(**arguments)
 
 
 def test_stage_and_submit_are_separate_local_append_only_steps(tmp_path):
@@ -96,3 +147,181 @@ def test_submit_preflights_conflicting_request_ids_without_partial_append(tmp_pa
         submit_capture_bundle(bundle, inbox)
 
     assert not (inbox / "requests" / "bundle-conflict-a.json").exists()
+
+
+
+def test_capture_pipeline_rejects_overlong_timestamp_before_source_path_checks(tmp_path):
+    with pytest.raises(CaptureError, match="bounded ISO 8601"):
+        build_capture_from_producers(
+            e1_state_dir=tmp_path / "missing-e1-state",
+            e2_source_database=tmp_path / "missing-e2.sqlite3",
+            query="synthetic query",
+            source_commit_sha="a" * 40,
+            request_prefix="capture-prefix",
+            created_at="2026-12-20T00:00:00." + "1" * 80 + "Z",
+        )
+
+
+
+def test_stage_rejects_mismatched_preview_before_creating_output_directory(tmp_path):
+    artifacts = [
+        _artifact("bundle-preview-check", "E2", "retrieval_result", b'{"fixture":"preview"}'),
+    ]
+    supplied_preview = {
+        "format": "sfra.memory.capture-preview-batch.v1",
+        "artifact_count": 1,
+        "total_payload_bytes": 1,
+        "artifact_kind_counts": {"retrieval_result": 1},
+        "batch_sha256": "sha256:" + "0" * 64,
+        "artifacts": [],
+        "write_performed": False,
+        "inbox_modified": False,
+        "network_accessed": False,
+    }
+    output = tmp_path / "must-not-exist"
+    with pytest.raises(CaptureError, match="does not match"):
+        stage_capture_bundle(output, artifacts, preview=supplied_preview)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
+
+
+def test_stage_rejects_incomplete_preview_before_creating_output_directory(tmp_path):
+    artifacts = [
+        _artifact("bundle-preview-incomplete", "E2", "retrieval_result", b'{"fixture":"preview"}'),
+    ]
+    output = tmp_path / "must-not-exist"
+    with pytest.raises(CaptureError, match="does not match|canonical JSON"):
+        stage_capture_bundle(
+            output,
+            artifacts,
+            preview={"format": "sfra.memory.capture-preview-batch.v1"},
+        )
+    assert not output.exists()
+    assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
+
+
+
+def test_submit_rejects_oversized_existing_request_before_read_or_append(tmp_path):
+    artifacts = [
+        _artifact("bundle-oversized-request", "E2", "retrieval_result", b'{"fixture":"safe"}'),
+    ]
+    bundle = tmp_path / "bundle"
+    stage_capture_bundle(bundle, artifacts)
+    inbox = tmp_path / "inbox"
+    requests = inbox / "requests"
+    requests.mkdir(parents=True)
+    (requests / "bundle-oversized-request.json").write_bytes(
+        b"x" * (512 * 1024 + 1)
+    )
+
+    with pytest.raises(CaptureError, match="unreadable or oversized request"):
+        submit_capture_bundle(bundle, inbox)
+
+    assert not list((inbox / "payloads").glob("*.bin"))
+
+
+def test_submit_rejects_oversized_existing_payload_before_append(tmp_path):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifacts = [
+        _artifact("bundle-oversized-payload", "E2", "retrieval_result", b'{"fixture":"safe"}'),
+    ]
+    bundle = tmp_path / "bundle"
+    stage_capture_bundle(bundle, artifacts)
+    request = artifacts[0][0]
+    digest = request["payload_ref"]["sha256"].split(":", 1)[1]
+    inbox = tmp_path / "inbox"
+    payloads = inbox / "payloads"
+    payloads.mkdir(parents=True)
+    oversized_payload = payloads / f"{digest}.bin"
+    with oversized_payload.open("wb") as handle:
+        handle.truncate(capture_pipeline.MAX_PAYLOAD_BYTES + 1)
+
+    with pytest.raises(CaptureError, match="unreadable or oversized content-addressed payload"):
+        submit_capture_bundle(bundle, inbox)
+
+    assert not (inbox / "requests" / "bundle-oversized-payload.json").exists()
+
+
+def test_stage_rejects_unbounded_preview_mapping_before_creating_output_directory(tmp_path):
+    from collections.abc import Mapping
+
+    artifacts = [
+        _artifact("bundle-unbounded-preview", "E2", "retrieval_result", b'{"fixture":"preview"}'),
+    ]
+
+    class UnboundedPreview(Mapping):
+        def __getitem__(self, key):
+            if key == "format":
+                return "sfra.memory.capture-preview-batch.v1"
+            raise KeyError(key)
+
+        def __iter__(self):
+            yield "format"
+            index = 0
+            while True:
+                yield f"unexpected-{index}"
+                index += 1
+
+        def __len__(self):
+            return 1
+
+    output = tmp_path / "must-not-exist"
+    with pytest.raises(CaptureError, match="bounded batch preview"):
+        stage_capture_bundle(output, artifacts, preview=UnboundedPreview())
+    assert not output.exists()
+    assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
+
+
+def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifacts = [
+        _artifact("aggregate-bundle-a", "E1", "other", b"a" * 9),
+        _artifact("aggregate-bundle-b", "E2", "other", b"b" * 8),
+    ]
+    bundle = tmp_path / "aggregate-bundle"
+    stage_capture_bundle(bundle, artifacts)
+
+    monkeypatch.setattr(capture_pipeline, "MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 16)
+    original_reader = capture_pipeline._read_regular_file
+    payload_read_limits = []
+
+    def recording_reader(path, root, *, max_bytes):
+        if path.suffix == ".bin":
+            payload_read_limits.append(max_bytes)
+        return original_reader(path, root, max_bytes=max_bytes)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(CaptureError, match="aggregate payload byte limit"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    # First payload uses the full per-file allowance. Before the second body
+    # read, only seven bytes remain, so the 8-byte file is rejected by fstat.
+    assert payload_read_limits == [16, 7]
+
+
+
+def test_bundle_loader_accepts_exact_aggregate_payload_limit(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifacts = [
+        _artifact("aggregate-bundle-boundary-a", "E1", "other", b"a" * 8),
+        _artifact("aggregate-bundle-boundary-b", "E2", "other", b"b" * 8),
+    ]
+    bundle = tmp_path / "aggregate-bundle-boundary"
+    stage_capture_bundle(bundle, artifacts)
+
+    monkeypatch.setattr(capture_pipeline, "MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 16)
+    loaded, preview = capture_pipeline._load_capture_bundle(bundle)
+
+    assert len(loaded) == 2
+    assert sum(len(payload) for _request, payload in loaded) == 16
+    assert preview["total_payload_bytes"] == 16
+

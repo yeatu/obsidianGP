@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 from .canonical import canonical_json_bytes, content_digest
 from .capture import (
     CaptureError,
+    MAX_CAPTURE_BATCH_PAYLOAD_BYTES,
     _check_no_symlink_components,
     _write_new_file,
     build_b1_context_pack_request,
@@ -25,6 +26,9 @@ from .capture import (
     build_e2_index_snapshot_request,
     build_e2_retrieval_result_request,
     preview_computation_artifact_batch,
+    _snapshot_artifact_batch,
+    _snapshot_mapping_fields,
+    _BATCH_PREVIEW_FIELDS,
     write_computation_artifact_to_inbox,
 )
 from .write_request import (
@@ -43,8 +47,9 @@ _MANIFEST_FORMAT = "sfra.memory.capture-preview-manifest.v1"
 def _created_at(value: str | None) -> str:
     if value is None:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    if not isinstance(value, str):
-        raise CaptureError("created_at must be an ISO 8601 string")
+    # Reject subclasses before measuring or invoking caller-overridden methods.
+    if type(value) is not str or str.__len__(value) > 64:
+        raise CaptureError("created_at must be a bounded ISO 8601 string")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
@@ -73,11 +78,11 @@ def build_capture_from_producers(
     deletes that temporary directory before returning, and never writes to an
     inbox or contacts GitHub.
     """
-    if not isinstance(query, str) or not query.strip():
+    if type(query) is not str or not query.strip():
         raise CaptureError("query must be non-empty")
-    if not isinstance(source_commit_sha, str) or not _HEX_COMMIT_RE.fullmatch(source_commit_sha):
+    if type(source_commit_sha) is not str or not _HEX_COMMIT_RE.fullmatch(source_commit_sha):
         raise CaptureError("source_commit_sha must be a 40-character Git SHA")
-    if not isinstance(request_prefix, str) or not _REQUEST_PREFIX_RE.fullmatch(request_prefix):
+    if type(request_prefix) is not str or not _REQUEST_PREFIX_RE.fullmatch(request_prefix):
         raise CaptureError("request_prefix is invalid")
     if type(budget_tokens) is not int or not 1 <= budget_tokens <= 1_000_000:
         raise CaptureError("budget_tokens must be between 1 and 1000000")
@@ -129,8 +134,13 @@ def build_capture_from_producers(
             raise CaptureError("E2 one-shot search did not pass its integrity check")
         if not e2_snapshot_path.is_file():
             raise CaptureError("E2 did not produce its requested temporary index snapshot")
-        e2_snapshot_bytes = e2_snapshot_path.read_bytes()
-        if not e2_snapshot_bytes or len(e2_snapshot_bytes) > MAX_PAYLOAD_BYTES:
+        try:
+            e2_snapshot_bytes = _read_regular_file(
+                e2_snapshot_path, Path(temporary), max_bytes=MAX_PAYLOAD_BYTES
+            )
+        except MemoryWriteRequestError:
+            raise CaptureError("E2 snapshot could not be read safely or exceeds the configured payload limit") from None
+        if not e2_snapshot_bytes:
             raise CaptureError("E2 snapshot size is outside the configured payload limit")
 
         e2_version = package_version("sfra-search")
@@ -225,10 +235,27 @@ def stage_capture_bundle(
     preview: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Atomically stage validated requests, payloads and a manifest to a new directory."""
-    if preview is None:
-        preview = preview_computation_artifact_batch(artifacts)
-    if not isinstance(preview, Mapping) or preview.get("format") != "sfra.memory.capture-preview-batch.v1":
-        raise CaptureError("a valid batch preview report is required")
+    artifacts = _snapshot_artifact_batch(artifacts)
+    computed_preview = preview_computation_artifact_batch(artifacts)
+    if preview is not None:
+        try:
+            preview_snapshot = _snapshot_mapping_fields(
+                preview,
+                allowed_fields=_BATCH_PREVIEW_FIELDS,
+                required_fields=_BATCH_PREVIEW_FIELDS,
+                label="batch preview",
+            )
+        except CaptureError:
+            raise CaptureError("supplied batch preview does not match the bounded batch preview contract") from None
+        if preview_snapshot.get("format") != "sfra.memory.capture-preview-batch.v1":
+            raise CaptureError("a valid batch preview report is required")
+        try:
+            supplied_preview_bytes = canonical_json_bytes(preview_snapshot)
+        except (TypeError, ValueError, UnicodeError, RecursionError):
+            raise CaptureError("supplied batch preview is not canonical JSON") from None
+        if supplied_preview_bytes != canonical_json_bytes(computed_preview):
+            raise CaptureError("supplied batch preview does not match the validated artifacts")
+    preview = computed_preview
     root = Path(bundle_root).expanduser()
     _check_no_symlink_components(root)
     if root.exists() or root.is_symlink():
@@ -297,6 +324,7 @@ def _load_capture_bundle(
         raise CaptureError("capture bundle manifest does not match the v1 contract")
 
     artifacts: list[tuple[dict[str, Any], bytes]] = []
+    total_payload_bytes = 0
     for item in manifest["artifacts"]:
         if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
             raise CaptureError("capture bundle manifest entry is malformed")
@@ -313,10 +341,24 @@ def _load_capture_bundle(
         request_raw = _read_regular_file(
             root / item["request_file"], root, max_bytes=MAX_REQUEST_BYTES
         )
-        payload = _read_regular_file(
-            root / item["payload_file"], root, max_bytes=MAX_PAYLOAD_BYTES
-        )
+        remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
+        if remaining_payload_bytes <= 0:
+            raise CaptureError(
+                "capture bundle exceeds the aggregate payload byte limit of "
+                f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
+            )
+        try:
+            payload = _read_regular_file(
+                root / item["payload_file"],
+                root,
+                max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+            )
+        except MemoryWriteRequestError:
+            raise CaptureError(
+                "capture bundle payload is unreadable, oversized or exceeds the aggregate payload byte limit"
+            ) from None
         request = _parse_json_object(request_raw, "write request")
+        total_payload_bytes += len(payload)
         artifacts.append((request, payload))
     preview = preview_computation_artifact_batch(artifacts)
     return artifacts, preview
@@ -354,16 +396,33 @@ def submit_capture_bundle(
         payload_path = payloads_dir / f"{digest}.bin"
         expected_request = canonical_json_bytes(request) + b"\n"
         if request_path.exists() or request_path.is_symlink():
-            if request_path.is_symlink() or not request_path.is_file() or request_path.read_bytes() != expected_request:
+            try:
+                existing_request = _read_regular_file(
+                    request_path, root, max_bytes=MAX_REQUEST_BYTES
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError("local inbox contains an unreadable or oversized request file") from None
+            if existing_request != expected_request:
                 raise CaptureError("local inbox contains a conflicting request ID")
-            if not payload_path.is_file() or payload_path.is_symlink() or payload_path.read_bytes() != payload:
+            try:
+                existing_payload = _read_regular_file(
+                    payload_path, root, max_bytes=MAX_PAYLOAD_BYTES
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError("local inbox replay is missing or has unreadable payload bytes") from None
+            if existing_payload != payload:
                 raise CaptureError("local inbox replay is missing its exact payload bytes")
             replays += 1
         else:
-            if payload_path.exists() and (
-                payload_path.is_symlink() or not payload_path.is_file() or payload_path.read_bytes() != payload
-            ):
-                raise CaptureError("local inbox contains a conflicting content-addressed payload")
+            if payload_path.exists() or payload_path.is_symlink():
+                try:
+                    existing_payload = _read_regular_file(
+                        payload_path, root, max_bytes=MAX_PAYLOAD_BYTES
+                    )
+                except MemoryWriteRequestError:
+                    raise CaptureError("local inbox contains an unreadable or oversized content-addressed payload") from None
+                if existing_payload != payload:
+                    raise CaptureError("local inbox contains a conflicting content-addressed payload")
             pending.append((dict(request), payload))
 
     for request, payload in pending:
