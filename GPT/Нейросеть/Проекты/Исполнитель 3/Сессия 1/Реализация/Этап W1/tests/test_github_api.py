@@ -69,6 +69,187 @@ def test_comment_body_accepts_exact_60_kib_utf8_limit_and_rejects_overflow(monke
     assert len(calls) == 1
 
 
+def test_issue_number_rejects_unbounded_integer_before_rest_request():
+    instance = client()
+    calls = []
+    instance._request = lambda *args, **kwargs: calls.append(args)
+    huge_issue_number = 1 << (63 * 10_000)
+
+    with pytest.raises(ValueError, match="signed 64-bit range"):
+        instance.get_issue(huge_issue_number)
+    with pytest.raises(ValueError, match="signed 64-bit range"):
+        instance.list_comments(huge_issue_number)
+    with pytest.raises(ValueError, match="signed 64-bit range"):
+        instance.create_comment(huge_issue_number, "bounded comment")
+
+    assert calls == []
+
+
+def test_issue_number_accepts_signed_64bit_upper_bound(monkeypatch):
+    instance = client()
+    calls = []
+    maximum = (1 << 63) - 1
+
+    def fake_request(method, path, payload=None):
+        calls.append((method, path, payload))
+        if method == "POST":
+            return None
+        if path.endswith("/comments?per_page=100&page=1"):
+            return []
+        return {}
+
+    monkeypatch.setattr(instance, "_request", fake_request)
+
+    assert instance.get_issue(maximum) == {}
+    assert instance.list_comments(maximum) == []
+    instance.create_comment(maximum, "bounded comment")
+
+    assert [method for method, _path, _payload in calls] == ["GET", "GET", "POST"]
+    assert all(f"/issues/{maximum}" in path for _method, path, _payload in calls)
+
+
+@pytest.mark.parametrize("issue_number", [True, 0, -1, "9/labels"])
+def test_issue_number_is_rejected_before_rest_request(issue_number):
+    instance = client()
+    calls = []
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: calls.append(args))
+        with pytest.raises(ValueError, match="positive built-in integer"):
+            instance.get_issue(issue_number)
+        with pytest.raises(ValueError, match="positive built-in integer"):
+            instance.list_comments(issue_number)
+        with pytest.raises(ValueError, match="positive built-in integer"):
+            instance.create_comment(issue_number, "bounded comment")
+        assert calls == []
+    finally:
+        monkeypatch.undo()
+
+
+def test_oversized_comment_str_subclass_is_rejected_before_custom_hooks(monkeypatch):
+    instance = client()
+    calls = []
+
+    class HostileComment(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def encode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined encode must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: calls.append(args))
+    body = HostileComment("x" * (github_api.MAX_COMMENT_BODY_BYTES + 1))
+
+    with pytest.raises(ValueError, match="60 KiB"):
+        instance.create_comment(9, body)
+
+    assert calls == []
+
+
+def test_bounded_comment_str_subclass_uses_builtin_encoding_and_detaches(monkeypatch):
+    instance = client()
+    calls = []
+
+    class HostileComment(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def encode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined encode must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: calls.append(args))
+    instance.create_comment(9, HostileComment("bounded comment"))
+
+    assert len(calls) == 1
+    assert type(calls[0][2]["body"]) is str
+    assert calls[0][2]["body"] == "bounded comment"
+
+
+def test_comment_utf8_byte_limit_is_checked_after_bounded_character_preflight(monkeypatch):
+    instance = client()
+    calls = []
+    monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: calls.append(args))
+    body = "я" * (github_api.MAX_COMMENT_BODY_BYTES // 2 + 1)
+
+    with pytest.raises(ValueError, match="60 KiB"):
+        instance.create_comment(9, body)
+
+    assert calls == []
+
+
+def test_comment_body_rejects_unpaired_surrogates_before_rest_request(monkeypatch):
+    instance = client()
+    calls = []
+    monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: calls.append(args))
+
+    with pytest.raises(ValueError, match="UTF-8"):
+        instance.create_comment(9, "unpaired-\ud800")
+
+    assert calls == []
+
+
+def test_rest_client_rejects_string_subclasses_for_connection_identity():
+    class HostileText(str):
+        def __eq__(self, other):
+            raise AssertionError("caller-defined equality must not run")
+
+        def rstrip(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined rstrip must not run")
+
+    with pytest.raises(ValueError, match="token"):
+        GitHubREST(token=HostileText("token"), repository="yeatu/obsidianGP")
+    with pytest.raises(ValueError, match="allowlisted"):
+        GitHubREST(token="token", repository=HostileText("yeatu/obsidianGP"))
+    with pytest.raises(ValueError, match="endpoint"):
+        GitHubREST(
+            token="token",
+            repository="yeatu/obsidianGP",
+            api_url=HostileText("https://api.github.com"),
+        )
+
+
+def test_rest_client_rejects_integer_subclasses_before_url_formatting(monkeypatch):
+    class HostileIssueNumber(int):
+        def __format__(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined issue-number formatting must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined issue-number stringification must not run")
+
+    instance = client()
+    calls = []
+    monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: calls.append(args))
+    with pytest.raises(ValueError, match="positive built-in integer"):
+        instance.get_issue(HostileIssueNumber(9))
+    with pytest.raises(ValueError, match="positive built-in integer"):
+        instance.list_comments(HostileIssueNumber(9))
+    with pytest.raises(ValueError, match="positive built-in integer"):
+        instance.create_comment(HostileIssueNumber(9), "bounded")
+    assert calls == []
+
+
+def test_comment_body_rejects_spoofed_class_before_string_operations(monkeypatch):
+    class HostileObject:
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not run")
+
+    instance = client()
+    calls = []
+    monkeypatch.setattr(instance, "_request", lambda *args, **kwargs: calls.append(args))
+
+    with pytest.raises(ValueError, match="comment body must be text"):
+        instance.create_comment(9, HostileObject())
+
+    assert calls == []
+
+
 class FakeComments:
     def __init__(self):
         self.comments = []
