@@ -265,10 +265,15 @@ def test_v3_writer_normalizes_catalogue_index_insert_errors(monkeypatch: pytest.
         FLAT_SHA256_V1,
     )
 
-    def fail_insert(_key: str, _value: str) -> bool:
-        raise CatalogueIndexError("synthetic B+ tree insertion failure")
+    tree_type = type(writer._pair.payload_chunks)
+    original_insert = tree_type.insert
 
-    monkeypatch.setattr(writer._pair.payload_chunks, "insert", fail_insert)
+    def fail_insert(tree, _key: str, _value: str) -> bool:
+        if tree is writer._pair.payload_chunks:
+            raise CatalogueIndexError("synthetic B+ tree insertion failure")
+        return original_insert(tree, _key, _value)
+
+    monkeypatch.setattr(tree_type, "insert", fail_insert)
     with pytest.raises(
         EventLedgerV3WriterError,
         match=r"v3 payload location index append failed: synthetic B\+ tree insertion failure",
@@ -285,10 +290,15 @@ def test_v3_writer_normalizes_catalogue_preflight_lookup_error(monkeypatch: pyte
     writer = EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
     item = location_ref("interactions", "sha256:" + "a" * 64, FLAT_SHA256_V1)
 
-    def fail_get(_key: str) -> str | None:
-        raise CatalogueIndexError("synthetic payload-map preflight read failure")
+    tree_type = type(writer._pair.payload_chunks)
+    original_get = tree_type.get
 
-    monkeypatch.setattr(writer._pair.payload_chunks, "get", fail_get)
+    def fail_get(tree, _key: str) -> str | None:
+        if tree is writer._pair.payload_chunks:
+            raise CatalogueIndexError("synthetic payload-map preflight read failure")
+        return original_get(tree, _key)
+
+    monkeypatch.setattr(tree_type, "get", fail_get)
     with pytest.raises(EventLedgerV3WriterError, match="payload location index lookup failed"):
         writer.append_event(
             "event-preflight-failure",
@@ -300,10 +310,15 @@ def test_v3_writer_normalizes_catalogue_preflight_lookup_error(monkeypatch: pyte
 def test_v3_writer_normalizes_catalogue_event_id_append_lookup_error(monkeypatch: pytest.MonkeyPatch) -> None:
     writer = EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
 
-    def fail_get(_key: str) -> str | None:
-        raise CatalogueIndexError("synthetic event-ID B+ read failure")
+    tree_type = type(writer._pair.event_ids)
+    original_get = tree_type.get
 
-    monkeypatch.setattr(writer._pair.event_ids, "get", fail_get)
+    def fail_get(tree, _key: str) -> str | None:
+        if tree is writer._pair.event_ids:
+            raise CatalogueIndexError("synthetic event-ID B+ read failure")
+        return original_get(tree, _key)
+
+    monkeypatch.setattr(tree_type, "get", fail_get)
     with pytest.raises(EventLedgerV3WriterError, match="event index append failed"):
         writer.append_event(
             "event-id-read-failure",
@@ -324,17 +339,20 @@ def test_v3_writer_normalizes_catalogue_idempotent_replay_lookup_error(
         chunk_locations=[(item[0], item[1], item[2])],
     )
 
-    original_get = writer._pair.payload_chunks.get
+    tree_type = type(writer._pair.payload_chunks)
+    original_get = tree_type.get
     calls = 0
 
-    def fail_replay_get(key: str) -> str | None:
+    def fail_replay_get(tree, key: str) -> str | None:
         nonlocal calls
-        calls += 1
-        if calls == 1:
-            return original_get(key)
-        raise CatalogueIndexError("synthetic replay B+ read failure")
+        if tree is writer._pair.payload_chunks:
+            calls += 1
+            if calls == 1:
+                return original_get(tree, key)
+            raise CatalogueIndexError("synthetic replay B+ read failure")
+        return original_get(tree, key)
 
-    monkeypatch.setattr(writer._pair.payload_chunks, "get", fail_replay_get)
+    monkeypatch.setattr(tree_type, "get", fail_replay_get)
     with pytest.raises(EventLedgerV3WriterError, match="idempotent payload location lookup failed"):
         writer.append_event(
             event_id,
@@ -348,10 +366,15 @@ def test_v3_writer_normalizes_catalogue_root_serialization_error(
 ) -> None:
     writer = EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
 
-    def fail_root() -> bytes:
-        raise CatalogueIndexError("synthetic root serialization read failure")
+    pair_type = type(writer._pair)
+    original_root = pair_type.root_descriptor
 
-    monkeypatch.setattr(writer._pair, "root_descriptor", fail_root)
+    def fail_root(pair) -> bytes:
+        if pair is writer._pair:
+            raise CatalogueIndexError("synthetic root serialization read failure")
+        return original_root(pair)
+
+    monkeypatch.setattr(pair_type, "root_descriptor", fail_root)
     with pytest.raises(EventLedgerV3WriterError, match="root serialization failed"):
         writer.root_descriptor()
 
@@ -361,10 +384,15 @@ def test_v3_writer_normalizes_catalogue_pending_updates_error(
 ) -> None:
     writer = EventLedgerV3IndexWriter.empty_for_commit(ExactCommitPort(), COMMIT_SHA)
 
-    def fail_updates() -> dict[str, bytes]:
-        raise CatalogueIndexError("synthetic pending node serialization failure")
+    pair_type = type(writer._pair)
+    original_updates = pair_type.pending_updates
 
-    monkeypatch.setattr(writer._pair, "pending_updates", fail_updates)
+    def fail_updates(pair) -> dict[str, bytes]:
+        if pair is writer._pair:
+            raise CatalogueIndexError("synthetic pending node serialization failure")
+        return original_updates(pair)
+
+    monkeypatch.setattr(pair_type, "pending_updates", fail_updates)
     with pytest.raises(EventLedgerV3WriterError, match="pending index updates could not be serialized"):
         writer.pending_updates()
 
