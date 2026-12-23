@@ -420,6 +420,10 @@ class MemoryReader:
         # unbounded history of snapshots.
         self._snapshot_meta: dict[str, tuple[str, int]] = {}
         self._payload_index_cache: dict[tuple[str, str], EventLedgerPayloadChunkIndex] = {}
+        self._interaction_entry_validator_cache: dict[str, Draft202012Validator] = {}
+        self._interaction_record_validator_cache: dict[str, Draft202012Validator] = {}
+        self._computation_artifact_validator_cache: dict[str, Draft202012Validator] = {}
+        self._knowledge_record_validator_cache: dict[str, Draft202012Validator] = {}
 
     def _remember_snapshot(self, head: str, catalogue: Mapping[str, Any]) -> None:
         catalogue_format = catalogue.get("format")
@@ -977,6 +981,96 @@ class MemoryReader:
             raise MemoryReadError(f"{label} is not canonical JSON")
         return value
 
+    def _load_knowledge_record_validator(
+        self,
+        head: str,
+    ) -> Draft202012Validator:
+        """Load the Knowledge record schema from one exact immutable memory commit."""
+        cached = self._knowledge_record_validator_cache.get(head)
+        if cached is not None:
+            return cached
+        schema_path = f"{MEMORY_ROOT}schemas/knowledge-record.schema.json"
+        raw = self._read_exact_file(head, schema_path)
+        if raw is None:
+            raise MemoryReadError("required knowledge record schema is missing")
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryReadError("knowledge record schema is invalid or oversized")
+        schema = self._json_object(raw, "knowledge record schema")
+        try:
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(
+                schema,
+                format_checker=FormatChecker(),
+            )
+        except (SchemaError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "knowledge record schema is missing or invalid at the exact commit"
+            ) from None
+        self._knowledge_record_validator_cache[head] = validator
+        while len(self._knowledge_record_validator_cache) > 8:
+            self._knowledge_record_validator_cache.pop(
+                next(iter(self._knowledge_record_validator_cache))
+            )
+        return validator
+
+    def _validate_knowledge_record_schema(
+        self,
+        head: str,
+        record: Mapping[str, Any],
+    ) -> None:
+        validator = self._load_knowledge_record_validator(head)
+        try:
+            validator.validate(record)
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "v2 knowledge record schema or logical identity is invalid at the exact commit"
+            ) from None
+
+    def _load_computation_artifact_validator(
+        self,
+        head: str,
+    ) -> Draft202012Validator:
+        """Load the artifact record schema from one exact immutable memory commit."""
+        cached = self._computation_artifact_validator_cache.get(head)
+        if cached is not None:
+            return cached
+        schema_path = f"{MEMORY_ROOT}schemas/computation-artifact.schema.json"
+        raw = self._read_exact_file(head, schema_path)
+        if raw is None:
+            raise MemoryReadError("required computation artifact schema is missing")
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryReadError("computation artifact schema is invalid or oversized")
+        schema = self._json_object(raw, "computation artifact schema")
+        try:
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(
+                schema,
+                format_checker=FormatChecker(),
+            )
+        except (SchemaError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "computation artifact schema is missing or invalid at the exact commit"
+            ) from None
+        self._computation_artifact_validator_cache[head] = validator
+        while len(self._computation_artifact_validator_cache) > 8:
+            self._computation_artifact_validator_cache.pop(
+                next(iter(self._computation_artifact_validator_cache))
+            )
+        return validator
+
+    def _validate_computation_artifact_schema(
+        self,
+        head: str,
+        record: Mapping[str, Any],
+    ) -> None:
+        validator = self._load_computation_artifact_validator(head)
+        try:
+            validator.validate(record)
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "v2 computation artifact schema or logical identity is invalid at the exact commit"
+            ) from None
+
     def _candidate_v2_facet_assignments(
         self,
         head: str,
@@ -1336,12 +1430,14 @@ class MemoryReader:
                 self._load_v2_catalogue_object(head, digest, label="v2 knowledge object")
                 if candidate_v2 else self._load_object(head, digest)
             )
-            if candidate_v2 and (
-                type(record.get("schema_version")) is not int
-                or record.get("schema_version") != 1
-                or record.get("record_id") != logical_record_id(record, "record_id")
-            ):
-                raise MemoryReadError("v2 knowledge record schema or logical identity is invalid")
+            if candidate_v2:
+                self._validate_knowledge_record_schema(head, record)
+                if (
+                    type(record.get("schema_version")) is not int
+                    or record.get("schema_version") != 1
+                    or record.get("record_id") != logical_record_id(record, "record_id")
+                ):
+                    raise MemoryReadError("v2 knowledge record schema or logical identity is invalid")
             if record.get("format") != "sfra.knowledge-record.v1":
                 raise MemoryReadError("knowledge catalogue points to a different record type")
             record_id = record.get("record_id")
@@ -2117,11 +2213,13 @@ class MemoryReader:
                 self._load_v2_catalogue_object(head, digest, label="v2 interaction object")
                 if candidate_v2 else self._load_object(head, digest)
             )
-            if candidate_v2 and (
-                type(record.get("schema_version")) is not int
-                or record.get("schema_version") != 1
-            ):
-                raise MemoryReadError("v2 interaction object has an unsupported schema version")
+            if candidate_v2:
+                self._validate_interaction_record_schema(head, record)
+                if (
+                    type(record.get("schema_version")) is not int
+                    or record.get("schema_version") != 1
+                ):
+                    raise MemoryReadError("v2 interaction object has an unsupported schema version")
             if record.get("format") != "sfra.interaction-record.v1":
                 raise MemoryReadError("interaction catalogue points to a different record type")
             interaction_id = record.get("interaction_id")
@@ -2276,6 +2374,81 @@ class MemoryReader:
             "total_matches": len(selected),
         }
     
+    def _load_interaction_entry_validator(
+        self,
+        head: str,
+    ) -> Draft202012Validator:
+        """Load the transcript entry contract from the exact immutable memory commit."""
+        cached = self._interaction_entry_validator_cache.get(head)
+        if cached is not None:
+            return cached
+        raw = self._read_exact_file(
+            head,
+            f"{MEMORY_ROOT}schemas/interaction-record.schema.json",
+        )
+        if raw is None:
+            raise MemoryReadError("required interaction record schema is missing")
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryReadError("interaction record schema is invalid or oversized")
+        schema = self._json_object(raw, "interaction record schema")
+        try:
+            Draft202012Validator.check_schema(schema)
+            entry_schema = (
+                schema.get("properties", {})
+                .get("entries", {})
+                .get("items")
+            )
+            if not isinstance(entry_schema, Mapping):
+                raise ValueError("exact entries.items schema is missing")
+            record_validator = Draft202012Validator(
+                schema,
+                format_checker=FormatChecker(),
+            )
+            entry_validator = record_validator.evolve(schema=entry_schema)
+            self._interaction_record_validator_cache[head] = record_validator
+            self._interaction_entry_validator_cache[head] = entry_validator
+            while len(self._interaction_entry_validator_cache) > 8:
+                evicted_head = next(iter(self._interaction_entry_validator_cache))
+                self._interaction_entry_validator_cache.pop(evicted_head)
+                self._interaction_record_validator_cache.pop(evicted_head, None)
+            return entry_validator
+        except (SchemaError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "interaction record schema has no valid exact entries.items contract"
+            ) from None
+
+    def _validate_interaction_record_schema(
+        self,
+        head: str,
+        record: Mapping[str, Any],
+    ) -> None:
+        # Loading the item validator also creates the full-record validator from
+        # the same exact schema snapshot.
+        self._load_interaction_entry_validator(head)
+        validator = self._interaction_record_validator_cache.get(head)
+        if validator is None:
+            raise MemoryReadError(
+                "interaction record schema has no exact-commit validator"
+            )
+        try:
+            validator.validate(record)
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "v2 interaction record failed its exact-commit schema"
+            ) from None
+
+    @staticmethod
+    def _validate_interaction_entry(
+        validator: Draft202012Validator,
+        entry: Mapping[str, Any],
+    ) -> None:
+        try:
+            validator.validate(entry)
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "interaction transcript entry failed its exact-commit schema"
+            ) from None
+
     def _load_interaction_entries(
         self,
         head: str,
@@ -2284,9 +2457,12 @@ class MemoryReader:
         """Load inline or chunked transcript entries with exact digest verification."""
         entries = record.get("entries", [])
         manifest = record.get("transcript_payload")
+        validator = self._load_interaction_entry_validator(head)
         if manifest is None:
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryReadError("interaction record entries are invalid")
+            for entry in entries:
+                self._validate_interaction_entry(validator, entry)
             return entries
         if entries != []:
             raise MemoryReadError("chunked interaction also contains inline transcript entries")
@@ -2316,6 +2492,8 @@ class MemoryReader:
             raise MemoryReadError(
                 "interaction transcript payload is not canonical JSON entries"
             )
+        for entry in decoded:
+            self._validate_interaction_entry(validator, entry)
         return decoded
 
 
@@ -2328,8 +2506,10 @@ class MemoryReader:
         entries = record.get("entries", [])
         manifest = record.get("transcript_payload")
         decisions: list[dict[str, Any]] = []
+        validator = self._load_interaction_entry_validator(head)
 
         def collect(entry: Mapping[str, Any]) -> None:
+            self._validate_interaction_entry(validator, entry)
             if entry.get("entry_type") == "decision":
                 decisions.append({
                     "entry_id": entry.get("entry_id"),
@@ -2381,11 +2561,13 @@ class MemoryReader:
             )
             if candidate_v2 else self._load_object(head, interaction_sha256)
         )
-        if candidate_v2 and (
-            type(record.get("schema_version")) is not int
-            or record.get("schema_version") != 1
-        ):
-            raise MemoryReadError("v2 interaction object has an unsupported schema version")
+        if candidate_v2:
+            self._validate_interaction_record_schema(head, record)
+            if (
+                type(record.get("schema_version")) is not int
+                or record.get("schema_version") != 1
+            ):
+                raise MemoryReadError("v2 interaction object has an unsupported schema version")
         if record.get("format") != "sfra.interaction-record.v1":
             raise MemoryReadError("interaction transcript reference points to another record type")
         interaction_id = record.get("interaction_id")
@@ -2727,14 +2909,21 @@ class MemoryReader:
                 return False
             if producer_version is not None and producer.get("version") != producer_version:
                 return False
-            if node_id is not None and not any(item.get("node_id") == node_id for item in node_refs):
-                return False
-            if node_content_hash is not None and not any(
-                item.get("content_hash") == node_content_hash for item in node_refs
-            ):
-                return False
-            if node_role is not None and not any(item.get("role") == node_role for item in node_refs):
-                return False
+            if node_id is not None or node_content_hash is not None or node_role is not None:
+                # A node ID, its content hash and role form one provenance
+                # reference. Independent presence checks could combine the ID
+                # from one node with the hash from another and return a false
+                # positive Context Pack / index match.
+                if not any(
+                    (node_id is None or item.get("node_id") == node_id)
+                    and (
+                        node_content_hash is None
+                        or item.get("content_hash") == node_content_hash
+                    )
+                    and (node_role is None or item.get("role") == node_role)
+                    for item in node_refs
+                ):
+                    return False
             if interaction_ref is not None and interaction_ref not in interaction_refs:
                 return False
             return True
@@ -2748,11 +2937,13 @@ class MemoryReader:
                 self._load_v2_catalogue_object(head, digest, label="v2 computation artifact")
                 if candidate_v2 else self._load_object(head, digest)
             )
-            if candidate_v2 and (
-                type(record.get("schema_version")) is not int
-                or record.get("schema_version") != 1
-            ):
-                raise MemoryReadError("v2 computation artifact has an unsupported schema version")
+            if candidate_v2:
+                self._validate_computation_artifact_schema(head, record)
+                if (
+                    type(record.get("schema_version")) is not int
+                    or record.get("schema_version") != 1
+                ):
+                    raise MemoryReadError("v2 computation artifact has an unsupported schema version")
             if record.get("format") != "sfra.computation-artifact.v1":
                 raise MemoryReadError("artifact catalogue points to a different record type")
             artifact_id = record.get("artifact_id")
@@ -3086,14 +3277,16 @@ class MemoryReader:
             )
             if candidate_v2 else self._load_object(head, artifact_sha256)
         )
-        if candidate_v2 and (
-            type(artifact.get("schema_version")) is not int
-            or artifact.get("schema_version") != 1
-            or not isinstance(artifact.get("artifact_id"), str)
-            or not _SHA256_RE.fullmatch(artifact["artifact_id"])
-            or artifact["artifact_id"] != logical_record_id(artifact, "artifact_id")
-        ):
-            raise MemoryReadError("v2 computation artifact schema or logical identity is invalid")
+        if candidate_v2:
+            self._validate_computation_artifact_schema(head, artifact)
+            if (
+                type(artifact.get("schema_version")) is not int
+                or artifact.get("schema_version") != 1
+                or not isinstance(artifact.get("artifact_id"), str)
+                or not _SHA256_RE.fullmatch(artifact["artifact_id"])
+                or artifact["artifact_id"] != logical_record_id(artifact, "artifact_id")
+            ):
+                raise MemoryReadError("v2 computation artifact schema or logical identity is invalid")
         if candidate_v2 and artifact.get("format") != "sfra.computation-artifact.v1":
             raise MemoryReadError("v2 artifact payload reference points to another record type")
         payload = artifact.get("payload")
