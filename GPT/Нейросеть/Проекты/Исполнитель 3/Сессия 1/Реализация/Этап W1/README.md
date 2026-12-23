@@ -368,192 +368,70 @@ The E2 importer path validator is being aligned with the canonical relative POSI
 
 
 
-## Current W1 status checkpoint — 22 December 2026
+## P0 release status — 23 December 2026
 
-**Canonical `main`:** `bd68603d3d55cd3251801f52befb602355ea154a`.
+The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The canonical code integration is one PR, not a collection of parallel merge targets.
 
-- **Production synthetic-Issue isolation — PR #1640.** Current HEAD `1f00bceee3493931e4fad3af43c18fedc85192e0`. The reserved `[SFRA] [SYNTHETIC-TEST]` prefix is now rejected both by the admission and worker workflow conditions and by `parse_opened_issue_event()`. The handler regression proves rejection happens before comment-ledger access and worker execution. The workflow-contract test binds the Python constant to the prefix in the synthetic probe workflow. Exact-head synthetic suite [#50986699198](https://github.com/yeatu/obsidianGP/actions/runs/50986699198) and pilot harness [#50986699231](https://github.com/yeatu/obsidianGP/actions/runs/50986699231) are **QUEUED**; fixture suite [#50986699280](https://github.com/yeatu/obsidianGP/actions/runs/50986699280) is **IN PROGRESS**. In the exact-head pilot workflow [#50986756151](https://github.com/yeatu/obsidianGP/actions/runs/50986756151), `harness-tests` is **QUEUED** and `real-materials-pilot` is **SKIPPED** because the event is a pull request. Earlier successful results on superseded heads do not validate this parser change.
-- **Consolidated W1 semantic/full-corpus pilot — PR #1648.** Current branch HEAD `faee53fbe038b9b2ae8c14f65d7046a8aec21169`. In addition to the digest, canonical-path, Markdown-visible-content and filter-only report corrections recorded above, the latest changes validate filter arguments before consuming result streams and remove repeated-prefix rescans when stripping inline HTML comments. Exact-head harness workflow [#50986745900](https://github.com/yeatu/obsidianGP/actions/runs/50986745900) is **QUEUED**; its `real-materials-pilot` job is **SKIPPED** on the PR event. No current-source acceptance is implied.
-- **B1 filter/context dependency — PR #1637.** Exact HEAD `f65a2ded29f4b51793e5ae1c6e897ab9e47f527d`: all seven applicable PR workflow runs completed **SUCCESS** ([W1 synthetic #50762781164](https://github.com/yeatu/obsidianGP/actions/runs/50762781164), [E3 V2.2 #50762781122](https://github.com/yeatu/obsidianGP/actions/runs/50762781122), [Producer #50762781072](https://github.com/yeatu/obsidianGP/actions/runs/50762781072), [E3 V2.1 #50762781097](https://github.com/yeatu/obsidianGP/actions/runs/50762781097), [B1 #50762781035](https://github.com/yeatu/obsidianGP/actions/runs/50762781035), [Gold #50762781071](https://github.com/yeatu/obsidianGP/actions/runs/50762781071), and pilot harness [#50762781183](https://github.com/yeatu/obsidianGP/actions/runs/50762781183)). In the latter, the harness succeeded while the actual `real-materials-pilot` job was **SKIPPED**. The PR remains open; no independent review is recorded. Do not treat this synthetic CI as a live-source pilot.
-- The current exact W1 pilot branch still has the B1 runtime dependency as a separate unmerged PR. PR #1648 remains Draft; its real-materials job is intentionally skipped on pull-request events. A separate exact-SHA manual read-only pilot on canonical `main` has not been evidenced for the current source revision.
-- Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention settings remain **UNVERIFIED**. No live production worker execution, comment write, manual source read, Vault mutation, memory migration or Gateway implementation is claimed in this checkpoint.
+### Canonical P0 candidate
 
-Queued/in-progress checks are not passes. Only checks attached to the exact HEAD named above may update its status.
+[PR #2034](https://github.com/yeatu/obsidianGP/pull/2034) is Draft at exact HEAD `f8b665d018be1f452c07e1f3e2a9391be3375954`, based on current `main` `cdc6ca564671f7a7f554e03de2b721f55407027a`. Its 20 intended paths combine:
 
+- W1 semantic SearchVault → B1 Context Pack → W1 bounded response acceptance;
+- E2 canonical relative POSIX source-path validation;
+- B1 required dependency/parent context and task-marker filter behavior;
+- production-vs-synthetic Issue isolation, including the reserved synthetic-title deny rule in workflow admission and parser paths, plus final live Issue number/title/body re-reads before core work;
+- recovery, ephemeral snapshot, handler, delivery and workflow-contract regressions.
 
-## Synthetic-admission regression correction — 22 December 2026
+The production/synthetic guard previously tracked by [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) has been carried into #2034 through a non-force integration. #1640 is a source candidate, not a second merge target. Old #1701 and separate E2/B1 component PRs are not the P0 integration path.
 
-The first parser-level synthetic-title rejection caused the isolated synthetic probe to reject its own reserved test title because that probe reused the production parser. The intermediate fixture run [#50986699280](https://github.com/yeatu/obsidianGP/actions/runs/50986699280) recorded **12 failed / 197 passed** on superseded HEAD `caf09eefc274d813b712c0e7231ab5d73c4ea6e4`. This was fixed rather than waived.
+### Exact-head checks for `f8b665d018be1f452c07e1f3e2a9391be3375954`
 
-Current PR #1640 HEAD is `ba37d5ae9c22178b0065b895e12a98d5176ba9f9`:
-- The default W1 parser rejects `[SFRA] [SYNTHETIC-TEST]`.
-- The isolated synthetic probe has its own parser and explicit `PreparedOpenedEvent` path. Its request still passes the probe's exact body allowlist; the ordinary `github_worker` imports only production preparation.
-- Regressions cover production rejection before ledger access, explicit synthetic preparation through the handler, and static confinement of the synthetic parser/preparer away from the production worker.
-- Exact-head W1 synthetic round-trip [#50987629947](https://github.com/yeatu/obsidianGP/actions/runs/50987629947) and Web-adapter fixture [#50987629779](https://github.com/yeatu/obsidianGP/actions/runs/50987629779) are **PENDING**. Read-only harness [#50987629818](https://github.com/yeatu/obsidianGP/actions/runs/50987629818) is **QUEUED**; the actual `real-materials-pilot` job is **SKIPPED** on the PR event.
-- No exact-head pass, live-source acceptance, production worker execution or Gateway implementation is claimed.
+| Check | Run | Latest recorded state |
+|---|---:|---|
+| E2 lexical benchmark | [#51242934818](https://github.com/yeatu/obsidianGP/actions/runs/51242934818) | QUEUED |
+| W1 Web-adapter fixture | [#51242935552](https://github.com/yeatu/obsidianGP/actions/runs/51242935552) | PENDING |
+| SearchKernel synthetic | [#51242935362](https://github.com/yeatu/obsidianGP/actions/runs/51242935362) | PENDING |
+| Read-only pilot workflow | [#51242934409](https://github.com/yeatu/obsidianGP/actions/runs/51242934409) | QUEUED; PR-event `real-materials-pilot` is SKIPPED |
+| B1 Context Builder | [#51242934372](https://github.com/yeatu/obsidianGP/actions/runs/51242934372) | QUEUED |
+| E3 V2.1 application service | [#51242934369](https://github.com/yeatu/obsidianGP/actions/runs/51242934369) | QUEUED |
+| E3 V2.2 Issue core | [#51242934458](https://github.com/yeatu/obsidianGP/actions/runs/51242934458) | QUEUED |
+| Synthetic gold benchmark | [#51242934464](https://github.com/yeatu/obsidianGP/actions/runs/51242934464) | PENDING |
+| Synthetic Producer Integration | [#51242934357](https://github.com/yeatu/obsidianGP/actions/runs/51242934357) | PENDING |
+| W1 synthetic Issue round-trip | [#51242934356](https://github.com/yeatu/obsidianGP/actions/runs/51242934356) | PENDING |
 
+No exact-head check is yet recorded as SUCCESS for this new SHA. Prior SHA results do not transfer. No independent review is recorded on this exact HEAD.
 
-### Latest W1 exact-head validation status — 22 December 2026
+### User request and response contract
 
-PR #1640 advanced to exact HEAD `bf932e7a888b0027c486cc6fcb216b0168380246` after adding a ledger-access sentinel to the production rejection regression. The test now fails if a reserved synthetic title reaches either `list_comments()` or `create_comment()`. Exact-head run #50988011148 (synthetic round-trip) and #50988011249 (fixture suite) are **PENDING**; #50988011304 (read-only pilot harness) is **QUEUED** and skips its real-materials job for a pull-request event. No exact-head success or live-source acceptance is claimed.
+Use the copyable `[SFRA]` Issue title and minimal `sfra.issue.v1` `search_vault` JSON in the earlier section **Submit a supported SearchVault request**. Generate a fresh UUID v4 for every Issue. The body is immutable after opening; the worker binds its exact UTF-8 body digest and re-reads the live Issue before core execution.
 
+The bot posts only to the originating Issue. The final comment contains the terminal transport status and, when available, a separate verified source-content block. For each item inspect `source_path`, `heading_path`, line span, `node_id`, `content_hash` and exact `raw_text`. A no-content or non-`ok` business result is not a successful answer. Oversized content is omitted as a whole; it is never silently truncated.
 
-### Synthetic title drift guard — 22 December 2026
+Delivery is at-least-once. A completed/terminal marker prevents another response for the same Issue/body digest. A retryable `STARTED` interruption can be retried on the original Actions run without changing the body. `COMPLETED`, `REJECTED` and `FAILED` are terminal; a fresh attempt uses a linked new Issue and UUID. Never delete or rewrite old markers.
 
-PR #1640 is now at exact HEAD `89875c5c1b0f545a9712f6bc581763d0e7dd1629`. Its static contract test ties the reserved synthetic title prefix across the production workflow condition, the W1 parser constant and the synthetic probe constant. It also checks that the production worker uses only the default parser/preparer. Exact-head fixture #50988152714 and synthetic round-trip #50988152654 are **PENDING**; harness #50988152730 is **QUEUED** with its live-materials job skipped for the PR event. No pass or live-source acceptance is claimed.
+### Release gates still open
 
+- All ten exact-head PR-event checks above must complete successfully on the same SHA; the actual PR-event `real-materials-pilot` job is expected to be SKIPPED and is not acceptance.
+- A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. It must read only `ГП/`, use `contents: read`, produce identical independent source-path/Node-ID/Content-Hash inventories and perform no Issue/comment write or source mutation.
+- An independent review of the exact integrated code/workflow/source/response boundary remains required.
+- Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention are **UNVERIFIED**. Do not infer settings from workflow YAML or old comments.
+- Dry-run, clean rebuild/recovery rehearsal, three-outcome monitored canary, stop conditions and verified rollback must be recorded before release.
 
-## Runtime integration order — 22 December 2026
+### Three required canary outcomes
 
-The W1 semantic pilot is not yet a unified runtime revision. As of the current exact heads:
+- [ ] **Meaningful successful answer:** query a source known from the manual pilot; verify relevance and exact SearchVault/B1/W1 path, heading, Node ID and content hash continuity.
+- [ ] **No-result or unsupported request:** return no fabricated answer or source fragment; record the safe fixed status and confirm the worker does not cross the bounded contract.
+- [ ] **Duplicate/retry/interruption recovery:** preserve first-seen digest and Issue identity; verify no duplicate terminal publication and no cross-Issue comment/result.
 
-- E2 canonical source-path boundary — PR #1641 at `0bcc1dc665668856676bd58b1435157b2eee4474`. Its seven applicable fixture/synthetic workflows are green; the PR-event live-materials job is skipped. Independent review is still absent.
-- B1 resolver/filter boundary — PR #1637 at `f65a2ded29f4b51793e5ae1c6e897ab9e47f527d`. Its seven applicable workflows are green; the PR-event live-materials job is skipped. Independent review is still absent.
-- W1 consolidated pilot — PR #1648 at `3c01098c0ac172d11db406f73f8faecc803ce147`, Draft. It is **78 commits ahead / 10 behind** E2 #1641 and **78 ahead / 15 behind** B1 #1637. Its latest exact-head harness run [#50988207199](https://github.com/yeatu/obsidianGP/actions/runs/50988207199) is queued; the live-materials job is skipped for the PR event. A review comment is open for hidden-HTML false acceptance in the heading/task-bullet checks.
-- Production synthetic-Issue isolation — PR #1640 at `89875c5c1b0f545a9712f6bc581763d0e7dd1629`; exact-head fixture and synthetic runs are pending and the pilot harness is queued.
+Attach the three outcomes, exact SHAs, run IDs, originating Issue/request IDs, hashes, byte bounds, cleanup, latency/monitoring and rollback evidence to #2035. No live canary, production worker activation, current-main manual pilot or production settings verification is claimed in this checkpoint.
 
-Integration gate: integrate and review the E2 and B1 runtime boundaries first; restack/rebase the pilot onto the resulting canonical `main`; resolve the hidden-HTML semantic-evidence gap; run all exact-head fixture/harness checks; keep the live source pilot manual and read-only; only then consider a separate production enablement decision. Do not treat individual PR green checks as evidence that the combined runtime tree is validated.
+V1 remains authoritative until the separately gated migration is accepted. V3/migration and Gateway are not P0 blockers; Gateway remains out of scope.
 
+### Current P0 merge and release sequence
 
-### Hidden-HTML structural acceptance follow-up — 22 December 2026
+1. Complete exact-head checks and independent review for #2034; integrate only after every required check succeeds on `f8b665d...`.
+2. Run the separate manual read-only pilot against the merged main code SHA and explicit canonical source SHA.
+3. Complete dry-run/rebuild/recovery, verify current settings and retention, then run the bounded three-outcome canary under monitoring.
+4. Verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
 
-The hidden-HTML false-acceptance finding on W1 pilot PR #1648 is implemented in stacked [PR #1675](https://github.com/yeatu/obsidianGP/pull/1675), based on #1648 exact HEAD `3c01098c0ac172d11db406f73f8faecc803ce147`. It applies the existing hidden-HTML visibility projection to both Markdown heading and task-bullet inventories and adds tests for all ten hidden tags plus hidden subheading/bullet/bullet-count evidence. Exact follow-up HEAD: `a60a4edb2d27abfda632f43b57be42bf5e7ca9b5`. PR #1675 is Draft and has no exact-head CI result; it must be restacked if parent #1648 advances. No acceptance or live-source run is claimed.
-
-## Live integration checkpoint — 22 December 2026
-
-**Canonical main:** `bd68603d3d55cd3251801f52befb602355ea154a`.
-
-- **Unified W1/E2/B1 pilot — [PR #1701](https://github.com/yeatu/obsidianGP/pull/1701), current exact HEAD `d5978a5bd14e1efc7083013a6f35371d8f814f0a`.** This candidate integrates the W1 semantic/full-corpus harness with the canonical E2 source-path and B1 required-context/filter runtime. It changes 12 paths and is 121 commits ahead / 0 behind main. The W1 pilot files are carried from the updated #1648 line; #1648 and duplicate hidden-HTML follow-up #1675 are closed unmerged as superseded. On the prior combined HEAD `dd0d210…`, E2 lexical, SearchKernel synthetic and E3 V2.1 application checks succeeded, while the W1 round-trip failed one stale dependency-contract assertion (206 passed, 1 failed); Producer Integration, synthetic gold and pilot runs were cancelled. The test was corrected on `d5978a…` to enforce the existing manual-only source pilot and isolated PR harness. On this current HEAD, all ten fresh checks are still queued/pending; no current-head pass, combined Producer acceptance, live-source acceptance or production acceptance is established. PR-event `real-materials-pilot` and live synthetic-Issue jobs remain skipped by design.
-- **Production synthetic-Issue isolation — [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640), exact HEAD `26be27b9f2ac4bc9e3693b21830984bf60f7f6ef`.** The reserved title is rejected by both production workflow guards and the default application parser; the synthetic probe uses a separate explicit parser/preparation path. The current worker also revalidates the live Issue number and title before snapshot construction and immediately before the W1 core. Its exact-head fixture, synthetic round-trip and harness jobs are queued; the real-materials job and live synthetic-Issue job are skipped on the PR event.
-- The read-only manual pilot has not been evidenced on a current-main/source-SHA pair. `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain unverified. No production worker activation, live Issue processing, Vault write or memory migration is claimed.
-
-Queued checks are not passes. Only results attached to the exact HEAD named above may update its status.
-
-## Production IssueReader race closure — 22 December 2026
-
-[PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) advanced to exact HEAD `488349ea28a4067801d2faf2c0d584a017570b92`. A final GET-to-GET title race was identified after the outer execution-edge check: `IssueWorkerCore` performs its own `IssueReaderPort.read_issue()`. The production composition now passes `_GuardedProductionIssueReader` as that exact reader, revalidating the live Issue number and reserved synthetic-title exclusion on the response consumed by the core. On a forbidden title/identity it preserves the live body but supplies an inadmissible title, allowing the core's normal digest binding and terminal `REJECTED` status path to complete before SearchVault/ReadSource. A regression uses the real `IssueWorkerCore` and simulates a retitle on the third REST read; it expects `STARTED → REJECTED` and no application call.
-
-Exact-head fixture #51004280824 and synthetic round-trip #51004281118 are **PENDING**. Read-only pilot #51004280815 is **QUEUED**; its PR-event `real-materials-pilot` job is **SKIPPED**. This patch is not yet validated by CI and does not establish live-source acceptance or production activation.
-
-
-## Final core Issue body-digest guard — 22 December 2026
-
-The production synthetic-Issue isolation candidate [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) is at exact HEAD `0d6fa05a1de1216b514ef9b5d0c598f9cdfb860a`. Its newest regression changes the live Issue body only on the final third REST read inside the actual `IssueWorkerCore` reader. The original STARTED body digest must remain authoritative; the request must terminate as `REJECTED/request_body_changed` before SearchVault or ReadSource is called.
-
-Exact-head fixture #51032440443 and synthetic round-trip #51032440451 are **PENDING**; read-only pilot harness #51032440491 is **QUEUED**, with its real-materials job **SKIPPED** on a PR event. GitHub rejected approval by the PR author account; independent review is still outstanding. No pass or live-source acceptance is claimed.
-
-The unified W1/E2/B1 read-only candidate is [PR #1701](https://github.com/yeatu/obsidianGP/pull/1701), exact HEAD `d5978a5bd14e1efc7083013a6f35371d8f814f0a`; all ten fresh combined-head checks remain queued/pending. Keep the manual read-only pilot and all production gates separate. No source, Memory, production setting, live Issue or comment was changed by these documentation updates.
-
-
-## W1 REST input hardening restack — 22 December 2026
-
-The W1 GitHub REST client input boundary is now carried on the current main base in [PR #1883](https://github.com/yeatu/obsidianGP/pull/1883), exact HEAD `aaee057aa2676433062bdf845896718e6b0526f0`.
-
-- Issue IDs must be exact positive built-in integers within the signed 64-bit range before URL formatting or REST calls.
-- The same preflight applies to `get_issue`, `list_comments` and `create_comment`.
-- Connection identity rejects hostile string subclasses; comment bodies are bounded to 60 KiB UTF-8 before request construction and reject malformed Unicode.
-- Exact-head Web-adapter fixture [#51037428694](https://github.com/yeatu/obsidianGP/actions/runs/51037428694), W1 synthetic round-trip [#51037428567](https://github.com/yeatu/obsidianGP/actions/runs/51037428567), and read-only pilot harness [#51037428581](https://github.com/yeatu/obsidianGP/actions/runs/51037428581) are **QUEUED**. The actual `real-materials-pilot` execution remains skipped for the PR event; harness completion does not imply live-source acceptance.
-- This is REST-client input validation only. It does not submit a live Issue/comment, activate the worker, change production settings, or implement Gateway.
-- Old #1607 is closed as superseded by #1883. Its earlier green checks are historical and do not transfer to the new exact head.
-
-
-## Current W1 integration and production-isolation checkpoint — 22 December 2026, 21:15 UTC
-
-**Canonical main remains:** `bd68603d3d55cd3251801f52befb602355ea154a`. The current candidates are still unmerged; the exact candidate SHAs below must not be described as main.
-
-### Unified read-only pilot: PR #1701
-
-[PR #1701](https://github.com/yeatu/obsidianGP/pull/1701) is now at exact HEAD `2c9bcf659e07ec05a1c9b94ac78a3e5c4f2247e8` (131 commits ahead / 0 behind main; 13 changed paths). It carries the W1 semantic/full-corpus acceptance harness with the current E2 canonical source-path and B1 required-context runtime.
-
-The older exact-head harness run at `7698a35...` failed with 8 assertions and 1 collection error. The failures exposed:
-- hidden HTML suffixes being incorrectly promoted into heading/task inventories;
-- raw HTML block suffix handling;
-- reference-link identifiers being treated as visible content;
-- a trailing line-terminator normalization mismatch;
-- a missing pytest parametrization for the three independently required content digests.
-
-The current candidate ports the newer Markdown visibility scanner from #1965, adds ten previously missing regressions, normalizes terminal line endings, and parameterizes the missing-digest test across SearchVault, B1 and W1. The source-pilot workflow remains manual-only; a PR-event run is not a real-materials acceptance.
-
-Fresh checks on exact HEAD `2c9bcf...`:
-- E3 V2.1: [#51170556996](https://github.com/yeatu/obsidianGP/actions/runs/51170556996) queued.
-- W1 fixture: [#51170556964](https://github.com/yeatu/obsidianGP/actions/runs/51170556964) pending.
-- W1 synthetic round-trip: [#51170556818](https://github.com/yeatu/obsidianGP/actions/runs/51170556818) pending.
-- Synthetic gold: [#51170556928](https://github.com/yeatu/obsidianGP/actions/runs/51170556928) queued.
-- Synthetic Producer Integration: [#51170557146](https://github.com/yeatu/obsidianGP/actions/runs/51170557146) queued.
-- B1 tests: [#51170556909](https://github.com/yeatu/obsidianGP/actions/runs/51170556909) queued.
-- E3 V2.2: [#51170557095](https://github.com/yeatu/obsidianGP/actions/runs/51170557095) queued.
-- E2 lexical benchmark: [#51170556898](https://github.com/yeatu/obsidianGP/actions/runs/51170556898) queued.
-- Search kernel: [#51170557358](https://github.com/yeatu/obsidianGP/actions/runs/51170557358) pending.
-- PR-event real-materials workflow: [#51170557109](https://github.com/yeatu/obsidianGP/actions/runs/51170557109) queued. Its source-read job is gated to an explicit manual dispatch from canonical main and is not acceptance evidence.
-
-The intermediate HEAD `319b771...` runs were cancelled by GitHub after subsequent commits; they are neither passes nor test failures. No current-head pass, combined Producer acceptance or real-materials acceptance is claimed.
-
-The standalone scanner PR [#1965](https://github.com/yeatu/obsidianGP/pull/1965), exact HEAD `c2fa8c538f5a6bc0372e8bbe4c72750622dc3fa8`, remains open until #1701 exact-head validation completes. Its distinct scanner behavior and ten missing regression cases are now carried in #1701; it should be closed as superseded only after the integrated exact-head checks pass.
-
-### Production synthetic-Issue isolation: PR #1640
-
-[PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) is now at exact HEAD `4bf52f60c46b4967d7931c109a57859afb5ccb84`. It keeps the reserved `[SFRA] [SYNTHETIC-TEST]` title out of both production workflow jobs and the default production parser; the synthetic probe requires its separate explicit parser/preparation path. The exact IssueReader consumed by IssueWorkerCore rechecks live Issue number and title, and the request body/worker SHA remain bound to the durable terminal status.
-
-A final-read identity regression was added: the first two REST reads return the opened Issue number and the third, consumed by the actual core reader, returns a different number. The request must close `STARTED → REJECTED` with no SearchVault/ReadSource call.
-
-Exact-head checks:
-- Web-adapter fixture: [#51171166638](https://github.com/yeatu/obsidianGP/actions/runs/51171166638) pending.
-- Synthetic Issue round-trip: [#51171166278](https://github.com/yeatu/obsidianGP/actions/runs/51171166278) pending; the live synthetic Issue job is skipped on PR events.
-- On the immediately preceding code HEAD `46c9513...`, read-only pilot harness [#51062910914](https://github.com/yeatu/obsidianGP/actions/runs/51062910914) succeeded, while its actual `real-materials-pilot` job was skipped. This is harness validation only, not a live-source pilot.
-
-Static code inspection found the production/synthetic parser separation, both title guards, core-reader identity/title recheck and body-digest/worker-SHA binding consistent with this scope. The authenticated GitHub account is also the PR owner's account, so that inspection is not recorded as an independent GitHub review or approval. Keep the PR open until exact-head fixture/synthetic checks pass and a separate reviewer approves.
-
-### Operational status
-
-- A manual current-main/source-SHA read-only pilot has **not** been run or evidenced.
-- The current value of `SFRA_W1_PRODUCTION_ENABLED` remains **UNVERIFIED**.
-- Effective repository/organization Actions retention remains **UNVERIFIED**.
-- No production worker activation, live Issue processing, source Vault read, source/Vault write, production Memory migration or deployment is claimed.
-- V1 remains authoritative until the relevant migration gates pass.
-- Gateway implementation remains explicitly out of scope.
-
-Queued, pending, skipped, cancelled and historical checks are not passes. Only successful results attached to the exact candidate SHA named above may update its status.
-
-
-### REST client input boundary dependency — PR #1883
-
-[PR #1883](https://github.com/yeatu/obsidianGP/pull/1883) is an unmerged W1 REST-client hardening candidate at exact HEAD `ed7ded1c0c35e9a57ccb360ccfce4b51208887e7`, based on current `main`. It changes only `github_api.py` and `test_github_api.py`:
-- exact positive built-in signed-64-bit Issue IDs are rejected before URL formatting or REST calls;
-- token, repository and endpoint must be exact built-in strings;
-- comment text is bounded by character count before UTF-8 conversion, normalized through built-in string operations, capped at 60 KiB UTF-8, and rejects unpaired surrogates.
-
-Exact-head fixture [#51060977722](https://github.com/yeatu/obsidianGP/actions/runs/51060977722) and synthetic round-trip [#51060977818](https://github.com/yeatu/obsidianGP/actions/runs/51060977818) remain **QUEUED**. Read-only harness [#51060977775](https://github.com/yeatu/obsidianGP/actions/runs/51060977775) succeeded, but its actual `real-materials-pilot` job was **SKIPPED** on the PR event. No live-source acceptance follows from that harness result.
-
-Treat #1883 as a separate dependency from the production synthetic-Issue guard #1640. Before considering production worker readiness, integrate both onto canonical main, rerun exact-main W1 fixture/synthetic checks, and retain all current source-read/activation gates. No live Issue, comment, source, permission or setting change was made.
-
-
-## Readiness refresh — integrated semantic/filter pilot, 23 December 2026
-
-The consolidated read-only pilot is now tracked in [PR #1701](https://github.com/yeatu/obsidianGP/pull/1701), based on current main and carrying E2 SearchVault, B1 Context Builder and W1 acceptance in one exact candidate. Current candidate HEAD: **858ae0c830c2a5e598ec58c06448a35812780d82**.
-
-- The isolated Markdown pilot harness was repaired for hidden-HTML structural barriers, inline/multiline code spans, reference-link fixtures and missing parametrization.
-- The semantic/filter projection now rejects unknown inclusion reasons rather than silently dropping them; only **retrieval_candidate**, **required_dependency** and **required_parent_context** are accepted.
-- On the immediately preceding exact HEAD **1b9c51d10ce148a1603abed2a75599d8d0dd8a90**, all ten PR-event checks succeeded: W1 harness [#51239856448](https://github.com/yeatu/obsidianGP/actions/runs/51239856448), Web adapter [#51239856389](https://github.com/yeatu/obsidianGP/actions/runs/51239856389), W1 synthetic round-trip [#51239856429](https://github.com/yeatu/obsidianGP/actions/runs/51239856429), producer [#51239856472](https://github.com/yeatu/obsidianGP/actions/runs/51239856472), B1 [#51239856411](https://github.com/yeatu/obsidianGP/actions/runs/51239856411), Search Kernel [#51239856455](https://github.com/yeatu/obsidianGP/actions/runs/51239856455), E3 V2.1 [#51239856463](https://github.com/yeatu/obsidianGP/actions/runs/51239856463), E3 V2.2 [#51239856740](https://github.com/yeatu/obsidianGP/actions/runs/51239856740), E2 lexical [#51239856586](https://github.com/yeatu/obsidianGP/actions/runs/51239856586), and synthetic gold [#51239856449](https://github.com/yeatu/obsidianGP/actions/runs/51239856449).
-- The inclusion-reason hardening was then added at exact HEAD **858ae0c830c2a5e598ec58c06448a35812780d82**. Fresh exact-head checks [#51240548532](https://github.com/yeatu/obsidianGP/actions/runs/51240548532), [#51240548602](https://github.com/yeatu/obsidianGP/actions/runs/51240548602), [#51240548498](https://github.com/yeatu/obsidianGP/actions/runs/51240548498), [#51240548685](https://github.com/yeatu/obsidianGP/actions/runs/51240548685), [#51240548622](https://github.com/yeatu/obsidianGP/actions/runs/51240548622), [#51240548682](https://github.com/yeatu/obsidianGP/actions/runs/51240548682), [#51240548646](https://github.com/yeatu/obsidianGP/actions/runs/51240548646), [#51240548604](https://github.com/yeatu/obsidianGP/actions/runs/51240548604), [#51240548778](https://github.com/yeatu/obsidianGP/actions/runs/51240548778), and [#51240548823](https://github.com/yeatu/obsidianGP/actions/runs/51240548823) were queued when this note was written. Do not transfer the previous SHA's success to the new SHA.
-- PR-event real-materials-pilot remains intentionally skipped. No successful manual read-only pilot for the current main/source-SHA pair is evidenced. The manual-only source pilot and production settings/activation gates remain open.
-- [PR #1883](https://github.com/yeatu/obsidianGP/pull/1883) is now merged to main as commit **eab558aca027c4de217d7e9025a968a2d24f9ae1**. Its W1 REST input hardening is therefore part of current main, unlike open production worker PR #1640.
-- [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) now has exact-head fixture, synthetic round-trip and harness successes on **1e958c5a8ced842f9ce4097652624b17b7a66f09**; its real-materials job was skipped on the PR event and independent review remains outstanding.
-
-This is synthetic/harness evidence only. It does not activate the worker, verify repository settings, authorize a live Issue, constitute real-materials acceptance, or change the Gateway exclusion. V1 remains authoritative until the migration gates pass.
-
-
-## Current W1 integration and production-isolation checkpoint — 23 December 2026
-
-Canonical `main` is `cdc6ca564671f7a7f554e03de2b721f55407027a`.
-
-- **Merged:** [PR #1883](https://github.com/yeatu/obsidianGP/pull/1883) brings strict REST Issue-ID and bounded comment-body validation into main. Its fixture/synthetic checks passed; its PR-event read-only pilot harness passed while the actual `real-materials-pilot` and `synthetic-issue` jobs were skipped.
-- **Unified W1/E2/B1 pilot:** [PR #1701](https://github.com/yeatu/obsidianGP/pull/1701) is Draft at `858ae0c830c2a5e598ec58c06448a35812780d82`, 133 ahead / 35 behind current main. Ten checks on its preceding SHA `1b9c51d...` passed, but all ten checks for the current HEAD are queued. It must be restacked onto current main before integration; its PR-event real-materials and live Issue jobs remain skipped by design.
-- **Production synthetic-Issue isolation:** [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) is at `a11f6cd4b01a8e70d5931dbe5c15b6dbdc7d2acb`, restacked onto current main. Three exact-head checks are queued; predecessor checks passed but do not transfer to this new SHA. Independent review is still required.
-- **Semantic acceptance follow-up:** [PR #1965](https://github.com/yeatu/obsidianGP/pull/1965) remains open Draft. Fifteen named tests in its branch are absent by name from #1701; equivalent coverage has not been fully mapped. Keep it open until the integrated suite explicitly covers those behaviors.
-
-`SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain unverified. A manual read-only pilot on a current-main/source-SHA pair has not been evidenced. No production worker activation, live Issue processing, source Vault write, Memory migration or deployment is claimed. V1 remains authoritative pending the required independent review and operational gates. Gateway is out of scope.
-
-
-### W1 semantic-acceptance coverage note — 23 December 2026
-
-The 15 test functions missing *by name* from #1701 were compared by assertions and mapped to equivalent renamed/combined tests in #1701 or B1's `tests/test_validation.py`. This includes the typed payload contract, exact-node continuity, hidden/fenced marker handling, closed-details/HTML-comment behavior, required-context exception and a same-count substituted-bullet negative case. #1965 is not needed solely to preserve the old names; keep it open only until #1701's current exact-head CI and acceptance/review gates complete. Details and the mapping are recorded in the PR #1701 and #1965 comments. This is not a live pilot or independent review.
+No P1 Memory expansion, migration, taxonomy activation or Gateway work should displace this P0 sequence.
