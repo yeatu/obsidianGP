@@ -35,6 +35,13 @@ def _inventory_budget_pair(limit: int, purpose: str):
     return tree_budget, api_budget
 
 
+def _api_budget_ancestor(tree_get_budget):
+    ancestor = tree_get_budget.parent
+    while type(ancestor) is GitTreeRequestBudget:
+        ancestor = ancestor.parent
+    return ancestor
+
+
 class ExactInventoryPort:
     network_backed = False
 
@@ -65,10 +72,15 @@ class ExactInventoryPort:
         tree_get_budget: GitTreeRequestBudget,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
-        if (
-            type(tree_get_budget) is not GitTreeRequestBudget
-            or type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
+        if type(tree_get_budget) is not GitTreeRequestBudget:
+            raise AssertionError("v3 inventory exact-path read received an invalid Tree budget")
+        api_ancestor = _api_budget_ancestor(tree_get_budget)
+        if request_budget is None:
+            if api_ancestor is not None:
+                raise AssertionError("v3 inventory exact-path read omitted its API budget ancestor")
+        elif (
+            type(request_budget) is not GitHubGetRequestBudget
+            or api_ancestor is not request_budget
         ):
             raise AssertionError("v3 inventory exact-path read received an unlinked API/Tree budget")
         if commit_sha != COMMIT_SHA:
@@ -92,10 +104,18 @@ class ExactInventoryPort:
         tree_get_budget=None,
         request_budget=None,
     ):
-        if request_budget is not None and (
-            tree_get_budget is None or tree_get_budget.parent is not request_budget
-        ):
-            raise AssertionError("v3 inventory scan received an unlinked API GET budget")
+        if tree_get_budget is not None:
+            api_ancestor = _api_budget_ancestor(tree_get_budget)
+            if request_budget is None:
+                if api_ancestor is not None:
+                    raise AssertionError("v3 inventory scan omitted its API budget ancestor")
+            elif (
+                type(request_budget) is not GitHubGetRequestBudget
+                or api_ancestor is not request_budget
+            ):
+                raise AssertionError("v3 inventory scan received an unlinked API GET budget")
+        elif request_budget is not None:
+            raise AssertionError("v3 inventory scan received an API budget without a Tree budget")
         if commit_sha != COMMIT_SHA:
             raise AssertionError("v3 inventory blob scan escaped its exact commit")
         self.entry_scans.append((commit_sha, prefix))
