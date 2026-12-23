@@ -2724,25 +2724,23 @@ def audit_event_ledger_stream(
         if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
         try:
-            schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+            schema = _strict_json_object(schema_bytes, "facet taxonomy schema")
             Draft202012Validator.check_schema(schema)
             taxonomy_schema_validator = Draft202012Validator(
                 schema,
                 format_checker=FormatChecker(),
             )
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+        except (EventLedgerIndexError, UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
             raise EventLedgerStreamAuditError("facet taxonomy schema is invalid") from None
 
         initial_bytes = read_exact_file(commit_sha, TAXONOMY_INITIAL_PATH)
         if initial_bytes is None or len(initial_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("initial facet taxonomy snapshot is missing or oversized")
         try:
-            initial = json.loads(initial_bytes.decode("utf-8", errors="strict"))
-            if not isinstance(initial, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            initial = _strict_json_object(initial_bytes, "initial facet taxonomy snapshot")
             taxonomy_schema_validator.validate(initial)
             validate_taxonomy(initial)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
+        except (EventLedgerIndexError, UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
             raise EventLedgerStreamAuditError(
                 "initial facet taxonomy snapshot failed schema or hierarchy validation"
             ) from None
@@ -2788,13 +2786,11 @@ def audit_event_ledger_stream(
                 "taxonomy event payload snapshot is missing, oversized or corrupt"
             )
         try:
-            snapshot = json.loads(raw.decode("utf-8", errors="strict"))
-            if not isinstance(snapshot, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            snapshot = _strict_json_object(raw, "taxonomy event snapshot")
             assert taxonomy_schema_validator is not None
             taxonomy_schema_validator.validate(snapshot)
             validate_taxonomy(snapshot)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError):
+        except (EventLedgerIndexError, UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError):
             raise EventLedgerStreamAuditError(
                 "taxonomy event snapshot failed schema or hierarchy validation"
             ) from None
