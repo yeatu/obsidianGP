@@ -2532,3 +2532,24 @@ def test_computation_artifact_builder_bounds_complete_request_before_encoding(
             ],
         )
 
+
+
+def test_bounded_capture_json_normalizes_custom_mapping_access_errors() -> None:
+    from collections.abc import Mapping
+
+    class BrokenMapping(Mapping):
+        def __iter__(self):
+            yield "field"
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            raise RuntimeError("caller mapping lookup failed")
+
+    with pytest.raises(CaptureError, match="cannot be snapshotted as bounded JSON"):
+        capture_module._snapshot_json_mapping(
+            BrokenMapping(),
+            label="synthetic mapping",
+        )
+
