@@ -3363,6 +3363,7 @@ def test_task_marker_filter_preserves_same_verified_candidate_across_search_b1_a
     assert b1_included[1]["inclusion_reason"] == "required_parent_context"
     assert w1_projected[1]["inclusion_reason"] == "required_parent_context"
 
+@pytest.mark.parametrize("indent", ["    ", "\t"], ids=("four-spaces", "tab"))
 def test_indented_code_blocks_cannot_supply_semantic_or_structural_evidence(indent):
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
@@ -3461,11 +3462,45 @@ def test_multiline_code_span_html_comment_content_is_not_structural_evidence():
     assert headings(raw_text) == {"Visible heading"}
     assert bullets(raw_text) == ("- [ ] visible task",)
 
+@pytest.mark.parametrize(
+    "hidden_markup",
+    [
+        "<div hidden>hidden-evidence-token</div>",
+        '<span style="display:none !important">hidden-evidence-token</span>',
+        '<div style="visibility:collapse">hidden-evidence-token</div>',
+        '<span style="opacity: 0">hidden-evidence-token</span>',
+        '<span style="display:none" style="display:block">hidden-evidence-token</span>',
+        '<svg display="none"><text>hidden-evidence-token</text></svg>',
+        '<svg><text visibility="hidden">hidden-evidence-token</text></svg>',
+        '<svg><text opacity="0">hidden-evidence-token</text></svg>',
+        "<dialog>hidden-evidence-token</dialog>",
+    ],
+    ids=(
+        "hidden-attribute",
+        "display-none",
+        "visibility-collapse",
+        "opacity-zero",
+        "duplicate-style-attributes",
+        "svg-display-none",
+        "svg-visibility-hidden",
+        "svg-opacity-zero",
+        "closed-dialog",
+    ),
+)
 def test_visible_markdown_projection_ignores_hidden_html_attributes(hidden_markup):
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     visible = project(hidden_markup).casefold()
     assert "hidden-evidence-token" not in visible
 
+@pytest.mark.parametrize(
+    ("quote_prefix", "fence"),
+    [
+        ("> ", "```"),
+        (" > ", "~~~"),
+        ("> > ", "```"),
+        ("   > ", "~~~"),
+    ],
+)
 def test_blockquoted_fenced_code_cannot_supply_semantic_or_structural_evidence(
     quote_prefix,
     fence,
@@ -3489,6 +3524,15 @@ def test_blockquoted_fenced_code_cannot_supply_semantic_or_structural_evidence(
     assert heading_inventory(raw_text) == {"Visible heading"}
     assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
 
+@pytest.mark.parametrize(
+    ("container_prefix", "content_prefix", "fence"),
+    [
+        ("- ", "  ", "```"),
+        ("  - ", "    ", "~~~"),
+        ("> - ", ">   ", "```"),
+        ("> > 1. ", "> >    ", "~~~"),
+    ],
+)
 def test_list_nested_fenced_code_cannot_supply_semantic_or_structural_evidence(
     container_prefix,
     content_prefix,
@@ -3515,6 +3559,14 @@ def test_list_nested_fenced_code_cannot_supply_semantic_or_structural_evidence(
     assert heading_inventory(raw_text) == {"Visible heading"}
     assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
 
+@pytest.mark.parametrize(
+    ("container_prefix", "content_prefix", "fence"),
+    [
+        ("- > ", "  > ", "```"),
+        ("> - > ", ">   > ", "~~~"),
+    ],
+    ids=("blockquote-inside-list", "nested-list-and-blockquotes"),
+)
 def test_fenced_code_closes_with_list_and_blockquote_in_either_order(
     container_prefix,
     content_prefix,
