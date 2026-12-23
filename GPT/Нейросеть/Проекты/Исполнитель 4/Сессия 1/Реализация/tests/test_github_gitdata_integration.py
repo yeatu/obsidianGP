@@ -639,6 +639,44 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
         (64, 1, "cannot reserve the shared Tree GET budget"),
     ],
 )
+def test_gitdata_trusted_commit_does_not_publish_when_readback_differs(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    api_budget = GitHubGetRequestBudget(limit=128)
+    tree_budget = GitTreeRequestBudget(limit=32, parent=api_budget)
+    original_verify = port._verify_files_at_commit
+
+    def corrupt_readback(commit_sha, updates, *, tree_get_budget, request_budget):
+        committed_tree = fake.commits[commit_sha]["tree"]
+        blob_sha = fake.trees[committed_tree]["memory/v1/ledger/HEAD.json"]
+        fake.blobs[blob_sha] = b'{"sequence":999}'
+        return original_verify(
+            commit_sha,
+            updates,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+
+    monkeypatch.setattr(port, "_verify_files_at_commit", corrupt_readback)
+    with pytest.raises(GitDataError, match="read-back verification failed"):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=original_head,
+            message="trusted write must verify before publication",
+            require_trusted_memory_commit=True,
+            request_budget=api_budget,
+            tree_get_budget=tree_budget,
+        )
+
+    assert fake.branch_head == original_head
+    assert list(fake.refs) == [MEMORY_BRANCH]
+    assert not any(
+        method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
+
+
 def test_gitdata_trusted_commit_preflights_readback_budgets_before_staging(
     monkeypatch,
     api_limit,
