@@ -1,7 +1,7 @@
 # W1 production runbook
 
 **Status:** operational procedure draft; this document does not activate production.  
-**P0 code baseline:** canonical `main` merge commit `d873128e82a3b33f5103f3e690331d4314d49d75` (2026-12-23); integrated candidate HEAD `6640daf866db0f2824d476a10c9940e455e348b2` from PR #2041. Verified `ГП/` subtree SHA at merge commit: `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.  
+**P0 code baseline:** P0 code integration merge commit `d873128e82a3b33f5103f3e690331d4314d49d75` (2026-12-23); integrated candidate HEAD `6640daf866db0f2824d476a10c9940e455e348b2` from PR #2041. Verified `ГП/` subtree SHA at merge commit: `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.  
 **Authority:** [Issue #436](https://github.com/yeatu/obsidianGP/issues/436), [Issue #483](https://github.com/yeatu/obsidianGP/issues/483), SFRA collaboration regulation 2.1.
 
 This runbook describes the existing narrow W1 Issue worker. It does not enable the workflow, change repository settings, authorize a broader data path, or replace the owner-approved scope. A production action is permitted only after every applicable gate below has current, exact evidence.
@@ -116,7 +116,7 @@ This is the current P0 status for [Issue #2035](https://github.com/yeatu/obsidia
 
 | Gate | Exact evidence | Disposition |
 |---|---|---|
-| Current canonical main | `d873128e82a3b33f5103f3e690331d4314d49d75` | Verified current main and P0 merge commit. The `ГП/` subtree at this commit is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`, identical to the previously recorded source-tree identity. Source remains immutable. |
+| P0 code integration merge commit | `d873128e82a3b33f5103f3e690331d4314d49d75` | Verified expected-head integration commit and release code baseline. The `ГП/` subtree at this commit is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`, identical to the previously recorded source-tree identity. Source remains immutable. |
 | Canonical P0 integration | [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041), merged at `d873128e82a3b33f5103f3e690331d4314d49d75`; exact candidate HEAD `6640daf866db0f2824d476a10c9940e455e348b2`; exactly 21 intended E2/SearchVault, B1, W1, pilot, workflow and test paths. | **MERGED.** No `ГП/`, Gateway, persistent state, production settings or docs were changed in the code PR. |
 | Exact candidate-head CI | All 9 product suites completed SUCCESS on exact candidate HEAD `6640daf...`: SearchKernel #51290897859; E2 #51290897847; Producer #51290897841; E3 V2.1 #51290897837; E3 V2.2 #51290897856; B1 #51290897920; W1 fixture #51290897830; W1 round-trip #51290897826 (`synthetic-tests` SUCCESS / `synthetic-issue` SKIPPED); Synthetic Gold #51290897904. | **9/9 PASS** on candidate SHA. Actual `real-materials-pilot` was SKIPPED on PR event. |
 | Post-merge validation | Push run [#51294557707](https://github.com/yeatu/obsidianGP/actions/runs/51294557707), `SFRA search kernel synthetic tests`, on merge commit `d873128...`. | **SUCCESS**. This is one post-merge check, not a post-merge 9-suite matrix. |
