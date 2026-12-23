@@ -17,11 +17,13 @@ from typing import Any, Callable, Mapping
 from .canonical import content_digest
 from .audit_contract import MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
 from .github_gitdata import (
+    GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+    is_network_backed_gitdata_port,
 )
 from .payload_chunk_location_objects import (
     MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES,
@@ -102,8 +104,13 @@ def _read_inventory_blob(
         raise EventLedgerV3PayloadInventoryError(f"{label} blob entry exceeds its byte limit")
     if request_budget is None:
         raw = port.read_blob_entry(entry)
-    else:
+    elif is_network_backed_gitdata_port(port):
         raw = port.read_blob_entry(entry, request_budget=request_budget)
+    else:
+        # Synthetic adapters do not issue an HTTP blob GET, but the audit
+        # still accounts for that operation against the invocation ceiling.
+        request_budget.consume()
+        raw = port.read_blob_entry(entry)
     if (
         not isinstance(raw, bytes)
         or not raw
@@ -236,6 +243,7 @@ def audit_event_ledger_v3_payload_locations(
     """
     from .event_ledger import (
         EventLedgerStreamAuditError,
+        MAX_EVENT_LEDGER_AUDIT_API_GETS,
         MAX_EVENT_PAYLOAD_CHUNK_BYTES,
         payload_chunk_key,
     )
@@ -265,18 +273,49 @@ def audit_event_ledger_v3_payload_locations(
             "v3 payload inventory Tree GET budget must be a positive integer "
             f"no greater than {MAX_V3_PAYLOAD_AUDIT_TREE_GETS}"
         )
+    network_backed = is_network_backed_gitdata_port(port)
     if tree_get_budget is None:
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise EventLedgerV3PayloadInventoryError(
+                "v3 payload inventory requires an exact GitHubGetRequestBudget"
+            )
+        if network_backed and request_budget is None:
+            request_budget = GitHubGetRequestBudget(
+                MAX_EVENT_LEDGER_AUDIT_API_GETS,
+                purpose="v3 payload inventory API GETs",
+            )
         tree_get_budget = GitTreeRequestBudget(
             max_tree_gets,
             purpose="v3 descriptor/map/chunk inventory",
+            parent=request_budget,
         )
-    elif not isinstance(tree_get_budget, GitTreeRequestBudget):
+    elif type(tree_get_budget) is not GitTreeRequestBudget:
         raise EventLedgerV3PayloadInventoryError(
-            "v3 payload inventory requires a GitTreeRequestBudget"
+            "v3 payload inventory requires an exact GitTreeRequestBudget"
         )
     elif tree_get_budget.limit > max_tree_gets:
         raise EventLedgerV3PayloadInventoryError(
             "shared v3 payload inventory Tree GET budget exceeds the invocation ceiling"
+        )
+    api_ancestor = tree_get_budget.parent
+    while type(api_ancestor) is GitTreeRequestBudget:
+        api_ancestor = api_ancestor.parent
+    if api_ancestor is not None and type(api_ancestor) is not GitHubGetRequestBudget:
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory Tree budget has an invalid parent chain"
+        )
+    if request_budget is None:
+        request_budget = api_ancestor
+    elif (
+        type(request_budget) is not GitHubGetRequestBudget
+        or api_ancestor is not request_budget
+    ):
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory requires the exact API budget ancestor of its Tree budget"
+        )
+    if network_backed and type(request_budget) is not GitHubGetRequestBudget:
+        raise EventLedgerV3PayloadInventoryError(
+            "network-backed v3 payload inventory requires one exact linked API/Tree GET budget pair"
         )
     if tree_get_budget.used > tree_get_budget.limit:
         raise EventLedgerV3PayloadInventoryError("v3 payload inventory Tree GET budget state is invalid")

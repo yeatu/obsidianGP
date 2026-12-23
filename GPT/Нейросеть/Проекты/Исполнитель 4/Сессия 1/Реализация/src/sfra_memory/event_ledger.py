@@ -402,7 +402,7 @@ class EventLedgerIndexPair:
                 expected_path_config=(
                     EVENT_LEDGER_NODE_PATH_PREFIX,
                     True,
-                    ordered._read_tree_get_budget is not None,
+                    ordered._read_path_streaming,
                 ),
             )
         except CatalogueIndexError:
@@ -419,6 +419,10 @@ class EventLedgerIndexPair:
         self.payload_chunks = payload_chunks
         self.commit_sha = commit_sha
         self.root_sha = root_sha
+        # Capture the declared read mode independently of its budget shape:
+        # trusted local adapters may use streaming reads without a GitHub API
+        # budget, while network-backed adapters require the linked pair.
+        self._read_path_streaming = ordered._read_path_streaming
 
     def _validate_snapshot_binding(self) -> None:
         trees = (self.ordered, self.event_ids, self.event_digests, self.payload_chunks)
@@ -432,7 +436,7 @@ class EventLedgerIndexPair:
                 expected_path_config=(
                     EVENT_LEDGER_NODE_PATH_PREFIX,
                     True,
-                    self.ordered._read_tree_get_budget is not None,
+                    self._read_path_streaming,
                 ),
             )
         except CatalogueIndexError:
@@ -449,15 +453,37 @@ class EventLedgerIndexPair:
         *,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
+        read_path_streaming: bool | None = None,
     ) -> "EventLedgerIndexPair":
-        """Open all four roots at one immutable commit without scanning the trees."""
+        """Open four roots at one immutable commit without scanning the trees.
+
+        read_path_streaming is a compatibility switch for trusted local adapters.
+        Network-backed ports still require the exact linked Tree/API GET budget
+        pair; the flag never substitutes for those budgets.
+        """
         try:
             commit_sha = _normalize_commit_sha(commit_sha)
         except CatalogueIndexError:
             raise EventLedgerIndexError(
                 "event-ledger memory commit SHA is invalid"
             ) from None
-        from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+        from .github_gitdata import (
+            GitHubGetRequestBudget,
+            GitTreeRequestBudget,
+            is_network_backed_gitdata_port,
+        )
+
+        if read_path_streaming is not None and type(read_path_streaming) is not bool:
+            raise EventLedgerIndexError("event-ledger streaming-read compatibility flag must be boolean")
+        if read_path_streaming is True and is_network_backed_gitdata_port(port) and tree_get_budget is None:
+            raise EventLedgerIndexError(
+                "network-backed event-ledger reads require linked Tree/API GET budgets"
+            )
+        if tree_get_budget is not None and read_path_streaming is False:
+            raise EventLedgerIndexError(
+                "linked Tree/API GET budgets require streaming persisted reads"
+            )
+        streaming_reads = read_path_streaming is True or tree_get_budget is not None
 
         if tree_get_budget is None:
             if request_budget is not None:
@@ -538,7 +564,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=streaming_reads,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -551,7 +577,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=streaming_reads,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -564,7 +590,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=streaming_reads,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -577,7 +603,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=streaming_reads,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -2071,8 +2097,14 @@ def audit_event_ledger_stream(
     network_backed = is_network_backed_gitdata_port(port)
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
+    # Only network-backed adapters consume a GitHub REST budget. Local
+    # immutable adapters still receive bounded Tree traversal accounting, but
+    # must not be handed an unlinked API budget or charged for non-HTTP reads.
     api_request_budget = (
-        GitHubGetRequestBudget(max_api_gets, purpose="EventLedger audit")
+        GitHubGetRequestBudget(
+            max_api_gets,
+            purpose="EventLedger audit",
+        )
         if network_backed
         else None
     )
@@ -2300,7 +2332,7 @@ def audit_event_ledger_stream(
                     break
             try:
                 read_kwargs = {"tree_get_budget": active_budget}
-                if api_request_budget is not None:
+                if network_backed:
                     read_kwargs["request_budget"] = api_request_budget
                 return budgeted_exact_read(pinned_commit, path, **read_kwargs)
             except Exception as exc:
@@ -2318,7 +2350,11 @@ def audit_event_ledger_stream(
         commit_sha,
         root_bytes,
         tree_get_budget=payload_tree_get_budget,
-        request_budget=api_request_budget,
+        request_budget=(
+            api_request_budget
+            if payload_tree_get_budget is not None
+            else None
+        ),
     )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")

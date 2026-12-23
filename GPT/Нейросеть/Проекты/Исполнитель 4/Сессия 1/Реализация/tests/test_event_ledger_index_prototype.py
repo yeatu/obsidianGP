@@ -7685,6 +7685,42 @@ def test_event_ledger_network_reader_requires_budgets_even_when_all_trees_agree(
         )
 
 
+def test_event_ledger_root_loader_preserves_local_streaming_compatibility() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    port = LedgerPort(persist_all_nodes(source_pair))
+
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+        read_path_streaming=True,
+    )
+
+    assert loaded.ordered._read_path_streaming is True
+    assert loaded.event_ids._read_path_streaming is True
+    assert loaded.event_digests._read_path_streaming is True
+    assert loaded.payload_chunks._read_path_streaming is True
+
+
+def test_event_ledger_root_loader_does_not_let_local_streaming_flag_bypass_network_budgets() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    port = LedgerPort(persist_all_nodes(source_pair))
+    port.network_backed = True
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="network-backed event-ledger reads require linked Tree/API GET budgets",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+            read_path_streaming=True,
+        )
+
+    assert port.calls == []
+
+
 def test_event_ledger_root_loader_rejects_unlinked_budgets_before_node_reads() -> None:
     source_pair, descriptor = build_event_ledger_indexes([])
     port = LedgerPort(persist_all_nodes(source_pair))
@@ -7810,8 +7846,8 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
         ) -> bytes | None:
             assert tree_get_budget is tree_budget
             assert request_budget is api_budget
+            # Tree budget consumption charges its linked API parent exactly once.
             tree_get_budget.consume()
-            request_budget.consume()
             budgeted_calls.append((commit_sha, exact_path))
             return None
 

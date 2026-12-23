@@ -1750,7 +1750,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         branch=MEMORY_BRANCH,
         require_trusted_memory_commit=True,
         request_budget=GitHubGetRequestBudget(
-            limit=4,
+            limit=800,
             purpose="synthetic v2 catalogue seed commit",
         ),
     )
@@ -1991,7 +1991,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         branch=MEMORY_BRANCH,
         require_trusted_memory_commit=True,
         request_budget=GitHubGetRequestBudget(
-            limit=4,
+            limit=800,
             purpose="synthetic facet-lineage seed commit",
         ),
     )
@@ -2621,7 +2621,7 @@ def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monk
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
 
-    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+    with pytest.raises(ValueError, match=r"commit_sha must be (?:a string|a full Git SHA)"):
         port.verify_trusted_memory_commit(HostileScalar())
 
     assert not any(
@@ -3259,10 +3259,14 @@ def test_gitdata_compare_commit_tree_paths_reports_exact_bounded_delta_and_skips
 ):
     port, parent_commit, child_commit, tree_reads, shared_shard = make_tree_diff_port(monkeypatch)
 
+    api_budget = GitHubGetRequestBudget(limit=100)
+    tree_budget = GitTreeRequestBudget(limit=100, parent=api_budget)
     changes = port.compare_commit_tree_paths(
         parent_commit,
         child_commit,
         INDEX_NODE_PATH_PREFIX,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
     )
 
     prefix = INDEX_NODE_PATH_PREFIX.rstrip("/")
@@ -3279,11 +3283,15 @@ def test_gitdata_compare_commit_tree_paths_enforces_changed_path_limit_for_modif
 ):
     port, parent_commit, child_commit, _reads, _shared = make_tree_diff_port(monkeypatch)
 
+    api_budget = GitHubGetRequestBudget(limit=100)
+    tree_budget = GitTreeRequestBudget(limit=100, parent=api_budget)
     with pytest.raises(GitDataError, match="changed-path bound"):
         port.compare_commit_tree_paths(
             parent_commit,
             child_commit,
             INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
             max_changed_paths=2,
         )
 
@@ -3345,11 +3353,15 @@ def test_gitdata_compare_commit_tree_paths_enforces_compared_tree_and_prefix_bou
 ):
     port, parent_commit, child_commit, tree_reads, _shared = make_tree_diff_port(monkeypatch)
 
+    api_budget = GitHubGetRequestBudget(limit=100)
+    tree_budget = GitTreeRequestBudget(limit=100, parent=api_budget)
     with pytest.raises(GitDataError, match="compared-directory bound"):
         port.compare_commit_tree_paths(
             parent_commit,
             child_commit,
             INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
             max_compared_trees=1,
         )
 
@@ -3376,6 +3388,190 @@ def test_gitdata_fails_closed_without_a_pinned_catalogue_auditor_signer(monkeypa
     assert result is None
     assert budget.used == 0
     assert fake.calls == []
+
+
+
+def test_gitdata_compare_commit_tree_paths_rejects_hostile_or_unlinked_budgets_before_io(
+    monkeypatch,
+):
+    port, parent_commit, child_commit, tree_reads, _shared = make_tree_diff_port(monkeypatch)
+    commit_reads = []
+    observed_tree_budgets = []
+    original_commit_tree = port._commit_tree_sha
+    original_tree_entries = port._tree_entries
+
+    def counted_commit_tree(commit_sha, *, request_budget=None):
+        commit_reads.append((commit_sha, request_budget))
+        return original_commit_tree(commit_sha, request_budget=request_budget)
+
+    def counted_tree_entries(tree_sha, *, tree_get_budget=None):
+        observed_tree_budgets.append(tree_get_budget)
+        return original_tree_entries(tree_sha, tree_get_budget=tree_get_budget)
+
+    monkeypatch.setattr(port, "_commit_tree_sha", counted_commit_tree)
+    monkeypatch.setattr(port, "_tree_entries", counted_tree_entries)
+
+    class UnlimitedApiBudget(GitHubGetRequestBudget):
+        def consume(self):
+            return None
+
+    class UnlimitedTreeBudget(GitTreeRequestBudget):
+        def consume(self):
+            return None
+
+    api_subclass = UnlimitedApiBudget(limit=100)
+    tree_subclass = UnlimitedTreeBudget(limit=100)
+    api_budget = GitHubGetRequestBudget(limit=100)
+    independent_api_budget = GitHubGetRequestBudget(limit=100)
+    unparented_tree_budget = GitTreeRequestBudget(limit=100)
+    unrelated_tree_budget = GitTreeRequestBudget(
+        limit=100,
+        parent=independent_api_budget,
+    )
+
+    with pytest.raises(ValueError, match="exact GitHubGetRequestBudget"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            request_budget=api_subclass,
+        )
+    with pytest.raises(ValueError, match="exact GitTreeRequestBudget"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=tree_subclass,
+        )
+    with pytest.raises(ValueError, match="requires tree_get_budget"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            request_budget=api_budget,
+        )
+    with pytest.raises(ValueError, match="share the same parent chain"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=unrelated_tree_budget,
+            request_budget=api_budget,
+        )
+    with pytest.raises(ValueError, match="request_budget is required"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=GitTreeRequestBudget(
+                limit=100,
+                parent=api_budget,
+            ),
+        )
+    with pytest.raises(ValueError, match="network-backed tree diff requires"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+        )
+
+    assert commit_reads == []
+    assert tree_reads == []
+    assert observed_tree_budgets == []
+
+    # The only accepted network-backed call carries the same exact API budget
+    # in the Tree budget's ancestor chain and in both commit-tree lookups.
+    shared_api_budget = GitHubGetRequestBudget(limit=100)
+    shared_tree_budget = GitTreeRequestBudget(
+        limit=100,
+        parent=shared_api_budget,
+    )
+    changes = port.compare_commit_tree_paths(
+        parent_commit,
+        child_commit,
+        INDEX_NODE_PATH_PREFIX,
+        tree_get_budget=shared_tree_budget,
+        request_budget=shared_api_budget,
+    )
+    assert changes
+    assert commit_reads[-2:] == [
+        (parent_commit, shared_api_budget),
+        (child_commit, shared_api_budget),
+    ]
+    assert observed_tree_budgets
+    assert all(value is shared_tree_budget for value in observed_tree_budgets)
+
+
+def test_gitdata_compare_commit_tree_paths_snapshots_hostile_string_inputs_before_methods(
+    monkeypatch,
+):
+    port, parent_commit, child_commit, _tree_reads, _shared = make_tree_diff_port(monkeypatch)
+
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def startswith(self, *_args):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def endswith(self, *_args):
+            raise AssertionError("caller-defined endswith must not run")
+
+        def rstrip(self, *_args):
+            raise AssertionError("caller-defined rstrip must not run")
+
+        def split(self, *_args):
+            raise AssertionError("caller-defined split must not run")
+
+    api_budget = GitHubGetRequestBudget(limit=100)
+    tree_budget = GitTreeRequestBudget(limit=100, parent=api_budget)
+    changes = port.compare_commit_tree_paths(
+        HostileString(parent_commit),
+        HostileString(child_commit),
+        HostileString(INDEX_NODE_PATH_PREFIX),
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    assert f"{INDEX_NODE_PATH_PREFIX.rstrip('/')}/bb/added-node.json" in changes
+
+
+def test_gitdata_compare_commit_tree_paths_bounds_commit_and_prefix_strings_before_io(
+    monkeypatch,
+):
+    port, parent_commit, child_commit, tree_reads, _shared = make_tree_diff_port(monkeypatch)
+    commit_reads = []
+    original_commit_tree = port._commit_tree_sha
+
+    def counted_commit_tree(commit_sha, *, request_budget=None):
+        commit_reads.append(commit_sha)
+        return original_commit_tree(commit_sha, request_budget=request_budget)
+
+    monkeypatch.setattr(port, "_commit_tree_sha", counted_commit_tree)
+
+    api_budget = GitHubGetRequestBudget(limit=100)
+    tree_budget = GitTreeRequestBudget(limit=100, parent=api_budget)
+    with pytest.raises(ValueError, match="exceeds the configured length limit"):
+        port.compare_commit_tree_paths(
+            "1" * 41,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+    with pytest.raises(ValueError, match="exceeds the configured length limit"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            "memory/v1/" + "x" * 4_087,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert commit_reads == []
+    assert tree_reads == []
 
 
 def test_network_backed_classification_requires_explicit_opt_out_for_local_budgeted_ports() -> None:

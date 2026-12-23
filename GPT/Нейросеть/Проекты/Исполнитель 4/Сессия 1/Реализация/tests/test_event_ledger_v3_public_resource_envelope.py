@@ -40,6 +40,7 @@ class StreamingPublicAuditPort:
     __slots__ = (
         "_commit_sha",
         "_files",
+        "network_backed",
         "_paths",
         "_invocation_budget",
         "_walk_budgets",
@@ -54,6 +55,8 @@ class StreamingPublicAuditPort:
     def __init__(self, commit_sha: str, files: dict[str, bytes]) -> None:
         self._commit_sha = commit_sha
         self._files = files
+        # Exact reads are against immutable in-memory bytes, never the network.
+        self.network_backed = False
         self._paths = tuple(sorted(files))
         self._invocation_budget: GitTreeRequestBudget | None = None
         self._walk_budgets: dict[str, GitTreeRequestBudget] = {}
@@ -74,7 +77,10 @@ class StreamingPublicAuditPort:
         return hashlib.sha1(header + raw).hexdigest()
 
     def _bind_budget(self, budget: GitTreeRequestBudget) -> None:
-        root = budget if budget.parent is None else budget.parent
+        root = budget
+        while type(root.parent) is GitTreeRequestBudget:
+            root = root.parent
+        root = root.parent if root.parent is not None else root
         if self._invocation_budget is None:
             self._invocation_budget = root
         elif self._invocation_budget is not root:

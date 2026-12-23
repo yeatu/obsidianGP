@@ -322,7 +322,7 @@ class FacetAssignmentLineageIndex:
                 expected_path_config=(
                     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                     True,
-                    assignment_sequences._read_tree_get_budget is not None,
+                    assignment_sequences._read_path_streaming,
                 ),
             )
         except CatalogueIndexError:
@@ -337,6 +337,7 @@ class FacetAssignmentLineageIndex:
         self.cardinality_groups = cardinality_groups
         self.commit_sha = commit_sha
         self.root_sha = root_sha
+        self._read_path_streaming = assignment_sequences._read_path_streaming
         self.last_assignment_event_sequence = last_assignment_event_sequence
         self._new_references = dict(new_references or {})
         if type(network_backed) is not bool:
@@ -386,18 +387,28 @@ class FacetAssignmentLineageIndex:
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
         network_backed = network_backed or is_network_backed_gitdata_port(port)
-        if tree_get_budget is None:
-            if request_budget is not None:
-                raise FacetAssignmentLineageError(
-                    "lineage reader request budget requires its exact linked Tree GET budget"
-                )
-        elif (
-            type(tree_get_budget) is not GitTreeRequestBudget
-            or type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
-        ):
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise FacetAssignmentLineageError(
-                "lineage reader requires an exact linked Tree/API GET budget pair"
+                "lineage reader requires an exact GitTreeRequestBudget"
+            )
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise FacetAssignmentLineageError(
+                "lineage reader requires an exact GitHubGetRequestBudget"
+            )
+        api_ancestor = None
+        if tree_get_budget is not None:
+            api_ancestor = tree_get_budget.parent
+            while type(api_ancestor) is GitTreeRequestBudget:
+                api_ancestor = api_ancestor.parent
+            if api_ancestor is not None and type(api_ancestor) is not GitHubGetRequestBudget:
+                raise FacetAssignmentLineageError(
+                    "lineage reader Tree budget has an invalid parent chain"
+                )
+        if request_budget is None:
+            request_budget = api_ancestor
+        elif api_ancestor is not request_budget:
+            raise FacetAssignmentLineageError(
+                "lineage reader requires the exact API budget ancestor of its Tree budget"
             )
         if network_backed and (
             tree_get_budget is None
@@ -411,6 +422,10 @@ class FacetAssignmentLineageIndex:
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise FacetAssignmentLineageError("lineage root is empty or oversized")
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
+        streaming_reads = (
+            callable(getattr(port, "read_file_streaming", None))
+            or callable(getattr(port, "read_file_streaming_with_budget", None))
+        )
         required = {
             "assignment_event_count",
             "last_assignment_event_sequence",
@@ -487,7 +502,7 @@ class FacetAssignmentLineageIndex:
                     commit_sha=commit_sha,
                     node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                     node_path_sharded=True,
-                    read_path_streaming=tree_get_budget is not None,
+                    read_path_streaming=streaming_reads,
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
                 )
@@ -538,7 +553,7 @@ class FacetAssignmentLineageIndex:
                 expected_path_config=(
                     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                     True,
-                    self.assignment_sequences._read_tree_get_budget is not None,
+                    self._read_path_streaming,
                 ),
             )
         except CatalogueIndexError:

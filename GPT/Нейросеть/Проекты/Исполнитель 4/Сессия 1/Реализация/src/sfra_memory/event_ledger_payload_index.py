@@ -13,13 +13,19 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from .github_gitdata import GitDataError
+from .github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    is_network_backed_gitdata_port,
+)
 
 from .catalogue_index import (
     CatalogueIndexError,
     MAX_PAGE_ENTRIES,
     NodeRef,
     PersistentBPlusTree,
+    _api_budget_ancestor,
 )
 from .event_ledger import (
     EVENT_LEDGER_NODE_PATH_PREFIX,
@@ -233,16 +239,39 @@ class EventLedgerPayloadChunkIndex:
         *,
         request_budget: Any | None = None,
     ) -> None:
-        """Bind the shared Tree/API budgets to B+ node and descriptor reads."""
+        """Bind the shared Tree budget and its exact root API ancestor, if any."""
+        if type(tree_get_budget) is not GitTreeRequestBudget:
+            raise EventLedgerPayloadIndexError(
+                "v3 payload auditing requires an exact GitTreeRequestBudget"
+            )
         if not callable(getattr(self._port, "read_file_streaming_with_budget", None)):
             raise EventLedgerPayloadIndexError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
             )
+        try:
+            api_ancestor = _api_budget_ancestor(tree_get_budget)
+        except CatalogueIndexError:
+            raise EventLedgerPayloadIndexError(
+                "v3 payload Tree budget has an invalid parent chain"
+            ) from None
+        if request_budget is None:
+            request_budget = api_ancestor
+        elif (
+            type(request_budget) is not GitHubGetRequestBudget
+            or api_ancestor is not request_budget
+        ):
+            raise EventLedgerPayloadIndexError(
+                "v3 payload API budget is not the exact ancestor of its Tree budget"
+            )
+        network_backed = is_network_backed_gitdata_port(self._port)
+        if network_backed and request_budget is None:
+            raise EventLedgerPayloadIndexError(
+                "network-backed v3 payload auditing requires a linked API/Tree GET budget pair"
+            )
         self._tree_get_budget = tree_get_budget
-        if request_budget is not None:
-            self._request_budget = request_budget
+        self._request_budget = request_budget
         self._payload_chunks._read_tree_get_budget = tree_get_budget
-        self._payload_chunks._read_api_request_budget = self._request_budget
+        self._payload_chunks._read_api_request_budget = request_budget
 
     def clear_cache(self) -> None:
         """Drop lazy B+ node/reference caches after one bounded audit page."""

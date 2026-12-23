@@ -1616,9 +1616,10 @@ class GitHubGitDataPort:
         *,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> str:
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
-            raise ValueError("request_budget must be a GitHubGetRequestBudget")
-        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
         cached = self._commit_tree_cache.get(commit_sha)
         if cached is not None:
@@ -1688,6 +1689,12 @@ class GitHubGitDataPort:
         return index
 
     def _tree_index(self, commit_sha: str) -> dict[str, dict[str, Any]]:
+        # Snapshot hostile string subclasses before they reach the path/cache
+        # identity maps. The earlier helper implementation had this guard,
+        # but a later duplicate definition overrode it.
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        if not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
         cached = self._tree_cache.get(commit_sha)
         if cached is not None:
             self._tree_cache.move_to_end(commit_sha)
@@ -1809,15 +1816,29 @@ class GitHubGitDataPort:
         copies. A wide diff, excessive tree frontier or API/Tree budget
         exhaustion fails closed before a successor attestation can be emitted.
         """
+        parent_commit_sha = _builtin_text(
+            parent_commit_sha,
+            "parent commit SHA",
+            maximum_length=40,
+        )
+        child_commit_sha = _builtin_text(
+            child_commit_sha,
+            "child commit SHA",
+            maximum_length=40,
+        )
         for value, label in (
             (parent_commit_sha, "parent commit SHA"),
             (child_commit_sha, "child commit SHA"),
         ):
-            if type(value) is not str or not _SHA_RE.fullmatch(value):
+            if not _SHA_RE.fullmatch(value):
                 raise ValueError(f"{label} must be a full Git SHA")
+        prefix = _builtin_text(
+            prefix,
+            "tree-diff prefix",
+            maximum_length=4_096,
+        )
         if (
-            type(prefix) is not str
-            or not prefix.startswith(MEMORY_ROOT)
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or prefix.endswith("//")
             or "\\" in prefix
@@ -1825,10 +1846,44 @@ class GitHubGitDataPort:
             or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
         ):
             raise ValueError("tree-diff prefix is outside the safe memory/v1 namespace")
-        if tree_get_budget is not None and not _safe_isinstance(tree_get_budget, GitTreeRequestBudget):
-            raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
-        if request_budget is not None and not _safe_isinstance(request_budget, GitHubGetRequestBudget):
-            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
+            raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        if request_budget is not None:
+            if tree_get_budget is None:
+                raise ValueError(
+                    "request_budget requires tree_get_budget for commit tree diff traversal"
+                )
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise ValueError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
+        elif tree_get_budget is not None:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
+                ancestor = ancestor.parent
+            if ancestor is not None:
+                raise ValueError(
+                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+                )
+
+        network_backed = (
+            isinstance(self, GitHubGitDataPort)
+            or any(
+                getattr(self, marker, False) is True
+                for marker in ("network_backed", "is_network_backed")
+            )
+            or callable(getattr(self, "read_file_streaming_with_budget", None))
+        )
+        if network_backed and (tree_get_budget is None or request_budget is None):
+            raise ValueError(
+                "network-backed tree diff requires the exact linked Tree/API GET budget pair"
+            )
         if type(max_compared_trees) is not int or not 1 <= max_compared_trees <= MAX_COMMIT_TREE_DIFF_TREES:
             raise ValueError("tree-diff comparison count is outside its configured bound")
         if type(max_changed_paths) is not int or not 1 <= max_changed_paths <= MAX_COMMIT_TREE_DIFF_PATHS:
