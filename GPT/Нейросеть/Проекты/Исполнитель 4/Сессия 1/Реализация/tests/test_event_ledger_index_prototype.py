@@ -7846,8 +7846,8 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
         ) -> bytes | None:
             assert tree_get_budget is tree_budget
             assert request_budget is api_budget
+            # Tree budget consumption charges its linked API parent exactly once.
             tree_get_budget.consume()
-            request_budget.consume()
             budgeted_calls.append((commit_sha, exact_path))
             return None
 
