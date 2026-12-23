@@ -8,31 +8,31 @@
 
 # SFRA — оперативная панель проекта
 
-## Current release override — 2026-12-23 (verified after 05:04 UTC)
+## Current release override — 2026-12-23 (verified after 05:15 UTC)
 
 This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow is the controlling **P0**. V3 Memory Store/Reader/Auditor remains **P1**, V1 remains authoritative, and Gateway implementation is explicitly excluded.
 
 ### Single P0 integration candidate
 
-- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft P0 candidate at exact HEAD `f6cd730e1df9e23140aa1c68d2f9b4e0d74c4396`, based directly on current main `8926aa4e0a1122bb84b094559b42d80cc2622501`: 24 ahead / 0 behind, exactly 21 changed paths.
-- #2041 integrates E2 canonical relative POSIX paths, B1 context/task-marker filtering, W1 Search → Read response/provenance checks, and production/synthetic Issue isolation from #1640. The older #2034 candidate is superseded by this main-aligned restack and is not a second merge target.
-- The current `f6cd730` report allowlist removes per-case source paths, Node IDs, query strings, excluded/prior-visible paths, source-derived semantic text and topic-bearing labels from JSON and Step Summary. It retains neutral case IDs (`case-01` … `case-08`), non-identifying outcomes, counts, byte sizes and composite source-identity SHA-256 while exact path/Node-ID/hash checks remain in-memory. A sentinel regression verifies that a private source-topic label is absent from both JSON and rendered summaries.
+- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft P0 candidate at exact HEAD `68d6579cfde25a5c14d0e677e2d95b4a69a7ae7a`, based directly on current main `41d3aa64ee83672a5f4200ade560ab23a9a55a5d`: 25 ahead / 0 behind, exactly 21 changed paths.
+- #2041 integrates E2 canonical relative POSIX paths, B1 context/task-marker filtering, W1 Search → Read response/provenance checks, and production/synthetic Issue isolation from #1640. The restack adds only the documentation merge ancestry; the 21 P0 runtime/test paths are unchanged. The older #2034 candidate is superseded and is not a second merge target.
+- The current `68d6579` report allowlist removes per-case source paths, Node IDs, query strings, excluded/prior-visible paths, source-derived semantic text and topic-bearing labels from JSON and Step Summary. It retains neutral case IDs (`case-01` … `case-08`), non-identifying outcomes, counts, byte sizes and composite source-identity SHA-256 while exact path/Node-ID/hash checks remain in-memory. A sentinel regression verifies that a private source-topic label is absent from both JSON and rendered summaries.
 - P0 source/worker workflow paths remain synthetic/read-only in PR events. No manual real-source pilot, live Issue, source Vault write, production worker activation or canary is claimed.
 
-### Exact-head CI for #2041 — `f6cd730...`
+### Exact-head CI for #2041 — `68d6579...`
 
 | Check | Run | State |
 |---|---:|---|
-| B1 Context Builder | [#51246778788](https://github.com/yeatu/obsidianGP/actions/runs/51246778788) | SUCCESS |
-| E3 V2.1 application service | [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) | SUCCESS |
-| E3 V2.2 Issue core | [#51246778712](https://github.com/yeatu/obsidianGP/actions/runs/51246778712) | SUCCESS |
-| Synthetic gold benchmark | [#51246778838](https://github.com/yeatu/obsidianGP/actions/runs/51246778838) | SUCCESS |
-| W1 fixture | [#51246778704](https://github.com/yeatu/obsidianGP/actions/runs/51246778704) | SUCCESS |
-| W1 synthetic Issue round-trip | [#51246778771](https://github.com/yeatu/obsidianGP/actions/runs/51246778771) | SUCCESS (synthetic-tests; live synthetic-issue skipped on PR) |
-| SearchKernel synthetic | [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653) | SUCCESS |
-| Synthetic Producer Integration | [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) | SUCCESS |
-| E2 lexical benchmark | [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) | SUCCESS |
-| Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | SUCCESS (PR harness; actual source job SKIPPED) |
+| B1 Context Builder | [#51253661355](https://github.com/yeatu/obsidianGP/actions/runs/51253661355) | SUCCESS |
+| E3 V2.1 application service | [#51253661318](https://github.com/yeatu/obsidianGP/actions/runs/51253661318) | SUCCESS |
+| E3 V2.2 Issue core | [#51253661330](https://github.com/yeatu/obsidianGP/actions/runs/51253661330) | SUCCESS |
+| Synthetic gold benchmark | [#51253661299](https://github.com/yeatu/obsidianGP/actions/runs/51253661299) | SUCCESS |
+| W1 fixture | [#51253661297](https://github.com/yeatu/obsidianGP/actions/runs/51253661297) | SUCCESS |
+| W1 synthetic Issue round-trip | [#51253661322](https://github.com/yeatu/obsidianGP/actions/runs/51253661322) | SUCCESS (synthetic-tests; live synthetic-issue skipped on PR) |
+| SearchKernel synthetic | [#51253661301](https://github.com/yeatu/obsidianGP/actions/runs/51253661301) | SUCCESS |
+| Synthetic Producer Integration | [#51253661429](https://github.com/yeatu/obsidianGP/actions/runs/51253661429) | SUCCESS |
+| E2 lexical benchmark | [#51253661293](https://github.com/yeatu/obsidianGP/actions/runs/51253661293) | SUCCESS |
+| Read-only pilot workflow | [#51253661500](https://github.com/yeatu/obsidianGP/actions/runs/51253661500) | SUCCESS (PR harness; actual source job SKIPPED) |
 
 All nine product suites are **SUCCESS** on this exact SHA. The PR-event pilot wrapper is SUCCESS as an isolated harness, but its actual `real-materials-pilot` job is **SKIPPED** by design. The W1 round-trip's live `synthetic-issue` job is also skipped on PR events; its `synthetic-tests` job passed. No manual source pilot or full P0 acceptance is established.
 
