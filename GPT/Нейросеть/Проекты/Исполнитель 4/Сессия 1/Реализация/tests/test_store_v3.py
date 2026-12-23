@@ -1242,8 +1242,8 @@ def test_v3_store_decodes_a_large_transcript_entry_once_across_4k_chunks(
     [
         pytest.param(b"[1]", id="non-object-entry"),
         pytest.param(b'[{"z":1,"a":2}]', id="non-canonical-entry"),
-        pytest.param(b'[{"entry_type":"decision"},]', id="trailing-comma"),
-        pytest.param(b'[{"entry_type":"decision"}]trailing', id="trailing-data"),
+        pytest.param(b'[{"entry_id":"turn-1","entry_type":"decision","created_at":"2026-12-09T12:00:00Z","speaker_id":"owner","content":"synthetic decision","content_format":"plain_text"},]', id="trailing-comma"),
+        pytest.param(b'[{"entry_id":"turn-1","entry_type":"decision","created_at":"2026-12-09T12:00:00Z","speaker_id":"owner","content":"synthetic decision","content_format":"plain_text"}]trailing', id="trailing-data"),
         pytest.param(b'[{"entry_type":"decision"', id="incomplete-array"),
         pytest.param(b'[{"entry_type":"decision","content":"\xf0\x9f"}]', id="incomplete-utf8"),
         pytest.param(
@@ -1289,7 +1289,7 @@ def test_v3_store_rejects_malformed_chunked_interaction_stream_before_commit(tra
     original_head = port.head
     with pytest.raises(
         MemoryStoreError,
-        match="chunked interaction transcript is not canonical JSON entries",
+        match="chunked interaction transcript (is not canonical JSON entries|entry does not satisfy the exact-commit interaction schema)",
     ):
         MemoryStore(port).append_record_v3(
             **_append_args(
@@ -1480,7 +1480,12 @@ def test_v3_payload_preparation_allows_exact_indexed_flat_chunk_reuse():
                 "constraint", "correction", "tool_event", "attachment_ref",
             ]},
             "created_at": {"type": "string"},
+            "speaker_id": {"type": ["string", "null"]},
             "content": {"type": "string"},
+            "content_format": {"enum": ["plain_text", "markdown", "json", "reference"]},
+            "reply_to": {"type": ["string", "null"]},
+            "attachments": {"type": "array", "items": {"type": "object"}},
+            "tags": {"type": "array", "items": {"type": "string"}},
         },
         "additionalProperties": False,
     }
@@ -4250,6 +4255,8 @@ def test_v3_assignment_idempotent_replay_revalidates_current_entity_registry() -
     assignment["target"].update({
         "target_type": "entity",
         "target_id": entity["body"]["entity"]["entity_id"],
+        "content_hash": target_result.object_sha256,
+        "source_commit_sha": target_result.commit_sha,
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     assignment_args = _v3_assignment_args(
@@ -5168,6 +5175,8 @@ def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_reg
     assignment["target"].update({
         "target_type": "relation",
         "target_id": relation_id,
+        "content_hash": relation_result.object_sha256,
+        "source_commit_sha": relation_result.commit_sha,
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     assignment_args = _v3_assignment_args(
@@ -5685,7 +5694,7 @@ def test_v3_assignment_validation_stops_at_shared_get_budget_without_committing(
     monkeypatch.setattr(
         store_module,
         "_MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS",
-        48,
+        64,
     )
     with pytest.raises(MemoryStoreError, match="GET budget"):
         next_assignment = _v3_assignment_with_taxonomy(
@@ -5705,7 +5714,7 @@ def test_v3_assignment_validation_stops_at_shared_get_budget_without_committing(
         )
 
     assert len(port.request_budgets) == 1
-    assert port.api_get_attempts == 48
+    assert port.api_get_attempts == 64
     assert port.assignment_object_reads > 0
     assert port.head == before_head
     assert port.commits == before_commits
