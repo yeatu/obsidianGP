@@ -551,23 +551,49 @@ def test_digest_reference_normalization_is_ordered_and_deduplicated_in_linear_pa
     ]
 
 
-def test_capture_reference_sequences_are_rejected_before_iteration(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_builtin_reference_sequences_are_rejected_before_iteration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import sfra_memory.capture as capture_module
-    from collections.abc import Sequence
 
     monkeypatch.setattr(capture_module, "_MAX_CAPTURE_REFERENCE_ITEMS", 2)
+    digest = "sha256:" + "a" * 64
+    node_ref = {"node_id": "node-1", "content_hash": digest}
 
-    class OversizedSequence(Sequence):
-        def __len__(self) -> int:
-            return 3
+    with pytest.raises(CaptureError, match="reference item limit"):
+        capture_module._digest_refs([digest, digest, digest], "interaction_refs")
+    with pytest.raises(CaptureError, match="reference item limit"):
+        capture_module._node_refs((node_ref, node_ref, node_ref))
+
+
+@pytest.mark.parametrize("normalizer", ["digest", "node"])
+def test_custom_reference_sequences_do_not_call_caller_len(
+    normalizer: str,
+) -> None:
+    from collections.abc import Sequence
+
+    digest = "sha256:" + "a" * 64
+    supplied_value = (
+        digest
+        if normalizer == "digest"
+        else {"node_id": "node-1", "content_hash": digest}
+    )
+
+    class OpaqueSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("custom Sequence.__len__ must not run")
 
         def __getitem__(self, index):
-            raise AssertionError("oversized sequence must be rejected before iteration")
+            if index == 0:
+                return supplied_value
+            raise IndexError
 
-    with pytest.raises(CaptureError, match="reference item limit"):
-        capture_module._digest_refs(OversizedSequence(), "interaction_refs")
-    with pytest.raises(CaptureError, match="reference item limit"):
-        capture_module._node_refs(OversizedSequence())
+    if normalizer == "digest":
+        assert _digest_refs(OpaqueSequence(), "interaction_refs") == [digest]
+    else:
+        assert _node_refs(OpaqueSequence()) == [
+            {"node_id": "node-1", "content_hash": digest}
+        ]
 
 
 def test_capture_reference_iteration_is_still_bounded_when_sequence_lies_about_length(
