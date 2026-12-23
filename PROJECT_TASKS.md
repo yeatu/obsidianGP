@@ -14,7 +14,7 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 
 ### Canonical P0 implementation — MERGED
 
-- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is **MERGED**. Exact reviewed candidate HEAD: `6640daf866db0f2824d476a10c9940e455e348b2`. Expected-head merge commit and current canonical `main`: `d873128e82a3b33f5103f3e690331d4314d49d75`.
+- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is **MERGED**. Exact reviewed candidate HEAD: `6640daf866db0f2824d476a10c9940e455e348b2`. Expected-head P0 code integration merge commit (baseline for this release): `d873128e82a3b33f5103f3e690331d4314d49d75`.
 - The effective integration diff was exactly 21 intended E2/SearchVault, B1, W1, pilot-harness, workflow and test paths. No `ГП/` source, Gateway, persistent memory/state, production setting, or documentation path was changed by the code PR.
 - Included behavior: E2 canonical relative POSIX source paths; B1 dependency/context and literal task-marker filtering; W1 Search → Read response/provenance checks; production/synthetic Issue isolation; final Issue identity/body checks; bounded REST/output handling; read-only pilot report allowlisting; semantic path/heading/content acceptance and hidden-HTML/Markdown false-positive regressions.
 - The semantic acceptance work tracked by [Issue #1610](https://github.com/yeatu/obsidianGP/issues/1610) is implemented and merged. #1610 remains OPEN only for the manual real-source acceptance run and matching independent source identity inventories.
