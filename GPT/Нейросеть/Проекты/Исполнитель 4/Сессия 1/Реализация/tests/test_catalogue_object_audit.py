@@ -35,6 +35,10 @@ CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 
 
 class FixturePort:
+    # Plain in-memory fixtures are explicitly local even when a specialised
+    # fixture adds the optional blob-entry streaming interface.
+    network_backed = False
+
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)
         self.reads: list[tuple[str, str]] = []
@@ -213,6 +217,53 @@ def populated_fixture() -> FixturePort:
         family: [object_bytes(family, 1), object_bytes(family, 2)]
         for family in CATALOGUE_FAMILIES
     })
+
+
+def test_audit_catalogue_objects_local_adapter_skips_unavailable_network_capabilities() -> None:
+    source = populated_fixture()
+
+    class ExplicitLocalPortWithUnavailableNetworkCapabilities(FixturePort):
+        network_backed = False
+
+        def __init__(self, files: dict[str, bytes]) -> None:
+            super().__init__(files)
+            self.budgeted_reader_getter_reads = 0
+            self.entry_iterator_getter_reads = 0
+            self.blob_reader_getter_reads = 0
+            self.streaming_reader_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        @property
+        def iter_file_entries(self):
+            self.entry_iterator_getter_reads += 1
+            raise AssertionError("optional local blob iterator may be absent")
+
+        @property
+        def read_blob_entry(self):
+            self.blob_reader_getter_reads += 1
+            raise AssertionError("optional local blob reader may be absent")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_reader_getter_reads += 1
+            raise AssertionError("optional local streaming reader may be absent")
+
+    port = ExplicitLocalPortWithUnavailableNetworkCapabilities(source.files)
+    report = audit_catalogue_object_files(port, PINNED_COMMIT, page_size=2)
+
+    assert report.object_file_count == 8
+    assert report.family_counts == tuple(
+        (family, 2) for family in CATALOGUE_FAMILIES
+    )
+    assert port.budgeted_reader_getter_reads == 0
+    assert port.entry_iterator_getter_reads == 1
+    assert port.blob_reader_getter_reads == 1
+    assert port.streaming_reader_getter_reads == 1
+    assert len(port.reads) >= 1
 
 
 def test_audit_catalogue_objects_reconciles_all_four_families_at_exact_commit() -> None:
@@ -1061,6 +1112,201 @@ def test_catalogue_object_audit_rejects_duplicate_keys_in_packaged_schema(
         lambda _package: FakeSchemaResource(),
     )
 
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="packaged catalogue-v2 schema is unavailable or invalid",
+    ):
+        audit_module._load_catalogue_v2_validator()
+
+
+
+@pytest.mark.parametrize("partial_capability", ["iterator", "blob_reader"])
+def test_local_catalogue_object_audit_falls_back_when_blob_entry_pair_is_partial(partial_capability: str) -> None:
+    delegate = populated_fixture()
+
+    class PartialLocalBlobEntryPort(FixturePort):
+        network_backed = False
+        is_network_backed = False
+
+        @property
+        def iter_file_entries(self):
+            if partial_capability != "iterator":
+                return None
+
+            def unexpected_iterator(*_args, **_kwargs):
+                raise AssertionError("partial local blob-entry iterator must be ignored")
+                yield None
+
+            return unexpected_iterator
+
+        @property
+        def read_blob_entry(self):
+            if partial_capability != "blob_reader":
+                return None
+
+            def unexpected_blob_reader(*_args, **_kwargs):
+                raise AssertionError("partial local blob reader must be ignored")
+
+            return unexpected_blob_reader
+
+    port = PartialLocalBlobEntryPort(delegate.files)
+    report = audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.object_file_count > 0
+    assert report.complete is True
+    assert port.reads
+    assert {commit_sha for commit_sha, _path in port.reads} == {PINNED_COMMIT}
+
+
+
+def test_local_object_audit_reuses_one_snapshot_for_exact_and_inventory_readers() -> None:
+    delegate = populated_fixture()
+
+    class OneShotLocalPort(FixturePort):
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self, files: dict[str, bytes]) -> None:
+            super().__init__(files)
+            self.budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.entry_iterator_getter_reads = 0
+            self.blob_reader_getter_reads = 0
+            self.iter_paths_getter_reads = 0
+            self.exact_reader_calls = 0
+            self.path_iterator_calls = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local object audit without a Tree budget must skip budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise RuntimeError("local exact reader descriptor was resolved twice")
+
+            def exact_reader(commit_sha: str, exact_path: str) -> bytes | None:
+                self.exact_reader_calls += 1
+                return FixturePort.read_file(self, commit_sha, exact_path)
+
+            return exact_reader
+
+        @property
+        def iter_file_entries(self):
+            self.entry_iterator_getter_reads += 1
+            raise RuntimeError("optional local blob-entry iterator is unavailable")
+
+        @property
+        def read_blob_entry(self):
+            self.blob_reader_getter_reads += 1
+            raise RuntimeError("optional local blob reader is unavailable")
+
+        @property
+        def iter_paths(self):
+            self.iter_paths_getter_reads += 1
+            if self.iter_paths_getter_reads > 1:
+                raise RuntimeError("local inventory descriptor was resolved twice")
+
+            def path_iterator(commit_sha: str, prefix: str):
+                self.path_iterator_calls += 1
+                yield from FixturePort.iter_paths(self, commit_sha, prefix)
+
+            return path_iterator
+
+    port = OneShotLocalPort(delegate.files)
+    report = audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.object_file_count > 0
+    assert report.complete is True
+    assert port.budgeted_getter_reads == 0
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.entry_iterator_getter_reads == 1
+    assert port.blob_reader_getter_reads == 1
+    assert port.iter_paths_getter_reads == 1
+    assert port.exact_reader_calls > 0
+    assert port.path_iterator_calls == 1
+    assert {commit_sha for commit_sha, _path in port.reads} == {PINNED_COMMIT}
+
+
+def test_catalogue_object_audit_json_parser_rejects_hostile_bytes_before_bool_len_or_decode():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile Catalogue Object bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile Catalogue Object bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile Catalogue Object bytes decode executed")
+
+    with pytest.raises(CatalogueObjectAuditError, match="exact built-in bytes"):
+        _strict_json_object(HostileBytes(b"{}"), "hostile catalogue object")
+
+
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_catalogue_object_strict_json_normalizes_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="synthetic object is not a canonical UTF-8 JSON object",
+    ):
+        _strict_json_object(raw, "synthetic object")
+
+
+def test_catalogue_object_strict_json_normalizes_canonical_serialization_recursion(
+    monkeypatch,
+) -> None:
+    import sfra_memory.catalogue_object_audit as audit_module
+
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic catalogue object canonical serialization overflow")
+
+    monkeypatch.setattr(audit_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="synthetic object is not a canonical UTF-8 JSON object",
+    ):
+        audit_module._strict_json_object(b'{"value":1}', "synthetic object")
+
+
+def test_catalogue_v2_schema_loader_normalizes_recursive_schema_walker_failures(
+    monkeypatch,
+) -> None:
+    import sfra_memory.catalogue_object_audit as audit_module
+
+    def fail_check_schema(*_args, **_kwargs):
+        raise RecursionError("synthetic catalogue schema recursion overflow")
+
+    monkeypatch.setattr(
+        audit_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
     with pytest.raises(
         CatalogueObjectAuditError,
         match="packaged catalogue-v2 schema is unavailable or invalid",
