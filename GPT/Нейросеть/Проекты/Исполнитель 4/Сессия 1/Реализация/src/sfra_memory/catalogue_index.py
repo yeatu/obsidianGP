@@ -895,16 +895,14 @@ class PersistentBPlusTree:
             raise CatalogueIndexError(
                 "Tree GET budgets require streaming persisted reads"
             )
-        if request_budget is not None and (
+        if request_budget is None:
+            request_budget = api_ancestor
+        elif (
             type(request_budget) is not GitHubGetRequestBudget
             or api_ancestor is not request_budget
         ):
             raise CatalogueIndexError(
                 "request_budget must be the exact API budget ancestor of tree_get_budget"
-            )
-        if request_budget is None and api_ancestor is not None:
-            raise CatalogueIndexError(
-                "tree_get_budget has an API budget ancestor that was not supplied"
             )
         if network_backed and (tree_get_budget is None or request_budget is None):
             raise CatalogueIndexError(
