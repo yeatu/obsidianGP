@@ -592,6 +592,47 @@ def test_capture_reference_iteration_is_still_bounded_when_sequence_lies_about_l
         capture_module._digest_refs(UnderreportedSequence(), "interaction_refs")
 
 
+@pytest.mark.parametrize("normalizer", ["digest", "node"])
+@pytest.mark.parametrize("failure_phase", ["iter", "next"])
+def test_reference_helpers_normalize_custom_sequence_iteration_errors(
+    normalizer: str,
+    failure_phase: str,
+) -> None:
+    from collections.abc import Sequence
+
+    digest = "sha256:" + "a" * 64
+    supplied_value = (
+        digest
+        if normalizer == "digest"
+        else {"node_id": "node-1", "content_hash": digest}
+    )
+
+    class BrokenSequence(Sequence):
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            if index == 0:
+                return supplied_value
+            raise IndexError
+
+        def __iter__(self):
+            if failure_phase == "iter":
+                raise RuntimeError("caller iterator setup failed")
+
+            def values():
+                yield supplied_value
+                raise RuntimeError("caller iterator failed during traversal")
+
+            return values()
+
+    with pytest.raises(CaptureError, match="sequence could not be enumerated safely"):
+        if normalizer == "digest":
+            _digest_refs(BrokenSequence(), "interaction_refs")
+        else:
+            _node_refs(BrokenSequence())
+
+
 def test_node_reference_text_fields_have_explicit_bounds() -> None:
     import sfra_memory.capture as capture_module
 
