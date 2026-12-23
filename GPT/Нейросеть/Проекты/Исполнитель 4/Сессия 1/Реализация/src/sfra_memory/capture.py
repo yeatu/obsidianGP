@@ -1091,7 +1091,7 @@ def _append_computation_artifact_to_pinned_inbox(
     relative = Path(str(payload_ref.get("path", "")))
     if relative.is_absolute() or relative.parts != ("payloads", payload_name):
         raise CaptureError("payload path is outside the content-addressed inbox layout")
-    _request_snapshot, canonical_request_bytes = _bounded_canonical_json_bytes(
+    request_snapshot, canonical_request_bytes = _bounded_canonical_json_bytes(
         request_snapshot,
         label="write request",
         maximum_bytes=MAX_REQUEST_BYTES - 1,
