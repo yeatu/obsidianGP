@@ -2757,15 +2757,20 @@ _QUERY_REPORT_FIELDS = (
 )
 
 
-def project_query_case_for_report(item):
-    """Allowlist report fields; keep source paths and identities only in-process."""
+def project_query_case_for_report(item, case_index=1):
+    """Allowlist report fields and replace topic labels with neutral case IDs."""
     if type(item) is not dict:
         raise PilotFailure("pilot report case must be an exact dictionary")
+    if type(case_index) is not int or case_index < 1:
+        raise PilotFailure("pilot report case index must be a positive integer")
+    if type(item.get("case")) is not str or not item["case"]:
+        raise PilotFailure("pilot report case is missing its internal label")
     projected = {
         key: item[key]
         for key in _QUERY_REPORT_FIELDS
         if key in item and key != "expected_search_content"
     }
+    projected["case"] = "case-" + str(case_index).zfill(2)
     expected_content = item.get("expected_search_content")
     if expected_content is not None:
         if type(expected_content) is not dict:
@@ -2795,9 +2800,9 @@ def project_query_case_for_report(item):
     return projected
 
 
-def format_query_summary_row(item):
-    """Render a case summary without emitting source paths or raw identifiers."""
-    public = project_query_case_for_report(item)
+def format_query_summary_row(item, case_index=1):
+    """Render a neutral case summary without source identifiers."""
+    public = project_query_case_for_report(item, case_index)
 
     def cell(value):
         if value is None:
@@ -2858,9 +2863,9 @@ def format_query_summary_row(item):
     )
 
 
-def format_w1_offline_summary_row(item):
-    """Render a W1 summary with only aggregate values and a composite identity digest."""
-    public = project_query_case_for_report(item)
+def format_w1_offline_summary_row(item, case_index=1):
+    """Render a neutral W1 summary with aggregate values and identity digest."""
+    public = project_query_case_for_report(item, case_index)
 
     def cell(value):
         if value is None:
@@ -3186,7 +3191,10 @@ def main():
                 "second_manifest_sha256": snapshot2.ref.manifest_sha256,
                 "second_database_sha256": sha256_file_streaming(snapshot2.database_path),
             },
-            "queries": [project_query_case_for_report(item) for item in results],
+            "queries": [
+                project_query_case_for_report(item, index)
+                for index, item in enumerate(results, start=1)
+            ],
             "w1_offline": {
                 "network_requests": 0,
                 "github_issue_comments_written": 0,
@@ -3195,7 +3203,10 @@ def main():
                     1 for item in w1_results
                     if item.get("read_outcome") == "NOT_RUN_FILTER_ONLY"
                 ),
-                "cases": [project_query_case_for_report(item) for item in w1_results],
+                "cases": [
+                    project_query_case_for_report(item, index)
+                    for index, item in enumerate(w1_results, start=1)
+                ],
             },
             "read_only": {
                 "source_head_unchanged": True,
@@ -3227,8 +3238,8 @@ def main():
             "| Test | Search candidates | Node read | Document read | Context Pack | Source identity SHA-256 |",
             "|---|---:|---|---|---|---|",
         ]
-        for item in results:
-            rows.append(format_query_summary_row(item))
+        for index, item in enumerate(results, start=1):
+            rows.append(format_query_summary_row(item, index))
         rows.extend([
             "",
             "## W1 in-memory Issue flow",
@@ -3236,8 +3247,8 @@ def main():
             "| Case | Search | Read source | Read bytes | W1 search content | Source identity SHA-256 |",
             "|---|---|---|---:|---|---|",
         ])
-        for item in w1_results:
-            rows.append(format_w1_offline_summary_row(item))
+        for index, item in enumerate(w1_results, start=1):
+            rows.append(format_w1_offline_summary_row(item, index))
         rows.extend([
             "",
             "W1 ran through the real Issue parser/worker/handler/content projector with "

@@ -3275,20 +3275,20 @@ def test_query_summary_rows_render_filter_only_cases_without_read_fields() -> No
     filter_row = format_query_summary_row(filter_only)
     content_row = format_query_summary_row(content_case)
 
-    assert "| structured-explicit-task-marker-search | filter-only | not run | not run |" in filter_row
+    assert "| case-01 | filter-only | not run | not run |" in filter_row
     assert "source-path exclusion, task-marker exclusion; B1=2; W1=2" in filter_row
     identity = "sha256:" + "a" * 64
     assert (
-        "| search-and-read | COMPLETED (1 candidates) | ok | ok | ok (1 / 0) | "
+        "| case-01 | COMPLETED (1 candidates) | ok | ok | ok (1 / 0) | "
         + identity + " |"
     ) == content_row
     assert "tasks/open.md" not in content_row
     assert (
-        "| structured-explicit-task-marker-search | COMPLETED | NOT_RUN_FILTER_ONLY | n/a | included | n/a |"
+        "| case-01 | COMPLETED | NOT_RUN_FILTER_ONLY | n/a | included | n/a |"
         == format_w1_offline_summary_row(filter_only)
     )
     assert (
-        "| search-and-read | COMPLETED | COMPLETED | 123 | included | "
+        "| case-01 | COMPLETED | COMPLETED | 123 | included | "
         + identity + " |"
     ) == format_w1_offline_summary_row(content_case)
 
@@ -3309,7 +3309,8 @@ def test_query_summary_row_escapes_markdown_table_delimiters() -> None:
     }
 
     row = format_query_summary_row(item)
-    assert "content\|case" in row
+    assert "case-01" in row
+    assert "content|case" not in row
     assert "tasks/a|b.md" not in row
     assert "sha256:" + "b" * 64 in row
 
@@ -3679,9 +3680,10 @@ def test_query_report_projection_redacts_source_paths_and_node_ids_but_retains_i
     private_path = "ГП/Закрытая папка/Unique source marker.md"
     private_heading = "Distinctive private heading marker"
     private_node_id = "node_" + "f" * 64
+    private_case_label = "hogwarts-profile-and-faculties"
     identity_hash = "sha256:" + "e" * 64
     item = {
-        "case": "semantic-source-read",
+        "case": private_case_label,
         "target_path": private_path,
         "matched_path": private_path,
         "target_node_id_in_b1_included": private_node_id,
@@ -3723,13 +3725,15 @@ def test_query_report_projection_redacts_source_paths_and_node_ids_but_retains_i
     query_summary = format_query_summary_row(item)
     w1_summary = format_w1_offline_summary_row(item)
 
-    for private_value in (private_path, private_heading, private_node_id):
+    for private_value in (private_path, private_heading, private_node_id, private_case_label):
         assert private_value not in report
         assert private_value not in query_summary
         assert private_value not in w1_summary
     assert identity_hash in report
     assert identity_hash in query_summary
     assert identity_hash in w1_summary
+    assert projected["case"] == "case-01"
+    assert project(item, 8)["case"] == "case-08"
     assert projected["identity_verified_across_search_b1_w1_read"] is True
     assert projected["expected_search_content"] == {
         "heading_depth": 2,
