@@ -413,7 +413,7 @@ The public JSON and both Step Summary tables now use an allowlist projection: so
 | Check | Run | Latest recorded state |
 |---|---:|---|
 | B1 Context Builder | [#51246778788](https://github.com/yeatu/obsidianGP/actions/runs/51246778788) | QUEUED |
-| E3 V2.1 application service | [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) | QUEUED |
+| E3 V2.1 application service | [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) | SUCCESS |
 | E3 V2.2 Issue core | [#51246778712](https://github.com/yeatu/obsidianGP/actions/runs/51246778712) | QUEUED |
 | Synthetic gold benchmark | [#51246778838](https://github.com/yeatu/obsidianGP/actions/runs/51246778838) | QUEUED |
 | W1 Web-adapter fixture | [#51246778704](https://github.com/yeatu/obsidianGP/actions/runs/51246778704) | QUEUED |
@@ -423,7 +423,7 @@ The public JSON and both Step Summary tables now use an allowlist projection: so
 | E2 lexical benchmark | [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) | SUCCESS |
 | Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | SUCCESS (PR harness; actual source job SKIPPED) |
 
-On this exact HEAD, SearchKernel [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653), E2 lexical [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) and Synthetic Producer Integration [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) are SUCCESS. The PR-event read-only-pilot wrapper [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) is also SUCCESS as a harness, but its actual `real-materials-pilot` job is SKIPPED by design. The remaining six checks are queued. No manual source pilot or full exact-head acceptance is established.
+On this exact HEAD, SearchKernel [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653), E2 lexical [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689), Synthetic Producer Integration [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) and E3 V2.1 [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) are SUCCESS. The PR-event read-only-pilot wrapper [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) is also SUCCESS as a harness, but its actual `real-materials-pilot` job is SKIPPED by design. The remaining five product checks are queued. No manual source pilot or full exact-head acceptance is established.
 
 ### User request and response contract
 

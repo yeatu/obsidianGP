@@ -24,7 +24,7 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 | Check | Run | State |
 |---|---:|---|
 | B1 Context Builder | [#51246778788](https://github.com/yeatu/obsidianGP/actions/runs/51246778788) | QUEUED |
-| E3 V2.1 application service | [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) | QUEUED |
+| E3 V2.1 application service | [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) | SUCCESS |
 | E3 V2.2 Issue core | [#51246778712](https://github.com/yeatu/obsidianGP/actions/runs/51246778712) | QUEUED |
 | Synthetic gold benchmark | [#51246778838](https://github.com/yeatu/obsidianGP/actions/runs/51246778838) | QUEUED |
 | W1 fixture | [#51246778704](https://github.com/yeatu/obsidianGP/actions/runs/51246778704) | QUEUED |
@@ -34,14 +34,14 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 | E2 lexical benchmark | [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) | SUCCESS |
 | Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | SUCCESS (PR harness; actual source job SKIPPED) |
 
-SearchKernel [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653), E2 lexical [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) and Producer Integration [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) are SUCCESS on this SHA. The PR-event pilot wrapper [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) is SUCCESS, but its actual source job is SKIPPED by design. The other six checks remain queued; no manual source pilot or full exact-head acceptance is established.
+SearchKernel [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653), E2 lexical [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689), Producer Integration [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) and E3 V2.1 [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) are SUCCESS on this SHA. The PR-event pilot wrapper [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) is SUCCESS, but its actual source job is SKIPPED by design. The other five product checks remain queued; no manual source pilot or full exact-head acceptance is established.
 
 ### Release gates
 
-1. Complete all ten exact-head checks on one identical #2041 SHA and obtain independent review of the integrated diff.
-2. Complete all remaining exact-head checks and independent review; preserve the allowlist output projection and exact in-memory identity assertions.
-3. Merge only with expected-head protection.
-4. Manually run the read-only pilot from canonical main with a full source SHA and `confirm_read_only=true`; the actual `real-materials-pilot` job must be SUCCESS. Verify two independent source-path/Node-ID/Content-Hash inventories and retain aggregate counts/hashes only.
+1. Complete the five remaining exact-head checks on this same #2041 SHA and obtain independent review of the integrated diff; already-green checks must remain attached to this exact SHA.
+2. Merge only with expected-head protection after the checks and review are accepted;
+3. Manually run the read-only pilot from canonical main with a full source SHA and `confirm_read_only=true`; require actual source-job SUCCESS.
+4. Verify two independent source-path/Node-ID/Content-Hash inventories and retain aggregate counts/hashes only; no source mutation or Issue write is permitted.
 5. Verify `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention through authorized settings reads. Complete dry-run, fresh-workspace recovery/rebuild, response readback, monitoring ownership and verified rollback.
 6. Canary evidence must include meaningful success with exact provenance, safe no-result/unsupported handling, and duplicate/retry/interruption recovery without duplicate publication or cross-Issue output.
 7. Update #2035 with exact evidence, publish the P0 release marker/tag and complete the tracker.
