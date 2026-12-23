@@ -406,7 +406,7 @@ The former production/synthetic guard [PR #1640](https://github.com/yeatu/obsidi
 
 The current #2041 head removes literal source-derived heading names, subheadings, content terms, expected task bullets and sampled collision-document paths from the public success report. Exact semantic, identity and hash comparisons still run in memory before the report is produced.
 
-The public JSON and both Step Summary tables now use an allowlist projection: source paths, Node IDs, query text, excluded/prior-visible paths, source-derived semantic content and topic-bearing source labels are kept in-memory for validation but are not retained. Completed reads retain a neutral case ID (`case-01` … `case-08`), a composite source-identity SHA-256, counts, byte sizes, statuses and verification flags. The `7178bbf` revision's synthetic gold SUCCESS is on a superseded SHA and does not transfer to the current head.
+The public JSON and both Step Summary tables now use an allowlist projection: source paths, Node IDs, query text, excluded/prior-visible paths, source-derived semantic content and topic-bearing source labels are kept in-memory for validation but are not retained. Completed reads retain a neutral case ID (`case-01` … `case-08`), a composite source-identity SHA-256, counts, byte sizes, statuses and verification flags. A sentinel regression confirms that topic-bearing labels such as `hogwarts-profile-and-faculties` do not appear in public JSON or either Step Summary. No source excerpts or per-item identifiers are emitted.
 
 ### Exact-head checks for `f6cd730e1df9e23140aa1c68d2f9b4e0d74c4396`
 
@@ -421,9 +421,9 @@ The public JSON and both Step Summary tables now use an allowlist projection: so
 | SearchKernel synthetic | [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653) | QUEUED |
 | Synthetic Producer Integration | [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) | QUEUED |
 | E2 lexical benchmark | [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) | QUEUED |
-| Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | QUEUED; actual PR-event `real-materials-pilot` is SKIPPED |
+| Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | SUCCESS (PR harness; actual source job SKIPPED) |
 
-No exact-head workflow has completed on this SHA yet. Synthetic gold SUCCESS on the previous `7178bbf...` SHA is historical and does not transfer. All ten current-head checks are queued/pending; full acceptance remains outstanding.
+The PR-event read-only-pilot workflow wrapper [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) completed SUCCESS, but its actual `real-materials-pilot` job is SKIPPED by design. The other nine exact-head checks remain queued/pending. No manual source pilot or full exact-head acceptance is established.
 
 ### User request and response contract
 
@@ -436,7 +436,7 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 ### Release gates still open
 
 - All ten exact-head PR-event checks above must complete successfully on the same SHA; the actual PR-event `real-materials-pilot` job is expected to be SKIPPED and is not acceptance.
-- Normalize source-topic case labels to neutral identifiers in the retained report, then rerun the exact-head checks. Full path/Node-ID/hash comparisons must remain in-memory and unchanged.
+- Neutral case IDs (`case-01` … `case-08`) are now used in the retained report; complete exact-head checks and independent review without weakening the in-memory identity comparisons.
 - An independent review of the exact integrated code/workflow/source/response boundary remains required.
 - A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. It must read only `ГП/`, use `contents: read`, produce identical independent source-path/Node-ID/Content-Hash inventories and perform no Issue/comment write or source mutation.
 - Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention are **UNVERIFIED**. Do not infer settings from workflow YAML or old comments.
@@ -452,7 +452,7 @@ Attach the three outcomes, exact SHAs, run IDs, originating Issue/request IDs, h
 
 ### Current P0 merge and release sequence
 
-1. Complete case-label normalization, exact-head checks and independent review for #2041;
+1. Complete the exact-head checks and independent review for #2041;
 2. Run the separate manual read-only pilot against the merged main code SHA and explicit canonical source SHA.
 3. Complete dry-run/rebuild/recovery, verify current settings and retention, then run the bounded three-outcome canary under monitoring.
 4. Verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.

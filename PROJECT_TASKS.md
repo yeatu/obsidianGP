@@ -16,7 +16,7 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 
 - [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft P0 candidate at exact HEAD `f6cd730e1df9e23140aa1c68d2f9b4e0d74c4396`, based directly on current main `8926aa4e0a1122bb84b094559b42d80cc2622501`: 23 ahead / 0 behind, exactly 21 changed paths.
 - #2041 integrates E2 canonical relative POSIX paths, B1 context/task-marker filtering, W1 Search → Read response/provenance checks, and production/synthetic Issue isolation from #1640. The older #2034 candidate is superseded by this main-aligned restack and is not a second merge target.
-- The current `f6cd730` report allowlist removes per-case source paths, Node IDs, query strings, excluded/prior-visible paths, source-derived semantic text and topic-bearing labels from JSON and Step Summary. It retains neutral case IDs, non-identifying outcomes, counts, byte sizes and composite source-identity SHA-256 while exact path/Node-ID/hash checks remain in-memory. Sentinel regressions cover JSON and both rendered summary surfaces.
+- The current `f6cd730` report allowlist removes per-case source paths, Node IDs, query strings, excluded/prior-visible paths, source-derived semantic text and topic-bearing labels from JSON and Step Summary. It retains neutral case IDs (`case-01` … `case-08`), non-identifying outcomes, counts, byte sizes and composite source-identity SHA-256 while exact path/Node-ID/hash checks remain in-memory. A sentinel regression verifies that a private source-topic label is absent from both JSON and rendered summaries.
 - P0 source/worker workflow paths remain synthetic/read-only in PR events. No manual real-source pilot, live Issue, source Vault write, production worker activation or canary is claimed.
 
 ### Exact-head CI for #2041 — `f6cd730...`
@@ -32,14 +32,14 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 | SearchKernel synthetic | [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653) | QUEUED |
 | Synthetic Producer Integration | [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) | QUEUED |
 | E2 lexical benchmark | [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) | QUEUED |
-| Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | QUEUED; actual PR-event source job is expected SKIPPED |
+| Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | SUCCESS (PR harness; actual source job SKIPPED) |
 
-No exact-head workflow has completed on this SHA yet. Synthetic gold SUCCESS on prior SHA `7178bbf...` does not transfer. All ten current-head checks are queued/pending; full exact-head acceptance is not established.
+The PR-event pilot wrapper [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) is SUCCESS, but its actual source job is SKIPPED by design. The other nine checks remain queued/pending; no manual source pilot or full exact-head acceptance is established.
 
 ### Release gates
 
 1. Complete all ten exact-head checks on one identical #2041 SHA and obtain independent review of the integrated diff.
-2. Normalize source-topic case labels to neutral identifiers and rerun the affected report/summary checks; preserve the exact in-memory identity assertions.
+2. Complete all remaining exact-head checks and independent review; preserve the allowlist output projection and exact in-memory identity assertions.
 3. Merge only with expected-head protection.
 4. Manually run the read-only pilot from canonical main with a full source SHA and `confirm_read_only=true`; the actual `real-materials-pilot` job must be SUCCESS. Verify two independent source-path/Node-ID/Content-Hash inventories and retain aggregate counts/hashes only.
 5. Verify `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention through authorized settings reads. Complete dry-run, fresh-workspace recovery/rebuild, response readback, monitoring ownership and verified rollback.
