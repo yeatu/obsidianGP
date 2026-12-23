@@ -385,7 +385,7 @@ The E2 canonical relative POSIX source-path validator is included in the canonic
 
 
 
-## P0 release status — 23 December 2026 (04:18 UTC)
+## P0 release status — 23 December 2026 (04:42 UTC)
 
 The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The canonical code integration is one PR, not a collection of parallel merge targets.
 
@@ -415,15 +415,15 @@ The public JSON and both Step Summary tables now use an allowlist projection: so
 | B1 Context Builder | [#51246778788](https://github.com/yeatu/obsidianGP/actions/runs/51246778788) | SUCCESS |
 | E3 V2.1 application service | [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) | SUCCESS |
 | E3 V2.2 Issue core | [#51246778712](https://github.com/yeatu/obsidianGP/actions/runs/51246778712) | SUCCESS |
-| Synthetic gold benchmark | [#51246778838](https://github.com/yeatu/obsidianGP/actions/runs/51246778838) | IN_PROGRESS |
+| Synthetic gold benchmark | [#51246778838](https://github.com/yeatu/obsidianGP/actions/runs/51246778838) | SUCCESS |
 | W1 Web-adapter fixture | [#51246778704](https://github.com/yeatu/obsidianGP/actions/runs/51246778704) | SUCCESS |
-| W1 synthetic Issue round-trip | [#51246778771](https://github.com/yeatu/obsidianGP/actions/runs/51246778771) | QUEUED |
+| W1 synthetic Issue round-trip | [#51246778771](https://github.com/yeatu/obsidianGP/actions/runs/51246778771) | SUCCESS (`synthetic-issue` skipped on PR) |
 | SearchKernel synthetic | [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653) | SUCCESS |
 | Synthetic Producer Integration | [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) | SUCCESS |
 | E2 lexical benchmark | [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) | SUCCESS |
 | Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | SUCCESS (PR harness; actual source job SKIPPED) |
 
-SearchKernel, E2 lexical, Producer Integration, E3 V2.1, E3 V2.2, B1 and W1 fixture are SUCCESS on this SHA. Synthetic gold is IN_PROGRESS; W1 round-trip is QUEUED. The PR-event pilot wrapper is SUCCESS, but its actual `real-materials-pilot` job is SKIPPED by design. No manual source pilot or full exact-head acceptance is established.
+SearchKernel, E2 lexical, Producer Integration, E3 V2.1, E3 V2.2, B1 and W1 fixture are SUCCESS on this SHA. Synthetic gold and W1 synthetic round-trip are SUCCESS on this exact SHA; the live synthetic-issue job is skipped on PR events. The PR-event pilot wrapper is SUCCESS, but its actual `real-materials-pilot` job is SKIPPED by design. No manual source pilot or full exact-head acceptance is established.
 
 ### User request and response contract
 
@@ -435,8 +435,8 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 
 ### Release gates still open
 
-- All ten exact-head PR-event checks above must complete successfully on the same SHA; the actual PR-event `real-materials-pilot` job is expected to be SKIPPED and is not acceptance.
-- Neutral case IDs (`case-01` … `case-08`) are now used in the retained report; complete exact-head checks and independent review without weakening the in-memory identity comparisons.
+- All nine product suites above passed on the same exact SHA. The pilot wrapper proves only the isolated PR harness; its `real-materials-pilot` job is SKIPPED and is not source acceptance.
+- Neutral case IDs (`case-01` … `case-08`) remain in the retained report; preserve the in-memory identity comparisons during independent review.
 - An independent review of the exact integrated code/workflow/source/response boundary remains required.
 - A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. It must read only `ГП/`, use `contents: read`, produce identical independent source-path/Node-ID/Content-Hash inventories and perform no Issue/comment write or source mutation.
 - Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention are **UNVERIFIED**. Do not infer settings from workflow YAML or old comments.
@@ -452,7 +452,7 @@ Attach the three outcomes, exact SHAs, run IDs, originating Issue/request IDs, h
 
 ### Current P0 merge and release sequence
 
-1. Complete the exact-head checks and independent review for #2041;
+1. Obtain independent review of the exact #2041 SHA and integrate it into current `main` with expected-head protection;
 2. Run the separate manual read-only pilot against the merged main code SHA and explicit canonical source SHA.
 3. Complete dry-run/rebuild/recovery, verify current settings and retention, then run the bounded three-outcome canary under monitoring.
 4. Verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
