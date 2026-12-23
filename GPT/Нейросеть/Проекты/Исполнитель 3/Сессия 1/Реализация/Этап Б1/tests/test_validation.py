@@ -5,6 +5,7 @@ import pytest
 from sfra_context_builder.validation import (
     ContractValidationError,
     has_literal_task_marker,
+    parse_candidate,
     parse_search_batch,
     parse_search_request,
 )
@@ -92,7 +93,20 @@ def test_search_request_accepts_explicit_hard_source_filters():
 
 @pytest.mark.parametrize(
     "path",
-    ["/absolute.md", "../outside.md", "a/../outside.md", "a//b.md", "a" + chr(92) + "b.md", "./relative.md"],
+    [
+        "/absolute.md",
+        "../outside.md",
+        "a/../outside.md",
+        "a//b.md",
+        "a" + chr(92) + "b.md",
+        "./relative.md",
+        "folder/" + chr(127) + "note.md",
+        "C:/outside.md",
+        " leading.md",
+        "trailing.md ",
+        "folder/" + chr(0x85) + "note.md",
+        "folder/" + chr(0x9F) + "note.md",
+    ],
 )
 def test_search_request_rejects_noncanonical_excluded_paths(path):
     with pytest.raises(ContractValidationError, match="canonical relative POSIX"):
@@ -564,3 +578,118 @@ def test_literal_task_marker_recognizes_outer_close_after_split_raw_text_opener(
     )
 
     assert has_literal_task_marker(raw_text, ("- [ ]",))
+
+
+def test_search_request_snapshots_path_subclasses_before_string_methods():
+    class HostilePath(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def strip(self):
+            raise AssertionError("caller-defined strip must not run")
+
+        def split(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined split must not run")
+
+        def __getitem__(self, _key):
+            raise AssertionError("caller-defined __getitem__ must not run")
+
+    request = parse_search_request({
+        "query": "bounded path snapshot",
+        "excluded_paths": [HostilePath("folder/note.md")],
+    })
+
+    assert request.excluded_paths == ("folder/note.md",)
+    assert type(request.excluded_paths[0]) is str
+
+
+def test_search_request_rejects_overlong_path_subclass_before_string_copy():
+    from sfra_context_builder.validation import MAX_EXCLUDED_SOURCE_PATH_LENGTH
+
+    class OversizedPath(str):
+        def __str__(self):
+            raise AssertionError("path must be rejected before string copy")
+
+    path = OversizedPath("a" * (MAX_EXCLUDED_SOURCE_PATH_LENGTH + 1))
+    with pytest.raises(ContractValidationError, match="canonical relative POSIX"):
+        parse_search_request({
+            "query": "bounded path length",
+            "excluded_paths": [path],
+        })
+
+
+def test_search_request_rejects_unpaired_surrogate_in_excluded_path():
+    path = "folder/" + chr(0xD800) + "note.md"
+    with pytest.raises(ContractValidationError, match="canonical relative POSIX"):
+        parse_search_request({
+            "query": "utf8 path",
+            "excluded_paths": [path],
+        })
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/absolute.md",
+        "../outside.md",
+        "a/../outside.md",
+        "a//b.md",
+        "a" + chr(92) + "b.md",
+        "./relative.md",
+        "folder/" + chr(127) + "note.md",
+        "C:/outside.md",
+        " leading.md",
+        "trailing.md ",
+        "folder/" + chr(0x85) + "note.md",
+        "folder/" + chr(0x9F) + "note.md",
+        "x" * 4097,
+        "é" * 2049,
+    ],
+)
+def test_candidate_rejects_noncanonical_source_paths(path):
+    candidate = make_candidate("n1", "text", source_path=path)
+    with pytest.raises(ContractValidationError, match="canonical relative POSIX"):
+        parse_candidate(candidate, original_order=0)
+
+
+def test_candidate_accepts_long_canonical_source_path_with_search_bound():
+    path = "x" * 1025
+    candidate = make_candidate("n1", "text", source_path=path)
+
+    parsed = parse_candidate(candidate, original_order=0)
+
+    assert parsed.source_path == path
+
+
+def test_candidate_detaches_string_subclass_source_path_before_use():
+    class HostilePath(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def strip(self):
+            raise AssertionError("caller-defined strip must not run")
+
+        def split(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined split must not run")
+
+        def __getitem__(self, _key):
+            raise AssertionError("caller-defined __getitem__ must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+        __hash__ = str.__hash__
+
+    candidate = make_candidate(
+        "n1", "text", source_path=HostilePath("tasks/guide.md")
+    )
+    parsed = parse_candidate(candidate, original_order=0)
+
+    assert type(parsed.source_path) is str
+    assert parsed.source_path == "tasks/guide.md"
