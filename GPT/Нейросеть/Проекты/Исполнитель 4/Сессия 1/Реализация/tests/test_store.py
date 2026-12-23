@@ -3063,7 +3063,9 @@ def test_v2_writer_deduplicates_reused_chunk_references_across_events_and_audits
 
 
 def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
-    port = make_v2_fake_port()
+    # Keep the legacy v1 head as the only event-head file; the default helper
+    # seeds an empty v2 four-root head and therefore does not exercise bootstrap.
+    port = make_v2_fake_port(height_metadata_enabled=False)
     legacy = json.loads(port.snapshots[port.head][LEDGER])
     legacy.update({
         "sequence": 1,
