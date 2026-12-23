@@ -3181,7 +3181,7 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     assert "memory/v1/schemas/facet-assignment.schema.json" in budgeted_paths
     assert "memory/v1/taxonomy/core-v1.json" in budgeted_paths
     assert "memory/v1/schemas/facet-taxonomy.schema.json" in budgeted_paths
-    assert first.object_path in budgeted_paths
+    assert proposed.object_path in budgeted_paths
     assert len(port.budgeted_reads) == len(port.read_paths)
 
     lineage_root = second_snapshot[sidecar_head["lineage_root_path"]]
