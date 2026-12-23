@@ -1249,7 +1249,14 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert tree_budget.limit == store_module.MAX_CATALOGUE_INDEX_TREE_GETS
     assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
     assert tree_budget.parent is api_budget
-    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads) + len(port.branch_head_reads)
+    budgeted_branch_head_reads = sum(
+        1 for _branch, budget in port.branch_head_reads if budget is not None
+    )
+    assert api_budget.used == (
+        len(port.budgeted_reads)
+        + len(port.provenance_reads)
+        + budgeted_branch_head_reads
+    )
     assert len(port.provenance_reads) == 2
     assert port.trusted_commit_publications == 1
 
@@ -1277,7 +1284,9 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     assert port.head == original_head
     assert port.commits == 0
-    assert len(port.budgeted_reads) == 2
+    # The first budgeted GET is sent. The next request is rejected by the
+    # exhausted budget before reaching the adapter or the fake HTTP port.
+    assert len(port.budgeted_reads) == 1
     api_budget = port.budgeted_reads[0][3]
     assert api_budget is not None
     assert all(item[3] is api_budget for item in port.budgeted_reads)
@@ -1486,7 +1495,14 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     assert len(tree_budgets) == 1
     assert len(api_budgets) == 1
     api_budget = next(iter(api_budgets.values()))
-    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads) + len(port.branch_head_reads)
+    budgeted_branch_head_reads = sum(
+        1 for _branch, budget in port.branch_head_reads if budget is not None
+    )
+    assert api_budget.used == (
+        len(port.budgeted_reads)
+        + len(port.provenance_reads)
+        + budgeted_branch_head_reads
+    )
     assert port.trusted_commit_publications == 1
 
 
