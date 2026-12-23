@@ -734,7 +734,7 @@ def _snapshot_artifact_batch(
                     else tuple.__getitem__(artifacts, index)
                 )
                 if current_item is not expected_item:
-                    raise CaptureError("artifact batch changed while it was being read")
+                    raise CaptureError("artifact batch item changed during preview")
             verify_pair_guards(pair_guards)
 
         for index, (request, payload, _guard) in enumerate(captured):
@@ -781,6 +781,9 @@ def _snapshot_artifact_batch(
         declared_length = len(artifacts)
     except Exception:
         declared_length = None
+    # A custom __len__ is untrusted caller code too; it may mutate an earlier
+    # yielded pair after the iterator finished, so check the captured identities
+    # once more after that optional consistency hint.
     verify_pair_guards(pair_guards)
     if declared_length is not None and declared_length != len(snapshot):
         raise CaptureError("artifact batch changed while it was being read")
