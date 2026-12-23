@@ -1554,10 +1554,19 @@ def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
         root_descriptor["event_digest_root"],
         root_descriptor["payload_chunk_root"],
     )
-    expected_event_nodes = {
-        event_ledger_node_path(root["sha256"])
-        for root in current_roots
-    }
+    expected_event_nodes: set[str] = set()
+    pending_roots = [root["sha256"] for root in current_roots]
+    while pending_roots:
+        node_sha256 = pending_roots.pop()
+        node_path = event_ledger_node_path(node_sha256)
+        if node_path in expected_event_nodes:
+            continue
+        expected_event_nodes.add(node_path)
+        node_value = json.loads(snapshot[node_path])
+        if node_value["leaf"] is False:
+            pending_roots.extend(
+                child["sha256"] for child in node_value["children"]
+            )
     actual_event_nodes = {
         path for path in snapshot
         if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
@@ -1662,6 +1671,7 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
         def __init__(self):
             super().__init__()
             self.fail_once = True
+            self.commit_request_budgets = []
 
         def commit_files(
             self,
@@ -1673,6 +1683,8 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
             require_trusted_memory_commit=False,
             request_budget=None,
         ):
+            if request_budget is not None:
+                self.commit_request_budgets.append(request_budget)
             if self.fail_once:
                 self.fail_once = False
                 raise BranchConflict("synthetic expected-head race")
