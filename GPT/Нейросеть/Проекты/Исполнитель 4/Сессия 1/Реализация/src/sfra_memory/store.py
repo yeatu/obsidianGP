@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextvars import ContextVar
 from datetime import datetime
 from functools import wraps
 from importlib.resources import files as resource_files
@@ -319,7 +320,7 @@ def _copy_bounded_additional_objects(
     )
     total_bytes = 0
     for path, chunk in copied.items():
-        if type(chunk) is not bytes:
+        if not issubclass(type(chunk), bytes):
             continue
         chunk_size = bytes.__len__(chunk)
         if chunk_size > MAX_BLOB_BYTES:
@@ -1358,8 +1359,23 @@ class MemoryStore:
     def __init__(self, port: GitDataPort, *, max_retries: int = _MAX_RETRIES) -> None:
         if not 1 <= max_retries <= 10:
             raise ValueError("max_retries must be between 1 and 10")
-        self.port = port
+        self._operation_port: ContextVar[Any | None] = ContextVar(
+            f"sfra_memory_store_port_{id(self)}",
+            default=None,
+        )
+        self._port = port
         self.max_retries = max_retries
+
+    @property
+    def port(self) -> Any:
+        """Return the operation-scoped capability snapshot when one is active."""
+        operation_port = self._operation_port.get()
+        return self._port if operation_port is None else operation_port
+
+    @port.setter
+    def port(self, value: GitDataPort) -> None:
+        """Replace the underlying adapter without changing an active snapshot."""
+        self._port = value
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
