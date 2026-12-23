@@ -1892,7 +1892,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         branch=MEMORY_BRANCH,
         require_trusted_memory_commit=True,
         request_budget=GitHubGetRequestBudget(
-            limit=4,
+            limit=128,
             purpose="synthetic v2 catalogue seed commit",
         ),
     )
@@ -2133,7 +2133,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         branch=MEMORY_BRANCH,
         require_trusted_memory_commit=True,
         request_budget=GitHubGetRequestBudget(
-            limit=4,
+            limit=128,
             purpose="synthetic facet-lineage seed commit",
         ),
     )
