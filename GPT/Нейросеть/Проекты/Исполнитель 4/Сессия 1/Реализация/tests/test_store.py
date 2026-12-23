@@ -174,13 +174,23 @@ class FakeGitDataPort:
             if path.startswith(prefix):
                 yield path
 
-    def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+    def commit_files(
+        self,
+        updates,
+        *,
+        expected_head,
+        message,
+        branch=BRANCH,
+        remove_paths=(),
+    ):
         assert branch == BRANCH
         if expected_head != self.head:
             raise BranchConflict("stale")
         next_sha = f"{self.commits + 1:040x}"
         current = dict(self.snapshots[self.head])
         current.update(updates)
+        for path in remove_paths:
+            current.pop(path, None)
         self.snapshots[next_sha] = current
         self.head = next_sha
         self.commits += 1
@@ -1262,7 +1272,15 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
             super().__init__()
             self.fail_once = True
 
-        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+        def commit_files(
+            self,
+            updates,
+            *,
+            expected_head,
+            message,
+            branch=BRANCH,
+            remove_paths=(),
+        ):
             if self.fail_once:
                 self.fail_once = False
                 raise BranchConflict("synthetic expected-head race")
@@ -1271,6 +1289,7 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
                 expected_head=expected_head,
                 message=message,
                 branch=branch,
+                remove_paths=remove_paths,
             )
 
     port = make_v2_fake_port(ConflictOncePort())
