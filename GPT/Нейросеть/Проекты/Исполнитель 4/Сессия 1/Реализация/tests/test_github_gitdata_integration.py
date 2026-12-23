@@ -359,6 +359,70 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
 
 
 
+def test_gitdata_commit_reads_each_shared_directory_once_for_multi_file_readback(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    updates = {
+        "memory/v1/ledger/HEAD.json": b'{"sequence":1}',
+        "memory/v1/catalogue/current.json": b'{"format":"sfra.memory.catalogue.v1"}',
+    }
+
+    commit_sha = port.commit_files(
+        updates,
+        expected_head=fake.branch_head,
+        message="shared directory read-back",
+    )
+
+    assert fake.branch_head == commit_sha
+    assert all(
+        port.read_file_streaming(commit_sha, path) == expected
+        for path, expected in updates.items()
+    )
+    tree_reads = [
+        call for call in fake.calls
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    ]
+    # root, memory, memory/v1, and its two changed child directories
+    assert len(tree_reads) == 5
+    assert all(call[2] != "recursive=1" for call in tree_reads)
+
+
+def test_gitdata_legacy_commit_does_not_publish_when_readback_differs(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    updates = {
+        "memory/v1/ledger/HEAD.json": b'{"sequence":1}',
+        "memory/v1/catalogue/current.json": b'{"format":"sfra.memory.catalogue.v1"}',
+    }
+    original_verify = port._verify_files_at_commit
+
+    def corrupt_readback(commit_sha, values, *, tree_get_budget, request_budget):
+        committed_tree = fake.commits[commit_sha]["tree"]
+        blob_sha = fake.trees[committed_tree]["memory/v1/ledger/HEAD.json"]
+        fake.blobs[blob_sha] = b'{"sequence":999}'
+        return original_verify(
+            commit_sha,
+            values,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+
+    monkeypatch.setattr(port, "_verify_files_at_commit", corrupt_readback)
+    with pytest.raises(GitDataError, match="read-back verification failed"):
+        port.commit_files(
+            updates,
+            expected_head=original_head,
+            message="do not publish an unverified commit",
+        )
+
+    assert fake.branch_head == original_head
+    assert not any(
+        method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
+
+
 def test_gitdata_legacy_commit_accounts_for_base_tree_and_readback_budgets(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
