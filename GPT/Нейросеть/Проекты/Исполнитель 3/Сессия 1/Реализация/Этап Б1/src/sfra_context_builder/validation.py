@@ -79,23 +79,78 @@ def _hash(value: Any, name: str, *, nullable: bool = False) -> str | None:
     return value.lower()
 
 
-def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
-    paths = _string_tuple(value, name)
-    if len(paths) > MAX_EXCLUDED_SOURCE_PATHS or len(set(paths)) != len(paths):
-        raise ContractValidationError(f"{name} exceeds its bound or contains duplicates")
-    for index, path in enumerate(paths):
+MAX_EXCLUDED_SOURCE_PATH_UTF8_BYTES = 4096
+MAX_CANDIDATE_SOURCE_PATH_LENGTH = 4096
+MAX_CANDIDATE_SOURCE_PATH_UTF8_BYTES = 4096
+
+
+def _relative_path_tuple(
+    value: Any,
+    name: str,
+    *,
+    max_path_length: int = MAX_EXCLUDED_SOURCE_PATH_LENGTH,
+    max_utf8_bytes: int = MAX_EXCLUDED_SOURCE_PATH_UTF8_BYTES,
+) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise ContractValidationError(f"{name} must be an array of strings")
+
+    normalized: list[str] = []
+    for index, item in enumerate(value):
+        if index >= MAX_EXCLUDED_SOURCE_PATHS:
+            raise ContractValidationError(f"{name} exceeds its bound")
+        if not isinstance(item, str):
+            raise ContractValidationError(f"{name}[{index}] must be a string")
+
+        # Inspect the underlying string size before copying a subclass or
+        # invoking any caller-defined string methods.
+        item_length = str.__len__(item)
+        if item_length == 0:
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            )
+        if item_length > max_path_length:
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            )
+        path = str.__str__(item)
+        if type(path) is not str:
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            )
+        try:
+            path_bytes = path.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            ) from None
+        if len(path_bytes) > max_utf8_bytes:
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            )
+
         parts = path.split("/")
         if (
-            len(path) > MAX_EXCLUDED_SOURCE_PATH_LENGTH
-            or path != path.strip()
+            path != path.strip()
             or path.startswith("/")
+            or (
+                len(path) >= 2
+                and path[1] == ":"
+                and ("A" <= path[0] <= "Z" or "a" <= path[0] <= "z")
+            )
             or chr(92) in path
             or any(part in {"", ".", ".."} for part in parts)
-            or any(ord(char) < 32 for char in path)
+            or any(0x00 <= ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F for char in path)
         ):
             raise ContractValidationError(
                 f"{name}[{index}] must be a canonical relative POSIX source path"
             )
+        normalized.append(path)
+
+    paths = tuple(normalized)
+    if len(set(paths)) != len(paths):
+        raise ContractValidationError(f"{name} exceeds its bound or contains duplicates")
     return paths
 
 
@@ -646,10 +701,24 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     return False
 
 
-def candidate_filter_reason(source_path: str, raw_text: str, request: SearchRequest) -> str | None:
+def candidate_filter_reason(
+    source_path: str,
+    raw_text: str,
+    request: SearchRequest,
+    *,
+    check_literal_markers: bool = True,
+) -> str | None:
+    """Apply path exclusions universally and task markers to retrieval hits.
+
+    Resolver-added required context is not itself a search hit. Callers may
+    disable only the marker check for those nodes; explicit source exclusions
+    remain mandatory for both retrieved candidates and resolved dependencies.
+    """
+    if type(check_literal_markers) is not bool:
+        raise ValueError("check_literal_markers must be a boolean")
     if source_path in request.excluded_paths:
         return "excluded_source_path"
-    if request.literal_line_markers and not has_literal_task_marker(
+    if check_literal_markers and request.literal_line_markers and not has_literal_task_marker(
         raw_text, request.literal_line_markers
     ):
         return "literal_task_marker_not_found"
@@ -768,7 +837,12 @@ def parse_candidate(
         )
 
     node_id = _string(obj["node_id"], "candidate.node_id")
-    source_path = _string(obj["source_path"], "candidate.source_path")
+    source_path = _relative_path_tuple(
+        (obj["source_path"],),
+        "candidate.source_path",
+        max_path_length=MAX_CANDIDATE_SOURCE_PATH_LENGTH,
+        max_utf8_bytes=MAX_CANDIDATE_SOURCE_PATH_UTF8_BYTES,
+    )[0]
     heading_path = _string_tuple(obj.get("heading_path"), "candidate.heading_path")
     line_start = _integer(obj["line_start"], "candidate.line_start", minimum=1)
     line_end = _integer(obj["line_end"], "candidate.line_end", minimum=1)
@@ -954,6 +1028,14 @@ def validate_context_pack(value: Mapping[str, Any]) -> None:
         "node_id", "source_path", "heading_path", "line_start", "line_end", "content_hash"
     }
 
+    def validate_source_path(value: Any, name: str) -> str:
+        return _relative_path_tuple(
+            (value,),
+            name,
+            max_path_length=MAX_CANDIDATE_SOURCE_PATH_LENGTH,
+            max_utf8_bytes=MAX_CANDIDATE_SOURCE_PATH_UTF8_BYTES,
+        )[0]
+
     def validate_provenance(item: Mapping[str, Any], name: str) -> None:
         missing_fields = provenance_required - set(item)
         if missing_fields:
@@ -961,7 +1043,7 @@ def validate_context_pack(value: Mapping[str, Any]) -> None:
                 f"{name} is missing provenance fields: {', '.join(sorted(missing_fields))}"
             )
         _string(item["node_id"], f"{name}.node_id")
-        _string(item["source_path"], f"{name}.source_path")
+        validate_source_path(item["source_path"], f"{name}.source_path")
         _string_tuple(item["heading_path"], f"{name}.heading_path")
         _integer(item["line_start"], f"{name}.line_start", minimum=1)
         line_end = _integer(item["line_end"], f"{name}.line_end", minimum=1)
@@ -1046,9 +1128,18 @@ def validate_context_pack(value: Mapping[str, Any]) -> None:
             raise ContractValidationError(f"Parallel Sources[{index}].sources must contain at least two items")
         for source_index, source_raw in enumerate(sources):
             source = _mapping(source_raw, f"Parallel Sources[{index}].sources[{source_index}]")
-            for field_name in ("node_id", "source_path", "content_hash"):
-                _string(source.get(field_name), f"Parallel Sources[{index}].sources[{source_index}].{field_name}")
-            _hash(source["content_hash"], f"Parallel Sources[{index}].sources[{source_index}].content_hash")
+            _string(
+                source.get("node_id"),
+                f"Parallel Sources[{index}].sources[{source_index}].node_id",
+            )
+            validate_source_path(
+                source.get("source_path"),
+                f"Parallel Sources[{index}].sources[{source_index}].source_path",
+            )
+            _hash(
+                source["content_hash"],
+                f"Parallel Sources[{index}].sources[{source_index}].content_hash",
+            )
 
     for index, raw in enumerate(obj["Known"]):
         item = _mapping(raw, f"Known[{index}]")
