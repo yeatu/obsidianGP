@@ -8,7 +8,7 @@
 
 # SFRA — оперативная панель проекта
 
-## Current release override — 2026-12-23 (verified after 04:18 UTC)
+## Current release override — 2026-12-23 (verified after 04:42 UTC)
 
 This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow is the controlling **P0**. V3 Memory Store/Reader/Auditor remains **P1**, V1 remains authoritative, and Gateway implementation is explicitly excluded.
 
@@ -26,19 +26,19 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 | B1 Context Builder | [#51246778788](https://github.com/yeatu/obsidianGP/actions/runs/51246778788) | SUCCESS |
 | E3 V2.1 application service | [#51246778711](https://github.com/yeatu/obsidianGP/actions/runs/51246778711) | SUCCESS |
 | E3 V2.2 Issue core | [#51246778712](https://github.com/yeatu/obsidianGP/actions/runs/51246778712) | SUCCESS |
-| Synthetic gold benchmark | [#51246778838](https://github.com/yeatu/obsidianGP/actions/runs/51246778838) | IN_PROGRESS |
+| Synthetic gold benchmark | [#51246778838](https://github.com/yeatu/obsidianGP/actions/runs/51246778838) | SUCCESS |
 | W1 fixture | [#51246778704](https://github.com/yeatu/obsidianGP/actions/runs/51246778704) | SUCCESS |
-| W1 synthetic Issue round-trip | [#51246778771](https://github.com/yeatu/obsidianGP/actions/runs/51246778771) | QUEUED |
+| W1 synthetic Issue round-trip | [#51246778771](https://github.com/yeatu/obsidianGP/actions/runs/51246778771) | SUCCESS (synthetic-tests; live synthetic-issue skipped on PR) |
 | SearchKernel synthetic | [#51246778653](https://github.com/yeatu/obsidianGP/actions/runs/51246778653) | SUCCESS |
 | Synthetic Producer Integration | [#51246778647](https://github.com/yeatu/obsidianGP/actions/runs/51246778647) | SUCCESS |
 | E2 lexical benchmark | [#51246778689](https://github.com/yeatu/obsidianGP/actions/runs/51246778689) | SUCCESS |
 | Read-only pilot workflow | [#51246778741](https://github.com/yeatu/obsidianGP/actions/runs/51246778741) | SUCCESS (PR harness; actual source job SKIPPED) |
 
-SearchKernel, E2 lexical, Producer Integration, E3 V2.1, E3 V2.2, B1 and W1 fixture are SUCCESS on this SHA. Synthetic gold is IN_PROGRESS; W1 round-trip is QUEUED. The PR-event pilot wrapper is SUCCESS, but its actual `real-materials-pilot` job is SKIPPED by design. No manual source pilot or full exact-head acceptance is established.
+All nine product suites are **SUCCESS** on this exact SHA. The PR-event pilot wrapper is SUCCESS as an isolated harness, but its actual `real-materials-pilot` job is **SKIPPED** by design. The W1 round-trip's live `synthetic-issue` job is also skipped on PR events; its `synthetic-tests` job passed. No manual source pilot or full P0 acceptance is established.
 
 ### Release gates
 
-1. Complete the five remaining exact-head checks on this same #2041 SHA and obtain independent review of the integrated diff; already-green checks must remain attached to this exact SHA.
+1. Obtain independent review of the exact #2041 SHA. All nine product suites and the isolated PR harness have passed on this same SHA; the actual real-materials job was skipped as intended.
 2. Merge only with expected-head protection after the checks and review are accepted;
 3. Manually run the read-only pilot from canonical main with a full source SHA and `confirm_read_only=true`; require actual source-job SUCCESS.
 4. Verify two independent source-path/Node-ID/Content-Hash inventories and retain aggregate counts/hashes only; no source mutation or Issue write is permitted.
