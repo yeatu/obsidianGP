@@ -297,22 +297,25 @@ def audit_event_ledger_v3_payload_locations(
         raise EventLedgerV3PayloadInventoryError(
             "shared v3 payload inventory Tree GET budget exceeds the invocation ceiling"
         )
+    api_ancestor = tree_get_budget.parent
+    while type(api_ancestor) is GitTreeRequestBudget:
+        api_ancestor = api_ancestor.parent
+    if api_ancestor is not None and type(api_ancestor) is not GitHubGetRequestBudget:
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory Tree budget has an invalid parent chain"
+        )
     if request_budget is None:
-        request_budget = tree_get_budget.parent
-    if network_backed:
-        if (
-            type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
-        ):
-            raise EventLedgerV3PayloadInventoryError(
-                "network-backed v3 payload inventory requires one exact linked API/Tree GET budget pair"
-            )
-    elif request_budget is not None and (
+        request_budget = api_ancestor
+    elif (
         type(request_budget) is not GitHubGetRequestBudget
-        or tree_get_budget.parent is not request_budget
+        or api_ancestor is not request_budget
     ):
         raise EventLedgerV3PayloadInventoryError(
-            "local v3 payload inventory received an unlinked API GET budget"
+            "v3 payload inventory requires the exact API budget ancestor of its Tree budget"
+        )
+    if network_backed and type(request_budget) is not GitHubGetRequestBudget:
+        raise EventLedgerV3PayloadInventoryError(
+            "network-backed v3 payload inventory requires one exact linked API/Tree GET budget pair"
         )
     if tree_get_budget.used > tree_get_budget.limit:
         raise EventLedgerV3PayloadInventoryError("v3 payload inventory Tree GET budget state is invalid")
