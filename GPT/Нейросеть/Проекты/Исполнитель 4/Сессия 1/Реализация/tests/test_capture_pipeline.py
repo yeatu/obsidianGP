@@ -1546,6 +1546,7 @@ def test_stage_bundle_bounds_underreported_sequence_even_with_supplied_preview(
     tmp_path,
 ) -> None:
     from collections.abc import Sequence
+    import sfra_memory.capture_pipeline as capture_pipeline
 
     items = [
         _artifact(
@@ -1573,7 +1574,7 @@ def test_stage_bundle_bounds_underreported_sequence_even_with_supplied_preview(
                 yield item
 
     batch = UnderreportedBatch()
-    preview = preview_computation_artifact_batch([items[0]])
+    preview = capture_pipeline.preview_computation_artifact_batch([items[0]])
     output = tmp_path / "too-many-artifacts"
 
     with pytest.raises(CaptureError, match="configured item limit"):
