@@ -391,11 +391,9 @@ The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsid
 
 ### Canonical P0 candidate
 
-[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical **Ready for review** P0 integration candidate, based directly on current main. Its implementation changes 21 runtime/workflow/test paths and also carries the three coordinated P0 release documents. Always use the current PR HEAD and its linked exact-head check runs; a restack or documentation update creates a new SHA and invalidates previous run evidence.
+[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical **Ready for review** candidate at exact HEAD `fe29ad9edc618a5118ada2d3de4cb403ef8572db`, based on current main `29e57aec9be2ffac3da39eb04100ec5e4562af5f`, with 21 changed paths. It integrates the current E2 canonical path rules, B1 context filtering, W1 SearchVault → Read → bounded response checks, production/synthetic Issue isolation, final live Issue re-reads and privacy-redacted pilot reporting.
 
-The runtime implementation integrates the current E2 canonical path rules, B1 context filtering, W1 SearchVault → Read → bounded response checks, production/synthetic Issue isolation, final live Issue re-reads and privacy-redacted pilot reporting.
-
-The 21 runtime/workflow/test paths combine:
+The 21 paths combine:
 - W1 semantic SearchVault → B1 Context Pack → W1 bounded response acceptance;
 - E2 canonical relative POSIX source-path validation;
 - B1 required dependency/parent context and task-marker filter behavior;
@@ -407,23 +405,49 @@ The former production/synthetic guard [PR #1640](https://github.com/yeatu/obsidi
 
 ### Pilot report privacy boundary
 
-The current candidate removes literal source-derived heading names, subheadings, content terms, expected task bullets and sampled collision-document paths from the public success report. Exact semantic, identity and hash comparisons still run in memory before the report is produced.
+The exact #2041 head removes literal source-derived heading names, subheadings, content terms, expected task bullets and sampled collision-document paths from the public success report. Exact semantic, identity and hash comparisons still run in memory before the report is produced.
 
 The public JSON and both Step Summary tables use an allowlist projection: source paths, Node IDs, query text, excluded/prior-visible paths, source-derived semantic content and topic-bearing source labels are kept in-memory for validation but are not retained. Completed reads retain a neutral case ID (`case-01` … `case-08`), a composite source-identity SHA-256, counts, byte sizes, statuses and verification flags. Sentinel regressions confirm that topic-bearing labels do not appear in public JSON or either Step Summary.
 
-### Exact-head validation
+### Exact-head checks for `fe29ad9edc618a5118ada2d3de4cb403ef8572db`
 
-The live exact-head check matrix and run links are maintained in [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041). Do not carry check results across a new SHA. The last code-only predecessor `b05f4884e5ab20f42308bad4bb7a47d062cba991` passed 9/9 product suites; this combined code+documentation HEAD must pass its own fresh exact-head matrix before merge.
+| Check | Run | Latest recorded state |
+|---|---:|---|
+| SearchKernel synthetic | [#51259582516](https://github.com/yeatu/obsidianGP/actions/runs/51259582516) | SUCCESS |
+| E2 lexical benchmark | [#51259582467](https://github.com/yeatu/obsidianGP/actions/runs/51259582467) | SUCCESS |
+| Synthetic Producer Integration | [#51259582463](https://github.com/yeatu/obsidianGP/actions/runs/51259582463) | SUCCESS |
+| E3 V2.1 application service | [#51259582550](https://github.com/yeatu/obsidianGP/actions/runs/51259582550) | SUCCESS |
+| E3 V2.2 Issue core | [#51259582491](https://github.com/yeatu/obsidianGP/actions/runs/51259582491) | SUCCESS |
+| B1 Context Builder | [#51259582478](https://github.com/yeatu/obsidianGP/actions/runs/51259582478) | SUCCESS |
+| W1 Web-adapter fixture | [#51259582540](https://github.com/yeatu/obsidianGP/actions/runs/51259582540) | SUCCESS |
+| W1 synthetic Issue round-trip | [#51259582493](https://github.com/yeatu/obsidianGP/actions/runs/51259582493) | SUCCESS (`synthetic-tests`; live `synthetic-issue` SKIPPED) |
+| Synthetic Gold | [#51259582484](https://github.com/yeatu/obsidianGP/actions/runs/51259582484) | SUCCESS |
+| Read-only pilot PR wrapper | [#51259582499](https://github.com/yeatu/obsidianGP/actions/runs/51259582499) | SUCCESS (`harness-tests`; actual `real-materials-pilot` SKIPPED) |
 
-The PR-event read-only pilot wrapper can pass only its `harness-tests`; the actual `real-materials-pilot` job is SKIPPED on pull_request events. The live `synthetic-issue` subjob is also skipped by the PR-event guard. Neither is real-source or live-Issue acceptance.
+All nine product suites are **SUCCESS** on this exact SHA. The pilot wrapper proves only the isolated PR harness; its actual `real-materials-pilot` job is SKIPPED and is not source acceptance. The W1 round-trip's live `synthetic-issue` job is also skipped on PR events.
 
 ### Release gates still open
 
-- No independent APPROVED review exists on the current #2041 candidate. The visible repository PR history contains no other-authored PRs; the recorded review submissions are owner-authored COMMENTs only. The required independent security review must cover workflow permissions, event parsing, source boundary, REST client, final Core-consumed Issue re-read, response projection and rejection/recovery.
-- A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. Current post-documentation main is `0e6781639d720bbc907cecf39c787ad588768bfe`; its `ГП/` subtree SHA is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. This is a candidate snapshot, not acceptance. Re-verify reachability and subtree SHA immediately before dispatch after code merge.
+- No independent APPROVED review exists on exact #2041 HEAD `fe29ad9...`; the recorded submissions are COMMENTED, and no reviewer has been requested. The required independent security review must cover workflow permissions, event parsing, source boundary, REST client, final Core-consumed Issue re-read, response projection and rejection/recovery.
+- A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. Current source-snapshot candidate: main commit `29e57aec9be2ffac3da39eb04100ec5e4562af5f`; its `ГП/` subtree SHA is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`, identical to the earlier `8722e1cf32c73b2883a41ab904c5bfa0ec364edd` baseline. Re-verify reachability and subtree SHA immediately before dispatch.
 - The manual pilot uses anchored non-cone sparse checkout with exactly `/ГП/`; verify `git sparse-checkout list` equals that literal path and the source workspace root contains only `.git` and `ГП`.
 - Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention are **UNVERIFIED**. Do not infer settings from workflow YAML or old comments.
 - Dry-run, clean rebuild/recovery rehearsal, three-outcome monitored canary, stop conditions and verified rollback must be recorded before release.
+
+### Three required canary outcomes
+
+- [ ] **Meaningful successful answer:** query a source known from the manual pilot; verify relevance and exact SearchVault/B1/W1 path, heading, Node ID and content hash continuity.
+- [ ] **No-result or unsupported request:** return no fabricated answer or source fragment; record the safe fixed status and confirm the worker does not cross the bounded contract.
+- [ ] **Duplicate/retry/interruption recovery:** preserve first-seen digest and Issue identity; verify no duplicate terminal publication and no cross-Issue comment/result.
+
+Attach the three outcomes, exact SHAs, run IDs, originating Issue/request IDs, hashes, byte bounds, cleanup, latency/monitoring and rollback evidence to #2035. No manual current-main/source-SHA pilot, live production Issue, source Vault write, worker activation or canary is claimed in this checkpoint.
+
+### Current P0 merge and release sequence
+
+1. Obtain independent review of the exact #2041 SHA and integrate it into current `main` with expected-head protection;
+2. Run the separate manual read-only pilot against the merged main code SHA and explicit canonical source SHA;
+3. Complete dry-run/rebuild/recovery, verify current settings and retention, then run the bounded three-outcome canary under monitoring;
+4. Verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
 
 ### User request and response contract
 
