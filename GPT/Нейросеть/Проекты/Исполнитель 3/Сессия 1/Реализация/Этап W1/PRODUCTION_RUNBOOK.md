@@ -22,6 +22,42 @@ The only production route covered here is:
 
 These are non-negotiable invariants, not optional rollout preferences.
 
+### Supported user request format
+
+Create a new Issue in `yeatu/obsidianGP` with an owner-authored title beginning `[SFRA]`. The following is the minimal supported P0 `search_vault` request. The UUID is an illustrative UUIDv4: replace it with a **fresh UUIDv4 for every new Issue**.
+
+**Issue title**
+
+```text
+[SFRA] Поиск актуальных задач и статусов
+```
+
+**Complete Issue body**
+
+```json
+{
+  "protocol_version": "sfra.issue.v1",
+  "request_id": "8f0d7b4e-6a25-4c93-8a11-26bd6bdf14a1",
+  "operation": "search_vault",
+  "payload": {
+    "query": "Какие актуальные задачи проекта указаны в заметках ГП и каков их текущий статус?",
+    "budget_tokens": 1200
+  }
+}
+```
+
+Use the body exactly as shown apart from the fresh `request_id`. Do not add properties or edit the body after opening the Issue: W1 binds the exact event-body digest and re-reads the Issue before entering the application. This example does not bypass the production admission gate.
+
+**Read the result on the originating Issue**
+
+- A bot-authored `COMPLETED` terminal marker means the request reached a terminal completed state. Inspect the separate `SFRA source content v1` block for the bounded included content and its canonical source path, heading, Node ID, Content Hash, source SHA and snapshot provenance. The status/aggregate summary itself is content-free.
+- `REJECTED` and `FAILED` are terminal for that Issue/body digest. Preserve the Issue and all authenticated markers; use only the fixed safe status/diagnostic code and Actions run link for diagnosis. Do not rewrite the request body or delete comments.
+- `STARTED` without a terminal marker can be retried only after confirming a retryable runner interruption. Use **Re-run failed jobs** for the original Actions run and preserve the original body/digest.
+- Queue rejection or cancellation before `STARTED` is not a completed application response. Preserve the Issue and open a linked new request with the same intent and a new UUIDv4.
+
+A no-result search must remain an honest no-result: it must not be presented as a meaningful answer, must not synthesize source content, and must not publish material from another Issue or snapshot. For a schema/operation rejection, read the safe rejection code and correct the request in a **new** Issue only after the supported contract is understood.
+
+
 ## 2. Current evidence snapshot
 
 This table is deliberately conservative. Historical evidence is not silently promoted to current-head acceptance.
@@ -98,6 +134,19 @@ The canary is a production action and must not be used to replace any missing pr
 5. Read the terminal status/comment from the same Issue. Authenticate the Actions bot identity; verify the request/body digest, source SHA, code SHA, operation, provenance, all content hashes, UTF-8 byte budget and absence of unrelated Issue writes.
 6. Confirm temp SQLite/manifest/sidecar workspaces were removed. Record total elapsed time and stage timings without copying source content into logs.
 7. Do not increase traffic or expand the operation scope until the canary evidence is independently reviewed.
+
+### Required canary outcome evidence
+
+The canary record is incomplete until all three outcome classes below are demonstrated on the exact approved code/source SHA pair. They may use separate fresh Issues; preserve every original Issue and request marker.
+
+| Outcome | Required evidence | Pass condition |
+|---|---|---|
+| Meaningful success | Exact Issue number, request ID/body digest, Actions run ID, code SHA, source SHA, selected source path/heading, Node ID and Content Hash; terminal readback and UTF-8 byte count. | The same originating Issue receives a bounded, relevant response grounded in the selected source. Its Node ID/path/hash/provenance match SearchVault → B1 → W1, and no unrelated Issue or source write occurs. |
+| No-result / unsupported request | Exact fresh request and Issue/run IDs, fixed terminal outcome/diagnostic code, response readback and comment count. | No-result remains visibly no-result; unsupported input is rejected safely. Neither case fabricates a positive answer, publishes source excerpts for a rejected request, exceeds response bounds, nor writes to another Issue. Preserve the original record. |
+| Duplicate / retry / interruption recovery | Original and retry run IDs, same Issue number/request ID/body digest, all marker authors/states, terminal comment IDs/count, and exact code/source SHAs. | A retryable `STARTED` interruption can be resumed on the original run without changing the body/digest. Duplicate delivery does not create multiple terminal answers or cross-Issue publication. A terminal `COMPLETED`, `REJECTED` or `FAILED` marker is not cleared or rebound. |
+
+For every row record `PASS` or `FAIL`, the exact evidence links, response/provenance checks, cleanup status, observed latency and operator disposition. A missing run, skipped job, missing terminal response or mismatched SHA is **NOT PASS**. Stop the canary on any mismatch; follow §5 and §6. Do not create a replacement request until the prior Issue/run state is classified under the recovery rules.
+
 
 ## 5. Stop conditions
 
