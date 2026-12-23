@@ -289,6 +289,29 @@ The supported first-release request is a new owner-authored Issue in `yeatu/obsi
 ```
 
 This is intentionally the minimal supported P0 payload. Do not add undocumented keys. Do not assume optional filters from another example are accepted unless they are present in the current `sfra.issue.v1` contract and have passed the integrated exact-head tests.
+A `read_source` follow-up is supported when a previous successful search returned an item that needs a fuller or more focused read. Create another new `[SFRA]` Issue with a fresh UUID v4. Copy `node_id` and `content_hash` from the **same item** in that earlier `SFRA source content v1` block; do not guess either value.
+
+**Issue title**
+
+`[SFRA] Чтение источника: <тема или путь>`
+
+**Issue body** — replace both placeholders before submitting:
+
+```json
+{
+  "protocol_version": "sfra.issue.v1",
+  "request_id": "4bd582e9-cd16-41ac-96fd-0e298c69b445",
+  "operation": "read_source",
+  "payload": {
+    "node_id": "<copy node_id from one returned item>",
+    "expected_hash": "<copy content_hash from that same item>",
+    "scope": "node",
+    "budget_tokens": 2500
+  }
+}
+```
+
+Replace the UUID with a fresh UUID v4 too. `scope` must be one of `node`, `parent`, `neighbors` or `document`. The `expected_hash` is a content identity check, not an optional hint: if the indexed source no longer matches it, the read must fail closed as stale/not found rather than returning a newer fragment under the old identity.
 
 ### 10. What the user reads in the Issue
 
