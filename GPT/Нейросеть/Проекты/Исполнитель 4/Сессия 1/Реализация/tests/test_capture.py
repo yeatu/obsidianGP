@@ -2553,3 +2553,61 @@ def test_bounded_capture_json_normalizes_custom_mapping_access_errors() -> None:
             label="synthetic mapping",
         )
 
+
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "directory"])
+def test_write_to_inbox_removes_request_and_payload_when_payload_directory_is_detached_during_request_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement: str,
+) -> None:
+    payload = b"late payload directory swap regression"
+    request = build_computation_artifact_request(
+        request_id=f"late-payload-swap-{replacement}",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    inbox = tmp_path / "inbox"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    held_directory = tmp_path / "payloads-held"
+    request_name = f"{request['request_id']}.json"
+    payload_name = Path(request["payload_ref"]["path"]).name
+    real_open = os.open
+    swapped = False
+
+    def replace_payload_directory_before_request_open(
+        path_value,
+        flags,
+        mode=0o777,
+        *,
+        dir_fd=None,
+    ):
+        nonlocal swapped
+        if path_value == request_name and dir_fd is not None and not swapped:
+            swapped = True
+            (inbox / "payloads").rename(held_directory)
+            if replacement == "symlink":
+                (inbox / "payloads").symlink_to(
+                    outside,
+                    target_is_directory=True,
+                )
+            else:
+                (inbox / "payloads").mkdir()
+        return real_open(path_value, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(capture_module.os, "open", replace_payload_directory_before_request_open)
+
+    with pytest.raises(CaptureError, match="inbox directory changed"):
+        write_computation_artifact_to_inbox(inbox, request, payload)
+
+    assert swapped is True
+    assert not (inbox / "requests" / request_name).exists()
+    assert not (outside / payload_name).exists()
+    assert not (inbox / "payloads" / payload_name).exists()
+    assert not (held_directory / payload_name).exists()
+
