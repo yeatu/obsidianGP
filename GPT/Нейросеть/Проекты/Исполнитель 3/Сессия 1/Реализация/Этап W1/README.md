@@ -385,13 +385,13 @@ The E2 canonical relative POSIX source-path validator is included in the canonic
 
 
 
-## P0 release status — 23 December 2026 (05:15 UTC)
+## P0 release status — 23 December 2026
 
 The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The canonical code integration is one PR, not a collection of parallel merge targets.
 
 ### Canonical P0 candidate
 
-[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical Draft candidate at exact HEAD `68d6579cfde25a5c14d0e677e2d95b4a69a7ae7a`, based directly on current `main` `41d3aa64ee83672a5f4200ade560ab23a9a55a5d`: **25 commits ahead / 0 behind**, exactly 21 changed paths. The only post-`f6cd730` change is the documentation ancestry merged from #1455; the 21 P0 code/test paths are unchanged. The current head includes the read-only pilot report-redaction correction in `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
+[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is the canonical **Ready for review** candidate at exact HEAD `9099f63e764351eb85c2d069d40a4636a596004a`, based on main `8722e1cf32c73b2883a41ab904c5bfa0ec364edd`: **26 commits ahead / 0 behind**, exactly 21 changed paths. The non-force sync preserves prior code HEAD `68d6579...` as first parent and current main as second parent; the 21 P0 code/test paths are unchanged. The current head includes the read-only pilot report-redaction correction in `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`.
 
 The 21 paths combine:
 - W1 semantic SearchVault → B1 Context Pack → W1 bounded response acceptance;
@@ -408,20 +408,20 @@ The current #2041 head removes literal source-derived heading names, subheadings
 
 The public JSON and both Step Summary tables now use an allowlist projection: source paths, Node IDs, query text, excluded/prior-visible paths, source-derived semantic content and topic-bearing source labels are kept in-memory for validation but are not retained. Completed reads retain a neutral case ID (`case-01` … `case-08`), a composite source-identity SHA-256, counts, byte sizes, statuses and verification flags. A sentinel regression confirms that topic-bearing labels such as `hogwarts-profile-and-faculties` do not appear in public JSON or either Step Summary. No source excerpts or per-item identifiers are emitted.
 
-### Exact-head checks for `68d6579cfde25a5c14d0e677e2d95b4a69a7ae7a`
+### Exact-head checks for `9099f63e764351eb85c2d069d40a4636a596004a`
 
 | Check | Run | Latest recorded state |
 |---|---:|---|
-| B1 Context Builder | [#51253661355](https://github.com/yeatu/obsidianGP/actions/runs/51253661355) | SUCCESS |
-| E3 V2.1 application service | [#51253661318](https://github.com/yeatu/obsidianGP/actions/runs/51253661318) | SUCCESS |
-| E3 V2.2 Issue core | [#51253661330](https://github.com/yeatu/obsidianGP/actions/runs/51253661330) | SUCCESS |
-| Synthetic gold benchmark | [#51253661299](https://github.com/yeatu/obsidianGP/actions/runs/51253661299) | SUCCESS |
-| W1 Web-adapter fixture | [#51253661297](https://github.com/yeatu/obsidianGP/actions/runs/51253661297) | SUCCESS |
-| W1 synthetic Issue round-trip | [#51253661322](https://github.com/yeatu/obsidianGP/actions/runs/51253661322) | SUCCESS (`synthetic-issue` skipped on PR) |
-| SearchKernel synthetic | [#51253661301](https://github.com/yeatu/obsidianGP/actions/runs/51253661301) | SUCCESS |
-| Synthetic Producer Integration | [#51253661429](https://github.com/yeatu/obsidianGP/actions/runs/51253661429) | SUCCESS |
-| E2 lexical benchmark | [#51253661293](https://github.com/yeatu/obsidianGP/actions/runs/51253661293) | SUCCESS |
-| Read-only pilot workflow | [#51253661500](https://github.com/yeatu/obsidianGP/actions/runs/51253661500) | SUCCESS (PR harness; actual source job SKIPPED) |
+| B1 Context Builder | [#51257947266](https://github.com/yeatu/obsidianGP/actions/runs/51257947266) | SUCCESS |
+| E3 V2.1 application service | [#51257946989](https://github.com/yeatu/obsidianGP/actions/runs/51257946989) | SUCCESS |
+| E3 V2.2 Issue core | [#51257946979](https://github.com/yeatu/obsidianGP/actions/runs/51257946979) | SUCCESS |
+| Synthetic gold benchmark | [#51257946982](https://github.com/yeatu/obsidianGP/actions/runs/51257946982) | SUCCESS |
+| W1 Web-adapter fixture | [#51257947415](https://github.com/yeatu/obsidianGP/actions/runs/51257947415) | SUCCESS |
+| W1 synthetic Issue round-trip | [#51257947452](https://github.com/yeatu/obsidianGP/actions/runs/51257947452) | SUCCESS (`synthetic-issue` skipped on PR) |
+| SearchKernel synthetic | [#51257947310](https://github.com/yeatu/obsidianGP/actions/runs/51257947310) | SUCCESS |
+| Synthetic Producer Integration | [#51257947628](https://github.com/yeatu/obsidianGP/actions/runs/51257947628) | SUCCESS |
+| E2 lexical benchmark | [#51257947409](https://github.com/yeatu/obsidianGP/actions/runs/51257947409) | SUCCESS |
+| Read-only pilot workflow | [#51257947558](https://github.com/yeatu/obsidianGP/actions/runs/51257947558) | SUCCESS (PR harness; actual source job SKIPPED) |
 
 All nine product suites are **SUCCESS** on this exact SHA: SearchKernel, E2 lexical, Producer Integration, E3 V2.1, E3 V2.2, B1, W1 fixture, W1 synthetic round-trip and Synthetic Gold. The live `synthetic-issue` job is skipped on PR events. The PR-event pilot wrapper is SUCCESS as a harness, but its actual `real-materials-pilot` job is SKIPPED by design. No manual source pilot or full P0 acceptance is established.
 
@@ -438,7 +438,7 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 - All nine product suites above passed on the same exact SHA. The pilot wrapper proves only the isolated PR harness; its `real-materials-pilot` job is SKIPPED and is not source acceptance.
 - Neutral case IDs (`case-01` … `case-08`) remain in the retained report; preserve the in-memory identity comparisons during independent review.
 - An independent review of the exact integrated code/workflow/source/response boundary remains required.
-- A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. It must read only `ГП/`, use `contents: read`, produce identical independent source-path/Node-ID/Content-Hash inventories and perform no Issue/comment write or source mutation.
+- A separate manual `workflow_dispatch` from canonical `main` must complete the actual read-only `real-materials-pilot` job with SUCCESS using an exact code SHA, exact `source_sha` and `confirm_read_only=true`. The currently verified source-snapshot candidate is main commit `8722e1cf32c73b2883a41ab904c5bfa0ec364edd`; the code PR is now based on that exact main commit. Re-verify `8722e1c...` remains reachable from main and `ГП/` is unchanged immediately before dispatch. The pilot must read only `ГП/`, use `contents: read`, produce identical independent source-path/Node-ID/Content-Hash inventories and perform no Issue/comment write or source mutation.
 - Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention are **UNVERIFIED**. Do not infer settings from workflow YAML or old comments.
 - Dry-run, clean rebuild/recovery rehearsal, three-outcome monitored canary, stop conditions and verified rollback must be recorded before release.
 
