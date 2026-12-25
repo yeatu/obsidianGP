@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import heapq
 import json
+import math
 import re
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -69,6 +70,8 @@ _MAX_INTERACTION_RECORDS = 1000
 _MAX_KNOWLEDGE_RECORDS = 1000
 _MAX_FACET_ASSIGNMENTS = 5000
 _MAX_COMPUTATION_ARTIFACTS = 5000
+_MAX_READER_JSON_DEPTH = 64
+_MAX_READER_INTEGER_TOKEN_DIGITS = 4300
 _ARTIFACT_KINDS = frozenset({
     "e1_index_snapshot",
     "e2_search_index",
@@ -83,6 +86,76 @@ _ARTIFACT_KINDS = frozenset({
 })
 
 
+def _reject_duplicate_reader_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("memory reader JSON contains duplicate object keys")
+        result[key] = value
+    return result
+
+
+def _preflight_reader_json_depth(text: str) -> None:
+    """Enforce a stable nesting limit before the recursive stdlib decoder runs."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in str.__iter__(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{" or character == "[":
+            depth += 1
+            if depth > _MAX_READER_JSON_DEPTH:
+                raise ValueError("memory reader JSON exceeds the nesting limit")
+        elif character == "}" or character == "]":
+            depth -= 1
+
+
+def _parse_reader_integer_token(token: str) -> int:
+    """Parse a bounded integer without depending on CPython's process-wide digit setting."""
+    digits = token[1:] if token.startswith("-") else token
+    if len(digits) > _MAX_READER_INTEGER_TOKEN_DIGITS:
+        raise ValueError("memory reader JSON integer token exceeds the digit limit")
+    value = 0
+    for offset in range(0, len(digits), 9):
+        chunk = digits[offset:offset + 9]
+        value = value * (10 ** len(chunk)) + int(chunk)
+    return -value if token.startswith("-") else value
+
+
+def _parse_reader_float_token(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("memory reader JSON float is not finite")
+    return value
+
+
+def _reject_reader_json_constant(token: str) -> None:
+    raise ValueError(f"memory reader JSON contains a non-standard constant: {token}")
+
+
+def _loads_reader_json(text: str) -> Any:
+    """Decode bounded strict JSON with duplicate-key and finite-number checks."""
+    if type(text) is not str:
+        raise ValueError("memory reader JSON text must be a built-in string")
+    _preflight_reader_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_reader_json_pairs,
+        parse_int=_parse_reader_integer_token,
+        parse_float=_parse_reader_float_token,
+        parse_constant=_reject_reader_json_constant,
+    )
+
+
 class MemoryReadError(RuntimeError):
     """A durable memory object is missing or fails integrity checks."""
 
@@ -92,9 +165,17 @@ def _catalogue_v2_validator() -> Draft202012Validator:
     """Load the packaged, strict candidate v2 catalogue schema once."""
     try:
         raw = files("sfra_memory").joinpath("schemas", "catalogue-v2.schema.json").read_bytes()
-        schema = json.loads(raw.decode("utf-8", errors="strict"))
+        schema = _loads_reader_json(raw.decode("utf-8", errors="strict"))
         Draft202012Validator.check_schema(schema)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        SchemaError,
+        TypeError,
+        ValueError,
+        RecursionError,
+    ):
         raise MemoryReadError("packaged v2 catalogue schema is missing or invalid") from None
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
@@ -103,7 +184,7 @@ def _validate_catalogue_v2(catalogue: Mapping[str, Any]) -> None:
     """Reject incomplete/extended candidate v2 catalogues before any index I/O."""
     try:
         _catalogue_v2_validator().validate(catalogue)
-    except ValidationError:
+    except (ValidationError, RecursionError):
         # Catalogue fields are metadata, but keep the error projection stable and terse.
         raise MemoryReadError("v2 catalogue failed strict schema validation") from None
 
@@ -351,10 +432,16 @@ class MemoryReader:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        # Adapter payloads and this parser are trust boundaries. Reject bytes
+        # subclasses before decode/len/truthiness can dispatch to caller hooks.
+        if type(raw) is not bytes:
+            raise MemoryReadError(f"{label} is not exact built-in bytes")
         try:
-            value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise MemoryReadError(f"{label} is not valid UTF-8 JSON") from None
+            value = _loads_reader_json(raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise MemoryReadError(
+                f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+            ) from None
         if not isinstance(value, dict):
             raise MemoryReadError(f"{label} must be a JSON object")
         return value
@@ -362,9 +449,16 @@ class MemoryReader:
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
         """Read one blob at an exact commit without requiring a commit-wide path index."""
         streaming_reader = getattr(self.port, "read_file_streaming", None)
-        if callable(streaming_reader):
-            return streaming_reader(commit_sha, path)
-        return self.port.read_file(commit_sha, path)
+        raw = (
+            streaming_reader(commit_sha, path)
+            if callable(streaming_reader)
+            else self.port.read_file(commit_sha, path)
+        )
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryReadError(
+                "exact-commit memory reader returned non-exact bytes"
+            )
+        return raw
 
     def _load_payload_chunk_index(
         self,
@@ -1030,14 +1124,55 @@ class MemoryReader:
         return assignment
 
     @staticmethod
-    @staticmethod
     def _assignment_targets_record(
         assignment: Mapping[str, Any],
         record: Mapping[str, Any],
+        *,
+        object_sha256: str | None = None,
+        legacy_latest_object_sha256: str | None = None,
     ) -> bool:
         target = assignment.get("target")
         if not isinstance(target, Mapping):
             return False
+
+        record_kind = record.get("record_kind")
+        body = record.get("body")
+        if record_kind == "entity":
+            entity = body.get("entity") if isinstance(body, Mapping) else None
+            return (
+                target.get("target_type") == "entity"
+                and isinstance(entity, Mapping)
+                and target.get("target_id") == entity.get("entity_id")
+                and (
+                    target.get("content_hash") == object_sha256
+                    if target.get("content_hash") is not None
+                    else (
+                        legacy_latest_object_sha256 is None
+                        or object_sha256 == legacy_latest_object_sha256
+                    )
+                )
+            )
+        if record_kind == "relation":
+            relation = body.get("relation") if isinstance(body, Mapping) else None
+            return (
+                target.get("target_type") == "relation"
+                and isinstance(relation, Mapping)
+                and target.get("target_id") == relation.get("relation_id")
+                and (
+                    target.get("content_hash") == object_sha256
+                    if target.get("content_hash") is not None
+                    else (
+                        legacy_latest_object_sha256 is None
+                        or object_sha256 == legacy_latest_object_sha256
+                    )
+                )
+            )
+
+        # Registry IDs are not generic Knowledge record IDs. A typed target
+        # must resolve through a record carrying the matching typed envelope.
+        if target.get("target_type") in {"entity", "relation"}:
+            return False
+
         if "artifact_id" in record:
             payload = record.get("payload")
             source = record.get("source_binding")
@@ -1056,14 +1191,6 @@ class MemoryReader:
             )
         target_id = target.get("target_id")
         candidates = {record.get("record_id")}
-        body = record.get("body")
-        if isinstance(body, Mapping):
-            entity = body.get("entity")
-            relation = body.get("relation")
-            if isinstance(entity, Mapping) and isinstance(entity.get("entity_id"), str):
-                candidates.add(entity["entity_id"])
-            if isinstance(relation, Mapping) and isinstance(relation.get("relation_id"), str):
-                candidates.add(relation["relation_id"])
         source = record.get("source")
         if isinstance(source, Mapping):
             candidates.update({
@@ -1228,13 +1355,59 @@ class MemoryReader:
                 or len(set(raw_refs)) != len(raw_refs)
             ):
                 raise MemoryReadError("knowledge record facet reference list is invalid or oversized")
+            loaded_records.append((digest, record))
+
+        try:
+            knowledge_registry = build_entity_registry(
+                [record for _digest, record in loaded_records]
+            )
+        except EntityRegistryValidationError:
+            raise MemoryReadError("knowledge records contain an invalid entity registry or relation link") from None
+
+        digest_by_typed_record_id = {
+            record["record_id"]: digest
+            for digest, record in loaded_records
+            if record.get("record_kind") in {"entity", "relation"}
+        }
+        legacy_latest_revision_digests: dict[tuple[str, str], str] = {}
+        for target_type, family_name in (("entity", "entities"), ("relation", "relations")):
+            latest_records = knowledge_registry.get(family_name)
+            if not isinstance(latest_records, Mapping):
+                raise MemoryReadError("Entity Registry latest revision projection is malformed")
+            for target_id, latest_record in latest_records.items():
+                record_id = latest_record.get("record_id") if isinstance(latest_record, Mapping) else None
+                latest_digest = digest_by_typed_record_id.get(record_id) if isinstance(record_id, str) else None
+                if not isinstance(latest_digest, str) or not _SHA256_RE.fullmatch(latest_digest):
+                    raise MemoryReadError(
+                        f"{target_type} latest Registry revision has no exact immutable object binding"
+                    )
+                legacy_latest_revision_digests[(target_type, target_id)] = latest_digest
+
+        def legacy_latest_digest_for_assignment(assignment: Mapping[str, Any]) -> str | None:
+            target = assignment.get("target")
+            if (
+                not isinstance(target, Mapping)
+                or target.get("target_type") not in {"entity", "relation"}
+                or target.get("content_hash") is not None
+            ):
+                return None
+            return legacy_latest_revision_digests.get(
+                (target.get("target_type"), target.get("target_id"))
+            )
+
+        for digest, record in loaded_records:
+            raw_refs = record.get("facet_assignments", [])
             for assignment_digest in raw_refs:
                 assignment = catalogue_assignments.get(assignment_digest)
                 if assignment is None:
                     raise MemoryReadError("knowledge record references a facet assignment outside the catalogue")
-                if not self._assignment_targets_record(assignment, record):
+                if not self._assignment_targets_record(
+                    assignment,
+                    record,
+                    object_sha256=digest,
+                    legacy_latest_object_sha256=legacy_latest_digest_for_assignment(assignment),
+                ):
                     raise MemoryReadError("facet assignment target does not match its knowledge record")
-            loaded_records.append((digest, record))
 
         result_by_digest: dict[str, list[dict[str, Any]]] = {}
         matched_assignment_owners: dict[str, str] = {}
@@ -1266,7 +1439,12 @@ class MemoryReader:
                 for assignment_digest, assignment in assignments_by_target_id.get(target_id, []):
                     if assignment_digest in seen_assignment_digests:
                         continue
-                    if not self._assignment_targets_record(assignment, record):
+                    if not self._assignment_targets_record(
+                        assignment,
+                        record,
+                        object_sha256=digest,
+                        legacy_latest_object_sha256=legacy_latest_digest_for_assignment(assignment),
+                    ):
                         continue
                     previous_owner = matched_assignment_owners.get(assignment_digest)
                     if previous_owner is not None and previous_owner != digest:
@@ -1284,7 +1462,7 @@ class MemoryReader:
         # belongs to one knowledge target. Reject orphaned or ambiguous targets
         # instead of silently hiding them from search and review.
         knowledge_target_types = {
-            "document", "node", "passage", "entity", "claim", "fact",
+            "document", "node", "passage", "entity", "relation", "claim", "fact",
             "event", "decision", "plan", "question",
         }
         for assignment_digest, assignment in catalogue_assignments.items():
@@ -1300,10 +1478,6 @@ class MemoryReader:
             }
             for digest, record in loaded_records
         ]
-        try:
-            build_entity_registry([item["record"] for item in result])
-        except EntityRegistryValidationError:
-            raise MemoryReadError("knowledge records contain an invalid entity registry or relation link") from None
         return result[-limit:] if limit is not None else result
 
     def _candidate_v2_entity_registry_snapshot(
@@ -1431,6 +1605,38 @@ class MemoryReader:
         except EntityRegistryValidationError:
             raise MemoryReadError("v2 entity registry failed identity, revision or relation validation") from None
 
+        typed_revision_items: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for record in knowledge_records:
+            record_kind = record.get("record_kind")
+            if record_kind not in {"entity", "relation"}:
+                continue
+            body = record.get("body")
+            typed_body = body.get(record_kind) if isinstance(body, Mapping) else None
+            stable_id = (
+                typed_body.get(f"{record_kind}_id")
+                if isinstance(typed_body, Mapping)
+                else None
+            )
+            record_id = record.get("record_id")
+            item = item_by_record_id.get(record_id)
+            object_sha256 = item.get("object_sha256") if isinstance(item, Mapping) else None
+            if (
+                not isinstance(stable_id, str)
+                or not stable_id
+                or not isinstance(object_sha256, str)
+                or not _SHA256_RE.fullmatch(object_sha256)
+                or not isinstance(item, dict)
+            ):
+                raise MemoryReadError(
+                    "v2 Entity Registry revision has no exact immutable object binding"
+                )
+            revision_key = (record_kind, stable_id, object_sha256)
+            if revision_key in typed_revision_items:
+                raise MemoryReadError(
+                    "v2 Entity Registry repeats an exact typed revision binding"
+                )
+            typed_revision_items[revision_key] = item
+
         assignment_pointer = indexes.get("facet_assignments")
         assignment_count = (
             assignment_pointer.get("count")
@@ -1518,31 +1724,52 @@ class MemoryReader:
                     prior_assignments.append(assignment)
                     target_type = target["target_type"]
                     target_id = target["target_id"]
-                    selected_record: Mapping[str, Any] | None = None
-                    if target_type == "entity":
-                        selected_record = registry["entities"].get(target_id)
-                        if selected_record is None:
-                            raise MemoryReadError("v2 entity facet assignment points to a missing entity")
-                    elif target_type == "relation":
-                        selected_record = registry["relations"].get(target_id)
-                        if selected_record is None:
-                            raise MemoryReadError("v2 relation facet assignment points to a missing relation")
+                    selected_item: dict[str, Any] | None = None
+                    if target_type in {"entity", "relation"}:
+                        target_content_hash = target.get("content_hash")
+                        if target_content_hash is None:
+                            selected_record = (
+                                registry["entities"].get(target_id)
+                                if target_type == "entity"
+                                else registry["relations"].get(target_id)
+                            )
+                            if selected_record is None:
+                                raise MemoryReadError(
+                                    f"v2 {target_type} facet assignment points to a missing {target_type}"
+                                )
+                            selected_item = item_by_record_id.get(selected_record.get("record_id"))
+                        else:
+                            if (
+                                not isinstance(target_content_hash, str)
+                                or not _SHA256_RE.fullmatch(target_content_hash)
+                            ):
+                                raise MemoryReadError(
+                                    f"v2 {target_type} facet assignment content hash is malformed"
+                                )
+                            selected_item = typed_revision_items.get(
+                                (target_type, target_id, target_content_hash)
+                            )
+                            if selected_item is None:
+                                raise MemoryReadError(
+                                    f"v2 {target_type} facet assignment content hash does not match an exact Registry revision"
+                                )
+                        if selected_item is None:
+                            raise MemoryReadError(
+                                f"v2 {target_type} facet assignment resolved to a missing immutable record"
+                            )
                     else:
                         matches = [
-                            record
-                            for record in latest_records
-                            if self._assignment_targets_record(assignment, record)
+                            item
+                            for item in item_by_record_id.values()
+                            if self._assignment_targets_record(assignment, item["record"])
                         ]
                         if len(matches) > 1:
                             raise MemoryReadError("v2 facet assignment target matches multiple registry records")
                         if matches:
-                            selected_record = matches[0]
+                            selected_item = matches[0]
 
-                    if selected_record is not None:
-                        item = item_by_record_id.get(selected_record.get("record_id"))
-                        if item is None:
-                            raise MemoryReadError("v2 facet assignment resolved to a missing immutable record")
-                        item["facet_assignments"].append(assignment)
+                    if selected_item is not None:
+                        selected_item["facet_assignments"].append(assignment)
 
                 assignment_observed += len(digests)
                 next_cursor = page.get("next_cursor")

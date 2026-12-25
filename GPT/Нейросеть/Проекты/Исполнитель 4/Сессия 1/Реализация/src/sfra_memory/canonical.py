@@ -142,7 +142,6 @@ def _check_unicode(
     *,
     budget: list[int] | None = None,
     initial_depth: int = 0,
-    maximum_bytes: int | None = None,
     mapping_guards: list[tuple[dict[Any, Any], int, list[tuple[str, Any]]]] | None = None,
     list_guards: list[tuple[list[Any], list[Any]]] | None = None,
 ) -> Any:
@@ -159,22 +158,13 @@ def _check_unicode(
         raise CanonicalizationError("value exceeds the configured canonical JSON nesting depth")
     if budget is None:
         budget = [0, 0]
-    if maximum_bytes is not None and (
-        type(maximum_bytes) is not int or maximum_bytes < 0
-    ):
-        raise CanonicalizationError("canonical JSON byte limit must be a non-negative integer")
-    byte_limit = (
-        MAX_CANONICAL_JSON_BYTES
-        if maximum_bytes is None
-        else min(maximum_bytes, MAX_CANONICAL_JSON_BYTES)
-    )
     if (
         type(budget) is not list
         or len(budget) != 2
         or type(budget[0]) is not int
         or type(budget[1]) is not int
         or not 0 <= budget[0] <= MAX_CANONICAL_JSON_ITEMS
-        or not 0 <= budget[1] <= byte_limit
+        or not 0 <= budget[1] <= MAX_CANONICAL_JSON_BYTES
     ):
         raise CanonicalizationError("canonical JSON shared budget is invalid")
     if mapping_guards is None:
@@ -193,14 +183,14 @@ def _check_unicode(
 
     def charge_bytes(amount: int) -> None:
         nonlocal serialized_bytes
-        if amount < 0 or amount > byte_limit - serialized_bytes:
+        if amount < 0 or amount > MAX_CANONICAL_JSON_BYTES - serialized_bytes:
             raise CanonicalizationError(
                 "value exceeds the configured canonical JSON byte limit"
             )
         serialized_bytes += amount
 
     def charge_string(value: str, path: str) -> None:
-        remaining = byte_limit - serialized_bytes
+        remaining = MAX_CANONICAL_JSON_BYTES - serialized_bytes
         charge_bytes(_canonical_json_string_size(value, path, remaining))
 
     while pending:
@@ -329,7 +319,7 @@ def _check_unicode(
             )
             if int.__lt__(current, 0):
                 decimal_upper_bound += 1
-            remaining = byte_limit - serialized_bytes
+            remaining = MAX_CANONICAL_JSON_BYTES - serialized_bytes
             if decimal_upper_bound > remaining + 1:
                 raise CanonicalizationError(
                     "value exceeds the configured canonical JSON byte limit"
@@ -339,7 +329,7 @@ def _check_unicode(
             # so valid boundary values are not rejected by the upper estimate.
             try:
                 normalized_integer = int.__int__(current)
-                decimal_size = len(int.__str__(normalized_integer))
+                decimal_size = len(_canonical_integer_to_decimal(normalized_integer))
             except Exception as exc:
                 raise CanonicalizationError(
                     "integer cannot be represented within the canonical JSON limits"
@@ -477,17 +467,76 @@ def _check_unicode(
     return root[0]
 
 
+def _canonical_integer_to_decimal(value: int) -> str:
+    """Render a builtin integer without CPython's process-wide digit limit."""
+    if type(value) is not int:
+        raise TypeError("canonical integer rendering requires a built-in int")
+    if value == 0:
+        return "0"
+
+    negative = int.__lt__(value, 0)
+    remaining = int.__neg__(value) if negative else value
+    chunks: list[int] = []
+    base = 1_000_000_000
+    while remaining:
+        remaining, remainder = divmod(remaining, base)
+        chunks.append(remainder)
+
+    rendered = str(chunks[-1]) + "".join(f"{chunk:09d}" for chunk in reversed(chunks[:-1]))
+    return "-" + rendered if negative else rendered
+
+
 def _encode_canonical_json_snapshot(snapshot: Any) -> bytes:
-    """Encode an already detached, bounded builtin JSON graph."""
+    """Encode a bounded builtin JSON graph without recursive integer formatting."""
     try:
-        return json.dumps(
-            snapshot,
-            ensure_ascii=False,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8", errors="strict")
-    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
+        output: list[str] = []
+        pending: list[tuple[str, Any]] = [("value", snapshot)]
+        while pending:
+            kind, current = pending.pop()
+            if kind == "text":
+                output.append(current)
+                continue
+
+            if current is None:
+                output.append("null")
+            elif type(current) is bool:
+                output.append("true" if current else "false")
+            elif type(current) is int:
+                output.append(_canonical_integer_to_decimal(current))
+            elif type(current) is float:
+                output.append(json.dumps(current, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+            elif type(current) is str:
+                output.append(json.dumps(current, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+            elif type(current) is list:
+                size = list.__len__(current)
+                if size == 0:
+                    output.append("[]")
+                    continue
+                pending.append(("text", "]"))
+                for index in range(size - 1, -1, -1):
+                    pending.append(("value", list.__getitem__(current, index)))
+                    if index:
+                        pending.append(("text", ","))
+                pending.append(("text", "["))
+            elif type(current) is dict:
+                keys = sorted(dict.keys(current))
+                if not keys:
+                    output.append("{}")
+                    continue
+                pending.append(("text", "}"))
+                for index in range(len(keys) - 1, -1, -1):
+                    key = keys[index]
+                    pending.append(("value", dict.__getitem__(current, key)))
+                    pending.append(("text", ":"))
+                    pending.append(("value", key))
+                    if index:
+                        pending.append(("text", ","))
+                pending.append(("text", "{"))
+            else:
+                raise TypeError("canonical snapshot contains a non-builtin JSON value")
+
+        return "".join(output).encode("utf-8", errors="strict")
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError, OverflowError) as exc:
         raise CanonicalizationError("value cannot be encoded as canonical UTF-8 JSON") from exc
 
 
