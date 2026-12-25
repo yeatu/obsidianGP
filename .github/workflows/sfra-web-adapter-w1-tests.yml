@@ -126,6 +126,15 @@ jobs:
                   )
           print("W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED")
           PY
+      - name: Audit pinned W1 third-party dependencies for known vulnerabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          audit_requirements="$RUNNER_TEMP/w1-audit-requirements.txt"
+          cat .github/constraints/w1-runtime.constraints.txt .github/constraints/w1-build.constraints.txt > "$audit_requirements"
+          python -m pip install --disable-pip-version-check "pip-audit==2.10.1"
+          python -m pip_audit --requirement "$audit_requirements" --strict --aliases --progress-spinner off
+
       - name: Run E1 isolated structural-indexer fixture suite
         working-directory: "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
         run: python -m pytest -q
