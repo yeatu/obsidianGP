@@ -925,9 +925,12 @@ class GitHubGitDataPort:
 
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]:
         """List regular files below a fixed memory/v1 prefix at an exact commit."""
+        if type(prefix) is not str:
+            raise ValueError("path listing is restricted to a safe memory/v1 prefix")
+        if len(prefix) > MAX_MEMORY_PATH_LENGTH + 1:
+            raise ValueError("memory path listing prefix exceeds the configured path length limit")
         if (
-            not isinstance(prefix, str)
-            or not prefix.startswith(MEMORY_ROOT)
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or "\\" in prefix
             or "\x00" in prefix
@@ -935,9 +938,15 @@ class GitHubGitDataPort:
         ):
             raise ValueError("path listing is restricted to a safe memory/v1 prefix")
         normalized_prefix = prefix if prefix.endswith("/") else prefix + "/"
+        if len(normalized_prefix) > MAX_MEMORY_PATH_LENGTH:
+            raise ValueError("memory path listing prefix exceeds the configured path length limit")
         index = self._tree_index(commit_sha)
         paths: list[str] = []
         for path, entry in index.items():
+            if type(path) is not str:
+                raise GitDataError("memory tree contains an invalid path entry")
+            if len(path) > MAX_MEMORY_PATH_LENGTH:
+                raise GitDataError("memory tree path exceeds the configured path length limit")
             if not path.startswith(normalized_prefix):
                 continue
             # Recursive Git tree responses include directory entries as well as
