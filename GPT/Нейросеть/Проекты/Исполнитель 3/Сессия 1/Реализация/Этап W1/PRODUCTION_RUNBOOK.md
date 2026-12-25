@@ -432,3 +432,20 @@ Exact-head checks passed on restacked SHA `57ba0573d600bde535c522a11fd1aa3aef373
 The regression uses a fail-fast snapshot-builder sentinel to prove that malformed/unsupported requests do not start source indexing. Historical Issue [#914](https://github.com/yeatu/obsidianGP/issues/914) / run [#48912079802](https://github.com/yeatu/obsidianGP/actions/runs/48912079802) remains evidence of the *old* post-build rejection path only; it is not a successful source response or a canary. The new fixture proves the future early-rejection behavior; it does not prove a live successful response.
 
 The preflight parse is additional to, not a substitute for, the three exact live-Issue title checks (preflight, pre-Core and final Core-consumed IssueReaderPort read). All three TOCTOU protections remain required.
+
+
+## Current-worker real-source acceptance — PASS (25 December 2026)
+
+Manual read-only run [#51736765563](https://github.com/yeatu/obsidianGP/actions/runs/51736765563) completed **SUCCESS** using the current production W1 worker code SHA `25cc7de7ad7f551bdafcc51dba5276249f808414` and immutable source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`. Workflow `444817053`, event `workflow_dispatch` on `main`, `confirm_read_only=true`; actual `real-materials-pilot` job SUCCESS, 15/15 steps including post-cleanup. The `harness-tests` job was SKIPPED by dispatch policy and is not counted as a pass.
+
+Read-only result:
+- 66/66 Markdown documents indexed; 9,080 structural nodes; 21 passages; 2 empty documents.
+- 44 duplicate base addresses disambiguated; 0 unresolved collisions; 9,080 unique Node IDs.
+- Two independent initial builds each produced 9,080 nodes; source-path/Node-ID/content-hash inventory SHA-256 `45b9a88d5e18f6616bbf315edb435610cf35a0da22bbb5a91eb41cd68d1c9a4c` matched; all 9,080 persisted E1 nodes were verified against source.
+- Seven substantive SearchVault → B1 → W1 → Read pairs completed; two filter-only Search cases correctly performed no Read. Expected targets were present in B1 and W1 projections, identity checks passed, and content assertions passed for each substantive case. Context Packs remain intentionally byte-budgeted, with some candidates deferred.
+- Fresh-workspace recovery PASS: prior workspaces unavailable before rebuild; third recovery snapshot contained 9,080 nodes; its full inventory matched the two initial builds; all source nodes were verified; recovery workspace removed after verification.
+- `network_requests=0`, `github_issue_comments_written=0`; source HEAD unchanged, source checkout clean, no source text emitted, no source/index artifact uploaded, and all temporary builds removed. Elapsed time: 481.297 seconds.
+
+**Evidence boundary:** this validates the current worker revision against the exact real source corpus through the read-only pilot harness. The harness uses in-memory Issue/comment ports, grants only `contents: read`, and does not invoke the production Issues worker or create a live Issue. It is not a successful live production Issue response and is not the monitored canary. The historical production Issue #914 remains a rejection-only event, not success.
+
+The full-current-worker source acceptance requirement is now **PASS**; it supersedes the older note that the latest manual source pilot covered only earlier worker SHAs. Production release gates remain separate: owner-recommended temporary `SFRA_W1_PRODUCTION_ENABLED=0` hold (current readback is still `1` and no settings write was performed), external security approval, named monitoring owner, live originating-Issue response/readback, three-outcome monitored canary, verified rollback and first release marker.

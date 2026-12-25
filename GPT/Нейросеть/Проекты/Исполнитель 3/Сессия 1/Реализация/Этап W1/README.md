@@ -501,3 +501,16 @@ This evidence closes the **synthetic transport and fixture Read Source** checks 
 - [PR #2133](https://github.com/yeatu/obsidianGP/pull/2133) merged at `25cc7de7ad7f551bdafcc51dba5276249f808414`: the exact current Issue body is now parsed before E1/E3 snapshot construction. Malformed JSON, invalid payload and unsupported operation receive the existing same-Issue STARTED→REJECTED status without source indexing, SearchVault/ReadSource or temporary workspace creation.
 - Exact-head W1 fixture, synthetic cross-layer regression and V2.2 issue-core checks passed on restacked SHA `57ba0573d600bde535c522a11fd1aa3aef373c0b`; post-merge fixture [#51736443126](https://github.com/yeatu/obsidianGP/actions/runs/51736443126) passed all 11 steps. Post-merge pilot harness [#51736443107](https://github.com/yeatu/obsidianGP/actions/runs/51736443107) passed; its read-only real-materials job was correctly skipped on push.
 - This is a resource-safety improvement for invalid requests, not a new successful live-source response or canary. Production release remains blocked by independent APPROVED review, monitoring owner, live response acceptance, the three-outcome monitored canary, rollback and the owner-recommended temporary `SFRA_W1_PRODUCTION_ENABLED=0` hold. The current variable is still confirmed as `1`; this session has no authorized settings-write route and has not changed it.
+
+
+## Current production worker — real-source read-only acceptance PASS (25 December 2026)
+
+[Manual pilot #51736765563](https://github.com/yeatu/obsidianGP/actions/runs/51736765563) completed SUCCESS on current W1 worker code `25cc7de7ad7f551bdafcc51dba5276249f808414`, pinned source `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, `workflow_dispatch/main`, `confirm_read_only=true`. The real-materials job passed all 15 steps, including cleanup.
+
+- Full corpus: 66 Markdown documents, 9,080 structural nodes, 21 passages; 44 base-address duplicates disambiguated and zero unresolved collisions.
+- Two independent E1 builds matched inventory SHA `sha256:45b9a88d5e18f6616bbf315edb435610cf35a0da22bbb5a91eb41cd68d1c9a4c`; all 9,080 persisted source nodes were verified.
+- Seven substantive SearchVault → B1 → W1 → Read cases passed; two filter-only cases correctly did not read.
+- Fresh-workspace recovery passed: both prior workspaces unavailable before a third rebuild, 9,080 nodes and inventory parity verified, recovery workspace deleted.
+- Read-only controls passed: zero network requests, zero Issue comments, source unchanged/clean, no source text or artifact upload, all temporary builds removed. Elapsed 481.297 sec.
+
+This closes the gap between the current worker SHA and the older manual source-acceptance runs. It is still a read-only harness with in-memory Issue/comment ports, not a live production Issue response or canary. The production flag remains `1`; owner recommends a temporary `0` hold. Independent security approval, named monitoring, live response/readback, three-outcome canary, rollback and first release marker remain outstanding.
