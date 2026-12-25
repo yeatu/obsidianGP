@@ -934,11 +934,7 @@ def _snapshot_transition_assignment(
     except FacetValidationError:
         raise
     except ValueError as exc:
-        # Snapshot helpers normalize callback failures before they reach this
-        # boundary. Preserve their bounded contract errors (for example the
-        # target/review field-count ceiling) instead of hiding them behind a
-        # generic message that makes a valid rejection impossible to diagnose.
-        raise FacetValidationError(str(exc)) from None
+        raise FacetValidationError(f"{label} could not be snapshotted safely") from None
     except Exception:
         raise FacetValidationError(f"{label} could not be snapshotted safely") from None
 
@@ -948,7 +944,7 @@ def _snapshot_transition_prior_assignments(
 ) -> list[Mapping[str, Any]]:
     """Snapshot bounded prior history and detach every predecessor's transition fields."""
     try:
-        if issubclass(type(existing_assignments), Sequence):
+        if type(existing_assignments) in (list, tuple):
             base_snapshot = _snapshot_effective_facet_assignments(existing_assignments)
         else:
             try:
@@ -972,9 +968,12 @@ def _snapshot_transition_prior_assignments(
                     )
                 if not issubclass(type(item), Mapping):
                     raise ValueError("existing facet assignments must contain mapping objects")
-                observed.append(item)
+                # Detach each yielded record before requesting the next item.
+                # A caller-controlled generator may mutate an earlier record as
+                # a side effect of advancing its iterator.
+                observed.append(_snapshot_effective_facet_assignments((item,))[0])
 
-            base_snapshot = _snapshot_effective_facet_assignments(tuple(observed))
+            base_snapshot = observed
 
         return [
             _snapshot_transition_assignment(item, f"existing facet assignments[{index}]")
