@@ -1,4 +1,4 @@
-# SFRA Web adapter W1 — prior-main read-only pilot passed; exact-main re-run and live production gates remain
+# SFRA Web adapter W1 — full-corpus read-only runtime acceptance PASS; production gate OPEN
 
 This isolated package implements the approved GitHub Issues → GitHub Actions → SFRA worker transport. The preserved Local MCP lane is not used by this adapter.
 
@@ -21,7 +21,7 @@ The owner has approved the following operating decisions (recorded in [Issue #14
 
 No manual 10-requests/day cap was set for the initial monitored pilot. Expected steady-state daily demand and peak arrival rate remain unquantified; this is not a guarantee of unlimited throughput. GitHub cancels/rejects runs added after the 100-pending limit of a concurrency group is full. The two deterministic worker-slot groups remain the active indexing cap. If a run is canceled before W1 admission/marker creation, preserve the original Issue and its history, then open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged request intent. Do not edit or delete the original Issue or markers. The behavior and limit are documented by [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits).
 
-## Current release override — 25 December 2026 (AI security review, dependency scan and hosted queue-cap probe PASS; exact-main source re-run and live production gates remain)
+## Current release override — 25 December 2026 (W1 source acceptance, AI security review and dependency audit PASS; production gate OPEN; queue summary pending)
 
 This snapshot supersedes older readiness claims below. The first usable SFRA Web workflow remains P0; V1 remains authoritative; V3 Memory/migration is P1; Gateway is outside release scope.
 
