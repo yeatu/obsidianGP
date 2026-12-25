@@ -175,11 +175,11 @@ Do not start a production worker request until every applicable item is marked P
 
 ### D. Source and recovery rehearsal
 
-- [ ] Dispatch `.github/workflows/sfra-w1-real-materials-pilot.yml` manually from `refs/heads/main`; provide `source_sha` as the exact full lowercase 40-character SHA of the canonical source commit and set `confirm_read_only=true`. The workflow pins its code checkout to the dispatch `github.sha` and validates both SHAs.
-- [ ] Confirm the manual run's `real-materials-pilot` job itself completes **SUCCESS**. A PR-event `harness-tests` pass or a skipped `real-materials-pilot` job is not source acceptance.
-- [ ] Verify the source checkout is canonical `yeatu/obsidianGP`, pinned to the supplied source SHA, and sparse-checks out only `ГП/`; worker permissions for this pilot are `contents: read` only.
-- [ ] The pilot must retain contents: read only, no Issue/comment write, no persistent state, no artifact/cache upload, and no source mutation.
-- [ ] Rebuild the same source commit into a second disposable workspace and compare the full logical Node ID/Content Hash inventory. A mismatch is a stop condition.
+- [x] Dispatch `.github/workflows/sfra-w1-real-materials-pilot.yml` manually from `refs/heads/main`; [run #51722706689](https://github.com/yeatu/obsidianGP/actions/runs/51722706689) pins code SHA `1140ef009e953106f7cf1eb6366b9c676ec47d5`, source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, and `confirm_read_only=true`; workflow validates both SHAs.
+- [x] Confirm the manual run's actual `real-materials-pilot` job completes **SUCCESS** in [#51722706689](https://github.com/yeatu/obsidianGP/actions/runs/51722706689). A PR-event `harness-tests` pass or a skipped `real-materials-pilot` job is not source acceptance.
+- [x] Verify the source checkout is canonical `yeatu/obsidianGP`, pinned to source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, and sparse-checks out only `ГП/`; pilot permissions are `contents: read` only.
+- [x] The pilot retained `contents: read` only, wrote no Issue/comments, used no persistent state, uploaded no artifact/cache and made no source mutation (run #51722706689 read-only report).
+- [x] Rebuild the same source commit into a second disposable workspace and compare the full logical Node ID/Content Hash inventory. In #51722706689 both 9,080-node builds matched inventory `sha256:45b9a88d5e18f6616bbf315edb435610cf35a0da22bbb5a91eb41cd68d1c9a4c`; all source nodes matched E1.
 - [ ] Rehearse recovery from a fresh temporary workspace: rebuild from the exact pinned source commit, re-verify the manifest/SQLite digest and E3 snapshot, confirm the prior workspace is not needed, and confirm cleanup. There is no persistent derived index to restore.
 - [ ] Preserve the originating Issue body and all authenticated markers. Do not edit/delete old requests, comments or markers during recovery.
 
