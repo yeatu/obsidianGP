@@ -263,7 +263,16 @@ def handle_github_issue_opened_event(
     # snapshot. Invalid JSON, unsupported operations and malformed payloads
     # must terminate against the originating Issue without indexing the Vault.
     try:
-        IssueRequestParser().parse(current_issue)
+        parsed_request = IssueRequestParser().parse(current_issue)
+        # This production composition intentionally binds the existing V1
+        # SnapshotRef. The V2 envelope requires a CloudQueryHandle and must not
+        # pay for source indexing before being rejected.
+        if parsed_request.snapshot_schema_version is not None:
+            raise IssueRequestError(
+                "unsupported_protocol",
+                "The W1 production adapter accepts sfra.issue.v1 only",
+                request_body_sha256="sha256:" + prepared.request.body_sha256,
+            )
     except IssueRequestError as exc:
         status = TransportStatusV2(
             status_schema_version=2,
