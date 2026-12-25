@@ -1525,6 +1525,14 @@ def seed_auditable_candidate_assignment_environment(port: FakeGitDataPort) -> st
     v1_taxonomy_sha = seed_candidate_assignment_environment(port)
     snapshot = port.snapshots[port.head]
 
+    # A new V2 EventLedger begins from the canonical immutable V1 draft,
+    # not from a pre-activated V1 snapshot.
+    v1_taxonomy = candidate_assignment_taxonomy()
+    v1_taxonomy.update({"status": "draft", "review": None})
+    v1_taxonomy_raw = canonical_json_bytes(v1_taxonomy)
+    v1_taxonomy_sha = content_digest(v1_taxonomy_raw)
+    snapshot["memory/v1/taxonomy/core-v1.json"] = v1_taxonomy_raw
+
     taxonomy = candidate_assignment_taxonomy()
     taxonomy.update({
         "version": 2,
@@ -3569,6 +3577,7 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
         "artifact.kind.two",
         created_at="2026-12-09T10:20:00Z",
     )
+    replacement["taxonomy"]["version"] = 2
     replacement["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
     replacement["assignment_id"] = logical_record_id(replacement, "assignment_id")
     appended = store.append_record_v2(
