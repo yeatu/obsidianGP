@@ -23,17 +23,17 @@ No manual 10-requests/day cap was set for the initial monitored pilot. Expected 
 
 ## Current release override — 25 December 2026
 
-This snapshot supersedes older readiness claims below. The first usable SFRA Web workflow remains P0; V1 remains authoritative; V3 Memory/migration is P1; Gateway is outside release scope.
+This override supersedes older readiness claims below. P0 is the first usable SFRA Web workflow SearchVault → B1 → W1. V1 remains authoritative; V3 Memory/migration is P1; Gateway is outside P0 scope.
 
-- Canonical P0 SearchVault → B1 → W1 integration [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is merged at `d873128e82a3b33f5103f3e690331d4314d49d75`.
-- The later exact live-Issue title-binding correction [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) is merged at `4791f777079398977cb3de5b0fa7d730148d5536`. It checks the current Issue title against the authenticated `issues.opened` title at pre-index, pre-Core and Core-consumed reads.
-- Current `main` at this checkpoint is `6247d4939c36c92cc857a096a75187bb2a3f72d8`. The read-only pilot source anchor `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is reachable from it; the `ГП/` tree SHA is unchanged at `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
-- PR #2049 exact-head W1 synthetic round-trip [#51690515078](https://github.com/yeatu/obsidianGP/actions/runs/51690515078) passed its synthetic test job; the live synthetic Issue job was SKIPPED. W1 fixture [#51690515088](https://github.com/yeatu/obsidianGP/actions/runs/51690515088) passed. Pilot wrapper [#51690515114](https://github.com/yeatu/obsidianGP/actions/runs/51690515114) passed `harness-tests`, but its actual `real-materials-pilot` job was SKIPPED. None is a real-source pilot.
-- No push workflow run or combined status is attached to current `main` at `6247d493...`; exact post-merge validation for #2049 remains pending. Do not transfer PR-head checks to the merge SHA.
-- The manual read-only pilot remains unrun. Launch [the GitHub Actions workflow](https://github.com/yeatu/obsidianGP/actions/workflows/sfra-w1-real-materials-pilot.yml) from `main` with `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`. The workflow pins its code checkout to `github.sha` from the dispatching `main` commit and uses `contents: read` for the separate `/ГП/` checkout.
-- Current `SFRA_W1_PRODUCTION_ENABLED` value and effective Actions retention remain unverified. An independent APPROVED security review, fresh-workspace recovery, live response readback, monitoring ownership, three canary outcomes and rollback evidence are also outstanding.
+- Canonical P0 implementation [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) and live-Issue title-binding correction [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) are merged. The production W1 worker/runtime and workflows were not changed by the later pilot-harness fixes.
+- Current canonical `main`: `1140ef009e953106f7cf1eb6366b9c676ec47d5e`. Exact-main push harness [#51722594475](https://github.com/yeatu/obsidianGP/actions/runs/51722594475) completed SUCCESS on this SHA.
+- **Exact-current-main technical read-only pilot passed** in [#51722706689](https://github.com/yeatu/obsidianGP/actions/runs/51722706689): workflow 444817053, `workflow_dispatch` from `main`, code SHA `1140ef0...`, immutable source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, `confirm_read_only=true`; actual `real-materials-pilot` job SUCCESS.
+- Sanitized report: 66/66 Markdown documents; 9,080 structural nodes; 21 passages; 44 base-address disambiguations; 0 unresolved Node-ID collisions. Two independent full-corpus builds matched source-path/Node-ID/Content-Hash inventory SHA-256 `45b9a88d5e18f6616bbf315edb435610cf35a0da22bbb5a91eb41cd68d1c9a4c`; all 9,080 source nodes matched persisted E1.
+- Seven substantive SearchVault → B1 → W1 search/read cases passed with target identity and source/document hashes verified. Two filter-only cases correctly did not read a source. No network requests or Issue comments were written; source HEAD stayed unchanged, checkout was clean, source text/index artifacts were not emitted or uploaded, and temporary builds were removed.
+- `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain **UNVERIFIED**. Independent APPROVED security review, fresh-workspace recovery/rebuild, response readback, monitoring ownership, three-outcome monitored canary, rollback verification and the first release marker remain outstanding.
 
-**Disposition: implementation merged; P0 release acceptance pending.** Do not activate the production worker, create a live request or claim release completion until the gates in [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035) and [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) have exact evidence.
+**Disposition: implementation and exact-main technical read-only source acceptance PASS; production release remains HOLD.** Do not activate the production worker, create a live Issue or start canaries until every remaining gate in [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035) and [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) has inspectable evidence.
+
 ## Historical readiness snapshot — 2026-12-20
 
 - Historical read-only full-corpus pilot [#48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891) passed on harness SHA `f6e4ffab1b04b5b7d821318cc97ad0e9aeae6a85` and source SHA `a0f68907e7adc0515041971326fd3fa66a33fcd3`: 66 Markdown files, 9,080 structural nodes, 21 passages, no unresolved Node ID collisions and identical independent identity inventories. This is historical evidence, not acceptance of current main/source.
@@ -398,81 +398,70 @@ The E2 canonical relative POSIX source-path validator is included in the canonic
 
 
 
-## P0 release status — canonical implementation and current acceptance state
+## P0 release status — canonical implementation and exact-main acceptance
 
-The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The runtime integration is merged; real-source and operational acceptance are still open.
+The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The runtime is integrated and the exact-current-main read-only source pilot is technically accepted. Production remains on HOLD until the separate operational gates below pass.
 
 ### Canonical P0 implementation
 
-[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is **MERGED**. Exact candidate code HEAD: `6640daf866db0f2824d476a10c9940e455e348b2`. Expected-head P0 code integration merge commit: `d873128e82a3b33f5103f3e690331d4314d49d75`. The effective PR diff contained exactly 21 intended E2/SearchVault, B1, W1, pilot, workflow and test paths. No `ГП/`, Gateway, persistent-state, production-setting or documentation path was changed by the code PR.
+[PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) integrated SearchVault/E2 → B1 → W1; [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) binds live-Issue reads to the authenticated opened-event title. Both are merged. V1 remains authoritative; V3 Memory and migration remain P1; Gateway is not a P0 dependency.
 
-The integrated behavior includes canonical relative source-path validation, B1 dependency/context and task-marker filtering, W1 Search → Read response/provenance checks, production/synthetic Issue isolation, final Issue re-reads, bounded REST/output handling, report privacy allowlisting, semantic path/heading/content acceptance and hidden-HTML/Markdown false-positive regressions. The semantic acceptance implementation tracked by [Issue #1610](https://github.com/yeatu/obsidianGP/issues/1610) is merged; #1610 remains open only for actual source acceptance and inventory parity.
+### Exact-main code and CI
 
-### Pilot report privacy boundary
+- Current `main`: `1140ef009e953106f7cf1eb6366b9c676ec47d5e`.
+- Exact-main pilot harness push [#51722594475](https://github.com/yeatu/obsidianGP/actions/runs/51722594475): SUCCESS.
+- Earlier W1 mainline fixture/synthetic validation [#51695727063](https://github.com/yeatu/obsidianGP/actions/runs/51695727063): SUCCESS on `9fab08f307a8a0d2d8943cab0e0f0510301ff976`; subsequent main changes to the pilot harness are separately covered by #51722594475.
+- The production W1 worker/runtime and its live-Issue workflow were not changed by the pilot harness-only fixes.
 
-The public JSON and Step Summary use an allowlist projection. Per-case source paths, Node IDs, query strings, excluded/prior-visible paths, semantic source text and topic-bearing labels remain in-memory for validation and are not retained. Completed reads keep neutral case IDs, counts, statuses, byte sizes and composite source-identity SHA-256 digests. Sentinel regressions cover the JSON and summary surfaces.
+### Exact-main read-only source pilot — PASS
 
-### Exact-head checks and post-merge validation
+[Run #51722706689](https://github.com/yeatu/obsidianGP/actions/runs/51722706689) completed the actual `real-materials-pilot` job SUCCESS.
 
-All nine product suites passed on exact candidate HEAD `6640daf866db0f2824d476a10c9940e455e348b2`:
+| Evidence | Result |
+|---|---|
+| Workflow | ID `444817053`, `workflow_dispatch`, branch `main`, `confirm_read_only=true` |
+| Code / source SHA | `1140ef009e953106f7cf1eb6366b9c676ec47d5e` / `0905644488c4a8b92e2273e4479ec5a0c183f4c9` |
+| Source coverage | 66/66 Markdown documents; 9,080 structural nodes; 21 passages |
+| Identity integrity | 44 duplicate base addresses disambiguated; 0 unresolved collisions; all 9,080 source nodes verified against persisted E1 |
+| Full-corpus inventory | Two independent 9,080-node builds matched source-path/Node-ID/Content-Hash inventory SHA-256 `45b9a88d5e18f6616bbf315edb435610cf35a0da22bbb5a91eb41cd68d1c9a4c` |
+| Semantic cases | 7/7 substantive SearchVault → B1 → W1 search/read cases passed; identity and source/document hashes verified |
+| Filter-only cases | 2/2 correctly performed no source read |
+| Read-only boundary | 0 network requests; 0 GitHub Issue comments; source HEAD unchanged; checkout clean |
+| Cleanup / privacy | No source text or index artifact emitted/uploaded; temporary builds removed |
 
-| Product suite | Run | Result |
-|---|---:|---|
-| SearchKernel | [#51290897859](https://github.com/yeatu/obsidianGP/actions/runs/51290897859) | SUCCESS |
-| E2 lexical | [#51290897847](https://github.com/yeatu/obsidianGP/actions/runs/51290897847) | SUCCESS |
-| Producer Integration | [#51290897841](https://github.com/yeatu/obsidianGP/actions/runs/51290897841) | SUCCESS |
-| E3 V2.1 | [#51290897837](https://github.com/yeatu/obsidianGP/actions/runs/51290897837) | SUCCESS |
-| E3 V2.2 | [#51290897856](https://github.com/yeatu/obsidianGP/actions/runs/51290897856) | SUCCESS |
-| B1 Context Builder | [#51290897920](https://github.com/yeatu/obsidianGP/actions/runs/51290897920) | SUCCESS |
-| W1 fixture | [#51290897830](https://github.com/yeatu/obsidianGP/actions/runs/51290897830) | SUCCESS |
-| W1 synthetic round-trip | [#51290897826](https://github.com/yeatu/obsidianGP/actions/runs/51290897826) | `synthetic-tests` SUCCESS; live `synthetic-issue` SKIPPED |
-| Synthetic Gold | [#51290897904](https://github.com/yeatu/obsidianGP/actions/runs/51290897904) | SUCCESS |
+The report retained only aggregate counts, statuses and hashes. The successful run used the exact current `main` code SHA. Earlier runs #51716279438, #51721446877 and intermediate failures are historical; #51722706689 is the controlling current-main source acceptance result.
 
-Pilot wrapper [#51290898129](https://github.com/yeatu/obsidianGP/actions/runs/51290898129): `harness-tests` SUCCESS; actual `real-materials-pilot` SKIPPED because this was a pull-request event. This is not real-source acceptance.
+### Source, release and operations gates
 
-Post-merge push check [#51294557707](https://github.com/yeatu/obsidianGP/actions/runs/51294557707), `SFRA search kernel synthetic tests`, completed SUCCESS on merge commit `d873128e82a3b33f5103f3e690331d4314d49d75`. This is one post-merge check, not a post-merge full 9-suite matrix.
-
-Post-merge W1 mainline validation [#51695727063](https://github.com/yeatu/obsidianGP/actions/runs/51695727063) completed SUCCESS on exact main commit `9fab08f307a8a0d2d8943cab0e0f0510301ff976`, covering E1 fixtures, W1 adapter fixtures and V1/V2.2 cross-layer checks. The latest real-source technical pilot #51716279438 used predecessor harness code `a89821b3bfd1cd9809c91360986cef634a53cfc9`; current main now includes stricter visible-body assertions merged by PR #2080 at `4f1a85352ff1ce5cb5ad3f0449d8fe3aee8b3e37`. PR #2080 exact-head harness run [#51717851684](https://github.com/yeatu/obsidianGP/actions/runs/51717851684) passed, but source job was skipped on the PR event. PRs #2070/#2071/#2073/#2080 changed only the isolated pilot harness and tests; no production W1 worker runtime, issue-worker workflow, manual-pilot workflow or `ГП/` source path changed.
-
-### Source and release gates still open
-
-- **Source tree identity:** the `ГП/` subtree SHA is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. Prior technical run [#51716279438](https://github.com/yeatu/obsidianGP/actions/runs/51716279438) verified 66 documents / 9,080 nodes, 0 unresolved identity collisions and matching full-corpus identity inventory across two builds; all 9,080 nodes matched persisted E1. Those results remain valid. The run predates PR #2080's mandatory body-only semantic assertions; a current-code pilot is required. Its RDC dispatch was contrary to the then-current rule; Issue #2035 now permits RDC only under a narrow no-native-route break-glass exception.
-- **Manual real-source pilot:** run the stricter current-main harness from code SHA `d78b72ec3df8195c94ca63bc8c29a8797559b627` against source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, with `confirm_read_only=true`. Prefer GitHub Actions UI or a genuinely authorized GitHub API integration; if neither is usable to the active operator, the narrow RDC/PowerShell fallback is now explicitly authorized by amended Issue #2035. Require actual `real-materials-pilot` SUCCESS, inspect all six visible-body semantic assertions, and verify identity/content-hash continuity. Prior #51716279438 used predecessor code before PR #2080 and is not final semantic acceptance.
-- **Settings:** `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention remain **UNVERIFIED**. Do not infer settings from workflow YAML or historical comments.
-- **Review:** PR #2041 contains a transparent owner-authorized C1 emergency self-audit, not an independent APPROVED review. Obtain an independent security review before a monitored canary.
-- **Operational proof:** dry-run, fresh-workspace recovery/rebuild, response readback, monitoring ownership, a bounded three-outcome canary and verified rollback must be recorded before release.
-- **Release marker:** no first usable P0 release/tag exists yet.
-
-A manual current-main/source-SHA pilot completed technical SUCCESS in #51716279438 against predecessor code; its channel was contrary to the then-current issue text but is now covered prospectively only when the new #2035 break-glass preconditions are met. The current stricter body-semantic pilot remains pending. No successful current-code live Issue, production worker activation, canary or rollback rehearsal is claimed in this checkpoint.
+- **Source boundary / semantic acceptance:** PASS for the exact code/source pair above. The immutable `ГП/` tree remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
+- **Production variable and Actions retention:** UNVERIFIED. The narrow production-variable/retention read attempt returned HTTP 403; no value was obtained and no settings were changed.
+- **Independent security review:** OUTSTANDING. The owner emergency self-audit is not an independent APPROVED review; repository review history has not produced a distinct independent approval.
+- **Fresh-workspace recovery/rebuild:** NOT EVIDENCED.
+- **Originating-Issue response readback:** NOT EVIDENCED; no live Issue was created by the pilot.
+- **Monitoring ownership:** NOT RECORDED.
+- **Three-outcome canary and rollback verification:** NOT STARTED.
+- **First release marker/tag:** NOT PUBLISHED.
 
 ### Three required canary outcomes
 
-- [ ] **Meaningful successful answer:** query a source known from the manual pilot; verify relevance and exact SearchVault/B1/W1 path, heading, Node ID and content-hash continuity.
-- [ ] **No-result or unsupported request:** return no fabricated answer or source fragment; record the safe fixed status and confirm the worker does not cross the bounded contract.
-- [ ] **Duplicate/retry/interruption recovery:** preserve first-seen digest and Issue identity; verify no duplicate terminal publication and no cross-Issue comment/result.
+- [ ] **Meaningful successful answer:** verify relevance and exact SearchVault/B1/W1 path, heading, Node ID and content-hash continuity.
+- [ ] **No-result or unsupported request:** return no fabricated answer or source fragment; verify bounded safe status.
+- [ ] **Duplicate/retry/interruption recovery:** preserve first-seen digest and Issue identity; verify no duplicate terminal publication or cross-Issue result.
 
 ### User request and response contract
 
-Use the copyable `[SFRA]` Issue title and minimal `sfra.issue.v1` `search_vault` JSON in the earlier section **Submit a supported SearchVault request**. Generate a fresh UUID v4 for every Issue. The body is immutable after opening; the worker binds its exact UTF-8 body digest and re-reads the live Issue before core execution.
+Use the copyable `[SFRA]` Issue title and minimal `sfra.issue.v1` `search_vault` JSON in **Submit a supported SearchVault request** above. Generate a fresh UUID v4 for every Issue. The body is immutable after opening; the worker binds its exact UTF-8 body digest and re-reads the live Issue before core execution.
 
-The bot posts only to the originating Issue. The final comment contains terminal transport status and, when available, a separate verified source-content block. Inspect each returned item's `source_path`, `heading_path`, line span, `node_id`, `content_hash` and `raw_text`. A no-content or non-`ok` business result is not a successful answer. Oversized content is omitted as a whole; it is never silently truncated.
+The bot posts only to the originating Issue. The final comment contains terminal transport status and, when available, a separate verified source-content block. A no-content or non-`ok` business result is not a successful answer. Oversized content is omitted as a whole; it is never silently truncated.
 
 Delivery is at-least-once. A completed/terminal marker prevents another response for the same Issue/body digest. A retryable `STARTED` interruption can be retried on the original Actions run without changing the body. `COMPLETED`, `REJECTED` and `FAILED` are terminal; a fresh attempt uses a linked new Issue and UUID. Never delete or rewrite old markers.
 
-### Current P0 merge and release sequence
+### P0 completion sequence
 
-1. Code is merged. P0 code integration commit is `d873128e82a3b33f5103f3e690331d4314d49d75`; exact candidate tests and the single post-merge push check are linked above.
-2. Run the separate manual read-only pilot against merged main using exact code/source SHAs; require actual source job SUCCESS and matching two-build source identity inventories.
-3. Verify current settings/retention, then complete dry-run/rebuild/recovery, response readback, independent security review and monitoring ownership.
-4. Perform the bounded three-outcome canary only after all gates pass; verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
+1. Preserve exact-main read-only pilot evidence #51722706689.
+2. Obtain authorized readback of the production variable and effective Actions retention; do not infer or modify settings.
+3. Obtain an independent APPROVED security review of the exact production worker/workflow SHA.
+4. Complete fresh-workspace recovery/rebuild, originating-Issue response readback and assign a monitoring owner.
+5. Only then perform the three bounded canary outcomes, verify rollback and publish the first P0 release marker/tag.
 
-No P1 Memory expansion, migration, taxonomy activation or Gateway work should displace this P0 sequence.
-
-### Current-main checkpoint — 25 December 2026
-
-- Current pilot harness code: `4f1a85352ff1ce5cb5ad3f0449d8fe3aee8b3e37`, including PR #2080's visible-body evidence requirement. The previous technical source run used `a89821b3bfd1cd9809c91360986cef634a53cfc9`; docs-only descendants #2075/#2077/#2081 do not affect runtime. Immutable source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9` remains pinned; `ГП/` tree SHA `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
-- The corrected expected-path fixture is merged by [PR #2071](https://github.com/yeatu/obsidianGP/pull/2071), and fail-fast exact inventory preflight by [PR #2073](https://github.com/yeatu/obsidianGP/pull/2073). PR #2073's exact tested Git tree is identical to its merge tree; harness run [#51716075733](https://github.com/yeatu/obsidianGP/actions/runs/51716075733) passed. Its source job was correctly skipped for the PR event.
-- [PR #2080](https://github.com/yeatu/obsidianGP/pull/2080) now requires explicit visible body terms/bullets in all six substantive cases and strips ATX headings from semantic content evidence. Exact-head harness run [#51717851684](https://github.com/yeatu/obsidianGP/actions/runs/51717851684) passed; source job was correctly skipped on the PR event. A new manual current-main source run is needed to validate this stricter behavior against `ГП/`.
-- Technical read-only source pilot [#51716279438](https://github.com/yeatu/obsidianGP/actions/runs/51716279438) completed SUCCESS on code SHA `a89821b3bfd1cd9809c91360986cef634a53cfc9` and source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`. It indexed 66 documents / 9,080 nodes, disambiguated 44 duplicate base addresses with zero unresolved collisions, and verified matching source-path/Node-ID/Content-Hash inventory hashes across two independent builds. All 9,080 source nodes matched persisted E1. Six semantic SearchVault → B1 → W1 Search/Read pairs completed with verified identities/source/content hashes; two filter-only search cases correctly did not read. No network request or GitHub Issue comment was written; source HEAD remained unchanged, the checkout was clean, and temporary builds were removed.
-- **Execution-channel rule:** Issue #2035 now permits RDC/PowerShell only as a narrow break-glass fallback when GitHub Actions UI and all authorized GitHub API routes are genuinely unavailable to the active operator. Prefer UI/API first. For the next pilot, document why the native route was unavailable, preserve the pinned source SHA and `confirm_read_only=true`, and retain all existing guards. No use of RDC to change permissions, secrets, production settings, source data or workflow protections is authorized.
-- `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain UNVERIFIED. Independent security APPROVED review, dry-run/fresh-workspace recovery, response readback, monitoring ownership, three canary outcomes, rollback verification and the first release marker remain outstanding. Production activation stays disabled.
+No P1 Memory expansion, migration, taxonomy activation or Gateway work should displace this P0 sequence. Production activation remains HOLD.
