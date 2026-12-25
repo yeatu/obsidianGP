@@ -3103,11 +3103,12 @@ def build_pilot_case_specs():
     return (
         {
             "label": "crown-role-1944",
-            # Keep FTS AND terms identical to visible terms in the same indexed parent item.
-            "query": "полномочия помилования",
+            # Both terms are in the same parent list item; child powers are
+            # indexed as separate structural nodes and must not be co-required here.
+            "query": "формально демонстративной",
             "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
             "expected_heading": "Роль Короны в двойной системе (с 1944 года)",
-            "expected_content_terms": ["полномочия", "помилования"],
+            "expected_content_terms": ["формально", "демонстративной"],
             "search_budget_tokens": 3000,
         },
         {
