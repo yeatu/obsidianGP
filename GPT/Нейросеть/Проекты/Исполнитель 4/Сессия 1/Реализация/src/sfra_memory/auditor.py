@@ -379,11 +379,16 @@ class _BudgetedMemoryAuditPort:
         return tuple(sorted(entries))
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if type(commit_sha) is not str or commit_sha != self._commit_sha:
+            raise MemoryAuditError("memory audit read is outside its pinned inventory")
+        if type(path) is not str:
+            raise MemoryAuditError("memory audit read is outside its pinned inventory")
+        if len(path) > MAX_MEMORY_PATH_LENGTH:
+            raise MemoryAuditError(
+                "memory audit read path exceeds the configured path length limit"
+            )
         if (
-            type(commit_sha) is not str
-            or commit_sha != self._commit_sha
-            or type(path) is not str
-            or "\\" in path
+            "\\" in path
             or "\x00" in path
             or any(part in {"", ".", ".."} for part in path.split("/"))
         ):
