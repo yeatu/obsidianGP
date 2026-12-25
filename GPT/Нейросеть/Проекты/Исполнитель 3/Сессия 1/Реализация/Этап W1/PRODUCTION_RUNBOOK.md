@@ -2,7 +2,7 @@
 
 **Status:** operational procedure draft; this document does not activate production.  
 **P0 runtime baseline:** canonical SearchVault → B1 → W1 integration PR #2041 merged at `d873128e82a3b33f5103f3e690331d4314d49d75`; exact PR #2041 HEAD `6640daf866db0f2824d476a10c9940e455e348b2`. Live-Issue title-binding correction PR #2049 merged at `4791f777079398977cb3de5b0fa7d730148d5536` from exact HEAD `45e0459c641ba79e948b260fa42f235ccc228f32`. Current main `6a53610ade7f51608d7ba1b44db79a27d45cb515` adds documentation only. `ГП/` subtree SHA remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.  
-**Authority:** [Issue #436](https://github.com/yeatu/obsidianGP/issues/436), [Issue #483](https://github.com/yeatu/obsidianGP/issues/483), SFRA collaboration regulation 2.1.
+**Authority:** [Issue #436](https://github.com/yeatu/obsidianGP/issues/436), [Issue #483](https://github.com/yeatu/obsidianGP/issues/483), SFRA collaboration regulation 2.2.
 
 This runbook describes the existing narrow W1 Issue worker. It does not enable the workflow, change repository settings, authorize a broader data path, or replace the owner-approved scope. A production action is permitted only after every applicable gate below has current, exact evidence.
 
