@@ -22,6 +22,8 @@ format_w1_offline_summary_row = _RUNNER_NAMESPACE["format_w1_offline_summary_row
 count_completed_search_read_pairs = _RUNNER_NAMESPACE["count_completed_search_read_pairs"]
 list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
 validate_expected_pilot_source_paths = _RUNNER_NAMESPACE["validate_expected_pilot_source_paths"]
+build_pilot_case_specs = _RUNNER_NAMESPACE["build_pilot_case_specs"]
+validate_semantic_case_specs = _RUNNER_NAMESPACE["validate_semantic_case_specs"]
 resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
 
 
@@ -2188,7 +2190,7 @@ def test_require_expected_search_content_rejects_terms_hidden_from_visible_markd
 
     with pytest.raises(
         PilotFailure,
-        match="SearchVault result omitted expected visible content term hidden-evidence-token",
+        match="SearchVault result omitted expected visible body content term hidden-evidence-token",
     ):
         require(
             "hidden-semantic-evidence",
@@ -2253,7 +2255,7 @@ def test_require_expected_search_content_rejects_terms_hidden_in_raw_html_blocks
 
     with pytest.raises(
         PilotFailure,
-        match="SearchVault result omitted expected visible content term hidden-evidence-token",
+        match="SearchVault result omitted expected visible body content term hidden-evidence-token",
     ):
         require(
             "hidden-raw-html-evidence",
@@ -3797,6 +3799,96 @@ def test_failure_report_exposes_only_fixed_stage_and_neutral_case_code() -> None
 def test_failure_report_rejects_unregistered_diagnostic_stage() -> None:
     with pytest.raises(ValueError, match="unknown pilot diagnostic stage"):
         set_pilot_diagnostic_context("private-source-path")
+
+
+
+
+def test_every_substantive_pilot_case_requires_visible_body_evidence() -> None:
+    specs = build_pilot_case_specs()
+    assert len(specs) == 8
+    assert validate_semantic_case_specs(specs) == 6
+
+    by_label = {spec["label"]: spec for spec in specs}
+    expected = {
+        "government-reform-1944": ("Дамблдор", "корон"),
+        "hogwarts-profile-and-faculties": ("профиль", "факультет"),
+        "harry-potter-character-profile": ("импульсив", "неудач"),
+        "postwar-portal-network": ("портальн", "священн"),
+    }
+    for label, terms in expected.items():
+        assert tuple(by_label[label]["expected_content_terms"]) == terms
+
+    for spec in specs:
+        if spec.get("filter_only") is True:
+            continue
+        assert spec.get("expected_content_terms") or spec.get("expected_bullets")
+
+
+def test_semantic_case_spec_validator_rejects_path_only_cases_and_keeps_filter_only_cases() -> None:
+    with pytest.raises(PilotFailure, match="no visible body content assertion"):
+        validate_semantic_case_specs((
+            {"label": "path-only", "expected_path": "History/example.md"},
+        ))
+    assert validate_semantic_case_specs((
+        {"label": "filter-only", "filter_only": True},
+    )) == 0
+
+
+def test_find_candidate_does_not_count_expected_terms_in_heading_only() -> None:
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    candidate = SimpleNamespace(
+        source_path="source/note.md",
+        heading_path=("Dumbledore and Crown",),
+        raw_text="## Dumbledore and Crown\nUnrelated body text.",
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[candidate]))
+    with pytest.raises(
+        PilotFailure,
+        match="expected path and heading and expected content not retrieved",
+    ):
+        find(
+            result,
+            "source/note.md",
+            expected_heading="Dumbledore and Crown",
+            expected_content_terms=("Dumbledore",),
+        )
+
+
+def test_require_expected_search_content_rejects_terms_present_only_in_headings() -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "Dumbledore and Crown"
+    raw_text = "## Dumbledore and Crown\nUnrelated body text."
+    digest = _RUNNER_NAMESPACE["sha256_text"](raw_text)
+    candidate = SimpleNamespace(
+        node_id="heading-only-node",
+        content_hash=digest,
+        heading_path=(heading,),
+        raw_text=raw_text,
+    )
+    included = [{
+        "node_id": "heading-only-node",
+        "content_hash": digest,
+        "heading_path": [heading],
+        "raw_text": raw_text,
+    }]
+    projected = [{
+        "node_id": "heading-only-node",
+        "content_hash": digest,
+        "heading_path": [heading],
+        "raw_text": raw_text,
+    }]
+    with pytest.raises(
+        PilotFailure,
+        match="omitted expected visible body content term",
+    ):
+        require(
+            "heading-only-case",
+            candidate,
+            included,
+            projected,
+            expected_heading=heading,
+            expected_content_terms=("Dumbledore",),
+        )
 
 
 
