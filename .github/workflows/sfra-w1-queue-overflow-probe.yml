@@ -1,0 +1,253 @@
+name: W1 synthetic concurrency queue overflow probe
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/sfra-w1-queue-overflow-probe.yml"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/sfra-w1-queue-overflow-probe.yml"
+
+permissions:
+  actions: read
+
+jobs:
+  contract:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows
+          sparse-checkout-cone-mode: true
+      - name: Validate bounded queue probe contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "ГП"
+          test ! -e "sfra-state"
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          text = Path(".github/workflows/sfra-w1-queue-overflow-probe.yml").read_text(
+              encoding="utf-8"
+          )
+          match = re.search(r"(?m)^\s+probe_index:\s*\[([^\]]+)\]\s*$", text)
+          if match is None:
+              raise SystemExit("QUEUE_PROBE_MATRIX_MISSING")
+          indices = [int(value.strip()) for value in match.group(1).split(",")]
+          if indices != list(range(102)):
+              raise SystemExit("QUEUE_PROBE_MATRIX_NOT_EXACTLY_102")
+          if len(re.findall(r"(?m)^\s+queue:\s+max\s*$", text)) != 1:
+              raise SystemExit("QUEUE_MAX_CONCURRENCY_MISSING_OR_DUPLICATED")
+          if "cancel-in-progress: false" not in text:
+              raise SystemExit("QUEUE_PROBE_MUST_NOT_CANCEL_RUNNING_JOBS")
+          expected_group = "sfra-w1-overflow-${" + "{ github.run_id }}"
+          if expected_group not in text:
+              raise SystemExit("QUEUE_PROBE_GROUP_MUST_BE_RUN_SCOPED")
+          if re.search(r"(?m)^\s+(contents|issues|actions):\s*write\s*$", text):
+              raise SystemExit("QUEUE_PROBE_MUST_REMAIN_READ_ONLY")
+          print("W1_QUEUE_OVERFLOW_CONTRACT=VERIFIED")
+          PY
+
+  queue-overflow-probe:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: "W1 queue overflow probe #${{ matrix.probe_index }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    strategy:
+      fail-fast: false
+      max-parallel: 102
+      matrix:
+        probe_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101]
+    concurrency:
+      group: sfra-w1-overflow-${{ github.run_id }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      actions: read
+    steps:
+      - name: Hold the first slot until the 100-pending cap is reached
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import time
+          from urllib.request import Request, urlopen
+
+          api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          repository = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          token = os.environ["GITHUB_TOKEN"]
+          prefix = "W1 queue overflow probe #"
+
+          def read_probe_jobs():
+              collected = []
+              page = 1
+              while True:
+                  url = (
+                      f"{api}/repos/{repository}/actions/runs/{run_id}/jobs"
+                      f"?per_page=100&page={page}"
+                  )
+                  request = Request(
+                      url,
+                      headers={
+                          "Authorization": f"Bearer {token}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      },
+                  )
+                  with urlopen(request, timeout=15) as response:
+                      payload = json.load(response)
+                  batch = payload.get("jobs", [])
+                  collected.extend(
+                      job for job in batch
+                      if isinstance(job.get("name"), str)
+                      and job["name"].startswith(prefix)
+                  )
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              return collected
+
+          deadline = time.monotonic() + 90
+          while True:
+              jobs = read_probe_jobs()
+              if len(jobs) != 102:
+                  if time.monotonic() >= deadline:
+                      raise SystemExit(
+                          f"QUEUE_PROBE_JOB_COUNT_MISMATCH: expected=102 observed={len(jobs)}"
+                      )
+                  time.sleep(1)
+                  continue
+
+              successful = sum(
+                  job.get("status") == "completed" and job.get("conclusion") == "success"
+                  for job in jobs
+              )
+              cancelled = sum(
+                  job.get("status") == "completed" and job.get("conclusion") == "cancelled"
+                  for job in jobs
+              )
+              queued = sum(job.get("status") == "queued" for job in jobs)
+              running = sum(job.get("status") == "in_progress" for job in jobs)
+              failed = sum(
+                  job.get("status") == "completed"
+                  and job.get("conclusion") not in {"success", "cancelled", "skipped"}
+                  for job in jobs
+              )
+
+              if successful == 0:
+                  if queued == 100 and running == 1 and cancelled == 1 and failed == 0:
+                      print("W1_QUEUE_PENDING_CAP=100")
+                      print("W1_QUEUE_OVERFLOW_CANCELLED=1")
+                      print("W1_QUEUE_PROBE_TOTAL=102")
+                      break
+              elif cancelled == 1 and failed == 0:
+                  print("W1_QUEUE_OVERFLOW_ALREADY_CONFIRMED=1")
+                  break
+
+              if time.monotonic() >= deadline:
+                  raise SystemExit(
+                      "QUEUE_OVERFLOW_NOT_CONFIRMED: "
+                      f"jobs={len(jobs)} queued={queued} running={running} "
+                      f"success={successful} cancelled={cancelled} failed={failed}"
+                  )
+              time.sleep(1)
+          PY
+
+  queue-overflow-summary:
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [queue-overflow-probe]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+    steps:
+      - name: Assert exactly 100 pending, one running, and one overflow cancellation
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          from urllib.request import Request, urlopen
+
+          api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          repository = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          token = os.environ["GITHUB_TOKEN"]
+          prefix = "W1 queue overflow probe #"
+          jobs = []
+          page = 1
+          while True:
+              request = Request(
+                  f"{api}/repos/{repository}/actions/runs/{run_id}/jobs?per_page=100&page={page}",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with urlopen(request, timeout=15) as response:
+                  payload = json.load(response)
+              batch = payload.get("jobs", [])
+              jobs.extend(
+                  job for job in batch
+                  if isinstance(job.get("name"), str)
+                  and job["name"].startswith(prefix)
+              )
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          counts = {
+              "total": len(jobs),
+              "success": sum(
+                  job.get("status") == "completed" and job.get("conclusion") == "success"
+                  for job in jobs
+              ),
+              "cancelled": sum(
+                  job.get("status") == "completed" and job.get("conclusion") == "cancelled"
+                  for job in jobs
+              ),
+              "failed": sum(
+                  job.get("status") == "completed"
+                  and job.get("conclusion") not in {"success", "cancelled", "skipped"}
+                  for job in jobs
+              ),
+              "pending": sum(job.get("status") == "queued" for job in jobs),
+              "running": sum(job.get("status") == "in_progress" for job in jobs),
+          }
+          print("W1_QUEUE_OVERFLOW_COUNTS=" + json.dumps(counts, sort_keys=True))
+          expected = {
+              "total": 102,
+              "success": 101,
+              "cancelled": 1,
+              "failed": 0,
+              "pending": 0,
+              "running": 0,
+          }
+          if counts != expected:
+              raise SystemExit("QUEUE_OVERFLOW_COUNTS_MISMATCH")
+          print("W1_QUEUE_OVERFLOW_ACCEPTANCE=PASS")
+          PY
