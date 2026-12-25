@@ -19,8 +19,44 @@ class PilotFailure(RuntimeError):
     pass
 
 
+# Diagnostics are intentionally limited to fixed phase identifiers and a
+# one-based scenario ordinal. Never include exception text, source paths,
+# query labels, Node IDs, or source content in failure output.
+_PILOT_FAILURE_PHASES = frozenset({
+    "startup",
+    "source_inventory",
+    "node_collision_scan",
+    "e1_build_first",
+    "e1_build_second",
+    "identity_inventory",
+    "source_identity_verify",
+    "runtime_initialization",
+    "w1_search",
+    "w1_search_validation",
+    "w1_read",
+    "w1_read_validation",
+    "postflight",
+    "report_generation",
+})
+_PILOT_FAILURE_PHASE = "startup"
+_PILOT_FAILURE_CASE_INDEX = None
+
+
+def _set_pilot_failure_context(phase: str, case_index=None) -> None:
+    """Set a safe, fixed diagnostic phase without retaining corpus-derived data."""
+    global _PILOT_FAILURE_PHASE, _PILOT_FAILURE_CASE_INDEX
+    _PILOT_FAILURE_PHASE = phase if phase in _PILOT_FAILURE_PHASES else "startup"
+    if (
+        type(case_index) is int
+        and 1 <= case_index <= 64
+    ):
+        _PILOT_FAILURE_CASE_INDEX = case_index
+    else:
+        _PILOT_FAILURE_CASE_INDEX = None
+
+
 def format_failure_report(exc: Exception) -> str:
-    """Emit a fixed diagnostic code without serializing exception or cause details."""
+    """Emit fixed diagnostic codes without serializing exception or cause details."""
     if isinstance(exc, PilotFailure):
         error_code = "PILOT_VALIDATION_FAILED"
     elif isinstance(exc, sqlite3.Error):
@@ -31,10 +67,14 @@ def format_failure_report(exc: Exception) -> str:
         error_code = "INVALID_RUNTIME_INPUT"
     else:
         error_code = "UNEXPECTED_RUNTIME_ERROR"
-    return json.dumps(
-        {"status": "failed", "error_code": error_code},
-        ensure_ascii=False,
-    )
+    report = {
+        "status": "failed",
+        "error_code": error_code,
+        "phase": _PILOT_FAILURE_PHASE,
+    }
+    if _PILOT_FAILURE_CASE_INDEX is not None:
+        report["case_index"] = _PILOT_FAILURE_CASE_INDEX
+    return json.dumps(report, ensure_ascii=False)
 
 
 _HASH_READ_CHUNK_BYTES = 1024 * 1024
@@ -2099,11 +2139,13 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
     for index, spec in enumerate(specs):
         search_issue_number = 990100 + index * 2
         read_issue_number = search_issue_number + 1
+        _set_pilot_failure_context("w1_search", index + 1)
         search_projection, search_comment = invoke(
             search_issue_number,
             "search_vault",
             build_search_vault_payload(spec),
         )
+        _set_pilot_failure_context("w1_search_validation", index + 1)
         search_result = search_capture.last_result
         if search_result is None:
             raise PilotFailure(spec["label"] + ": W1 search application returned no result")
@@ -2358,6 +2400,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             if sha256_text(item["raw_text"]) != item["content_hash"]:
                 raise PilotFailure(spec["label"] + ": W1 search projection failed its content hash")
 
+        _set_pilot_failure_context("w1_read", index + 1)
         read_projection, read_comment = invoke(
             read_issue_number,
             "read_source",
@@ -2368,6 +2411,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 "budget_tokens": spec.get("read_budget_tokens", 6000),
             },
         )
+        _set_pilot_failure_context("w1_read_validation", index + 1)
         read_result = read_capture.last_result
         if read_result is None or read_result.status != "ok" or not read_result.fragments:
             raise PilotFailure(spec["label"] + ": W1 read_source did not return verified fragments")
@@ -2929,6 +2973,7 @@ def main():
     parser.add_argument("--source-git-root", type=Path, required=True)
     parser.add_argument("--source-root", type=Path, required=True)
     args = parser.parse_args()
+    _set_pilot_failure_context("startup")
 
     # Preserve the user-supplied path until every ancestor is checked.
     # Resolving first would erase evidence that an input traversed a symlink.
@@ -3078,6 +3123,7 @@ def main():
 
     # Inspect every Markdown file before E1 persistence, then confirm that
     # collision-aware source-address IDs uniquely represent the full tree.
+    _set_pilot_failure_context("source_inventory")
     markdown_files = list_markdown_files(source_root)
     tracked_markdown = _tracked_markdown_inventory(source_git)
     validate_pinned_markdown_inventory(
@@ -3087,6 +3133,7 @@ def main():
         tracked_markdown,
         source_sha,
     )
+    _set_pilot_failure_context("node_collision_scan")
     collision_scan = scan_node_id_collisions(source_root, markdown_files)
     if collision_scan["documents"] != len(markdown_files):
         raise PilotFailure("full ГП Markdown source count changed during preflight")
@@ -3096,12 +3143,14 @@ def main():
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="sfra-real-materials-pilot-") as temp:
         root = Path(temp)
+        _set_pilot_failure_context("e1_build_first")
         first = build_ephemeral_pinned_snapshot(
             vault_git_root=source_git, vault_root=source_root,
             workspace_root=root / "build-a", source_commit_sha=source_sha,
             workflow_run_id=run_id + "-a",
             markdown_files=markdown_files,
         )
+        _set_pilot_failure_context("e1_build_second")
         second = build_ephemeral_pinned_snapshot(
             vault_git_root=source_git, vault_root=source_root,
             workspace_root=root / "build-b", source_commit_sha=source_sha,
@@ -3112,6 +3161,7 @@ def main():
         snapshot.verify_current()
         snapshot2.verify_current()
 
+        _set_pilot_failure_context("identity_inventory")
         first_inventory = load_node_identity_inventory(first.index_result.database_path)
         second_inventory = load_node_identity_inventory(second.index_result.database_path)
         if first_inventory != second_inventory:
@@ -3126,6 +3176,7 @@ def main():
             raise PilotFailure(
                 "persisted E1 Node ID index does not prove unique coverage of the full source scan"
             )
+        _set_pilot_failure_context("source_identity_verify")
         source_verified_node_count = verify_source_node_identity_inventory(
             first.index_result.database_path,
             source_root,
@@ -3145,6 +3196,7 @@ def main():
             "source_nodes_verified_against_persisted_e1": source_verified_node_count,
         }
 
+        _set_pilot_failure_context("runtime_initialization")
         runtime, runtime2 = make_runtime(snapshot), make_runtime(snapshot2)
         counts = get_database_summary(first.index_result.database_path)
         w1_results = run_w1_offline_cases(
@@ -3152,6 +3204,7 @@ def main():
         )
         results = w1_results
 
+        _set_pilot_failure_context("postflight")
         snapshot.verify_current()
         snapshot2.verify_current()
         if git(source_git, "rev-parse", "HEAD") != source_sha:
@@ -3159,6 +3212,7 @@ def main():
         if git(source_git, "status", "--porcelain", "--untracked-files=all"):
             raise PilotFailure("source checkout changed during the pilot")
 
+        _set_pilot_failure_context("report_generation")
         report = {
             "status": "success",
             "full_corpus_preflight": summarize_full_corpus_preflight(
