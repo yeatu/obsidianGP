@@ -398,7 +398,7 @@ The E2 canonical relative POSIX source-path validator is included in the canonic
 
 
 
-## P0 release status — 23 December 2026 (after canonical code merge)
+## P0 release status — canonical implementation and current acceptance state
 
 The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The runtime integration is merged; real-source and operational acceptance are still open.
 
@@ -431,6 +431,8 @@ All nine product suites passed on exact candidate HEAD `6640daf866db0f2824d476a1
 Pilot wrapper [#51290898129](https://github.com/yeatu/obsidianGP/actions/runs/51290898129): `harness-tests` SUCCESS; actual `real-materials-pilot` SKIPPED because this was a pull-request event. This is not real-source acceptance.
 
 Post-merge push check [#51294557707](https://github.com/yeatu/obsidianGP/actions/runs/51294557707), `SFRA search kernel synthetic tests`, completed SUCCESS on merge commit `d873128e82a3b33f5103f3e690331d4314d49d75`. This is one post-merge check, not a post-merge full 9-suite matrix.
+
+Post-merge W1 mainline validation [#51695727063](https://github.com/yeatu/obsidianGP/actions/runs/51695727063) completed SUCCESS on exact main commit `9fab08f307a8a0d2d8943cab0e0f0510301ff976`, covering E1 fixtures, W1 adapter fixtures and V1/V2.2 cross-layer checks. Current main baseline `48a74106cd601dbc35ef2fbad197e6f9ac8e0c4c` is 5 commits ahead of that run and 0 behind. The intervening paths are documentation plus `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py`, added by [PR #2066](https://github.com/yeatu/obsidianGP/pull/2066). No production W1 worker runtime, issue-worker workflow, manual pilot workflow or `ГП/` source path changed. PR #2066 exact HEAD `fa90dd21f8a66164e0137ed8d471f1d4e363e01b` passed pilot `harness-tests` in [#51714571783](https://github.com/yeatu/obsidianGP/actions/runs/51714571783); the actual `real-materials-pilot` job was SKIPPED because this was a pull-request event. This validates the safe failure-location diagnostic and harness tests, not the real-source pilot. The older mainline check remains evidence for the unchanged production worker tree, not for current pilot execution.
 
 ### Source and release gates still open
 
@@ -465,3 +467,11 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 4. Perform the bounded three-outcome canary only after all gates pass; verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
 
 No P1 Memory expansion, migration, taxonomy activation or Gateway work should displace this P0 sequence.
+
+### Current-main checkpoint — 25 December 2026
+
+- Current main baseline after the documentation and pilot-diagnostic changes: `51b011335a3bd3558beb961a9cf47966e7102a90`. The pilot runner/test blobs on this main commit match the exact tested PR head from run [#51714594669](https://github.com/yeatu/obsidianGP/actions/runs/51714594669): `harness-tests` SUCCESS; `real-materials-pilot` SKIPPED because it was a pull-request event. This validates only the privacy-safe diagnostic harness, not real-source acceptance.
+- Compare from W1 mainline validation commit `9fab08f307a8a0d2d8943cab0e0f0510301ff976` to current main is 6 commits ahead / 0 behind. Changed paths are governance/docs plus the isolated real-materials pilot runner/tests; no production W1 worker, issue-worker workflow, manual pilot workflow or `ГП/` source path changed.
+- The immutable source anchor `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is an ancestor of current main (19 commits behind / 0 ahead); the `ГП/` subtree SHA remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
+- **First real-source pilot attempt FAILED.** [Run #51711815674](https://github.com/yeatu/obsidianGP/actions/runs/51711815674) dispatched from `main` at code SHA `e6b14074ca68fffc6d9037d464b53f4474dad7c3`, pinned to the source anchor above. The real-materials job passed checkout and read-only preflight, then failed with `PILOT_VALIDATION_FAILED`; the old failure projection intentionally emitted no phase detail or report artifact. Current main `51b011335a3bd3558beb961a9cf47966e7102a90` now emits a fixed diagnostic stage and neutral W1 case number. Re-run the workflow from `main` through GitHub Actions UI or an authorized GitHub API integration only, using `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`; require actual `real-materials-pilot` SUCCESS. Do not use Desktop Commander/RDC for this P0 pilot.
+- `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain unverified. Independent security approval, dry-run/fresh-workspace recovery, response readback, monitoring ownership, three canary outcomes, rollback evidence and the first release marker remain outstanding.
