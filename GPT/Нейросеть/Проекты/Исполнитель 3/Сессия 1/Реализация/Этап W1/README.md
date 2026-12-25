@@ -398,7 +398,7 @@ The E2 canonical relative POSIX source-path validator is included in the canonic
 
 
 
-## P0 release status — 23 December 2026 (after canonical code merge)
+## P0 release status — canonical implementation and current acceptance state
 
 The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The runtime integration is merged; real-source and operational acceptance are still open.
 
@@ -431,6 +431,8 @@ All nine product suites passed on exact candidate HEAD `6640daf866db0f2824d476a1
 Pilot wrapper [#51290898129](https://github.com/yeatu/obsidianGP/actions/runs/51290898129): `harness-tests` SUCCESS; actual `real-materials-pilot` SKIPPED because this was a pull-request event. This is not real-source acceptance.
 
 Post-merge push check [#51294557707](https://github.com/yeatu/obsidianGP/actions/runs/51294557707), `SFRA search kernel synthetic tests`, completed SUCCESS on merge commit `d873128e82a3b33f5103f3e690331d4314d49d75`. This is one post-merge check, not a post-merge full 9-suite matrix.
+
+Post-merge W1 mainline validation [#51695727063](https://github.com/yeatu/obsidianGP/actions/runs/51695727063) completed SUCCESS on exact main commit `9fab08f307a8a0d2d8943cab0e0f0510301ff976`, covering E1 fixtures, W1 adapter fixtures and V1/V2.2 cross-layer checks. Current code baseline `86c96ffb04873c03d9f2dcd343bd4d88a58cf0c1` is 4 commits ahead of that run and 0 behind; the compared delta is documentation-only, with no W1 runtime, pilot workflow or `ГП/` changes. The W1 runtime tree therefore remains the exact tree validated by #51695727063. This does not replace the required real-source pilot or the full nine-suite code matrix.
 
 ### Source and release gates still open
 
@@ -465,3 +467,11 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 4. Perform the bounded three-outcome canary only after all gates pass; verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
 
 No P1 Memory expansion, migration, taxonomy activation or Gateway work should displace this P0 sequence.
+
+### Current-main checkpoint — 25 December 2026
+
+- Current main baseline after governance documentation merge [PR #2064](https://github.com/yeatu/obsidianGP/pull/2064): `86c96ffb04873c03d9f2dcd343bd4d88a58cf0c1`. The PR was documentation-only; its exact-head W1 synthetic round-trip [#51712588168](https://github.com/yeatu/obsidianGP/actions/runs/51712588168) and W1 fixture [#51712588169](https://github.com/yeatu/obsidianGP/actions/runs/51712588169) completed SUCCESS. Pilot wrapper [#51712588311](https://github.com/yeatu/obsidianGP/actions/runs/51712588311) completed SUCCESS, but `real-materials-pilot` was SKIPPED because it was a pull-request event.
+- Compare from the known W1 mainline validation commit `9fab08f307a8a0d2d8943cab0e0f0510301ff976` to this baseline is 4 commits ahead / 0 behind, with only `AGENTS.md`, the W1 production runbook, the SFRA collaboration regulation and `PROJECT_TASKS.md` changed. No runtime, workflow or `ГП/` source path changed in that interval.
+- The immutable source anchor `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is an ancestor of this main baseline (17 commits behind / 0 ahead); the `ГП/` subtree SHA remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
+- **Real-source pilot remains NOT RUN.** The current GitHub connector has no `workflow_dispatch` action. The P0-specific route is GitHub Actions UI or an authorized GitHub API integration only; do not use Desktop Commander/RDC for this pilot. Required inputs: `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9`, `confirm_read_only=true`, ref `main`. Require the actual `real-materials-pilot` job to conclude SUCCESS.
+- `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain unverified. Independent security approval, dry-run/fresh-workspace recovery, response readback, monitoring ownership, three canary outcomes, rollback evidence and the first release marker remain outstanding.
