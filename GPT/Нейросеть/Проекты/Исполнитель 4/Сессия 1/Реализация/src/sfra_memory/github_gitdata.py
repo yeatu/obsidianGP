@@ -703,6 +703,9 @@ class GitHubGitDataPort:
         """
         if type(prefix) is not str:
             raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
+        # A single trailing slash is normalized away below.
+        if len(prefix) > MAX_MEMORY_PATH_LENGTH + 1:
+            raise ValueError("memory path prefix exceeds the configured path length limit")
         if (
             not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
