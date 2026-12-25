@@ -56,12 +56,20 @@ _DIAGNOSTIC_PHASE_CODES = frozenset({
 _PILOT_DIAGNOSTIC_STAGE = "startup"
 _PILOT_DIAGNOSTIC_CASE_INDEX = None
 _PILOT_DIAGNOSTIC_PHASE = None
+_PILOT_DIAGNOSTIC_CANDIDATE_COUNTS = None
+_DIAGNOSTIC_CANDIDATE_COUNT_FIELDS = frozenset({
+    "candidate_count",
+    "path_match_count",
+    "heading_match_count",
+    "body_match_count",
+    "raw_text_present_count",
+})
 
 
 def set_pilot_diagnostic_context(stage_code: str, case_index=None) -> None:
     """Set a privacy-safe diagnostic stage and optional neutral W1 case number."""
     global _PILOT_DIAGNOSTIC_STAGE, _PILOT_DIAGNOSTIC_CASE_INDEX
-    global _PILOT_DIAGNOSTIC_PHASE
+    global _PILOT_DIAGNOSTIC_PHASE, _PILOT_DIAGNOSTIC_CANDIDATE_COUNTS
     if type(stage_code) is not str or stage_code not in _DIAGNOSTIC_STAGE_CODES:
         raise ValueError("unknown pilot diagnostic stage")
     if case_index is not None:
@@ -74,6 +82,34 @@ def set_pilot_diagnostic_context(stage_code: str, case_index=None) -> None:
     _PILOT_DIAGNOSTIC_STAGE = stage_code
     _PILOT_DIAGNOSTIC_CASE_INDEX = case_index
     _PILOT_DIAGNOSTIC_PHASE = None
+    _PILOT_DIAGNOSTIC_CANDIDATE_COUNTS = None
+
+
+def set_pilot_candidate_counts(counts: dict) -> None:
+    """Store only bounded aggregate candidate counts; never source-derived values."""
+    global _PILOT_DIAGNOSTIC_CANDIDATE_COUNTS
+    if (
+        _PILOT_DIAGNOSTIC_STAGE != "w1_case"
+        or _PILOT_DIAGNOSTIC_CASE_INDEX is None
+        or type(counts) is not dict
+        or set(counts) != _DIAGNOSTIC_CANDIDATE_COUNT_FIELDS | {"term_match_counts"}
+    ):
+        raise ValueError("invalid pilot candidate diagnostic counts")
+    clean = {}
+    for key in _DIAGNOSTIC_CANDIDATE_COUNT_FIELDS:
+        value = counts[key]
+        if type(value) is not int or not 0 <= value <= 500:
+            raise ValueError("invalid pilot candidate diagnostic counts")
+        clean[key] = value
+    term_counts = counts["term_match_counts"]
+    if (
+        type(term_counts) is not list
+        or len(term_counts) > 8
+        or any(type(value) is not int or not 0 <= value <= 500 for value in term_counts)
+    ):
+        raise ValueError("invalid pilot candidate diagnostic term counts")
+    clean["term_match_counts"] = list(term_counts)
+    _PILOT_DIAGNOSTIC_CANDIDATE_COUNTS = clean
 
 
 def set_pilot_diagnostic_phase(phase_code: str) -> None:
@@ -113,6 +149,8 @@ def format_failure_report(exc: Exception) -> str:
         report["case"] = "case-" + str(_PILOT_DIAGNOSTIC_CASE_INDEX).zfill(2)
         if _PILOT_DIAGNOSTIC_PHASE is not None:
             report["phase"] = _PILOT_DIAGNOSTIC_PHASE
+        if _PILOT_DIAGNOSTIC_CANDIDATE_COUNTS is not None:
+            report["candidate_counts"] = _PILOT_DIAGNOSTIC_CANDIDATE_COUNTS
     return json.dumps(report, ensure_ascii=False)
 
 
@@ -609,6 +647,28 @@ def find_candidate(
         item for item in heading_matches
         if matches_expected_content(item)
     ]
+    if not body_matches and required_terms:
+        term_match_counts = [
+            sum(
+                1 for item in heading_matches
+                if (
+                    type(getattr(item, "raw_text", None)) is str
+                    and term.casefold()
+                    in _visible_markdown_body_text_for_semantic_checks(item.raw_text).casefold()
+                )
+            )
+            for term in required_terms
+        ]
+        set_pilot_candidate_counts({
+            "candidate_count": len(candidates),
+            "path_match_count": len(path_matches),
+            "heading_match_count": len(heading_matches),
+            "body_match_count": len(body_matches),
+            "raw_text_present_count": sum(
+                1 for item in candidates if type(getattr(item, "raw_text", None)) is str
+            ),
+            "term_match_counts": term_match_counts,
+        })
     if not path_matches:
         set_candidate_failure_phase("candidate_path_missing")
     elif expected_heading is not None and not heading_matches:
