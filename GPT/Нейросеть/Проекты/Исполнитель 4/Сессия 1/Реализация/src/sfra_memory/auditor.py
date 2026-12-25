@@ -256,6 +256,13 @@ class _BudgetedMemoryAuditPort:
         self._branch_head_reader = capabilities.get("branch_head_with_budget")
         self._entry_iterator = capabilities.get("iter_file_entries")
         self._blob_reader = capabilities.get("read_blob_entry")
+        if any(
+            value is _AUDIT_CAPABILITY_LOOKUP_FAILED
+            for value in capabilities.values()
+        ):
+            raise MemoryAuditError(
+                "network-backed memory audit capability lookup failed"
+            )
         if require_branch_head and not callable(self._branch_head_reader):
             raise MemoryAuditError(
                 "network-backed memory audit requires budgeted branch-head resolution"
@@ -1032,6 +1039,8 @@ class MemoryAuditor:
 
         try:
             path_iterator = iter(self.port.list_paths(head, MEMORY_ROOT))
+        except MemoryAuditError:
+            raise
         except Exception:
             raise MemoryAuditError(
                 "Git-data port cannot enumerate the exact memory snapshot"
@@ -1044,6 +1053,8 @@ class MemoryAuditor:
                 path = next(path_iterator)
             except StopIteration:
                 break
+            except MemoryAuditError:
+                raise
             except Exception:
                 raise MemoryAuditError(
                     "Git-data port cannot enumerate the exact memory snapshot"
