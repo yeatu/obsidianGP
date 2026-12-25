@@ -168,12 +168,12 @@ Do not start a production worker request until every applicable item is marked P
 
 ### B. Repository controls
 
-- [x] Verify the effective repository variable via the permission-empty Actions readback job: `SFRA_W1_PRODUCTION_ENABLED="1"` in [run #51732883247](https://github.com/yeatu/obsidianGP/actions/runs/51732883247). The production admission gate is armed. The owner recommends a temporary `0` hold while release gates remain open; no settings write was performed.
+- [x] Historical effective repository-variable readback: `SFRA_W1_PRODUCTION_ENABLED="1"` in permission-empty Actions run [#51732883247](https://github.com/yeatu/obsidianGP/actions/runs/51732883247). This proves the value at that run only; the **current value is not yet re-read**. Under regulation §0.5.4 AI participants must read it again before any operational window and keep it at `0` while pre-canary gates remain open.
 - [x] Verify effective Actions workflow log/artifact retention via the same readback job: `GITHUB_RETENTION_DAYS=90` in [run #51732883247](https://github.com/yeatu/obsidianGP/actions/runs/51732883247). This is the effective workflow-run value supplied by GitHub Actions. Exact settings REST GET remains HTTP 403, so any higher-level organization/enterprise cap outside this effective runtime value is not independently queried.
-- [ ] If the flag is absent or not exactly 1, the worker is disabled. Do not bypass the guard or create/change the variable as part of this runbook.
+- [ ] If the flag is absent or not exactly `1`, the worker is disabled. Do not bypass the guard. AI participants may only read/change this single existing variable to `0` or `1` under regulation §0.5.4; no other settings may be changed.
 - [x] Confirm no broader token, PAT, OIDC, deployment or write permission has been introduced in the production worker workflow. The exact current-main workflow contract fixture [#51742916026](https://github.com/yeatu/obsidianGP/actions/runs/51742916026) passed; this verifies the declared narrow permission scope and is not an independent security approval.
 
-The permission-empty run #51732883247 confirms the effective flag is `1` and Actions retention is 90 days. The exact REST settings endpoints still return HTTP 403, and no settings-write permission is available here. The owner recommends setting the variable to `0` until the independent review, named monitor, live response, canary and rollback gates pass. This session has not changed settings and has not queried secrets.
+The permission-empty run #51732883247 is a **historical** readback of flag `1` and Actions retention 90 days; it does not prove the current value. The GitHub connector cannot read/write repository variables in this session. The owner has since explicitly authorized AI participants to read and change only `SFRA_W1_PRODUCTION_ENABLED` to `0`/`1` through an existing authorized GitHub connection or RDC under regulation §0.5.4. Re-read the current value, hold `0` while pre-canary gates remain open, verify read-back after every change, and do not query Secrets.
 
 ### C. Dry-run and safety tests
 
@@ -184,7 +184,7 @@ The permission-empty run #51732883247 confirms the effective flag is `1` and Act
 - [x] Verify bounded comment pagination and UTF-8 byte ceilings. Coverage: `test_github_api.py`; release-evidence baseline fixture #51742916026 PASS.
 - [x] Verify response projection allowlists, exact snapshot/source provenance, hashes and bounded UTF-8 bytes. Coverage: `test_content_response.py`, `test_handler.py`, synthetic Issue probe tests; release-evidence baseline fixture #51742916026 PASS. Raw logs remain separately constrained by fixed safe diagnostic labels.
 - [x] Verify temporary workspace cleanup on success and injected failure stages. Coverage: `test_ephemeral_snapshot.py` and exact-entrypoint fixture test; release-evidence baseline fixture #51742916026 PASS.
-- [ ] Verify that a disabled production gate results in real W1 admission being skipped. Do not create a real Issue merely to test this while the verified production flag remains `1` and the owner-recommended `0` hold has not been applied; runtime admission with a disabled gate remains intentionally untested.
+- [ ] After reading back `SFRA_W1_PRODUCTION_ENABLED="0"`, verify the disabled gate by opening one minimal owner-authored `[SFRA]` test Issue with a valid bounded envelope and confirming the workflow creates no admission/worker execution. Use no real source payload or sensitive data. Preserve the Issue as audit evidence; do not run this test until the `0` read-back is confirmed.
 - [ ] Verify queue-overflow behavior beyond the configured `queue: max` workflow contract using a bounded synthetic-only stress case.
 
 ### D. Source and recovery rehearsal
@@ -197,7 +197,7 @@ The permission-empty run #51732883247 confirms the effective flag is `1` and Act
 - [x] Execute fresh-workspace recovery on the current worker through manual read-only run [#51736765563](https://github.com/yeatu/obsidianGP/actions/runs/51736765563), code SHA `25cc7de7ad7f551bdafcc51dba5276249f808414`, source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, `confirm_read_only=true`. Both prior workspaces were unavailable before rebuild; recovered 9,080-node inventory matched; all 9,080 recovered source nodes verified; recovery workspace removed. Earlier #51725787948 remains historical recovery evidence on code SHA `8c04b850...`.
 - [ ] Preserve the originating Issue body and all authenticated markers. Do not edit/delete old requests, comments or markers during recovery.
 
-### E. Independent review, canary and rollback
+### E. Automated AI security review, canary and rollback
 
 - [ ] Complete and record the automated W1 AI security review of the exact worker/code SHA, workflow permissions, event parsing, source boundary, REST client, status/comment projector and failure behavior under regulation §0.5.2; a third-party human approval is not required.
 - [ ] Reconcile the expected source/target state and attach the exact source SHA, code SHA, test runs, review evidence and recovery rehearsal to the acceptance record.
@@ -223,7 +223,7 @@ The canary acceptance is a small, bounded evidence set, not a traffic ramp:
 5. Before any replay, re-read the current main SHA, workflow SHA, repository variable, effective permissions and exact source scope. Preserve the original Issue/body/first-seen digest. Never create a cross-Issue retry or edit/delete old markers.
 6. Observe each run and the originating Issue. Record the Actions run ID, Issue number, request ID, body digest, code SHA, source SHA, business/transport status, provenance/hash check, UTF-8 byte limit, latency and cleanup. Record no-result, unsupported, duplicate and interruption outcomes separately; do not collapse them into one aggregate “passed”.
 7. Confirm no writes occurred outside the originating Issue comments, all temporary SQLite/manifest/sidecar workspaces were removed, and the source checkout remained at the exact pinned commit and clean.
-8. Stop after this bounded evidence set. Do not increase traffic or expand the operation scope until all outcomes have been independently reviewed and the release owner has marked P0 acceptance complete.
+8. Stop after this bounded evidence set. Do not increase traffic or expand the operation scope until AI participants have reviewed and documented all outcomes, any findings are resolved, and the release owner has marked P0 acceptance complete.
 
 ## 5. Stop conditions
 
@@ -258,7 +258,7 @@ For every future monitored production operation, append a new record to Issue #4
 - exact source SHA and ГП/ scope;
 - workflow run ID, originating Issue number, request ID and body digest;
 - current production-gate setting evidence and effective permissions;
-- exact-head synthetic/fixture run links and independent review reference;
+- exact-head synthetic/fixture run links and the exact-SHA automated AI security review record (checks, outcomes, findings and limitations);
 - read-only pilot / rebuild rehearsal evidence and inventory comparison;
 - admission/worker result, terminal marker, same-Issue response readback;
 - verified response provenance/hash/UTF-8 bounds and no unrelated writes;
@@ -286,7 +286,7 @@ This runbook does not authorize or implement:
 
 ## P0 first release: user instructions and acceptance — 23 December 2026
 
-This paragraph is a historical implementation snapshot from 23 December 2026 and is superseded by the exact-current evidence in Section 2 above. Since this snapshot, manual real-source acceptance passed on the current W1 worker SHA `25cc7de7ad7f551bdafcc51dba5276249f808414` and source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9` in run [#51736765563](https://github.com/yeatu/obsidianGP/actions/runs/51736765563), including fresh-workspace recovery and cleanup. Effective Actions configuration readback [#51732883247](https://github.com/yeatu/obsidianGP/actions/runs/51732883247) later confirmed `SFRA_W1_PRODUCTION_ENABLED=1` and `GITHUB_RETENTION_DAYS=90`. The earlier statements below about the pilot being unrun, recovery pending and settings/retention being unverified are historical only. Current production blockers remain: owner-recommended temporary `0` hold (not applied; no authorized settings-write route), independent security review or explicit W1 owner waiver, named monitoring owner, live originating-Issue response/readback, three-outcome monitored canary, verified operational rollback and first release marker.
+This paragraph is a historical implementation snapshot from 23 December 2026 and is superseded by the exact-current evidence and owner authorization above. At that checkpoint, external independent review, named monitoring ownership and settings-write access were recorded as missing. On 25 December, the owner superseded those W1 P0 requirements through regulation §0.5: AI-run automated security review and operation-scoped AI monitoring are authorized, and AI participants may control only `SFRA_W1_PRODUCTION_ENABLED` through an already-authorized channel. The historical pilot/readback claims in this paragraph remain historical; the current value must be re-read before operation. The remaining W1 P0 evidence is the completed exact-SHA AI review, current `0` read-back, verified gate-off rollback, successful live originating-Issue response, bounded three-outcome canary and first release marker.
 
 ### 9. Supported user request
 
@@ -400,7 +400,7 @@ The owner-authorized conditional RDC/PowerShell break-glass was used for this hi
 Do not start a canary while any of these are unknown or incomplete:
 
 - exact-head W1/E2/B1/Producer/benchmark checks and automated AI security review under regulation §0.5.2;
-- current `SFRA_W1_PRODUCTION_ENABLED` value: owner-provided Settings evidence confirms `1` in [#2035 comment #8057129718](https://github.com/yeatu/obsidianGP/issues/2035#issuecomment-8057129718); the owner recommends setting it to `0` until all release gates pass;
+- `SFRA_W1_PRODUCTION_ENABLED`: historical owner Settings evidence/readback confirms `1` in [#2035 comment #8057129718](https://github.com/yeatu/obsidianGP/issues/2035#issuecomment-8057129718) and [run #51732883247](https://github.com/yeatu/obsidianGP/actions/runs/51732883247). Re-read current value; AI participants must keep it at `0` until pre-canary gates pass under regulation §0.5.4;
 - effective repository/organization Actions run/check/log retention;
 - effective Actions retention readback; AI monitoring during the canary; and a verified rollback procedure using the owner-authorized single-variable control. The fixture-only production-entrypoint dry-run is covered by PR #2120; it is not a live production Issue canary.
 
@@ -434,7 +434,7 @@ The fixture-only GitHub Issue transport has now been exercised separately from t
 - **Read Source transport:** synthetic Issue [#2115](https://github.com/yeatu/obsidianGP/issues/2115), [run #51724694640](https://github.com/yeatu/obsidianGP/actions/runs/51724694640) attempt 1 — SUCCESS. The disposable fixture probe read one exact Node ID with the expected content hash, verified E1/source/document provenance and the 147-byte returned fragment, and read back the originating-Issue response markers and aggregate summary. The exact same successful job was rerun on unchanged Issue/body as attempt 2; it completed SUCCESS with `SFRA_SYNTHETIC_PROBE=ALREADY_COMPLETED`, unchanged first-seen digest and no duplicate bot comments. Concurrent [Issue #2116](https://github.com/yeatu/obsidianGP/issues/2116) / [run #51724704147](https://github.com/yeatu/obsidianGP/actions/runs/51724704147) also passed but was closed as redundant. All are synthetic-only; production worker admission and worker jobs were SKIPPED, with `production_data_accessed=false`.
 - All of these were **synthetic fixture-only** runs: `production_data_accessed=false`; the production issue-worker job remained `SKIPPED`. No live `ГП/` read, production Issue operation, production worker activation or canary is implied.
 
-This evidence closes the **synthetic transport and fixture Read Source** checks only. It does **not** close a successful production-worker Read Source response or a live content canary. One production invocation on Issue #914 was admitted but rejected `invalid_json` before operation selection (`operation=null`, `result=null`); it is not a successful source read. Effective Actions retention is verified at 90 days by #51732883247. Independent external `APPROVED` security review, a named monitoring owner, successful live content response/readback, bounded three-outcome canary, verified rollback and the first release marker remain outstanding. The production flag is currently `1`; owner recommends a temporary `0` hold.
+This evidence closes the **synthetic transport and fixture Read Source** checks only. It does **not** close a successful production-worker Read Source response or a live content canary. One production invocation on Issue #914 was admitted but rejected `invalid_json` before operation selection (`operation=null`, `result=null`); it is not a successful source read. Effective Actions retention was last verified at 90 days by #51732883247. Under the 25 December owner mandate, external human security approval and a named human monitor are no longer W1 P0 gates. The automated AI security review must be completed and documented; AI participants monitor each canary. The historical flag readback was `1`; current value must be re-read and held at `0` until pre-canary gates pass. Successful live content response/readback, the bounded three-outcome canary, verified rollback and first release marker remain outstanding.
 
 ## Current W1 pre-index rejection acceptance — 25 December 2026
 
@@ -463,4 +463,4 @@ Read-only result:
 
 **Evidence boundary:** this validates the current worker revision against the exact real source corpus through the read-only pilot harness. The harness uses in-memory Issue/comment ports, grants only `contents: read`, and does not invoke the production Issues worker or create a live Issue. It is not a successful live production Issue response and is not the monitored canary. The historical production Issue #914 remains a rejection-only event, not success.
 
-The full-current-worker source acceptance requirement is now **PASS**; it supersedes the older note that the latest manual source pilot covered only earlier worker SHAs. Production release gates remain separate: owner-recommended temporary `SFRA_W1_PRODUCTION_ENABLED=0` hold (current readback is still `1` and no settings write was performed), external security approval, named monitoring owner, live originating-Issue response/readback, three-outcome monitored canary, verified rollback and first release marker.
+The full-current-worker source acceptance requirement is **PASS**; it supersedes the older note that the latest manual source pilot covered only earlier worker SHAs. Production release gates remain separate: automated AI security review (authorized, exact-SHA report pending), current `SFRA_W1_PRODUCTION_ENABLED=0` read-back (historical readback is `1`), verified gate-off rollback, live originating-Issue response/readback, three-outcome AI-monitored canary, and first release marker. External human approval and a named human monitor are not required for W1 P0 under regulation §0.5.
