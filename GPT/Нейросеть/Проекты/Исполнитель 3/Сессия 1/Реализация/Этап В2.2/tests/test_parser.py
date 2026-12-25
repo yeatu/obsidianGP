@@ -306,6 +306,18 @@ def test_published_search_vault_schema_exposes_structured_path_and_task_filters(
     }
     assert search_schema["$defs"]["excludedSourcePath"] == issue_schema["$defs"]["excludedSourcePath"]
     assert search_schema["$defs"]["taskMarker"] == issue_schema["$defs"]["taskMarker"]
+    assert search_schema["$defs"]["taskMarker"]["enum"] == [
+        "- [ ] ",
+        "- [x] ",
+        "- [X] ",
+        "* [ ] ",
+        "* [x] ",
+        "TODO:",
+        "FIXME:",
+        "TODO —",
+        "FIXME —",
+    ]
+    assert "* [X] " not in search_schema["$defs"]["taskMarker"]["enum"]
     assert "query text alone does not exclude" in properties["excluded_paths"]["description"]
 
     # Validate the published example against the public payload contract. This
