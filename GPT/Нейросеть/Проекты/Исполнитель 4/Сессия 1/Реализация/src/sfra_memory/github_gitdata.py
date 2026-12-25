@@ -26,6 +26,8 @@ def _safe_isinstance(value: Any, expected_type: type) -> bool:
 
 MEMORY_BRANCH = "sfra-memory"
 MEMORY_ROOT = "memory/v1/"
+# Keep a single persisted memory path within the configured adapter and Auditor limit.
+MAX_MEMORY_PATH_LENGTH = 4_096
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
