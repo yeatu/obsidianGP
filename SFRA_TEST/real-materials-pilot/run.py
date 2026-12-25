@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import traceback
 import uuid
 from types import SimpleNamespace
 
@@ -20,7 +21,7 @@ class PilotFailure(RuntimeError):
 
 
 def format_failure_report(exc: Exception) -> str:
-    """Emit a fixed diagnostic code without serializing exception or cause details."""
+    """Emit bounded diagnostics without serializing exception or source details."""
     if isinstance(exc, PilotFailure):
         error_code = "PILOT_VALIDATION_FAILED"
     elif isinstance(exc, sqlite3.Error):
@@ -31,10 +32,18 @@ def format_failure_report(exc: Exception) -> str:
         error_code = "INVALID_RUNTIME_INPUT"
     else:
         error_code = "UNEXPECTED_RUNTIME_ERROR"
-    return json.dumps(
-        {"status": "failed", "error_code": error_code},
-        ensure_ascii=False,
-    )
+
+    report = {"status": "failed", "error_code": error_code}
+    if isinstance(exc, PilotFailure):
+        # A runner line number identifies the failed invariant without exposing
+        # exception text, source paths, query content or traceback locals.
+        runner_path = os.path.normcase(os.path.abspath(__file__))
+        for frame in reversed(traceback.extract_tb(exc.__traceback__)):
+            frame_path = os.path.normcase(os.path.abspath(frame.filename))
+            if frame_path == runner_path:
+                report["failure_location"] = f"run.py:{frame.lineno}"
+                break
+    return json.dumps(report, ensure_ascii=False)
 
 
 _HASH_READ_CHUNK_BYTES = 1024 * 1024
