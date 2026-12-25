@@ -1276,9 +1276,15 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         "title",
     })
 
-    def __init__(self, *, hide_code: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        hide_code: bool = False,
+        hide_headings: bool = False,
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self._hide_code = hide_code
+        self._hide_headings = hide_headings
         self._hidden_tags: list[str] = []
         self._details_stack: list[dict[str, bool | int | None]] = []
         self._element_stack: list[str] = []
@@ -1286,6 +1292,7 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         self._structural_line_blocked = False
         self._structural_line_has_visible_text = False
         self._visible_parts: list[str] = []
+
 
     def _is_content_hidden(self) -> bool:
         if self._hidden_tags:
@@ -1411,6 +1418,7 @@ class _VisibleSemanticHTMLParser(HTMLParser):
             self._element_stack.append(tag)
         if (
             tag in self._HIDDEN_TAGS
+            or (self._hide_headings and tag in {"h1", "h2", "h3", "h4", "h5", "h6"})
             or (tag == "code" and self._hide_code)
             or (hidden_element and not void_element)
         ):
@@ -1730,7 +1738,11 @@ def _strip_markdown_link_destinations(text: str) -> str:
     return "".join(output)
 
 
-def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
+def _visible_markdown_text_for_semantic_checks(
+    raw_text: str,
+    *,
+    hide_headings: bool = False,
+) -> str:
     """Project reader-facing Markdown text, excluding non-rendered content and link targets."""
     visible_lines = _markdown_lines_outside_fenced_blocks(raw_text)
     projected_lines = []
@@ -1741,17 +1753,30 @@ def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
         projected_lines.append(line)
     protected = _protect_markdown_code_spans_from_html_parsing("\n".join(projected_lines))
     projected = _strip_markdown_link_destinations(protected)
-    parser = _VisibleSemanticHTMLParser()
+    parser = _VisibleSemanticHTMLParser(hide_headings=hide_headings)
     parser.feed(projected)
     parser.close()
     return parser.visible_text()
 
 
 def _visible_markdown_body_text_for_semantic_checks(raw_text: str) -> str:
-    """Return visible semantic text without Markdown ATX heading lines."""
-    visible_text = _visible_markdown_text_for_semantic_checks(raw_text)
+    """Return visible semantic prose without ATX, Setext or raw-HTML heading content."""
+    visible_text = _visible_markdown_text_for_semantic_checks(
+        raw_text,
+        hide_headings=True,
+    )
+    lines = visible_text.splitlines()
+    heading_lines = set()
+    for index in range(len(lines) - 1):
+        next_line = lines[index + 1].strip()
+        if (
+            lines[index].strip()
+            and re.fullmatch(r"(?:=+|-{3,})", next_line) is not None
+        ):
+            heading_lines.update((index, index + 1))
+
     body_lines = []
-    for line in visible_text.splitlines():
+    for index, line in enumerate(lines):
         stripped = line.lstrip(" ")
         indent = len(line) - len(stripped)
         marker_count = len(stripped) - len(stripped.lstrip("#"))
@@ -1761,7 +1786,7 @@ def _visible_markdown_body_text_for_semantic_checks(raw_text: str) -> str:
             and marker_count < len(stripped)
             and stripped[marker_count] in " \t"
         )
-        if not is_atx_heading:
+        if index not in heading_lines and not is_atx_heading:
             body_lines.append(line)
     return "\n".join(body_lines)
 

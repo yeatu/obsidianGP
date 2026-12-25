@@ -2161,8 +2161,13 @@ def test_require_expected_search_content_requires_semantic_terms_in_b1_and_w1() 
         "Visible source summary.\n\x60\x60\x60text\nhidden-evidence-token\n\x60\x60\x60\n",
         "Visible source summary. <!-- hidden-evidence-token -->",
         "Visible source summary.\n<!--\nhidden-evidence-token\n-->\n",
+        "# hidden-evidence-token",
+        "hidden-evidence-token\n====================",
     ],
-    ids=("fenced-code", "inline-html-comment", "multiline-html-comment"),
+    ids=(
+        "fenced-code", "inline-html-comment", "multiline-html-comment",
+        "atx-heading", "setext-heading",
+    ),
 )
 def test_require_expected_search_content_rejects_terms_hidden_from_visible_markdown(
     hidden_markdown: str,
@@ -2220,12 +2225,14 @@ def test_require_expected_search_content_rejects_terms_hidden_from_visible_markd
         '<div style="visibility:collapse">hidden-evidence-token</div>',
         '<div style="content-visibility: hidden">hidden-evidence-token</div>',
         "<dialog>hidden-evidence-token</dialog>",
+        "<h1>hidden-evidence-token</h1>",
+        "<h2><strong>hidden-evidence-token</strong></h2>",
     ],
     ids=(
         "script", "style", "template", "head-title", "pre-code", "iframe",
         "noscript", "hidden-attribute", "empty-hidden-attribute", "display-none",
         "display-none-important", "visibility-hidden", "visibility-collapse",
-        "content-visibility-hidden", "closed-dialog",
+        "content-visibility-hidden", "closed-dialog", "html-h1", "html-h2-nested",
     ),
 )
 def test_require_expected_search_content_rejects_terms_hidden_in_raw_html_blocks(
