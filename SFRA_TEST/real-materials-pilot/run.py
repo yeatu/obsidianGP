@@ -647,7 +647,7 @@ def find_candidate(
         item for item in heading_matches
         if matches_expected_content(item)
     ]
-    if not body_matches and required_terms:
+    if path_matches and heading_matches and not body_matches and required_terms:
         term_match_counts = [
             sum(
                 1 for item in heading_matches
