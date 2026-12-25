@@ -1100,6 +1100,25 @@ def test_failure_report_never_serializes_exception_or_cause_details(
     }
 
 
+def test_pilot_failure_report_exposes_only_safe_runner_line() -> None:
+    marker = "SOURCE_SECRET_MARKER_DO_NOT_LOG"
+    try:
+        validate_full_commit_sha("main", marker)
+    except PilotFailure as exc:
+        report_text = format_failure_report(exc)
+    else:
+        raise AssertionError("an invalid ref must fail closed")
+
+    report = json.loads(report_text)
+    assert report["status"] == "failed"
+    assert report["error_code"] == "PILOT_VALIDATION_FAILED"
+    location = report["failure_location"]
+    assert location.startswith("run.py:")
+    assert location.removeprefix("run.py:").isdigit()
+    assert marker not in report_text
+    assert "traceback" not in report_text.casefold()
+    assert set(report) == {"status", "error_code", "failure_location"}
+
 
 @pytest.mark.parametrize(
     ("stored_path", "stored_node_id", "stored_hash", "matches"),
