@@ -3898,12 +3898,13 @@ def test_failure_report_rejects_unregistered_diagnostic_phase() -> None:
 
 def test_every_substantive_pilot_case_requires_visible_body_evidence() -> None:
     specs = build_pilot_case_specs()
-    assert len(specs) == 8
-    assert validate_semantic_case_specs(specs) == 6
+    assert len(specs) == 9
+    assert validate_semantic_case_specs(specs) == 7
 
     by_label = {spec["label"]: spec for spec in specs}
     expected = {
-        "government-reform-1944": ("корон", "полномоч"),
+        "crown-role-1944": ("полномоч", "помилован"),
+        "dumbledore-protector-role-1944": ("контроль", "внешней"),
         "hogwarts-profile-and-faculties": ("профиль", "факультет"),
         "harry-potter-character-profile": ("импульсив", "неудач"),
         "postwar-portal-network": ("портальн", "священн"),
@@ -3911,9 +3912,12 @@ def test_every_substantive_pilot_case_requires_visible_body_evidence() -> None:
     for label, terms in expected.items():
         assert tuple(by_label[label]["expected_content_terms"]) == terms
 
-    government_case = by_label["government-reform-1944"]
-    assert government_case["expected_heading"] == "Роль Короны в двойной системе (с 1944 года)"
-    assert "Дамблдор" not in government_case["query"]
+    assert by_label["crown-role-1944"]["expected_heading"] == (
+        "Роль Короны в двойной системе (с 1944 года)"
+    )
+    assert by_label["dumbledore-protector-role-1944"]["expected_heading"] == (
+        "Роль Дамблдора (Защитник Государства) в двойной системе (с 1944 года)"
+    )
 
     for spec in specs:
         if spec.get("filter_only") is True:
