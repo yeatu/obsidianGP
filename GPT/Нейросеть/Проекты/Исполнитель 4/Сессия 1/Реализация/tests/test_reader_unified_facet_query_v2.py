@@ -20,6 +20,87 @@ FAMILIES = (
 )
 
 
+def _computation_artifact_schema() -> dict:
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+            "format",
+            "schema_version",
+            "artifact_id",
+            "artifact_kind",
+            "created_at",
+            "source_binding",
+            "producer",
+            "payload",
+        ],
+        "properties": {
+            "format": {"const": "sfra.computation-artifact.v1"},
+            "schema_version": {"const": 1},
+            "artifact_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "artifact_kind": {
+                "enum": [
+                    "b1_context_pack",
+                    "e1_index_snapshot",
+                    "e2_search_index",
+                    "retrieval_result",
+                    "other",
+                ]
+            },
+            "created_at": {"type": "string", "format": "date-time"},
+            "source_binding": {
+                "type": "object",
+                "required": ["repository", "branch", "commit_sha", "scope"],
+                "properties": {
+                    "repository": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "commit_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+                    "scope": {"type": "string"},
+                    "snapshot_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                },
+            },
+            "producer": {
+                "type": "object",
+                "required": ["component", "version"],
+                "properties": {
+                    "component": {"type": "string"},
+                    "version": {"type": "string"},
+                    "schema_version": {"type": "integer"},
+                },
+            },
+            "payload": {
+                "type": "object",
+                "required": ["media_type", "sha256", "byte_size", "parts"],
+                "properties": {
+                    "media_type": {"type": "string"},
+                    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                    "byte_size": {"type": "integer", "minimum": 1},
+                    "parts": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "sha256", "byte_size"],
+                            "properties": {
+                                "path": {"type": "string"},
+                                "sha256": {
+                                    "type": "string",
+                                    "pattern": "^sha256:[0-9a-f]{64}$",
+                                },
+                                "byte_size": {"type": "integer", "minimum": 1},
+                                "path_scheme": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+            "node_refs": {"type": "array", "items": {"type": "object"}},
+            "interaction_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+
+
+
 class CandidateV2Port:
     """Exact-commit candidate-v2 fixture with no whole-tree enumeration API."""
 
@@ -52,6 +133,9 @@ class CandidateV2Port:
                 "record_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
             },
         })
+        self.files["memory/v1/schemas/computation-artifact.schema.json"] = (
+            canonical_json_bytes(_computation_artifact_schema())
+        )
         self.files["memory/v1/schemas/interaction-record.schema.json"] = canonical_json_bytes({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -304,7 +388,12 @@ def _artifact_record():
             "media_type": "application/json",
             "sha256": "sha256:" + "3" * 64,
             "byte_size": 12,
-            "parts": [],
+            "parts": [{
+                "path": "memory/v1/artifacts/chunks/5555555555555555555555555555555555555555555555555555555555555555.bin",
+                "sha256": "sha256:" + "5" * 64,
+                "byte_size": 12,
+                "path_scheme": "flat-sha256-v1",
+            }],
         },
         "node_refs": [{
             "node_id": "node-v2-artifact",
