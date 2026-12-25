@@ -1,0 +1,35 @@
+name: SFRA W1 production gate readback
+
+on:
+  push:
+    branches:
+      - "readback/sfra-w1-production-gate-*"
+
+permissions: {}
+
+jobs:
+  readback:
+    name: Permission-empty single-variable readback
+    if: github.repository == 'yeatu/obsidianGP'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Read only the authorized W1 production gate
+        shell: bash
+        env:
+          SFRA_W1_PRODUCTION_ENABLED: ${{ vars.SFRA_W1_PRODUCTION_ENABLED }}
+        run: |
+          set -eu
+          case "${SFRA_W1_PRODUCTION_ENABLED:-}" in
+            "0"|"1")
+              printf 'SFRA_W1_PRODUCTION_ENABLED=%s\n' "$SFRA_W1_PRODUCTION_ENABLED"
+              ;;
+            "")
+              printf 'SFRA_W1_PRODUCTION_ENABLED=UNSET\n'
+              ;;
+            *)
+              printf 'SFRA_W1_PRODUCTION_ENABLED=INVALID\n'
+              exit 1
+              ;;
+          esac
