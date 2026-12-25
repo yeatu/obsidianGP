@@ -3045,7 +3045,8 @@ def build_pilot_case_specs():
             "label": "government-reform-1944",
             "query": "роль короны Дамблдор двойная система полномочия 1944",
             "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
-            "expected_content_terms": ["Дамблдор", "корон"],
+            # The selected Dumbledore passage is one semantic body target; the adjacent Crown passage is a separate sibling passage. One discriminating marker is required in this selected node and must survive SearchVault → B1 → W1.
+            "expected_content_terms": ["Дамблдор"],
         },
         {
             "label": "hogwarts-profile-and-faculties",
