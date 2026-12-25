@@ -1674,11 +1674,12 @@ def append_candidate_taxonomy_event(
     reviewer: str | None = None,
     reviewed_at: str | None = None,
     actor_id: str = "yeatu",
+    snapshot_raw: bytes | None = None,
 ) -> str:
     from sfra_memory.event_ledger import prepare_event_ledger_commit
 
     pair = load_pair_from_atomic_port(port)
-    snapshot_bytes = canonical_json_bytes(snapshot)
+    snapshot_bytes = canonical_json_bytes(snapshot) if snapshot_raw is None else snapshot_raw
     snapshot_digest = content_digest(snapshot_bytes)
     taxonomy_id = snapshot["taxonomy_id"]
     version = snapshot["version"]
@@ -1809,6 +1810,82 @@ def test_streaming_event_audit_replays_taxonomy_proposal_activation_and_snapshot
     assert report.orphan_taxonomy_snapshot_count == 0
     assert report.event_record_file_count == 2
     assert report.orphan_event_record_count == 0
+
+
+def test_streaming_event_audit_requires_canonical_taxonomy_schema_bytes() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    schema_bytes = port.snapshots[port.head][schema_path]
+    # Valid JSON with unique keys must still match the canonical byte encoding.
+    port.snapshots[port.head][schema_path] = b" " + schema_bytes
+
+    with pytest.raises(EventLedgerStreamAuditError, match="facet taxonomy schema is invalid"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_initial_taxonomy_snapshot() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    initial_path = "memory/v1/taxonomy/core-v1.json"
+    raw = port.snapshots[port.head][initial_path]
+    assert b'"version":1' in raw
+    port.snapshots[port.head][initial_path] = raw.replace(
+        b'"version":1',
+        b'"version":2,"version":1',
+        1,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="initial facet taxonomy snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_historical_taxonomy_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Synthetic duplicate-key review proposal.",
+    })
+    raw = canonical_json_bytes(proposed)
+    assert b'"version":2' in raw
+    raw = raw.replace(b'"version":2', b'"version":3,"version":2', 1)
+
+    # Reproduce an immutable historical payload created before the strict
+    # canonical-JSON writer boundary existed. Current writer validation must
+    # remain strict; only this fixture's historical commit bypasses it.
+    with monkeypatch.context() as legacy_writer:
+        legacy_writer.setattr(
+            event_ledger_module,
+            "_strict_json_object",
+            lambda raw_bytes, _label: json.loads(raw_bytes.decode("utf-8")),
+        )
+        append_candidate_taxonomy_event(
+            port,
+            proposed,
+            event_id="taxonomy-proposal-duplicate-key",
+            event_type="facet_taxonomy_proposed",
+            created_at=created_at,
+            snapshot_raw=raw,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="taxonomy event snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
 
 
 def test_streaming_event_audit_rejects_taxonomy_proposal_with_wrong_parent_digest():
