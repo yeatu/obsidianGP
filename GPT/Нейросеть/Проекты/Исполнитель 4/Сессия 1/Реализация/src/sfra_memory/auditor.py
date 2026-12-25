@@ -506,7 +506,8 @@ class MemoryAuditor:
     @staticmethod
     def _taxonomy_path_is_safe(path: Any) -> bool:
         return (
-            isinstance(path, str)
+            type(path) is str
+            and len(path) <= MAX_MEMORY_PATH_LENGTH
             and path.startswith(f"{MEMORY_ROOT}taxonomy/")
             and not path.startswith("/")
             and "\\" not in path
