@@ -7,6 +7,7 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_FORMAT,
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_HEAD_FORMAT,
     FacetAssignmentLineageConflict,
@@ -122,6 +123,28 @@ def test_empty_sidecar_round_trips_through_exact_commit_reader() -> None:
     port = MemoryPort()
     index = make_index()
     root_bytes, root_sha = persist(index, port)
+    root_value = json.loads(root_bytes)
+
+    assert root_value["format"] == FACET_ASSIGNMENT_LINEAGE_FORMAT
+    assert root_value["schema_version"] == 1
+    for root_key in (
+        "assignment_event_sequence_root",
+        "assignment_id_root",
+        "reviewed_successor_root",
+        "cardinality_group_root",
+    ):
+        assert "height" not in root_value[root_key]
+    for tree in (
+        index.assignment_sequences,
+        index.assignment_ids,
+        index.reviewed_successors,
+        index.cardinality_groups,
+    ):
+        for raw in tree.nodes.values():
+            node = json.loads(raw)
+            assert node["format"] == "sfra.memory.catalogue-index-node.v2"
+            assert node["schema_version"] == 2
+            assert "height" not in node
 
     reopened = FacetAssignmentLineageIndex.from_root_descriptor(port, COMMIT, root_bytes)
     assert reopened.root_sha == root_sha
