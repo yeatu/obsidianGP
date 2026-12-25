@@ -29,6 +29,21 @@ from .ports import GitHubCommentStatusStore, GitHubIssueReader
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
+def _validate_live_issue_identity(
+    current_issue: object,
+    issue_number: int,
+    expected_title: str,
+) -> None:
+    """Bind the final live Issue reads to the exact opened-event identity."""
+    number = getattr(current_issue, "number", None)
+    if type(number) is not int or number != issue_number:
+        raise EventRejection("current_issue_number_mismatch")
+    title = getattr(current_issue, "title", None)
+    if type(title) is not str or title != expected_title:
+        raise EventRejection("current_issue_title_mismatch")
+    validate_production_issue_title(title)
+
+
 @dataclass(frozen=True, slots=True)
 class GitHubW1Execution:
     """Bounded outcome metadata; no token, client or source body is returned."""
@@ -41,21 +56,28 @@ class GitHubW1Execution:
 class _LiveIssueTitleGuardWorker:
     """Recheck the live Issue title immediately before the core begins work."""
 
-    def __init__(self, delegate, client, body_sha256: str, worker_commit_sha: str):
+    def __init__(
+        self,
+        delegate,
+        client,
+        body_sha256: str,
+        worker_commit_sha: str,
+        expected_issue_title: str,
+    ):
         self._delegate = delegate
         self._client = client
         self._body_sha256 = body_sha256
         self._worker_commit_sha = worker_commit_sha
+        self._expected_issue_title = expected_issue_title
 
     def run(self, issue_number: int, *, snapshot, worker_commit_sha: str):
         current_issue = GitHubIssueReader(self._client).read_issue(issue_number)
         try:
-            if (
-                type(getattr(current_issue, "number", None)) is not int
-                or current_issue.number != issue_number
-            ):
-                raise EventRejection("current_issue_number_mismatch")
-            validate_production_issue_title(getattr(current_issue, "title", None))
+            _validate_live_issue_identity(
+                current_issue,
+                issue_number,
+                self._expected_issue_title,
+            )
         except EventRejection:
             return TransportStatusV2(
                 status_schema_version=2,
@@ -78,17 +100,20 @@ class _LiveIssueTitleGuardWorker:
 class _GuardedProductionIssueReader:
     """Revalidate the live production Issue at the exact read consumed by W2.2."""
 
-    def __init__(self, client: Any):
+    def __init__(self, client: Any, expected_issue_title: str):
         self._reader = GitHubIssueReader(client)
+        self._expected_issue_title = expected_issue_title
 
     def read_issue(self, issue_number: int) -> IssueRecord:
         issue = self._reader.read_issue(issue_number)
         if type(issue) is not IssueRecord:
             raise TypeError("GitHubIssueReader returned a non-canonical IssueRecord")
         try:
-            if type(issue.number) is not int or issue.number != issue_number:
-                raise EventRejection("current_issue_number_mismatch")
-            validate_production_issue_title(issue.title)
+            _validate_live_issue_identity(
+                issue,
+                issue_number,
+                self._expected_issue_title,
+            )
         except EventRejection:
             # IssueWorkerCore owns the final body-digest binding and terminal
             # REJECTED marker. Return the same live body under a deliberately
@@ -155,12 +180,11 @@ def handle_github_issue_opened_event(
     # rejected here; all other metadata/contract validation remains in V2.2.
     current_issue = GitHubIssueReader(client).read_issue(prepared.request.issue_number)
     try:
-        if (
-            type(getattr(current_issue, "number", None)) is not int
-            or current_issue.number != prepared.request.issue_number
-        ):
-            raise EventRejection("current_issue_number_mismatch")
-        validate_production_issue_title(getattr(current_issue, "title", None))
+        _validate_live_issue_identity(
+            current_issue,
+            prepared.request.issue_number,
+            prepared.request.title,
+        )
     except EventRejection:
         # The webhook envelope was valid when opened, but the live REST Issue
         # identity/title may no longer be admissible. Close the durable STARTED
@@ -243,7 +267,10 @@ def handle_github_issue_opened_event(
         worker_commit_sha=worker_commit_sha,
         # Guard the actual IssueReaderPort consumed inside IssueWorkerCore.
         # The outer worker guard alone leaves a final GET-to-GET title race.
-        issue_reader=_GuardedProductionIssueReader(client),
+        issue_reader=_GuardedProductionIssueReader(
+            client,
+            prepared.request.title,
+        ),
         status_store=GitHubCommentStatusStore(client),
         search_limit=search_limit,
         token_encoding=token_encoding,
@@ -261,6 +288,7 @@ def handle_github_issue_opened_event(
             client,
             prepared.request.body_sha256,
             worker_commit_sha,
+            prepared.request.title,
         ),
         snapshot=snapshot.ref,
         worker_commit_sha=worker_commit_sha,
