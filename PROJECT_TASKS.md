@@ -14,12 +14,21 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 
 
 **Mandatory for every AI participant:** no GitHub-native task may require connecting the owner's personal computer. Missing API actions are connector limitations; use GitHub UI/API and correct any legacy task wording that incorrectly asks for Desktop Commander, a local agent, shell or CLI. Local access is an exception only for a proven machine-specific acceptance criterion.
+### Current immutable refs — 25 December 2026
+
+- Current `main`: `6247d4939c36c92cc857a096a75187bb2a3f72d8`.
+- P0 runtime baseline: PR #2041 merge `d873128e82a3b33f5103f3e690331d4314d49d75`; W1 exact-title safety correction: PR #2049 merge `4791f777079398977cb3de5b0fa7d730148d5536`.
+- GitHub-first regulation: PR #2050 merged at `0905644488c4a8b92e2273e4479ec5a0c183f4c9`. W1 user guide/runbook/tracker: PR #1455 merged at `41d3aa64ee83672a5f4200ade560ab23a9a55a5d`.
+- Immutable pilot source anchor: `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, reachable from current `main`; `ГП/` tree SHA `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
+- The pilot workflow is active, but no manual `workflow_dispatch` run exists for current `main`. Actual source-job SUCCESS and two-build inventory parity are NOT EVIDENCED. PR #2049 has no post-merge exact-SHA validation evidence.
+- Independent APPROVED review, authorized production-variable/retention readback, recovery/readback/monitoring rehearsal, three-outcome canary, rollback and release tag remain outstanding. Do not enable production or claim acceptance.
+
 ### Canonical P0 implementation — MERGED
 
 - [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is **MERGED**. Exact reviewed candidate HEAD: `6640daf866db0f2824d476a10c9940e455e348b2`. Expected-head P0 code integration merge commit (baseline for this release): `d873128e82a3b33f5103f3e690331d4314d49d75`.
 - The effective integration diff was exactly 21 intended E2/SearchVault, B1, W1, pilot-harness, workflow and test paths. No `ГП/` source, Gateway, persistent memory/state, production setting, or documentation path was changed by the code PR.
 - Included behavior: E2 canonical relative POSIX source paths; B1 dependency/context and literal task-marker filtering; W1 Search → Read response/provenance checks; production/synthetic Issue isolation; final Issue identity/body checks; bounded REST/output handling; read-only pilot report allowlisting; semantic path/heading/content acceptance and hidden-HTML/Markdown false-positive regressions.
-- The semantic acceptance work tracked by [Issue #1610](https://github.com/yeatu/obsidianGP/issues/1610) is implemented and merged. #1610 remains OPEN only for the manual real-source acceptance run and matching independent source identity inventories. The later live-Issue title-binding correction [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) is also merged; no post-merge exact-SHA validation is claimed yet for its squash merge.
+- The semantic acceptance work tracked by [Issue #1610](https://github.com/yeatu/obsidianGP/issues/1610) is implemented and merged. #1610 remains OPEN only for the manual real-source acceptance run and matching independent source identity inventories. The live-Issue exact-title binding correction [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) is merged at `4791f777079398977cb3de5b0fa7d730148d5536`; its PR-head fixture/synthetic and pilot-harness checks passed, but no post-merge exact-SHA validation is claimed.
 - Exact candidate-head CI on `6640daf...`: **9/9 product suites SUCCESS**. PR-only `synthetic-issue` and `real-materials-pilot` jobs were SKIPPED by design; the pilot wrapper's `harness-tests` passed. These skips are not real-source acceptance.
 - Post-merge push check [#51294557707](https://github.com/yeatu/obsidianGP/actions/runs/51294557707) (`SFRA search kernel synthetic tests`) completed SUCCESS. This is one post-merge check, not a repeat of the full 9-suite PR matrix.
 - The PR records `C1_EMERGENCY_EXECUTION_REPORT / OWNER_EMERGENCY_ACCEPTANCE` under #436. This is a transparent owner-authorized maintainer self-audit for integration, **not an independent review or APPROVED verdict**.
@@ -28,7 +37,7 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 
 | Gate | Status | Next action |
 |---|---|---|
-| Canonical P0 code integration | **MERGED** | Use `main` at `d873128e82a3b33f5103f3e690331d4314d49d75` as the current code baseline. |
+| Canonical P0 code integration | **MERGED** | Current `main` is `6247d4939c36c92cc857a096a75187bb2a3f72d8`; runtime baseline is #2041 merge `d873128e82a3b33f5103f3e690331d4314d49d75`, with #2049 title-binding merge `4791f777079398977cb3de5b0fa7d730148d5536`. |
 | Exact candidate-head product CI | **PASS** | 9/9 product suites passed on exact candidate HEAD `6640daf...`; retain the two intentional PR skips as skips. |
 | Post-merge check | **PASS** | `SFRA search kernel synthetic tests` #51294557707 succeeded on the merge commit. |
 | Semantic acceptance implementation | **MERGED** | Run the actual read-only acceptance on canonical main; do not create a duplicate implementation PR. |
