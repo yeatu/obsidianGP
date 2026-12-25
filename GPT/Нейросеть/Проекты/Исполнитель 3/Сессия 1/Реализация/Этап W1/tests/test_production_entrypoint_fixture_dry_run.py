@@ -190,7 +190,8 @@ def test_production_entrypoint_completes_fixture_issue_with_in_memory_github_por
     assert result.outcome == "COMPLETED"
     assert result.source_commit_sha == source_sha
     assert isinstance(result.snapshot_id, str)
-    assert result.snapshot_id.startswith("sha256:")
+    assert result.snapshot_id.startswith(source_sha + ":")
+    assert ":sha256:" in result.snapshot_id
     assert factory_calls == [(FIXTURE_TOKEN, "yeatu/obsidianGP")]
     assert client.issue_reads >= 3
     assert client.comment_writes == 2
