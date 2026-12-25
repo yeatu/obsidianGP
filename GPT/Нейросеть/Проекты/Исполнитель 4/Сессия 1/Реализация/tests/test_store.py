@@ -2866,7 +2866,7 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(m
     )
 
     port = make_v2_fake_port()
-    taxonomy_sha = seed_v2_active_candidate_assignment_environment(port)
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
     store = MemoryStore(port)
     proposal = make_candidate_assignment()
     proposal["taxonomy"]["version"] = 2
@@ -2883,12 +2883,12 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(m
         target_type="facet_assignment",
     )
     first_snapshot = port.snapshots[proposed.commit_sha]
-    assert proposed.sequence == 1
+    assert proposed.sequence == 3
     assert first_snapshot[proposed.object_path] == canonical_json_bytes(proposal)
     assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in first_snapshot
     first_lineage_head = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     first_v2_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
-    assert first_lineage_head["event_count"] == 1
+    assert first_lineage_head["event_count"] == 3
     assert first_lineage_head["assignment_event_count"] == 1
     assert first_lineage_head["event_ledger_root_sha256"] == first_v2_head["root_sha256"]
 
@@ -2916,11 +2916,11 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(m
         target_type="facet_assignment",
     )
     second_snapshot = port.snapshots[reviewed.commit_sha]
-    assert reviewed.sequence == 2
+    assert reviewed.sequence == 4
     assert json.loads(second_snapshot[event_record_path(reviewed.event_sha256)])["event_type"] == "facet_assignment_reviewed"
     sidecar_head = json.loads(second_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     v2_head = json.loads(second_snapshot[EVENT_LEDGER_HEAD_PATH])
-    assert sidecar_head["event_count"] == 2
+    assert sidecar_head["event_count"] == 4
     assert sidecar_head["assignment_event_count"] == 2
     assert sidecar_head["event_ledger_root_sha256"] == v2_head["root_sha256"]
 
@@ -2929,7 +2929,7 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(m
     successor = lineage.get_reviewed_successor_reference(proposal["assignment_id"])
     assert successor is not None
     assert successor.assignment_sha256 == reviewed.object_sha256
-    assert successor.sequence == 2
+    assert successor.sequence == 4
 
     from sfra_memory import event_ledger
     cardinality_calls = []
@@ -2949,7 +2949,7 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(m
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
-    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_count == audited.verified_event_count == 4
     assert audited.facet_assignment_events_verified == 2
     assert audited.facet_assignment_reviews_verified == 1
     assert audited.facet_assignment_cardinality_groups_verified == 1
@@ -3588,7 +3588,7 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
     port = make_v2_fake_port()
-    taxonomy_sha = seed_v2_active_candidate_assignment_environment(port)
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
     store = MemoryStore(port)
     proposal = make_candidate_assignment("artifact.kind.one")
     proposal["taxonomy"]["version"] = 2
@@ -3627,7 +3627,7 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
         created_at=review_time,
         target_type="facet_assignment",
     )
-    assert reviewed.sequence == 2
+    assert reviewed.sequence == 4
 
     replacement = make_candidate_assignment(
         "artifact.kind.two",
@@ -3645,7 +3645,7 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
         created_at=replacement["created_at"],
         target_type="facet_assignment",
     )
-    assert appended.sequence == 3
+    assert appended.sequence == 5
 
     audited = audit_event_ledger_stream(
         port,
@@ -3656,7 +3656,7 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
-    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.event_count == audited.verified_event_count == 5
     assert audited.facet_assignment_events_verified == 3
     assert audited.facet_assignment_reviews_verified == 1
 

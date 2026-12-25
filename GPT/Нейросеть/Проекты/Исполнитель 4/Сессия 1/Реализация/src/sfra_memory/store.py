@@ -1721,6 +1721,10 @@ class MemoryStore:
             )
         except MemoryStoreError:
             raise
+        except GitDataError as exc:
+            raise MemoryStoreError(
+                f"candidate facet-assignment exact read failed: {exc}"
+            ) from None
         except (FacetValidationError, FacetAssignmentLineageError) as exc:
             raise MemorySchemaError(
                 f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}"

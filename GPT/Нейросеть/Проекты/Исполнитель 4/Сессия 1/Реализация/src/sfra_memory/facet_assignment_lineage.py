@@ -632,6 +632,8 @@ class FacetAssignmentLineageIndex:
                         "budgeted facet-assignment reference reads require "
                         "read_file_streaming_with_budget()"
                     )
+                from .github_gitdata import GitDataError
+
                 try:
                     raw = budgeted_reader(
                         self.commit_sha,
@@ -643,6 +645,11 @@ class FacetAssignmentLineageIndex:
                             else {}
                         ),
                     )
+                except GitDataError:
+                    # Preserve shared GET/Tree budget exhaustion for the Store
+                    # boundary; it is an operational write failure, not corrupt
+                    # lineage metadata.
+                    raise
                 except Exception as exc:
                     raise FacetAssignmentLineageError(
                         "budgeted facet-assignment reference read failed"
