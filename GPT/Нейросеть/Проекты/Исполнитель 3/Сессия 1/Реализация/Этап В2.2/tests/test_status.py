@@ -23,7 +23,6 @@ def rejected_status() -> TransportStatusV2:
     )
 
 
-
 def test_status_v2_has_required_typed_fields_and_separates_business_status() -> None:
     completed = TransportStatusV2(
         status_schema_version=2,
