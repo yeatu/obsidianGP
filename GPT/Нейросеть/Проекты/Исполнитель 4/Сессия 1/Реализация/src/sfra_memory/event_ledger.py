@@ -2968,9 +2968,13 @@ def audit_event_ledger_stream(
         if (
             not isinstance(current_ref, Mapping)
             or set(current_ref) != {"taxonomy_id", "version", "path", "sha256", "status"}
+            or type(current_ref.get("taxonomy_id")) is not str
             or current_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
             or type(current_ref.get("version")) is not int
             or current_ref.get("version") != 2
+            or type(current_ref.get("path")) is not str
+            or type(current_ref.get("sha256")) is not str
+            or not SHA256_REF_RE.fullmatch(current_ref.get("sha256", ""))
             or current_ref.get("status") != "active"
             or assignment.get("taxonomy") != {
                 "taxonomy_id": current_ref.get("taxonomy_id"),
