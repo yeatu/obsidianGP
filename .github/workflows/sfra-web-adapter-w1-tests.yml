@@ -2,7 +2,7 @@ name: SFRA Web adapter W1 synthetic fixture tests
 
 on:
   pull_request:
-    paths: &w1-runtime-paths
+    paths:
       - ".github/constraints/**"
       - ".github/workflows/sfra-web-adapter-w1-tests.yml"
       - ".github/workflows/sfra-w1-issue-worker.yml"
@@ -15,7 +15,17 @@ on:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/**"
   push:
     branches: [main]
-    paths: *w1-runtime-paths
+    paths:
+      - ".github/constraints/**"
+      - ".github/workflows/sfra-web-adapter-w1-tests.yml"
+      - ".github/workflows/sfra-w1-issue-worker.yml"
+      - ".github/workflows/sfra-w1-scheduler-probe.yml"
+      - "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/**"
   workflow_dispatch:
 
 permissions:
