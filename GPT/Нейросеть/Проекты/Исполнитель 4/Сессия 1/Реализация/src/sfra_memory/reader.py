@@ -36,7 +36,7 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES, MAX_MEMORY_PATH_LENGTH
 from .store import GitDataPort
 from .entity_registry import (
     EntityRegistryValidationError,
@@ -1159,7 +1159,8 @@ class MemoryReader:
             or not taxonomy_id
             or type(version) is not int
             or version < 1
-            or not isinstance(path, str)
+            or type(path) is not str
+            or len(path) > MAX_MEMORY_PATH_LENGTH
             or not path.startswith(f"{MEMORY_ROOT}taxonomy/")
             or any(part in {"", ".", ".."} for part in path.split("/"))
         ):
