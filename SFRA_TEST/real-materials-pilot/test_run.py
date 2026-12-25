@@ -1098,6 +1098,7 @@ def test_failure_report_never_serializes_exception_or_cause_details(
     assert json.loads(report) == {
         "status": "failed",
         "error_code": expected_code,
+        "stage": "startup",
     }
 
 
