@@ -14,6 +14,19 @@ on:
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/**"
 
+  push:
+    branches: [main]
+    paths:
+      - "SFRA_TEST/real-materials-pilot/**"
+      - ".github/workflows/sfra-w1-real-materials-pilot.yml"
+      - ".github/constraints/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2/**"
+      - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/**"
+
   workflow_dispatch:
     inputs:
       source_sha:
@@ -258,7 +271,7 @@ jobs:
             --source-git-root "source-checkout" \
             --source-root "source-checkout/ГП"
   harness-tests:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -267,7 +280,7 @@ jobs:
       - name: Check out only the pilot harness and workflow contract
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           sparse-checkout: |
             .github
