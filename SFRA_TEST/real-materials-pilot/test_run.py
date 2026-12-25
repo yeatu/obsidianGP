@@ -16,6 +16,7 @@ extract_json_section = _RUNNER_NAMESPACE["extract_json_section"]
 validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
 format_failure_report = _RUNNER_NAMESPACE["format_failure_report"]
+set_failure_context = _RUNNER_NAMESPACE["set_failure_context"]
 format_query_summary_row = _RUNNER_NAMESPACE["format_query_summary_row"]
 format_w1_offline_summary_row = _RUNNER_NAMESPACE["format_w1_offline_summary_row"]
 count_completed_search_read_pairs = _RUNNER_NAMESPACE["count_completed_search_read_pairs"]
@@ -1097,8 +1098,40 @@ def test_failure_report_never_serializes_exception_or_cause_details(
     assert json.loads(report) == {
         "status": "failed",
         "error_code": expected_code,
+        "stage": "startup",
     }
 
+
+
+def test_failure_report_includes_only_safe_bounded_stage_metadata() -> None:
+    source_marker = "SOURCE_PATH_AND_CONTENT_MUST_NOT_BE_LOGGED"
+    error = PilotFailure(source_marker)
+    try:
+        set_failure_context(
+            "w1_case_search_validation",
+            case_index=7,
+            operation="search",
+        )
+        report = format_failure_report(error)
+        assert source_marker not in report
+        assert json.loads(report) == {
+            "status": "failed",
+            "error_code": "PILOT_VALIDATION_FAILED",
+            "stage": "w1_case_search_validation",
+            "case_index": 7,
+            "operation": "search",
+        }
+    finally:
+        set_failure_context("startup")
+
+
+def test_failure_context_rejects_noncanonical_metadata() -> None:
+    with pytest.raises(ValueError):
+        set_failure_context("arbitrary-stage")
+    with pytest.raises(ValueError):
+        set_failure_context("w1_case_search", case_index=True, operation="search")
+    with pytest.raises(ValueError):
+        set_failure_context("w1_case_search", case_index=1, operation="source")
 
 
 @pytest.mark.parametrize(
