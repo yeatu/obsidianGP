@@ -626,7 +626,7 @@ def test_network_backed_reference_read_rejects_unbudgeted_fallback(marker: str) 
     root_bytes, _root_sha = persist(index, port)
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="network-backed lineage reader marker is invalid",
+        match="network-backed facet-assignment lineage requires an invocation Tree GET budget",
     ):
         # Do not opt in manually: the reader must recognize network-backed
         # adapters and fail before opening any of the four B+ roots.
@@ -655,7 +655,7 @@ def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatc
     monkeypatch.setattr(github_port, "_request", reject_unbudgeted_request)
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="network-backed facet-assignment lineage requires an invocation",
+        match="network-backed lineage reader marker is invalid",
     ):
         FacetAssignmentLineageIndex.from_root_descriptor(
             github_port,
