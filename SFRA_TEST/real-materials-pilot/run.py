@@ -3058,7 +3058,7 @@ def main():
         {
             "label": "postwar-portal-network",
             "query": "портальная сеть Священные маги Великобритания 1944",
-            "expected_path": "История/великобритании/Великобритании после 1944.md",
+            "expected_path": "История/великобритания/Великобритании после 1944.md",
         },
         {
             "label": "student-memory-intervention-open-questions",
