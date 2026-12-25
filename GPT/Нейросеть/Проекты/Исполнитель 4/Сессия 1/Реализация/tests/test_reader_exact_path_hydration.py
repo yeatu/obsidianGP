@@ -133,7 +133,10 @@ def test_interaction_transcript_chunks_use_exact_path_reads() -> None:
     restored = reader._load_interaction_entries(COMMIT, record)
 
     assert restored == entries
-    assert port.streaming_reads == [(COMMIT, path)]
+    assert port.streaming_reads == [
+        (COMMIT, schema_path),
+        (COMMIT, path),
+    ]
 
 
 def test_taxonomy_snapshot_uses_exact_path_reads() -> None:
