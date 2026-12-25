@@ -36,13 +36,29 @@ _DIAGNOSTIC_STAGE_CODES = frozenset({
     "final_validation",
     "report_projection",
 })
+_DIAGNOSTIC_PHASE_CODES = frozenset({
+    "search_call",
+    "search_result_validation",
+    "structured_filters",
+    "candidate_selection",
+    "e1_resolve",
+    "e1_document_read",
+    "independent_identity",
+    "b1_w1_identity",
+    "semantic_body",
+    "w1_read_call",
+    "w1_read_provenance",
+    "final_provenance",
+})
 _PILOT_DIAGNOSTIC_STAGE = "startup"
 _PILOT_DIAGNOSTIC_CASE_INDEX = None
+_PILOT_DIAGNOSTIC_PHASE = None
 
 
 def set_pilot_diagnostic_context(stage_code: str, case_index=None) -> None:
     """Set a privacy-safe diagnostic stage and optional neutral W1 case number."""
     global _PILOT_DIAGNOSTIC_STAGE, _PILOT_DIAGNOSTIC_CASE_INDEX
+    global _PILOT_DIAGNOSTIC_PHASE
     if type(stage_code) is not str or stage_code not in _DIAGNOSTIC_STAGE_CODES:
         raise ValueError("unknown pilot diagnostic stage")
     if case_index is not None:
@@ -54,6 +70,20 @@ def set_pilot_diagnostic_context(stage_code: str, case_index=None) -> None:
             raise ValueError("invalid pilot diagnostic case index")
     _PILOT_DIAGNOSTIC_STAGE = stage_code
     _PILOT_DIAGNOSTIC_CASE_INDEX = case_index
+    _PILOT_DIAGNOSTIC_PHASE = None
+
+
+def set_pilot_diagnostic_phase(phase_code: str) -> None:
+    """Set a fixed, privacy-safe substage only while one W1 case is executing."""
+    global _PILOT_DIAGNOSTIC_PHASE
+    if (
+        _PILOT_DIAGNOSTIC_STAGE != "w1_case"
+        or _PILOT_DIAGNOSTIC_CASE_INDEX is None
+        or type(phase_code) is not str
+        or phase_code not in _DIAGNOSTIC_PHASE_CODES
+    ):
+        raise ValueError("unknown pilot diagnostic phase")
+    _PILOT_DIAGNOSTIC_PHASE = phase_code
 
 
 def format_failure_report(exc: Exception) -> str:
@@ -78,6 +108,8 @@ def format_failure_report(exc: Exception) -> str:
         and _PILOT_DIAGNOSTIC_CASE_INDEX is not None
     ):
         report["case"] = "case-" + str(_PILOT_DIAGNOSTIC_CASE_INDEX).zfill(2)
+        if _PILOT_DIAGNOSTIC_PHASE is not None:
+            report["phase"] = _PILOT_DIAGNOSTIC_PHASE
     return json.dumps(report, ensure_ascii=False)
 
 
@@ -2186,6 +2218,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
     unfiltered_observations = {}
     for index, spec in enumerate(specs):
         set_pilot_diagnostic_context("w1_case", index + 1)
+        set_pilot_diagnostic_phase("search_call")
         search_issue_number = 990100 + index * 2
         read_issue_number = search_issue_number + 1
         search_projection, search_comment = invoke(
@@ -2193,6 +2226,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             "search_vault",
             build_search_vault_payload(spec),
         )
+        set_pilot_diagnostic_phase("search_result_validation")
         search_result = search_capture.last_result
         if search_result is None:
             raise PilotFailure(spec["label"] + ": W1 search application returned no result")
@@ -2206,6 +2240,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         excluded_paths = tuple(spec.get("excluded_paths", ()))
         literal_line_markers = tuple(spec.get("literal_line_markers", ()))
         if excluded_paths or literal_line_markers:
+            set_pilot_diagnostic_phase("structured_filters")
             sent_request = search_capture.last_request
             if (
                 tuple(getattr(sent_request, "excluded_paths", ())) != excluded_paths
@@ -2385,18 +2420,21 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 })
                 continue
 
+        set_pilot_diagnostic_phase("candidate_selection")
         candidate, candidate_count = find_candidate(
             search_result.search,
             spec["expected_path"],
             expected_heading=spec.get("expected_heading"),
             expected_content_terms=spec.get("expected_content_terms"),
         )
+        set_pilot_diagnostic_phase("e1_resolve")
         address = reader.resolve_current_node(candidate.node_id, snapshot.ref)
         if (
             address.get("status") != "ok"
             or address.get("address", {}).get("content_hash") != candidate.content_hash
         ):
             raise PilotFailure(spec["label"] + ": W1 search target did not resolve through E1")
+        set_pilot_diagnostic_phase("e1_document_read")
         document_read = reader.read_scope(
             candidate.node_id, candidate.content_hash, "document", snapshot.ref
         )
@@ -2409,6 +2447,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         if sha256_text(document_fragment["raw_text"]) != candidate.document_hash:
             raise PilotFailure(spec["label"] + ": W1 target document hash verification failed")
 
+        set_pilot_diagnostic_phase("independent_identity")
         second_address = reader2.resolve_current_node(
             candidate.node_id, reader2.pinned_snapshot.ref
         )
@@ -2420,6 +2459,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         if not stable:
             raise PilotFailure(spec["label"] + ": W1 target Node ID changed across independent builds")
 
+        set_pilot_diagnostic_phase("b1_w1_identity")
         included = search_result.context_pack.get("Included", [])
         target_b1_item, target_w1_item = require_target_in_search_pack(
             spec["label"],
@@ -2430,6 +2470,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             search_projection.get("content_status"),
             target_content_hash=candidate.content_hash,
         )
+        set_pilot_diagnostic_phase("semantic_body")
         expected_content = require_expected_search_content(
             spec["label"],
             candidate,
@@ -2447,6 +2488,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             if sha256_text(item["raw_text"]) != item["content_hash"]:
                 raise PilotFailure(spec["label"] + ": W1 search projection failed its content hash")
 
+        set_pilot_diagnostic_phase("w1_read_call")
         read_projection, read_comment = invoke(
             read_issue_number,
             "read_source",
@@ -2457,6 +2499,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 "budget_tokens": spec.get("read_budget_tokens", 6000),
             },
         )
+        set_pilot_diagnostic_phase("w1_read_provenance")
         read_result = read_capture.last_result
         if read_result is None or read_result.status != "ok" or not read_result.fragments:
             raise PilotFailure(spec["label"] + ": W1 read_source did not return verified fragments")
@@ -2476,6 +2519,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         ):
             raise PilotFailure(spec["label"] + ": W1 read_source projection provenance mismatch")
 
+        set_pilot_diagnostic_phase("final_provenance")
         identity_hashes = {
             "search": source_identity_sha256(
                 candidate.source_path,
