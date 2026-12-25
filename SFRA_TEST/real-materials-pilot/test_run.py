@@ -389,7 +389,7 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
     provenance = workflow[provenance_start:source_checkout]
     assert provenance_start < source_checkout
     assert "if: github.event_name == 'workflow_dispatch'" in provenance
-    assert "actions/github-script@v7" in provenance
+    assert "actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd" in provenance
     assert '"GET /repos/{owner}/{repo}/compare/{base}...{head}"' in provenance
     assert "base: sourceSha" in provenance
     assert 'head: "main"' in provenance
