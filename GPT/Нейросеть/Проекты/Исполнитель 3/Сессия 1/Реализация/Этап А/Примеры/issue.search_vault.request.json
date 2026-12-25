@@ -3,30 +3,24 @@
   "request_id": "6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14",
   "operation": "search_vault",
   "payload": {
-    "query": "Особенности речи Генриха Фауста",
-    "entities": [
-      "Генрих Фауст"
-    ],
-    "facets": [
-      "VOICE"
-    ],
-    "budget_tokens": 3000,
+    "query": "Найди явные записи управления работой и чекбоксы Markdown в каталоге ГП.",
+    "budget_tokens": 4500,
     "known": [],
-    "focus": [
-      {
-        "id": "voice_style",
-        "label": "Общий стиль речи",
-        "entities": [
-          "Генрих Фауст"
-        ],
-        "facets": [
-          "VOICE"
-        ],
-        "terms": [
-          "общий стиль речи"
-        ],
-        "match_mode": "any"
-      }
+    "task": "Проверить фильтрацию точных источников и маркеров задач.",
+    "excluded_paths": [
+      "Хоггвартс/Устройство Хогвартса.md",
+      "разобрать/Не использовать.md"
+    ],
+    "literal_line_markers": [
+      "- [ ] ",
+      "- [x] ",
+      "- [X] ",
+      "* [ ] ",
+      "* [x] ",
+      "TODO:",
+      "FIXME:",
+      "TODO —",
+      "FIXME —"
     ]
   }
 }
