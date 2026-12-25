@@ -16,6 +16,7 @@ extract_json_section = _RUNNER_NAMESPACE["extract_json_section"]
 validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
 format_failure_report = _RUNNER_NAMESPACE["format_failure_report"]
+set_pilot_diagnostic_context = _RUNNER_NAMESPACE["set_pilot_diagnostic_context"]
 format_query_summary_row = _RUNNER_NAMESPACE["format_query_summary_row"]
 format_w1_offline_summary_row = _RUNNER_NAMESPACE["format_w1_offline_summary_row"]
 count_completed_search_read_pairs = _RUNNER_NAMESPACE["count_completed_search_read_pairs"]
@@ -1097,27 +1098,9 @@ def test_failure_report_never_serializes_exception_or_cause_details(
     assert json.loads(report) == {
         "status": "failed",
         "error_code": expected_code,
+        "stage": "startup",
     }
 
-
-def test_pilot_failure_report_exposes_only_safe_runner_line() -> None:
-    marker = "SOURCE_SECRET_MARKER_DO_NOT_LOG"
-    try:
-        validate_full_commit_sha("main", marker)
-    except PilotFailure as exc:
-        report_text = format_failure_report(exc)
-    else:
-        raise AssertionError("an invalid ref must fail closed")
-
-    report = json.loads(report_text)
-    assert report["status"] == "failed"
-    assert report["error_code"] == "PILOT_VALIDATION_FAILED"
-    location = report["failure_location"]
-    assert location.startswith("run.py:")
-    assert location.removeprefix("run.py:").isdigit()
-    assert marker not in report_text
-    assert "traceback" not in report_text.casefold()
-    assert set(report) == {"status", "error_code", "failure_location"}
 
 
 @pytest.mark.parametrize(
@@ -3781,3 +3764,35 @@ def test_source_identity_sha256_binds_path_heading_node_id_and_content_hash():
     assert digest(path, ("Main section", "Other subsection"), node_id, content_hash) != baseline
     assert digest(path, headings, "node_" + "c" * 64, content_hash) != baseline
     assert digest(path, headings, node_id, "sha256:" + "d" * 64) != baseline
+
+
+
+def test_failure_report_exposes_only_fixed_stage_and_neutral_case_code() -> None:
+    set_pilot_diagnostic_context("w1_case", 7)
+    try:
+        report = format_failure_report(
+            PilotFailure(
+                "private source path, heading, query, node identifier and source text"
+            )
+        )
+        assert json.loads(report) == {
+            "status": "failed",
+            "error_code": "PILOT_VALIDATION_FAILED",
+            "stage": "w1_case",
+            "case": "case-07",
+        }
+        for private_value in (
+            "private source path",
+            "heading",
+            "query",
+            "node identifier",
+            "source text",
+        ):
+            assert private_value not in report
+    finally:
+        set_pilot_diagnostic_context("startup")
+
+
+def test_failure_report_rejects_unregistered_diagnostic_stage() -> None:
+    with pytest.raises(ValueError, match="unknown pilot diagnostic stage"):
+        set_pilot_diagnostic_context("private-source-path")
