@@ -655,7 +655,7 @@ def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatc
     monkeypatch.setattr(github_port, "_request", reject_unbudgeted_request)
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="network-backed lineage reader marker is invalid",
+        match="network-backed facet-assignment lineage requires an invocation",
     ):
         FacetAssignmentLineageIndex.from_root_descriptor(
             github_port,
@@ -839,7 +839,7 @@ def test_lineage_root_rejects_malformed_network_markers_before_root_node_reads()
     port.files = dict(root_port.files)
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="network-backed facet-assignment lineage requires an invocation",
+        match="network-backed lineage reader marker is invalid",
     ):
         FacetAssignmentLineageIndex.from_root_descriptor(
             port,
