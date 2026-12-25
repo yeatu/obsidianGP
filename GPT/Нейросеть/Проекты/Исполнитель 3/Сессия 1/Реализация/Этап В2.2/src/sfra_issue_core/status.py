@@ -42,7 +42,7 @@ _V3_DIAGNOSTICS = _DIAGNOSTICS | frozenset({"source_reader_error", "search_resul
 _ERROR_CODES = frozenset({
     "invalid_issue_record", "invalid_issue_number", "pull_request_not_allowed",
     "wrong_repository", "wrong_title_prefix", "author_not_allowed",
-    "invalid_body_type", "invalid_utf8", "body_too_large", "invalid_json_envelope",
+    "invalid_body_type", "invalid_payload", "invalid_utf8", "body_too_large", "invalid_json_envelope",
     "invalid_json", "invalid_envelope", "missing_fields", "extra_fields",
     "invalid_payload", "unsupported_protocol", "invalid_request_id",
     "unsupported_operation", "invalid_field", "request_body_changed",
