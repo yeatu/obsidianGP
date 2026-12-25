@@ -54,6 +54,8 @@ jobs:
               raise SystemExit("QUEUE_PROBE_GROUP_MUST_BE_RUN_SCOPED")
           if re.search(r"(?m)^\s+(contents|issues|actions):\s*write\s*$", text):
               raise SystemExit("QUEUE_PROBE_MUST_REMAIN_READ_ONLY")
+          if 'job.get("status") in {"queued", "pending"}' not in text:
+            raise SystemExit("QUEUE_PROBE_MUST_COUNT_PENDING_GITHUB_JOBS")
           print("W1_QUEUE_OVERFLOW_CONTRACT=VERIFIED")
           PY
 
@@ -143,7 +145,9 @@ jobs:
                   job.get("status") == "completed" and job.get("conclusion") == "cancelled"
                   for job in jobs
               )
-              queued = sum(job.get("status") == "queued" for job in jobs)
+              # The GitHub REST Jobs API reports concurrency-waiting jobs as "pending".
+              # Accept "queued" too for ordinary job-queue states.
+              queued = sum(job.get("status") in {"queued", "pending"} for job in jobs)
               running = sum(job.get("status") == "in_progress" for job in jobs)
               failed = sum(
                   job.get("status") == "completed"
