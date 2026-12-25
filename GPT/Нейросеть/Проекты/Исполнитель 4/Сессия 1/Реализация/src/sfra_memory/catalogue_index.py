@@ -146,6 +146,9 @@ class PersistentBPlusTree:
     ) -> None:
         if type(height_metadata_enabled) is not bool:
             raise ValueError("height_metadata_enabled must be a boolean")
+        if not _safe_isinstance(kind, str):
+            raise ValueError("kind must be 'ordered', 'membership' or 'mapping'")
+        kind = str.__str__(kind)
         if kind not in {"ordered", "membership", "mapping"}:
             raise ValueError("kind must be 'ordered', 'membership' or 'mapping'")
         if type(leaf_capacity) is not int or leaf_capacity < 2:
@@ -665,11 +668,16 @@ class PersistentBPlusTree:
         """Create a lazy mutation view over one immutable exact-commit root."""
         commit_sha = _normalize_commit_sha(commit_sha)
         tree = cls.__new__(cls)
+        if not _safe_isinstance(kind, str):
+            raise CatalogueIndexError("index kind is invalid")
+        kind = str.__str__(kind)
         if kind not in {"ordered", "membership", "mapping"}:
             raise CatalogueIndexError("index kind is invalid")
+        if not _safe_isinstance(node_path_prefix, str):
+            raise CatalogueIndexError("persisted index node path prefix is invalid")
+        node_path_prefix = str.__str__(node_path_prefix)
         if (
-            not _safe_isinstance(node_path_prefix, str)
-            or not node_path_prefix.startswith("memory/v1/")
+            not node_path_prefix.startswith("memory/v1/")
             or not node_path_prefix.endswith("/")
             or ".." in node_path_prefix.split("/")
         ):

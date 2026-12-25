@@ -861,6 +861,58 @@ def test_persisted_mapping_and_membership_point_lookups_use_selected_child_refs_
         ]
 
 
+def test_tree_kind_and_path_prefix_normalize_hostile_string_subclasses() -> None:
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __add__(self, _other):
+            raise AssertionError("caller-controlled concatenation must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled startswith must not run")
+
+        def endswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled endswith must not run")
+
+        def split(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled split must not run")
+
+    fresh = PersistentBPlusTree(HostileText("ordered"))
+    assert type(fresh.kind) is str
+    assert fresh.kind == "ordered"
+
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader()
+    commit_sha = "e" * 40
+    tree = PersistentBPlusTree.from_persisted_root(
+        HostileText("ordered"),
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha=commit_sha,
+        node_path_prefix=HostileText(INDEX_NODE_PATH_PREFIX),
+        node_path_sharded=False,
+    )
+
+    assert type(tree.kind) is str
+    assert tree.kind == "ordered"
+    assert type(tree._read_node_path_prefix) is str
+    assert tree._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
+    assert port.calls
+    assert all(type(path) is str for _sha, path in port.calls)
+    assert all(path.startswith(INDEX_NODE_PATH_PREFIX) for _sha, path in port.calls)
+
+
 def test_public_index_type_checks_do_not_read_hostile_instance_class() -> None:
     class HostileScalar:
         def __getattribute__(self, name):
