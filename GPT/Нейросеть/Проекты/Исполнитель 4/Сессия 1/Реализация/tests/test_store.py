@@ -1590,11 +1590,27 @@ def seed_v2_active_candidate_assignment_environment(port: FakeGitDataPort) -> st
     taxonomy revision is installed as fixture state rather than by producing
     proposal/activation events that would pre-populate the ledger.
     """
-    base_sha = seed_candidate_assignment_environment(port)
+    seed_candidate_assignment_environment(port)
     snapshot = port.snapshots[port.head]
     base_path = "memory/v1/taxonomy/core-v1.json"
-    base = json.loads(snapshot[base_path])
-    active = dict(base)
+    draft = candidate_assignment_taxonomy()
+    draft["status"] = "draft"
+    draft["review"] = None
+    base_raw = canonical_json_bytes(draft)
+    base_sha = content_digest(base_raw)
+    snapshot[base_path] = base_raw
+
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"] = {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "path": base_path,
+        "sha256": base_sha,
+        "status": "draft",
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    active = dict(draft)
     active.update({
         "version": 2,
         "status": "active",
