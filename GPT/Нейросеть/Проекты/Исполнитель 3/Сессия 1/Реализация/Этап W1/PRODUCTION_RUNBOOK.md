@@ -407,3 +407,13 @@ P0 is not complete when only synthetic checks pass, when the PR-event pilot is s
 
 
 Current pilot-runner note: PR #2070 supersedes the earlier line-only diagnostic from #2066 with a fixed allowlist of coarse failure stages and neutral `case-NN` identifiers. The failure envelope does not serialize exception or cause text, source paths, headings, queries, Node IDs or source text. PR #2070's exact-head harness passed; actual-source acceptance is tracked only by the manual run recorded in the current evidence table.
+
+## Synthetic W1 transport/read evidence — 25 December 2026
+
+The fixture-only GitHub Issue transport has now been exercised separately from the real-source read-only pilot:
+
+- **Search transport:** run [#51724492996](https://github.com/yeatu/obsidianGP/actions/runs/51724492996), synthetic Issue [#2113](https://github.com/yeatu/obsidianGP/issues/2113). The probe executed `search_vault`, checked B1/E1 provenance and read back its originating-Issue STARTED/COMPLETED response. It intentionally performed **zero `read_source` operations**.
+- **Read Source transport:** runs [#51724694640](https://github.com/yeatu/obsidianGP/actions/runs/51724694640) on synthetic Issue [#2115](https://github.com/yeatu/obsidianGP/issues/2115) and [#51724704147](https://github.com/yeatu/obsidianGP/actions/runs/51724704147) on synthetic Issue [#2116](https://github.com/yeatu/obsidianGP/issues/2116). The disposable fixture probe read one exact Node ID using the expected content hash, verified E1/source/document provenance and the returned fragment, and read back the originating-Issue response markers. The duplicate/replay path was also checked for idempotent completion without a duplicate response.
+- All of these were **synthetic fixture-only** runs: `production_data_accessed=false`; the production issue-worker job remained `SKIPPED`. No live `ГП/` read, production Issue operation, production worker activation or canary is implied.
+
+This evidence closes the **synthetic transport and fixture Read Source** checks only. It does **not** close production-worker Read Source against a live authenticated Issue, fresh-workspace restart/rebuild recovery, or production response readback. Those gates remain open together with the unverified production variable and effective Actions retention (both authorized GET attempts returned HTTP 403), independent external `APPROVED` security review, monitoring owner, bounded canary outcomes and verified rollback.
