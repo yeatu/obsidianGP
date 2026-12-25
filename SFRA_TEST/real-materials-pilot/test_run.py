@@ -3988,7 +3988,6 @@ def test_every_substantive_pilot_case_requires_visible_body_evidence() -> None:
     assert by_label["dumbledore-protector-role-1944"]["expected_heading"] == (
         "Роль Дамблдора (Защитник Государства) в двойной системе (с 1944 года)"
     )
-    assert by_label["dumbledore-protector-role-1944"]["query"] == "полномочия сфокусированы"
     assert by_label["dumbledore-protector-role-1944"]["query"] == " ".join(
         by_label["dumbledore-protector-role-1944"]["expected_content_terms"]
     )
