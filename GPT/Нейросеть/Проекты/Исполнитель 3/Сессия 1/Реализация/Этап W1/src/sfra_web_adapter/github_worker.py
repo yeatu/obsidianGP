@@ -258,6 +258,54 @@ def handle_github_issue_opened_event(
                 source_commit_sha=source_commit_sha,
             )
 
+
+    # Validate the complete request contract before building an E1/E3 source
+    # snapshot. Invalid JSON, unsupported operations and malformed payloads
+    # must terminate against the originating Issue without indexing the Vault.
+    try:
+        parsed_request = IssueRequestParser().parse(current_issue)
+        # This production composition intentionally binds the existing V1
+        # SnapshotRef. The V2 envelope requires a CloudQueryHandle and must not
+        # pay for source indexing before being rejected.
+        if parsed_request.snapshot_schema_version is not None:
+            raise IssueRequestError(
+                "unsupported_protocol",
+                "The W1 production adapter accepts sfra.issue.v1 only",
+                request_body_sha256="sha256:" + prepared.request.body_sha256,
+            )
+    except IssueRequestError as exc:
+        status = TransportStatusV2(
+            status_schema_version=2,
+            issue_number=prepared.request.issue_number,
+            request_id=None,
+            operation=None,
+            transport_status="REJECTED",
+            request_body_sha256="sha256:" + prepared.request.body_sha256,
+            worker_commit_sha=worker_commit_sha,
+            error_code=exc.code,
+            result=None,
+        )
+
+        class _PreflightRequestRejectionWorker:
+            def run(self, issue_number, *, snapshot, worker_commit_sha):
+                return status
+
+        outcome = handle_opened_event(
+            payload,
+            event_name=event_name,
+            action=action,
+            comments=client,
+            worker=_PreflightRequestRejectionWorker(),
+            snapshot=None,
+            worker_commit_sha=worker_commit_sha,
+            prepared=prepared,
+        )
+        return GitHubW1Execution(
+            outcome=outcome,
+            snapshot_id=None,
+            source_commit_sha=source_commit_sha,
+        )
+
     composition = build_ephemeral_w1_composition(
         vault_git_root=vault_git_root,
         vault_root=vault_root,

@@ -34,6 +34,32 @@ APPROVED_EVIDENCE_BY_NODE = {
     },
 }
 
+# Exact IssueRequestParser errors that are allowed to terminate before source
+# snapshot construction. Keep this explicit: arbitrary worker error codes are
+# not preflight rejections, even when the status carries no result.
+_PREFLIGHT_REJECTION_CODES = frozenset({
+    "request_body_changed",
+    "invalid_issue_record",
+    "invalid_issue_number",
+    "pull_request_not_allowed",
+    "wrong_repository",
+    "wrong_title_prefix",
+    "author_not_allowed",
+    "invalid_body_type",
+    "invalid_utf8",
+    "body_too_large",
+    "invalid_json_envelope",
+    "invalid_json",
+    "invalid_envelope",
+    "missing_fields",
+    "extra_fields",
+    "invalid_payload",
+    "unsupported_protocol",
+    "invalid_request_id",
+    "unsupported_operation",
+    "invalid_field",
+})
+
 class CommentPort(Protocol):
     def list_comments(self, issue_number: int) -> list[dict[str, object]]: ...
     def create_comment(self, issue_number: int, body: str) -> None: ...
@@ -128,12 +154,9 @@ def _bind_status_to_event(
         status["request_body_sha256"] == "sha256:" + request.body_sha256
     )
     preflight_rejection = (
-        status["transport_status"] == "REJECTED"
-        and status["error_code"] in {
-            "request_body_changed",
-            "invalid_issue_record",
-            "wrong_title_prefix",
-        }
+        status["status_schema_version"] == 2
+        and status["transport_status"] == "REJECTED"
+        and status["error_code"] in _PREFLIGHT_REJECTION_CODES
     )
     if preflight_rejection and any(
         status[field] is not None
