@@ -915,6 +915,49 @@ def test_e1_snapshot_bounds_the_trusted_verifier_result_before_comparison(tmp_pa
     assert len(verifier_calls) == 1
 
 
+def test_e1_snapshot_rejects_verifier_json_type_coercion(tmp_path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    database = b"synthetic-database"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "synthetic",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    (state / "manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True),
+        encoding="utf-8",
+    )
+    (state / "structure.sqlite3").write_bytes(database)
+    verifier_calls = []
+
+    def coercing_verifier(root):
+        verifier_calls.append(root)
+        verified = json.loads(
+            (root / "state" / "manifest.json").read_text(encoding="utf-8")
+        )
+        # Python considers True == 1, but JSON boolean and integer are distinct.
+        verified["format_version"] = True
+        return verified
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 verifier result differs from the published manifest",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-verifier-type-coercion",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=coercing_verifier,
+        )
+
+    assert len(verifier_calls) == 1
+
+
 def test_e1_snapshot_rejects_oversized_manifest_before_verifier_or_full_read(tmp_path):
     import sfra_memory.capture as capture_module
 
