@@ -1420,7 +1420,7 @@ def build_e1_index_snapshot_request(
             )
         except (MemoryWriteRequestError, CaptureError):
             raise CaptureError(
-                "E1 manifest is not valid unique-key bounded UTF-8 JSON"
+                "E1 manifest is not valid unique-key UTF-8 JSON or exceeds bounds"
             ) from None
 
         # Reject malformed manifest metadata before opening the database or
