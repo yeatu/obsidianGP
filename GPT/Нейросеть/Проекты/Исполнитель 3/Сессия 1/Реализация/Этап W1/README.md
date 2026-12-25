@@ -21,6 +21,19 @@ The owner has approved the following operating decisions (recorded in [Issue #14
 
 No manual 10-requests/day cap was set for the initial monitored pilot. Expected steady-state daily demand and peak arrival rate remain unquantified; this is not a guarantee of unlimited throughput. GitHub cancels/rejects runs added after the 100-pending limit of a concurrency group is full. The two deterministic worker-slot groups remain the active indexing cap. If a run is canceled before W1 admission/marker creation, preserve the original Issue and its history, then open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged request intent. Do not edit or delete the original Issue or markers. The behavior and limit are documented by [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits).
 
+## Current release override — 25 December 2026
+
+This snapshot supersedes older readiness claims below. The first usable SFRA Web workflow remains P0; V1 remains authoritative; V3 Memory/migration is P1; Gateway is outside release scope.
+
+- Canonical P0 SearchVault → B1 → W1 integration [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is merged at `d873128e82a3b33f5103f3e690331d4314d49d75`.
+- The later exact live-Issue title-binding correction [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) is merged at `4791f777079398977cb3de5b0fa7d730148d5536`. It checks the current Issue title against the authenticated `issues.opened` title at pre-index, pre-Core and Core-consumed reads.
+- Current `main` at this checkpoint is `6247d4939c36c92cc857a096a75187bb2a3f72d8`. The read-only pilot source anchor `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is reachable from it; the `ГП/` tree SHA is unchanged at `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
+- PR #2049 exact-head W1 synthetic round-trip [#51690515078](https://github.com/yeatu/obsidianGP/actions/runs/51690515078) passed its synthetic test job; the live synthetic Issue job was SKIPPED. W1 fixture [#51690515088](https://github.com/yeatu/obsidianGP/actions/runs/51690515088) passed. Pilot wrapper [#51690515114](https://github.com/yeatu/obsidianGP/actions/runs/51690515114) passed `harness-tests`, but its actual `real-materials-pilot` job was SKIPPED. None is a real-source pilot.
+- No push workflow run or combined status is attached to current `main` at `6247d493...`; exact post-merge validation for #2049 remains pending. Do not transfer PR-head checks to the merge SHA.
+- The manual read-only pilot remains unrun. Launch [the GitHub Actions workflow](https://github.com/yeatu/obsidianGP/actions/workflows/sfra-w1-real-materials-pilot.yml) from `main` with `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`. The workflow pins its code checkout to `github.sha` from the dispatching `main` commit and uses `contents: read` for the separate `/ГП/` checkout.
+- Current `SFRA_W1_PRODUCTION_ENABLED` value and effective Actions retention remain unverified. An independent APPROVED security review, fresh-workspace recovery, live response readback, monitoring ownership, three canary outcomes and rollback evidence are also outstanding.
+
+**Disposition: implementation merged; P0 release acceptance pending.** Do not activate the production worker, create a live request or claim release completion until the gates in [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035) and [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) have exact evidence.
 ## Historical readiness snapshot — 2026-12-20
 
 - Historical read-only full-corpus pilot [#48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891) passed on harness SHA `f6e4ffab1b04b5b7d821318cc97ad0e9aeae6a85` and source SHA `a0f68907e7adc0515041971326fd3fa66a33fcd3`: 66 Markdown files, 9,080 structural nodes, 21 passages, no unresolved Node ID collisions and identical independent identity inventories. This is historical evidence, not acceptance of current main/source.
@@ -357,7 +370,7 @@ only fixed success/failure codes and aggregate counts, never source text.
 
 The workflow's pull-request job runs the E1, E2, B1, E3, V2.2 and W1 synthetic
 test suites. The Issue job runs only for the exact owner/title/event guard.
-The generic production worker also receives `issues.opened` events independently of this synthetic probe workflow. The original `[SFRA]` prefix guard on `main` could also match the reserved synthetic title. The explicit negative `[SFRA] [SYNTHETIC-TEST]` title guard in workflow admission and the application parser is carried by canonical P0 candidate [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041), including final live Issue number/title/body re-reads. Exact-head W1 fixture and synthetic round-trip checks pass on the candidate SHA, but this protection is not yet on `main`; keep the production worker dormant until #2041 is merged after independent review and the remaining release gates pass.
+The generic production worker also receives `issues.opened` events independently of this synthetic probe workflow. The synthetic-title exclusion and final live Issue identity checks are integrated by merged [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041); the later exact opened-event title binding is integrated by merged [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049). The worker remains guarded by `SFRA_W1_PRODUCTION_ENABLED`; do not activate it until the source, review, settings, recovery, monitoring, canary and rollback gates in [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035) pass.
 
 This lane proves a connected GitHub Issue → Actions → strict W1 request
 validation → real E1/E2/E3/B1/V2.2 services over disposable synthetic data →
