@@ -395,7 +395,9 @@ class GitHubGitDataPort:
 
     @staticmethod
     def _validate_memory_path(path: str) -> str:
-        if not isinstance(path, str) or not path.startswith(MEMORY_ROOT):
+        if type(path) is not str:
+            raise ValueError("writes are restricted to memory/v1/**")
+        if not path.startswith(MEMORY_ROOT):
             raise ValueError("writes are restricted to memory/v1/**")
         if len(path) > MAX_MEMORY_PATH_LENGTH:
             raise ValueError("memory path exceeds the configured path length limit")
@@ -699,9 +701,10 @@ class GitHubGitDataPort:
         was read while walking this pinned commit. Call read_blob_entry(entry)
         to fetch and verify the blob without resolving the path again.
         """
+        if type(prefix) is not str:
+            raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
         if (
-            not isinstance(prefix, str)
-            or not prefix.startswith(MEMORY_ROOT)
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or prefix.endswith("//")
             or "\\" in prefix
@@ -709,7 +712,7 @@ class GitHubGitDataPort:
             or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
         ):
             raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
-        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+        if type(commit_sha) is not str or not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
 
         normalized_prefix = prefix.rstrip("/")
