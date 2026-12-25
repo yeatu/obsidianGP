@@ -1413,9 +1413,14 @@ def build_e1_index_snapshot_request(
         )
         try:
             manifest = _parse_json_object(manifest_bytes, "E1 manifest")
-        except MemoryWriteRequestError:
+            manifest, expected_manifest_bytes = _bounded_json_snapshot(
+                manifest,
+                label="E1 manifest",
+                maximum_bytes=MAX_REQUEST_BYTES,
+            )
+        except (MemoryWriteRequestError, CaptureError):
             raise CaptureError(
-                "E1 manifest is not valid unique-key UTF-8 JSON"
+                "E1 manifest is not valid unique-key bounded UTF-8 JSON"
             ) from None
 
         # Reject malformed manifest metadata before opening the database or
@@ -1521,7 +1526,7 @@ def build_e1_index_snapshot_request(
             ) from None
         try:
             verified = verify_state(verifier_root)
-            verified_snapshot, _verified_bytes = _bounded_json_snapshot(
+            verified_snapshot, verified_bytes = _bounded_json_snapshot(
                 verified,
                 label="E1 verifier result",
                 maximum_bytes=MAX_REQUEST_BYTES,
@@ -1557,7 +1562,10 @@ def build_e1_index_snapshot_request(
                 "E1 verifier changed the detached pinned manifest/database snapshot"
             )
 
-    if type(verified_snapshot) is not dict or verified_snapshot != manifest:
+    # Compare canonical bytes, not Python container equality: bool/int and
+    # int/float values compare equal in Python even though they are distinct
+    # JSON values at this trust boundary.
+    if type(verified_snapshot) is not dict or verified_bytes != expected_manifest_bytes:
         raise CaptureError("E1 verifier result differs from the published manifest")
     snapshot_id = binding.get("snapshot_id")
     if snapshot_id not in (None, database_digest):
