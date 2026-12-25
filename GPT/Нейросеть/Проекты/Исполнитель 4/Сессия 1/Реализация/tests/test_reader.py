@@ -498,6 +498,36 @@ def _facet_reader_port():
     return Port()
 
 
+def test_reader_rejects_overlong_taxonomy_path_before_exact_read():
+    from sfra_memory.github_gitdata import MAX_MEMORY_PATH_LENGTH
+
+    class RecordingPort:
+        def __init__(self):
+            self.reads = 0
+
+        def read_file(self, commit_sha, path):
+            self.reads += 1
+            return None
+
+    port = RecordingPort()
+    reader = MemoryReader(port)
+    path = "memory/v1/taxonomy/" + ("xy/" * 300_000) + "xy"
+    catalogue = {
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "path": path,
+            "sha256": None,
+        }
+    }
+
+    with pytest.raises(MemoryReadError, match="taxonomy identity or path is invalid"):
+        reader._load_current_taxonomy(HEAD, catalogue)
+
+    assert len(path) > MAX_MEMORY_PATH_LENGTH
+    assert port.reads == 0
+
+
 def test_knowledge_facet_query_defaults_to_confirmed_and_pins_taxonomy():
     reader = MemoryReader(_facet_reader_port())
     result = reader.query_knowledge_records(
