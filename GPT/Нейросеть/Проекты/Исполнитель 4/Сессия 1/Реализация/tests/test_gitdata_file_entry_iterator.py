@@ -266,6 +266,8 @@ def test_gitdata_paths_reject_str_subclasses_before_caller_hooks():
             COMMIT_SHA,
             HostileString("memory/v1/objects/"),
         ))
+    with pytest.raises(ValueError, match="safe memory/v1 prefix"):
+        port.list_paths(COMMIT_SHA, HostileString("memory/v1/objects/"))
 
 
 def test_gitdata_path_validator_enforces_the_shared_4096_character_limit():
@@ -275,6 +277,29 @@ def test_gitdata_path_validator_enforces_the_shared_4096_character_limit():
 
     with pytest.raises(ValueError, match="path length limit"):
         GitHubGitDataPort._validate_memory_path(accepted + "x")
+
+
+def test_list_paths_rejects_overlong_prefix_before_tree_api_calls():
+    port = object.__new__(GitHubGitDataPort)
+    prefix = "memory/v1/" + ("x" * (MAX_MEMORY_PATH_LENGTH + 1))
+
+    with pytest.raises(ValueError, match="path listing prefix exceeds the configured path length limit"):
+        port.list_paths(COMMIT_SHA, prefix)
+
+
+def test_list_paths_rejects_overlong_tree_path_before_prefix_match(monkeypatch):
+    port = object.__new__(GitHubGitDataPort)
+    path = "memory/v1/objects/" + ("x" * MAX_MEMORY_PATH_LENGTH)
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _commit_sha: {
+            path: {"type": "blob", "mode": "100644"}
+        },
+    )
+
+    with pytest.raises(GitDataError, match="tree path exceeds the configured path length limit"):
+        port.list_paths(COMMIT_SHA)
 
 
 def test_file_entry_iterator_rejects_overlong_prefix_before_api_calls():
