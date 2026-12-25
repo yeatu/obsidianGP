@@ -238,6 +238,13 @@ def test_production_entrypoint_completes_fixture_issue_with_in_memory_github_por
             '{"protocol_version":"sfra.issue.v1","request_id":"6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14","operation":"search_vault","payload":null}',
             "invalid_payload",
         ),
+        (
+            '{"protocol_version":"sfra.issue.v2","snapshot_schema_version":2,'
+            '"snapshot_id":"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",'
+            '"request_id":"6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14",'
+            '"operation":"search_vault","payload":{"query":"synthetic"}}',
+            "unsupported_protocol",
+        ),
     ],
 )
 def test_invalid_request_is_rejected_before_source_snapshot_build(
