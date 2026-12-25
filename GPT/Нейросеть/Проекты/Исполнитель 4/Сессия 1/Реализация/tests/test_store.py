@@ -1583,32 +1583,21 @@ def seed_auditable_candidate_assignment_environment(port: FakeGitDataPort) -> st
 
 
 def seed_v2_active_candidate_assignment_environment(port: FakeGitDataPort) -> str:
-    """Seed an active v2 taxonomy without consuming V2 EventLedger sequences.
-
-    These tests exercise V2 assignment append/bootstrap, so the immutable
-    catalogue begins with generation zero and an empty legacy EventHead. The
-    taxonomy revision is installed as fixture state rather than by producing
-    proposal/activation events that would pre-populate the ledger.
-    """
+    """Seed active v2 fixture state while retaining the canonical v1 draft."""
     seed_candidate_assignment_environment(port)
     snapshot = port.snapshots[port.head]
     base_path = "memory/v1/taxonomy/core-v1.json"
-    draft = candidate_assignment_taxonomy()
-    draft["status"] = "draft"
-    draft["review"] = None
-    base_raw = canonical_json_bytes(draft)
-    base_sha = content_digest(base_raw)
-    snapshot[base_path] = base_raw
-
-    catalogue = json.loads(snapshot[CATALOGUE])
-    catalogue["taxonomy"] = {
-        "taxonomy_id": "sfra.core",
+    base = json.loads(snapshot[base_path])
+    draft = dict(base)
+    draft.update({
         "version": 1,
-        "path": base_path,
-        "sha256": base_sha,
         "status": "draft",
-    }
-    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+        "review": None,
+        "parent_taxonomy": None,
+    })
+    draft_raw = canonical_json_bytes(draft)
+    base_sha = content_digest(draft_raw)
+    snapshot[base_path] = draft_raw
 
     active = dict(draft)
     active.update({
