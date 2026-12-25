@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 2
     permissions: {}
     steps:
-      - name: Read only the authorized W1 production gate
+      - name: Post-attempt readback of the single authorized W1 gate
         shell: bash
         env:
           SFRA_W1_PRODUCTION_ENABLED: ${{ vars.SFRA_W1_PRODUCTION_ENABLED }}
