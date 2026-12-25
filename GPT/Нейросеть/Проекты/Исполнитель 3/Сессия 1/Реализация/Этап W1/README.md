@@ -21,6 +21,18 @@ The owner has approved the following operating decisions (recorded in [Issue #14
 
 No manual 10-requests/day cap was set for the initial monitored pilot. Expected steady-state daily demand and peak arrival rate remain unquantified; this is not a guarantee of unlimited throughput. GitHub cancels/rejects runs added after the 100-pending limit of a concurrency group is full. The two deterministic worker-slot groups remain the active indexing cap. If a run is canceled before W1 admission/marker creation, preserve the original Issue and its history, then open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged request intent. Do not edit or delete the original Issue or markers. The behavior and limit are documented by [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits).
 
+## Current P0 release state — 2026-12-25
+
+The canonical SearchVault → B1 → W1 implementation is merged in [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041). The subsequent live-Issue identity correction is merged in [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049), runtime merge commit `4791f777079398977cb3de5b0fa7d730148d5536` (exact PR HEAD `45e0459c641ba79e948b260fa42f235ccc228f32`). Current documentation-only `main` is `6247d4939c36c92cc857a096a75187bb2a3f72d8`.
+
+PR #2049 exact-head W1 fixture tests passed [#51690515088](https://github.com/yeatu/obsidianGP/actions/runs/51690515088); W1 synthetic regression tests passed [#51690515078](https://github.com/yeatu/obsidianGP/actions/runs/51690515078), with its live synthetic job skipped by PR policy. The pilot wrapper [#51690515114](https://github.com/yeatu/obsidianGP/actions/runs/51690515114) passed `harness-tests`, while the actual `real-materials-pilot` job was **SKIPPED**. No post-merge push check is recorded for #2049's merge SHA. These are not current-main real-source acceptance.
+
+The immutable source commit for the next pilot is `0905644488c4a8b92e2273e4479ec5a0c183f4c9`; it is reachable from current main, and the `ГП/` subtree SHA remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. Run the [manual read-only pilot](https://github.com/yeatu/obsidianGP/actions/workflows/sfra-w1-real-materials-pilot.yml) from branch `main` with `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`. The workflow pins its code SHA automatically and grants the source job `contents: read` only. Require the actual `real-materials-pilot` job to succeed and both independent full-corpus identity inventories to match. A PR harness pass is not source acceptance.
+
+**Live Issue title binding:** the current title must remain exactly equal to the title in the authenticated `issues.opened` event. The worker checks this at preflight, immediately before Core execution and at the final Issue read consumed by Core. Do not rename a request Issue after opening it; a mismatch is rejected.
+
+P0 remains blocked on the manual source pilot, authorized settings/retention evidence, independent security review, recovery/response-readback/monitoring rehearsal, three-outcome monitored canary, rollback and release marker. No production activation is implied by code merge. See [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035), [pilot acceptance #1610](https://github.com/yeatu/obsidianGP/issues/1610) and [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md).
+
 ## Historical readiness snapshot — 2026-12-20
 
 - Historical read-only full-corpus pilot [#48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891) passed on harness SHA `f6e4ffab1b04b5b7d821318cc97ad0e9aeae6a85` and source SHA `a0f68907e7adc0515041971326fd3fa66a33fcd3`: 66 Markdown files, 9,080 structural nodes, 21 passages, no unresolved Node ID collisions and identical independent identity inventories. This is historical evidence, not acceptance of current main/source.
@@ -38,7 +50,7 @@ The approved scope remains: `issues.opened` only; owner-authored `[SFRA]` Issues
 
 ## Submit a supported SearchVault request
 
-Create a new Issue in `yeatu/obsidianGP` with a title beginning `[SFRA]`, for example:
+Create a new Issue in `yeatu/obsidianGP` with a title beginning `[SFRA]`, for example. Keep that title unchanged after opening: every guarded live read requires exact equality with the authenticated `issues.opened` event title; a rename is rejected:
 
 ```text
 [SFRA] Поиск актуальных задач и статусов
@@ -58,7 +70,7 @@ Paste this JSON as the complete Issue body. Generate a **new UUIDv4** for every 
 }
 ```
 
-Do not add fields to the envelope or payload, edit the Issue after opening it, or reuse a request ID. The worker re-reads the originating Issue and checks its body against the first-seen digest before it calls the application.
+Do not add fields to the envelope or payload, edit the Issue body or title after opening it, or reuse a request ID. The worker re-reads the originating Issue, checks the body against the first-seen digest, and requires the live title to remain byte-for-byte equal to the opened-event title before it calls the application.
 A `read_source` follow-up can read a result more deeply. Open another new `[SFRA]` Issue and use a fresh UUID v4. Copy `node_id` and `content_hash` from the **same item** in the earlier `SFRA source content v1` response; replace both placeholders below before submission:
 
 ```json
@@ -108,7 +120,7 @@ Workflow separation and current activation state:
 - `.github/workflows/sfra-w1-issue-worker.yml` is the dedicated production-worker definition. It listens only for `issues.opened`, grants `contents: read` and `issues: write` only to its guarded worker job, serializes by Issue number with `cancel-in-progress: false` and `queue: max` (up to 100 pending runs per Issue group), and applies a second two-slot job-level queue to cap active indexing workers at two.
 - `.github/workflows/sfra-w1-real-materials-pilot.yml` is a separate read-only path: its manual dispatch is restricted to `main`, requires a full `source_sha` and `confirm_read_only=true`, runs with `contents: read` only, and sparse-checks out the canonical `ГП/` source at the supplied SHA. It is not the production Issue worker.
 - Both the admission and worker jobs require `vars.SFRA_W1_PRODUCTION_ENABLED == '1'`. The worker job then sets the entrypoint's existing `SFRA_GITHUB_WORKER_ENABLED=1` kill-switch. This YAML describes the guard, not the current repository-variable value; that value remains unverified.
-- The Python event parser remains authoritative: exact repository, author/sender `yeatu`, `[SFRA]` title prefix, non-PR Issue, and a maximum 32 KiB UTF-8 request body. The worker uses the event's exact `GITHUB_SHA` for both code and source and indexes only the `ГП/` subtree.
+- The Python event parser remains authoritative: exact repository, author/sender `yeatu`, `[SFRA]` title prefix, non-PR Issue, and a maximum 32 KiB UTF-8 request body. At every guarded live read, the worker also requires the exact current Issue title to equal the title from the authenticated opened event; a different but still valid `[SFRA]` title is rejected. The worker uses the event's exact `GITHUB_SHA` for both code and source and indexes only the `ГП/` subtree.
 - The REST client reads the triggering Issue and its bounded comment ledger, then creates comments on that same Issue only. Checkout uses `persist-credentials: false`; no PAT, OIDC, provider, source artifact, external persistence or source-bearing log is used.
 
 The workflow definition alone does not establish whether the production worker is currently admitted: the repository variable is read at runtime. Historical evidence says it was set to 1 on 2026-12-09, but its current value has not been verified from repository Settings. Treat the current activation state as **UNVERIFIED** until an authorized settings read or exact workflow admission evidence confirms it.
