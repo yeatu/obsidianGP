@@ -237,7 +237,7 @@
     },
     "taskMarkerArray": {
       "type": "array",
-      "maxItems": 10,
+      "maxItems": 9,
       "uniqueItems": true,
       "items": {
         "$ref": "#/$defs/taskMarker"
