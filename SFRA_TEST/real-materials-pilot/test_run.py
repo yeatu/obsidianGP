@@ -1097,7 +1097,33 @@ def test_failure_report_never_serializes_exception_or_cause_details(
     assert json.loads(report) == {
         "status": "failed",
         "error_code": expected_code,
+        "phase": "startup",
     }
+
+
+def test_failure_report_includes_only_fixed_phase_and_case_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    namespace = format_failure_report.__globals__
+    monkeypatch.setitem(namespace, "_PILOT_FAILURE_PHASE", "w1_search_validation")
+    monkeypatch.setitem(namespace, "_PILOT_FAILURE_CASE_INDEX", 7)
+    source_marker = "SOURCE_SECRET_MARKER_DO_NOT_LOG"
+    cause_marker = "SOURCE_CAUSE_MARKER_DO_NOT_LOG"
+
+    error = PilotFailure(source_marker)
+    error.__cause__ = RuntimeError(cause_marker)
+    report = format_failure_report(error)
+
+    assert json.loads(report) == {
+        "status": "failed",
+        "error_code": "PILOT_VALIDATION_FAILED",
+        "phase": "w1_search_validation",
+        "case_index": 7,
+    }
+    assert source_marker not in report
+    assert cause_marker not in report
+    assert "Хогвартс" not in report
+    assert "node_" not in report
 
 
 
