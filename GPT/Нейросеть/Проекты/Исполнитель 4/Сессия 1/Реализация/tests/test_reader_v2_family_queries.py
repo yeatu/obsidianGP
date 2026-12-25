@@ -184,7 +184,7 @@ def _interaction(sequence: int) -> dict:
         "format": "sfra.interaction-record.v1",
         "schema_version": 1,
         "session_id": "synthetic-session",
-        "sequence": sequence,
+        "sequence": sequence + 1,
         "capture_mode": "structured",
         "created_at": _created_at(sequence),
         "participants": [{"participant_id": "user", "role": "user"}],
@@ -700,7 +700,7 @@ def test_candidate_v2_session_restore_and_recent_context_use_bounded_family_page
     assert restored["memory_commit_sha"] == COMMIT
     assert restored["session_id"] == "synthetic-session"
     assert len(restored["records"]) == 130
-    assert [item["sequence"] for item in restored["records"]] == list(range(130))
+    assert [item["sequence"] for item in restored["records"]] == list(range(1, 131))
     assert all(item["entries"] == [] for item in restored["records"])
     interaction_pages = [
         cursor for family, cursor in page_calls
@@ -717,7 +717,7 @@ def test_candidate_v2_session_restore_and_recent_context_use_bounded_family_page
         commit_sha=COMMIT,
     )
     assert recent["memory_commit_sha"] == COMMIT
-    assert [item["sequence"] for item in recent["sessions"]] == list(range(123, 130))
+    assert [item["sequence"] for item in recent["sessions"]] == list(range(124, 131))
     assert all(item["entries"] == [] for item in recent["sessions"])
     interaction_pages = [
         cursor for family, cursor in page_calls
@@ -2169,7 +2169,7 @@ def test_candidate_v2_recent_context_selects_global_newest_across_sessions():
 
     # The bounded window is global by creation time, not the lexical tail of
     # session IDs; output remains chronological within that selected window.
-    assert [item["sequence"] for item in recent["sessions"]] == [2, 1]
+    assert [item["sequence"] for item in recent["sessions"]] == [3, 2]
     assert [item["session_id"] for item in recent["sessions"]] == [
         "b-middle-session",
         "a-newest-session",
@@ -2200,11 +2200,12 @@ def test_candidate_v2_recent_context_normalizes_offsets_and_breaks_timestamp_tie
             f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
         ]
         record = json.loads(raw)
-        session_id, created_at = timestamps[record["sequence"]]
+        sequence_index = record["sequence"] - 1
+        session_id, created_at = timestamps[sequence_index]
         record["session_id"] = session_id
         record["created_at"] = created_at
         record["interaction_id"] = logical_record_id(record, "interaction_id")
-        updated_digests[record["sequence"]] = _replace_v2_family_object(
+        updated_digests[sequence_index] = _replace_v2_family_object(
             port,
             "interaction_records",
             digest,
@@ -2220,7 +2221,7 @@ def test_candidate_v2_recent_context_normalizes_offsets_and_breaks_timestamp_tie
 
     # 23:00 at +14:00 is 09:00Z, so it must not outrank 10:00Z.
     # A lexicographic sort of the original timestamp strings gets this wrong.
-    assert [item["sequence"] for item in latest["sessions"]] == [2, 3]
+    assert [item["sequence"] for item in latest["sessions"]] == [3, 4]
 
     full_window = MemoryReader(port).build_recent_context(
         limit=4,
@@ -2231,11 +2232,11 @@ def test_candidate_v2_recent_context_normalizes_offsets_and_breaks_timestamp_tie
     # 23:00 at +14:00 and 09:00Z are the same instant. Retain both,
     # and order that tie by immutable object SHA before later timestamps.
     tied_sequences = sorted((0, 1), key=lambda sequence: updated_digests[sequence])
-    expected_sequences = tied_sequences + [2, 3]
+    expected_sequences = [sequence + 1 for sequence in tied_sequences + [2, 3]]
     assert [item["sequence"] for item in full_window["sessions"]] == expected_sequences
     assert [
         item["interaction_ref"] for item in full_window["sessions"]
-    ] == [updated_digests[sequence] for sequence in expected_sequences]
+    ] == [updated_digests[sequence - 1] for sequence in expected_sequences]
 
 
 def test_candidate_v3_chunked_interaction_restores_session_and_compact_context(monkeypatch) -> None:
