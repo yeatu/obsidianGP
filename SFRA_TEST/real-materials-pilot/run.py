@@ -3088,11 +3088,20 @@ def build_pilot_case_specs():
     """Return bounded real-source cases with explicit visible-content evidence."""
     return (
         {
-            "label": "government-reform-1944",
-            "query": "роль Короны в двойной системе полномочия королевства магическая реформа 1944",
+            "label": "crown-role-1944",
+            "query": "роль Короны полномочия помилования королевская санкция законопроектов",
             "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
             "expected_heading": "Роль Короны в двойной системе (с 1944 года)",
-            "expected_content_terms": ["корон", "полномоч"],
+            "expected_content_terms": ["полномоч", "помилован"],
+            "search_budget_tokens": 3000,
+        },
+        {
+            "label": "dumbledore-protector-role-1944",
+            "query": "Дамблдор Защитник Государства контроль внешней политики кризисные угрозы",
+            "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
+            "expected_heading": "Роль Дамблдора (Защитник Государства) в двойной системе (с 1944 года)",
+            "expected_content_terms": ["контроль", "внешней"],
+            "search_budget_tokens": 3000,
         },
         {
             "label": "hogwarts-profile-and-faculties",
