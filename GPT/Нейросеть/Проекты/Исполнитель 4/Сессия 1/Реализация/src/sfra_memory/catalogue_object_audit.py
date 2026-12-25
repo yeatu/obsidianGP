@@ -353,6 +353,10 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError(
             "catalogue object audit total-item preflight must be callable"
         )
+    if consume_inventory_item is not None and not callable(consume_inventory_item):
+        raise CatalogueObjectAuditError(
+            "catalogue object inventory item consumer must be callable"
+        )
     if consume_inventory_item is not None and not callable(preflight_total_items):
         raise CatalogueObjectAuditError(
             "budgeted catalogue object audit requires a full-inventory capacity preflight"
@@ -491,7 +495,10 @@ def audit_catalogue_object_files(
                     for family in CATALOGUE_FAMILIES:
                         pair = pairs[family]
                         expected_sequence = 0
-                        for sequence, digest in pair.ordered.iter_items():
+                        for sequence, digest in pair.ordered.iter_items(
+                            clear_cache_after_node=True,
+                            require_uniform_depth=True,
+                        ):
                             if (
                                 type(sequence) is not int
                                 or sequence != expected_sequence
@@ -500,10 +507,6 @@ def audit_catalogue_object_files(
                             ):
                                 raise CatalogueObjectAuditError(
                                     f"candidate v2 {family} ordered index is not a contiguous digest stream"
-                                )
-                            if pair.membership.get(digest) != digest:
-                                raise CatalogueObjectAuditError(
-                                    f"candidate v2 {family} ordered entry is absent from its membership root"
                                 )
                             try:
                                 connection.execute(
@@ -521,6 +524,41 @@ def audit_catalogue_object_files(
                         if expected_sequence != family_counts[family]:
                             raise CatalogueObjectAuditError(
                                 f"candidate v2 {family} ordered index count disagrees with its root"
+                            )
+
+                        # Stream the complete membership tree as well. Point lookups
+                        # prove individual key presence but do not prove the B+ shape
+                        # invariant across untouched siblings of a legacy v2 root.
+                        # The temporary SQLite index keeps this reconciliation
+                        # bounded without materializing either digest set in memory.
+                        expected_membership_count = 0
+                        for digest, member_value in pair.membership.iter_items(
+                            clear_cache_after_node=True,
+                            require_uniform_depth=True,
+                        ):
+                            if (
+                                not isinstance(digest, str)
+                                or not SHA256_REF_RE.fullmatch(digest)
+                                or member_value != digest
+                            ):
+                                raise CatalogueObjectAuditError(
+                                    f"candidate v2 {family} membership index contains a malformed digest"
+                                )
+                            indexed_row = connection.execute(
+                                "SELECT family FROM indexed_objects WHERE digest = ?",
+                                (digest,),
+                            ).fetchone()
+                            if indexed_row is None or indexed_row[0] != family:
+                                raise CatalogueObjectAuditError(
+                                    f"candidate v2 {family} membership entry is absent from its ordered root"
+                                )
+                            expected_membership_count += 1
+                            if expected_membership_count % page_size == 0:
+                                connection.commit()
+                                _clear_pair_caches(pairs)
+                        if expected_membership_count != family_counts[family]:
+                            raise CatalogueObjectAuditError(
+                                f"candidate v2 {family} membership count disagrees with its root"
                             )
                         _clear_pair_caches(pairs)
 
