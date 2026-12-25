@@ -51,7 +51,7 @@ The approved scope remains: `issues.opened` only; owner-authored `[SFRA]` Issues
 
 ## Submit a supported SearchVault request
 
-Create a new Issue in `yeatu/obsidianGP` with a title beginning `[SFRA]`, for example:
+Create a new Issue in `yeatu/obsidianGP` with a title beginning `[SFRA]`, for example. Keep the title unchanged after opening: every guarded live read requires exact equality with the authenticated `issues.opened` event title, and renaming the Issue causes rejection:
 
 ```text
 [SFRA] Поиск актуальных задач и статусов
@@ -71,7 +71,7 @@ Paste this JSON as the complete Issue body. Generate a **new UUIDv4** for every 
 }
 ```
 
-Do not add fields to the envelope or payload, edit the Issue after opening it, or reuse a request ID. The worker re-reads the originating Issue and checks its body against the first-seen digest before it calls the application.
+Do not add fields to the envelope or payload, edit the Issue body or title after opening it, or reuse a request ID. The worker re-reads the originating Issue, checks its body against the first-seen digest, and requires the live title to remain exactly equal to the opened-event title before it calls the application.
 A `read_source` follow-up can read a result more deeply. Open another new `[SFRA]` Issue and use a fresh UUID v4. Copy `node_id` and `content_hash` from the **same item** in the earlier `SFRA source content v1` response; replace both placeholders below before submission:
 
 ```json
@@ -121,7 +121,7 @@ Workflow separation and current activation state:
 - `.github/workflows/sfra-w1-issue-worker.yml` is the dedicated production-worker definition. It listens only for `issues.opened`, grants `contents: read` and `issues: write` only to its guarded worker job, serializes by Issue number with `cancel-in-progress: false` and `queue: max` (up to 100 pending runs per Issue group), and applies a second two-slot job-level queue to cap active indexing workers at two.
 - `.github/workflows/sfra-w1-real-materials-pilot.yml` is a separate read-only path: its manual dispatch is restricted to `main`, requires a full `source_sha` and `confirm_read_only=true`, runs with `contents: read` only, and sparse-checks out the canonical `ГП/` source at the supplied SHA. It is not the production Issue worker.
 - Both the admission and worker jobs require `vars.SFRA_W1_PRODUCTION_ENABLED == '1'`. The worker job then sets the entrypoint's existing `SFRA_GITHUB_WORKER_ENABLED=1` kill-switch. This YAML describes the guard, not the current repository-variable value; that value remains unverified.
-- The Python event parser remains authoritative: exact repository, author/sender `yeatu`, `[SFRA]` title prefix, non-PR Issue, and a maximum 32 KiB UTF-8 request body. The worker uses the event's exact `GITHUB_SHA` for both code and source and indexes only the `ГП/` subtree.
+- The Python event parser remains authoritative: exact repository, author/sender `yeatu`, `[SFRA]` title prefix, non-PR Issue, and a maximum 32 KiB UTF-8 request body. In addition, at every guarded live read the worker requires the exact current Issue title to equal the authenticated opened-event title; a different but still valid `[SFRA]` title is rejected. The worker uses the event's exact `GITHUB_SHA` for both code and source and indexes only the `ГП/` subtree.
 - The REST client reads the triggering Issue and its bounded comment ledger, then creates comments on that same Issue only. Checkout uses `persist-credentials: false`; no PAT, OIDC, provider, source artifact, external persistence or source-bearing log is used.
 
 The workflow definition alone does not establish whether the production worker is currently admitted: the repository variable is read at runtime. Historical evidence says it was set to 1 on 2026-12-09, but its current value has not been verified from repository Settings. Treat the current activation state as **UNVERIFIED** until an authorized settings read or exact workflow admission evidence confirms it.
