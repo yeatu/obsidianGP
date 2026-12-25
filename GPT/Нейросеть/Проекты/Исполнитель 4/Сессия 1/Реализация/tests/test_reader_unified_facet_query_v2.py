@@ -20,6 +20,87 @@ FAMILIES = (
 )
 
 
+def _computation_artifact_schema() -> dict:
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+            "format",
+            "schema_version",
+            "artifact_id",
+            "artifact_kind",
+            "created_at",
+            "source_binding",
+            "producer",
+            "payload",
+        ],
+        "properties": {
+            "format": {"const": "sfra.computation-artifact.v1"},
+            "schema_version": {"const": 1},
+            "artifact_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "artifact_kind": {
+                "enum": [
+                    "b1_context_pack",
+                    "e1_index_snapshot",
+                    "e2_search_index",
+                    "retrieval_result",
+                    "other",
+                ]
+            },
+            "created_at": {"type": "string", "format": "date-time"},
+            "source_binding": {
+                "type": "object",
+                "required": ["repository", "branch", "commit_sha", "scope"],
+                "properties": {
+                    "repository": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "commit_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+                    "scope": {"type": "string"},
+                    "snapshot_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                },
+            },
+            "producer": {
+                "type": "object",
+                "required": ["component", "version"],
+                "properties": {
+                    "component": {"type": "string"},
+                    "version": {"type": "string"},
+                    "schema_version": {"type": "integer"},
+                },
+            },
+            "payload": {
+                "type": "object",
+                "required": ["media_type", "sha256", "byte_size", "parts"],
+                "properties": {
+                    "media_type": {"type": "string"},
+                    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                    "byte_size": {"type": "integer", "minimum": 1},
+                    "parts": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "sha256", "byte_size"],
+                            "properties": {
+                                "path": {"type": "string"},
+                                "sha256": {
+                                    "type": "string",
+                                    "pattern": "^sha256:[0-9a-f]{64}$",
+                                },
+                                "byte_size": {"type": "integer", "minimum": 1},
+                                "path_scheme": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+            "node_refs": {"type": "array", "items": {"type": "object"}},
+            "interaction_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+
+
+
 class CandidateV2Port:
     """Exact-commit candidate-v2 fixture with no whole-tree enumeration API."""
 
@@ -30,6 +111,65 @@ class CandidateV2Port:
         taxonomy_raw = canonical_json_bytes(taxonomy)
         taxonomy_digest = content_digest(taxonomy_raw)
         self.files[TAXONOMY_PATH] = taxonomy_raw
+
+        # Exact-commit record schemas are part of the immutable memory snapshot;
+        # the Reader must not silently fall back to package-local schemas.
+        self.files["memory/v1/schemas/knowledge-record.schema.json"] = canonical_json_bytes({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "record_kind", "created_at",
+                "source", "body", "facet_assignments", "provenance", "record_id",
+            ],
+            "properties": {
+                "format": {"const": "sfra.knowledge-record.v1"},
+                "schema_version": {"const": 1},
+                "record_kind": {"enum": ["knowledge_note", "entity", "relation", "note"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "source": {"type": ["object", "null"]},
+                "body": {"type": "object"},
+                "facet_assignments": {"type": "array"},
+                "provenance": {"type": "array"},
+                "record_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            },
+        })
+        self.files["memory/v1/schemas/computation-artifact.schema.json"] = (
+            canonical_json_bytes(_computation_artifact_schema())
+        )
+        self.files["memory/v1/schemas/interaction-record.schema.json"] = canonical_json_bytes({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "interaction_id", "session_id",
+                "sequence", "capture_mode", "created_at", "participants",
+                "entries", "state",
+            ],
+            "properties": {
+                "format": {"const": "sfra.interaction-record.v1"},
+                "schema_version": {"const": 1},
+                "interaction_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "session_id": {"type": "string"},
+                "sequence": {"type": "integer", "minimum": 1},
+                "capture_mode": {"enum": ["structured", "transcript", "mixed"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "participants": {"type": "array", "items": {"type": "object"}},
+                "entries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["entry_id", "entry_type", "created_at", "content"],
+                        "properties": {
+                            "entry_id": {"type": "string", "minLength": 1},
+                            "entry_type": {"type": "string"},
+                            "created_at": {"type": "string", "format": "date-time"},
+                            "content": {"type": "string"},
+                        },
+                    },
+                },
+                "state": {"enum": ["open", "closed", "archived"]},
+                "facet_assignments": {"type": "array"},
+            },
+        })
 
         family_values = {
             "knowledge_records": [],
@@ -248,7 +388,12 @@ def _artifact_record():
             "media_type": "application/json",
             "sha256": "sha256:" + "3" * 64,
             "byte_size": 12,
-            "parts": [],
+            "parts": [{
+                "path": "memory/v1/artifacts/chunks/5555555555555555555555555555555555555555555555555555555555555555.bin",
+                "sha256": "sha256:" + "5" * 64,
+                "byte_size": 12,
+                "path_scheme": "flat-sha256-v1",
+            }],
         },
         "node_refs": [{
             "node_id": "node-v2-artifact",
