@@ -550,7 +550,7 @@ def find_candidate(
         raw_text = getattr(item, "raw_text", "")
         if type(raw_text) is not str:
             return False
-        folded = _visible_markdown_text_for_semantic_checks(raw_text).casefold()
+        folded = _visible_markdown_body_text_for_semantic_checks(raw_text).casefold()
         return all(term.casefold() in folded for term in required_terms)
 
     path_matches = [
@@ -1747,6 +1747,25 @@ def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
     return parser.visible_text()
 
 
+def _visible_markdown_body_text_for_semantic_checks(raw_text: str) -> str:
+    """Return visible semantic text without Markdown ATX heading lines."""
+    visible_text = _visible_markdown_text_for_semantic_checks(raw_text)
+    body_lines = []
+    for line in visible_text.splitlines():
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        marker_count = len(stripped) - len(stripped.lstrip("#"))
+        is_atx_heading = (
+            indent <= 3
+            and 1 <= marker_count <= 6
+            and marker_count < len(stripped)
+            and stripped[marker_count] in " \t"
+        )
+        if not is_atx_heading:
+            body_lines.append(line)
+    return "\n".join(body_lines)
+
+
 def _visible_markdown_lines_for_structural_checks(raw_text):
     """Return Markdown lines after fences, comments, code spans and hidden HTML are removed."""
     markdown_lines = _markdown_lines_outside_fenced_blocks(raw_text)
@@ -1914,10 +1933,10 @@ def require_expected_search_content(
             # Semantic evidence must be visible Markdown, not text hidden in a
             # fenced example or an HTML comment. Reuse the same bounded scanner
             # used for headings and task bullets on every retrieval surface.
-            visible_text = _visible_markdown_text_for_semantic_checks(raw_text)
-            if folded not in visible_text.casefold():
+            visible_body = _visible_markdown_body_text_for_semantic_checks(raw_text)
+            if folded not in visible_body.casefold():
                 raise PilotFailure(
-                    case_label + ": " + label + " omitted expected visible content term " + term
+                    case_label + ": " + label + " omitted expected visible body content term " + term
                 )
 
     # Only emit aggregate verification metadata. Heading names, subheadings,
@@ -2994,20 +3013,48 @@ def summarize_full_corpus_preflight(collision_scan, first_inventory):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--source-git-root", type=Path, required=True)
-    parser.add_argument("--source-root", type=Path, required=True)
-    args = parser.parse_args()
-    set_pilot_diagnostic_context("source_preflight")
-
-    # Preserve the user-supplied path until every ancestor is checked.
-    # Resolving first would erase evidence that an input traversed a symlink.
-    source_git = resolve_path_without_symlinks(
-        args.source_git_root,
-        "source Git checkout",
-    )
-    source_root = resolve_path_without_symlinks(
+def build_pilot_case_specs():
+    """Return bounded real-source cases with explicit visible-content evidence."""
+    return (
+        {
+            "label": "government-reform-1944",
+            "query": "роль короны Дамблдор двойная система полномочия 1944",
+            "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
+            "expected_content_terms": ["Дамблдор", "корон"],
+        },
+        {
+            "label": "hogwarts-profile-and-faculties",
+            "query": "магический профиль ученика факультетская система распределяющая шляпа",
+            "expected_path": "Хоггвартс/Устройство Хогвартса.md",
+            "expected_content_terms": ["профиль", "факультет"],
+        },
+        {
+            "label": "structured-exact-source-exclusion",
+            "query": "магический профиль ученика факультетская система распределяющая шляпа",
+            "excluded_paths": ["Хоггвартс/Устройство Хогвартса.md"],
+            "prior_unfiltered_case": "hogwarts-profile-and-faculties",
+            "filter_only": True,
+            "search_budget_tokens": 4000,
+        },
+        {
+            "label": "harry-potter-character-profile",
+            "query": "Гарри Поттер лидерские качества импульсивность страх неудачи",
+            "expected_path": "персонажи/ученики/Аристократия/Гарри и Адель Поттер/Гарри Поттер.md",
+            "expected_content_terms": ["импульсив", "неудач"],
+        },
+        {
+            "label": "structured-explicit-task-marker-search",
+            # Reuse the exact preceding unfiltered result: Harry's profile contains
+            # ordinary hyphen bullets but no literal task markers, so the marker
+            # filter must remove this same verified Node ID from SearchVault results.
+            "query": "Гарри Поттер лидерские качества импульсивность страх неудачи",
+            "excluded_paths": [
+                "Хоггвартс/Устройство Хогвартса.md",
+                "разобрать/Не использовать.md",
+            ],
+            "literal_line_markers": list(_PILOT_TASK_MARKERS),
+            "pr    specs = build_pilot_case_specs()
+    validate_semantic_case_specs(specs)symlinks(
         args.source_root,
         "source root",
     )
