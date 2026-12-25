@@ -2545,6 +2545,31 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
     return results
 
 
+def validate_expected_pilot_source_paths(specs, tracked_markdown_paths):
+    """Fail before indexing when a semantic case names no exact source document."""
+    tracked_paths = frozenset(tracked_markdown_paths)
+    expected_paths = []
+    for spec in specs:
+        if type(spec) is not dict:
+            raise PilotFailure("pilot source specification is malformed")
+        expected_path = spec.get("expected_path")
+        if expected_path is None:
+            continue
+        if type(expected_path) is not str:
+            raise PilotFailure("pilot expected source path is malformed")
+        try:
+            validate_canonical_source_path(expected_path)
+        except PilotFailure:
+            raise PilotFailure("pilot expected source path is not canonical") from None
+        expected_paths.append(expected_path)
+
+    if any(path not in tracked_paths for path in expected_paths):
+        raise PilotFailure(
+            "pilot expected source path is absent from the pinned Markdown inventory"
+        )
+    return len(expected_paths)
+
+
 def validate_pinned_markdown_inventory(
     vault_git_root,
     vault_root,
@@ -3134,6 +3159,7 @@ def main():
         tracked_markdown,
         source_sha,
     )
+    validate_expected_pilot_source_paths(specs, tracked_markdown)
     set_pilot_diagnostic_context("identity_scan")
     collision_scan = scan_node_id_collisions(source_root, markdown_files)
     if collision_scan["documents"] != len(markdown_files):
