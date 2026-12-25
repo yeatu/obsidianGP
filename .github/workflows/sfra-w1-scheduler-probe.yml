@@ -8,10 +8,36 @@ on:
   workflow_dispatch:
 
 # This probe has no checkout, secrets, token, source reads, artifacts, or GitHub writes.
+# Its separate readback job exposes only the non-secret W1 flag and effective run-log retention.
 # Updating this file on main intentionally runs the synthetic hosted concurrency acceptance.
 permissions: {}
 
 jobs:
+
+  configuration-readback:
+    name: Effective W1 release configuration (read-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Report the effective worker gate and run retention metadata
+        shell: bash
+        env:
+          SFRA_W1_PRODUCTION_ENABLED_VALUE: ${{ vars.SFRA_W1_PRODUCTION_ENABLED }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import re
+
+          enabled = os.environ.get("SFRA_W1_PRODUCTION_ENABLED_VALUE", "")
+          retention = os.environ.get("GITHUB_RETENTION_DAYS", "")
+          if re.fullmatch(r"[0-9]+", retention) is None or int(retention) < 1:
+              raise SystemExit("GITHUB_RETENTION_DAYS_MISSING_OR_INVALID")
+          print("SFRA_W1_PRODUCTION_ENABLED=" + json.dumps(enabled))
+          print("GITHUB_RETENTION_DAYS=" + retention)
+          PY
   scheduler-probe:
     name: "${{ matrix.case_name }}"
     runs-on: ubuntu-latest

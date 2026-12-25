@@ -43,3 +43,25 @@ def test_hosted_scheduler_probe_is_synthetic_and_tests_two_slot_admission():
     assert "github-script" not in text
     assert "actions/upload-artifact" not in text
     assert "actions/cache" not in text
+
+
+def test_effective_w1_gate_and_retention_readback_is_narrow_and_read_only():
+    path = _repo_root() / ".github" / "workflows" / "sfra-w1-scheduler-probe.yml"
+    text = path.read_text(encoding="utf-8")
+
+    assert "configuration-readback:" in text
+    assert "permissions: {}" in text
+    assert "vars.SFRA_W1_PRODUCTION_ENABLED" in text
+    assert "GITHUB_RETENTION_DAYS" in text
+    assert "SFRA_W1_PRODUCTION_ENABLED_VALUE" in text
+
+    # Only the single non-secret gate and effective runner retention are observed.
+    assert text.count("vars.") == 1
+    assert "toJSON(vars)" not in text
+    assert "secrets." not in text
+    assert "github.token" not in text
+    assert "GITHUB_TOKEN" not in text
+    assert "actions/checkout" not in text
+    assert "actions/upload-artifact" not in text
+    assert "actions/cache" not in text
+    assert "ГП/" not in text
