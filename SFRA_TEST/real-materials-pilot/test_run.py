@@ -3918,9 +3918,8 @@ def test_every_substantive_pilot_case_requires_visible_body_evidence() -> None:
     for label, terms in expected.items():
         assert tuple(by_label[label]["expected_content_terms"]) == terms
 
-    government_case = by_label["government-reform-1944"]
-    assert government_case["expected_heading"] == "Роль Короны в двойной системе (с 1944 года)"
-    assert "Дамблдор" not in government_case["query"]
+    assert "Дамблдор" not in by_label["crown-role-1944"]["query"]
+    assert "Дамблдор" in by_label["dumbledore-protector-role-1944"]["query"]
 
     for spec in specs:
         if spec.get("filter_only") is True:
