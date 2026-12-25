@@ -49,7 +49,8 @@ jobs:
               raise SystemExit("QUEUE_MAX_CONCURRENCY_MISSING_OR_DUPLICATED")
           if "cancel-in-progress: false" not in text:
               raise SystemExit("QUEUE_PROBE_MUST_NOT_CANCEL_RUNNING_JOBS")
-          if "sfra-w1-overflow-${{ github.run_id }}" not in text:
+          expected_group = "sfra-w1-overflow-${" + "{ github.run_id }}"
+          if expected_group not in text:
               raise SystemExit("QUEUE_PROBE_GROUP_MUST_BE_RUN_SCOPED")
           if re.search(r"(?m)^\s+(contents|issues|actions):\s*write\s*$", text):
               raise SystemExit("QUEUE_PROBE_MUST_REMAIN_READ_ONLY")
