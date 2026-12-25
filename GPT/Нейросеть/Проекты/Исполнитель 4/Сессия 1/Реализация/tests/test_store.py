@@ -262,6 +262,40 @@ def sample_interaction(content="We decided to persist this project decision."):
     }
 
 
+def test_store_taxonomy_ref_rejects_overlong_path_before_splitting():
+    import tracemalloc
+
+    from sfra_memory.github_gitdata import MAX_MEMORY_PATH_LENGTH
+
+    path = "memory/v1/taxonomy/" + ("xy/" * 300_000) + "xy"
+    catalogue = {
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "path": path,
+            "sha256": None,
+            "status": "active",
+        }
+    }
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(MemoryStoreError, match="taxonomy pointer is malformed"):
+            MemoryStore._taxonomy_ref(catalogue)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+    assert len(path) > MAX_MEMORY_PATH_LENGTH
+
+
 def test_append_record_writes_object_event_head_and_catalogue_atomically():
     port = FakeGitDataPort()
     store = MemoryStore(port)
