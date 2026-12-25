@@ -923,3 +923,11 @@ The fixture-only GitHub Issue transport has now been exercised separately from t
 - All of these were **synthetic fixture-only** runs: `production_data_accessed=false`; the production issue-worker job remained `SKIPPED`. No live `ГП/` read, production Issue operation, production worker activation or canary is implied.
 
 This evidence closes the **synthetic transport and fixture Read Source** checks only. It does **not** close production-worker Read Source against a live authenticated Issue, fresh-workspace restart/rebuild recovery, or production response readback. Those gates remain open together with the unverified production variable and effective Actions retention (both authorized GET attempts returned HTTP 403), independent external `APPROVED` security review, monitoring owner, bounded canary outcomes and verified rollback.
+
+
+## Current P0 implementation update — 25 December 2026
+
+- Current `main`: `25cc7de7ad7f551bdafcc51dba5276249f808414`.
+- [PR #2133](https://github.com/yeatu/obsidianGP/pull/2133) is merged. The W1 worker now parses the exact live Issue body after the authenticated REST re-read and before E1/E3 snapshot construction. `invalid_json`, `invalid_payload` and `unsupported_operation` terminate on the originating Issue with STARTED→REJECTED, preserving request-body digest and worker SHA; the snapshot builder is not called.
+- Exact-head W1 fixture, synthetic cross-layer regression and V2.2 issue-core tests passed on restacked SHA `57ba0573d600bde535c522a11fd1aa3aef373c0b`; post-merge W1 fixture [#51736443126](https://github.com/yeatu/obsidianGP/actions/runs/51736443126) passed 11/11 steps and post-merge pilot harness [#51736443107](https://github.com/yeatu/obsidianGP/actions/runs/51736443107) passed (real-materials job correctly skipped on push).
+- This closes the malformed/unsupported-request source-indexing cost gap. It does not imply a successful live source response or canary. Independent security APPROVED review, monitoring owner, live successful response, three-outcome canary and rollback remain open. The production flag is owner-confirmed `1`; owner recommends temporarily setting it to `0` until gates pass, but this session has no authorized settings-write action and has not changed it.
