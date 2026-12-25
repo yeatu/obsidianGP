@@ -896,6 +896,97 @@ def test_github_worker_rejects_current_issue_body_change_before_snapshot_build(m
         hashlib.sha256(event["issue"]["body"].encode("utf-8")).hexdigest()
     }
 
+def test_github_worker_rejects_current_issue_title_change_before_snapshot_build(monkeypatch):
+    import hashlib
+    from sfra_web_adapter.github_worker import handle_github_issue_opened_event
+    from sfra_web_adapter.ledger import authenticated_markers
+    import sfra_web_adapter.github_worker as github_worker
+
+    event = payload()
+    changed_title = "[SFRA] renamed request"
+
+    class Client:
+        def __init__(self):
+            self.items = []
+            self.issue_reads = 0
+
+        def get_issue(self, issue_number):
+            self.issue_reads += 1
+            return {
+                "number": issue_number,
+                "title": changed_title,
+                "user": {"login": "yeatu"},
+                "body": event["issue"]["body"],
+            }
+
+        def list_comments(self, issue_number):
+            return list(self.items)
+
+        def create_comment(self, issue_number, comment):
+            self.items.append({
+                "body": comment,
+                "user": {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"},
+            })
+
+    def forbidden_build(**kwargs):
+        raise AssertionError("changed current Issue title must skip E1/E3 composition")
+
+    client = Client()
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", forbidden_build)
+
+    result = handle_github_issue_opened_event(
+        client=client,
+        payload=event,
+        event_name="issues",
+        action="opened",
+        vault_git_root="/synthetic/checkout",
+        vault_root="/synthetic/checkout/ГП",
+        workspace_root="/synthetic/runner-temp/title-change",
+        source_commit_sha="b" * 40,
+        workflow_run_id="104.1",
+        worker_commit_sha="a" * 40,
+    )
+
+    assert result.outcome == "REJECTED"
+    assert result.snapshot_id is None
+    assert client.issue_reads == 1
+    assert len(client.items) == 2
+    assert "invalid_issue_record" in client.items[-1]["body"]
+    markers = authenticated_markers(21, client.items)
+    assert {marker.state for marker in markers} == {"STARTED", "REJECTED"}
+    assert {marker.body_sha256 for marker in markers} == {
+        hashlib.sha256(event["issue"]["body"].encode("utf-8")).hexdigest()
+    }
+
+
+def test_guarded_production_issue_reader_rejects_title_change_at_core_read():
+    import sfra_web_adapter.github_worker as github_worker
+
+    event = payload()
+    changed_title = "[SFRA] renamed after snapshot build"
+
+    class Client:
+        def get_issue(self, issue_number):
+            return {
+                "number": issue_number,
+                "title": changed_title,
+                "user": {"login": "yeatu"},
+                "body": event["issue"]["body"],
+            }
+
+    reader = github_worker._GuardedProductionIssueReader(
+        Client(),
+        event["issue"]["title"],
+    )
+    issue = reader.read_issue(event["issue"]["number"])
+
+    # The core receives an inadmissible IssueRecord and therefore emits its
+    # normal terminal rejection without invoking SearchVault or ReadSource.
+    assert issue.number == event["issue"]["number"]
+    assert issue.title == ""
+    assert issue.body == event["issue"]["body"]
+
+
 def test_handler_accepts_only_digest_bound_live_title_rejection_from_core():
     from sfra_web_adapter.handler import _bind_status_to_event, prepare_opened_event
 
