@@ -342,6 +342,10 @@ class _BudgetedMemoryAuditPort:
                     raise MemoryAuditError(
                         "memory audit inventory contains an invalid or duplicate exact-commit entry"
                     )
+                if len(path) > MAX_MEMORY_PATH_LENGTH:
+                    raise MemoryAuditError(
+                        "network-backed memory audit path exceeds the configured path length limit"
+                    )
                 try:
                     path_size = len(path.encode("utf-8", errors="strict"))
                 except UnicodeEncodeError:
