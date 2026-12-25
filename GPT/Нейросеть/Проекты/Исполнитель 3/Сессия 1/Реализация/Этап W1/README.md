@@ -1,5 +1,14 @@
 # SFRA Web adapter W1 — synthetic validation; production gate state requires verification
 
+
+## P0 current release status — 25 December 2026
+
+This status supersedes the earlier W1 readiness snapshots below. Canonical `main` is `6247d4939c36c92cc857a096a75187bb2a3f72d8`. The P0 SearchVault → B1 → W1 implementation is merged in [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041); the live-Issue exact-title binding safety correction is merged in [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) at `4791f777079398977cb3de5b0fa7d730148d5536`. The user guide/runbook/tracker are merged in [PR #1455](https://github.com/yeatu/obsidianGP/pull/1455), and the GitHub-first execution rule is merged in [PR #2050](https://github.com/yeatu/obsidianGP/pull/2050).
+
+The immutable pilot source anchor is `0905644488c4a8b92e2273e4479ec5a0c183f4c9`; it is reachable from current `main`, and the `ГП/` tree identity remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. The pilot workflow is active, but no `workflow_dispatch` run exists for current `main`; no current-main real-source acceptance or two-build inventory parity is claimed. PR #2049's exact-head W1 fixture/synthetic and pilot-harness checks passed, but no post-merge exact-SHA validation is claimed for its squash merge.
+
+Still blocking P0 acceptance: (1) manual read-only pilot from `main` with `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`, with the actual `real-materials-pilot` job SUCCESS and matching independent inventories; (2) authorized readback of `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention; (3) independent security APPROVED review; (4) fresh-workspace recovery/rebuild, response readback and monitoring ownership; (5) bounded three-outcome canary and verified rollback; (6) release marker/tag. The current ChatGPT GitHub connector cannot dispatch the workflow or read the protected settings; use the [GitHub Actions workflow UI](https://github.com/yeatu/obsidianGP/actions/workflows/sfra-w1-real-materials-pilot.yml). No owner-computer connection is required. See [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035) and [pilot acceptance #1610](https://github.com/yeatu/obsidianGP/issues/1610).
+
 This isolated package implements the approved GitHub Issues → GitHub Actions → SFRA worker transport. The preserved Local MCP lane is not used by this adapter.
 
 ## Owner-approved operating envelope — 2026-12-09
