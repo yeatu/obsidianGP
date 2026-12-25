@@ -134,7 +134,7 @@ This is the current P0 status for [Issue #2035](https://github.com/yeatu/obsidia
 | Three-outcome canary and rollback | No live request/canary or authorized rollback rehearsal has been performed. | **NOT STARTED.** |
 | First release marker/tag | Full release definition of done is not met. | **NOT STARTED.** |
 
-The production W1 worker and its workflow permissions were not changed by pilot-harness or fixture-test work. Real-source semantic acceptance, fresh-workspace recovery and fixture-only production-entrypoint dry-run are now technically PASS. Production activation remains blocked on authorized settings/retention readback, independent security review, named monitoring ownership, production live-Issue response acceptance, the three-outcome canary and verified rollback.
+The production W1 worker and its workflow permissions were not changed by pilot-harness, fixture-test or PR #2140 public-contract work. Real-source semantic acceptance, fresh-workspace recovery and fixture-only production-entrypoint dry-run are now technically PASS. Production activation remains blocked on authorized settings/retention readback, independent security review, named monitoring ownership, production live-Issue response acceptance, the three-outcome canary and verified rollback.
 
 ## 3. Pre-activation gates
 
@@ -156,7 +156,7 @@ Do not start a production worker request until every applicable item is marked P
 - [x] Verify the effective repository variable via the permission-empty Actions readback job: `SFRA_W1_PRODUCTION_ENABLED="1"` in [run #51732883247](https://github.com/yeatu/obsidianGP/actions/runs/51732883247). The production admission gate is armed. The owner recommends a temporary `0` hold while release gates remain open; no settings write was performed.
 - [x] Verify effective Actions workflow log/artifact retention via the same readback job: `GITHUB_RETENTION_DAYS=90` in [run #51732883247](https://github.com/yeatu/obsidianGP/actions/runs/51732883247). This is the effective workflow-run value supplied by GitHub Actions. Exact settings REST GET remains HTTP 403, so any higher-level organization/enterprise cap outside this effective runtime value is not independently queried.
 - [ ] If the flag is absent or not exactly 1, the worker is disabled. Do not bypass the guard or create/change the variable as part of this runbook.
-- [ ] Confirm no broader token, PAT, OIDC, deployment or write permission has been introduced.
+- [x] Confirm no broader token, PAT, OIDC, deployment or write permission has been introduced in the production worker workflow. The exact current-main workflow contract fixture [#51740782029](https://github.com/yeatu/obsidianGP/actions/runs/51740782029) passed; this verifies the declared narrow permission scope and is not an independent security approval.
 
 The permission-empty run #51732883247 confirms the effective flag is `1` and Actions retention is 90 days. The exact REST settings endpoints still return HTTP 403, and no settings-write permission is available here. The owner recommends setting the variable to `0` until the independent review, named monitor, live response, canary and rollback gates pass. This session has not changed settings and has not queried secrets.
 
