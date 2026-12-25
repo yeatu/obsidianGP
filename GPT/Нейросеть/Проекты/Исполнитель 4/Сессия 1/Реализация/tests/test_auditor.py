@@ -1358,6 +1358,45 @@ def test_network_audit_rejects_unexpected_path_before_blob_hydration():
     assert port.legacy_reads == 0
 
 
+def test_network_backed_audit_read_bounds_path_before_splitting():
+    import tracemalloc
+
+    from sfra_memory import auditor as auditor_module
+
+    local_port = AuditPort()
+    source = BudgetedNetworkAuditPort(local_port)
+    port = auditor_module._BudgetedMemoryAuditPort(
+        source,
+        max_api_gets=32,
+        capabilities={
+            "branch_head_with_budget": source.branch_head_with_budget,
+            "iter_file_entries": source.iter_file_entries,
+            "read_blob_entry": source.read_blob_entry,
+        },
+        require_branch_head=True,
+    )
+    commit_sha = local_port.branch_head()
+    port.list_paths(commit_sha)
+    path = "memory/v1/" + ("xy/" * 300_000) + "xy"
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(MemoryAuditError, match="read path exceeds the configured path length limit"):
+            port.read_file(commit_sha, path)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+    assert source.blob_reads == 0
+
+
 def test_network_backed_audit_enforces_per_path_length_before_blob_hydration():
     import tracemalloc
 
