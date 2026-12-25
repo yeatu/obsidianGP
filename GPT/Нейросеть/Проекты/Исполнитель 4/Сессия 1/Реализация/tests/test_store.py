@@ -1521,65 +1521,51 @@ def seed_candidate_assignment_environment(port: FakeGitDataPort) -> str:
 
 
 def seed_auditable_candidate_assignment_environment(port: FakeGitDataPort) -> str:
-    """Install a valid v1 draft, then propose and activate v2 through real Store events."""
-    seed_candidate_assignment_environment(port)
+    """Seed an active V2 taxonomy without migrating a non-empty V1 event ledger."""
+    v1_taxonomy_sha = seed_candidate_assignment_environment(port)
     snapshot = port.snapshots[port.head]
 
-    draft = candidate_assignment_taxonomy()
-    draft["status"] = "draft"
-    draft["review"] = None
-    draft_raw = canonical_json_bytes(draft)
-    draft_sha = content_digest(draft_raw)
-    draft_path = "memory/v1/taxonomy/core-v1.json"
-    snapshot[draft_path] = draft_raw
+    taxonomy = candidate_assignment_taxonomy()
+    taxonomy.update({
+        "version": 2,
+        "created_at": "2026-12-09T09:45:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": v1_taxonomy_sha,
+        },
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T09:50:00Z",
+            "outcome": "approved",
+        },
+    })
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    taxonomy_path = (
+        "memory/v1/taxonomy/sfra.core-v2-active-"
+        f"{taxonomy_sha.split(':', 1)[1]}.json"
+    )
+    snapshot[taxonomy_path] = taxonomy_raw
 
     catalogue = json.loads(snapshot[CATALOGUE])
     catalogue["taxonomy"] = {
         "taxonomy_id": "sfra.core",
-        "version": 1,
-        "path": draft_path,
-        "sha256": draft_sha,
-        "status": "draft",
+        "version": 2,
+        "path": taxonomy_path,
+        "sha256": taxonomy_sha,
+        "status": "active",
     }
     snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
 
-    store = MemoryStore(port)
-    proposal_time = "2026-12-09T09:45:00Z"
-    proposed_taxonomy = dict(draft)
-    proposed_taxonomy.update({
-        "version": 2,
-        "status": "review",
-        "created_at": proposal_time,
-        "parent_taxonomy": {
-            "taxonomy_id": "sfra.core",
-            "version": 1,
-            "sha256": draft_sha,
-        },
-        "review": None,
-    })
-    store.propose_taxonomy(
-        proposed_taxonomy,
-        event_id="facet-taxonomy-v2-proposed",
-        actor_type="user",
-        actor_id="owner",
-        created_at=proposal_time,
-    )
-    activation_time = "2026-12-09T09:50:00Z"
-    store.activate_taxonomy(
-        taxonomy_id="sfra.core",
-        version=2,
-        reviewer="owner",
-        reviewed_at=activation_time,
-        event_id="facet-taxonomy-v2-activated",
-        actor_type="user",
-        actor_id="owner",
-        created_at=activation_time,
-    )
-    final_snapshot = port.snapshots[port.head]
-    final_catalogue = json.loads(final_snapshot[CATALOGUE])
-    active_ref = final_catalogue["taxonomy"]
-    return content_digest(final_snapshot[active_ref["path"]])
-
+    # The V2 writer may bootstrap only from the verified empty V1 ledger.
+    # This fixture deliberately provides the active taxonomy as an exact
+    # snapshot, rather than asking the V1 Store to append history that V2
+    # cannot safely adopt.
+    legacy_head = json.loads(snapshot[LEDGER])
+    assert legacy_head["sequence"] == 0
+    assert legacy_head["event_sha256"] is None
+    return taxonomy_sha
 
 
 def make_candidate_assignment(value="artifact.kind.one", *, state="proposed", origin="model",
@@ -2833,12 +2819,12 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(m
         target_type="facet_assignment",
     )
     first_snapshot = port.snapshots[proposed.commit_sha]
-    assert proposed.sequence == 3
+    assert proposed.sequence == 1
     assert first_snapshot[proposed.object_path] == canonical_json_bytes(proposal)
     assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in first_snapshot
     first_lineage_head = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     first_v2_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
-    assert first_lineage_head["event_count"] == 3
+    assert first_lineage_head["event_count"] == 1
     assert first_lineage_head["assignment_event_count"] == 1
     assert first_lineage_head["event_ledger_root_sha256"] == first_v2_head["root_sha256"]
 
@@ -2866,11 +2852,11 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(m
         target_type="facet_assignment",
     )
     second_snapshot = port.snapshots[reviewed.commit_sha]
-    assert reviewed.sequence == 4
+    assert reviewed.sequence == 2
     assert json.loads(second_snapshot[event_record_path(reviewed.event_sha256)])["event_type"] == "facet_assignment_reviewed"
     sidecar_head = json.loads(second_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     v2_head = json.loads(second_snapshot[EVENT_LEDGER_HEAD_PATH])
-    assert sidecar_head["event_count"] == 4
+    assert sidecar_head["event_count"] == 2
     assert sidecar_head["assignment_event_count"] == 2
     assert sidecar_head["event_ledger_root_sha256"] == v2_head["root_sha256"]
 
@@ -2879,7 +2865,7 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(m
     successor = lineage.get_reviewed_successor_reference(proposal["assignment_id"])
     assert successor is not None
     assert successor.assignment_sha256 == reviewed.object_sha256
-    assert successor.sequence == 4
+    assert successor.sequence == 2
 
     from sfra_memory import event_ledger
     cardinality_calls = []
@@ -3577,7 +3563,7 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
         created_at=review_time,
         target_type="facet_assignment",
     )
-    assert reviewed.sequence == 4
+    assert reviewed.sequence == 2
 
     replacement = make_candidate_assignment(
         "artifact.kind.two",
