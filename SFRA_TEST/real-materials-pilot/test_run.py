@@ -4042,6 +4042,26 @@ def test_failure_report_rejects_unregistered_diagnostic_stage() -> None:
         set_pilot_diagnostic_context("private-source-path")
 
 
+@pytest.mark.parametrize(
+    "stage",
+    ("recovery_workspace_cleanup", "recovery_snapshot_build"),
+)
+def test_failure_report_accepts_fixed_recovery_stages(stage: str) -> None:
+    set_pilot_diagnostic_context(stage)
+    try:
+        report = json.loads(
+            format_failure_report(PilotFailure("private source data must not be emitted"))
+        )
+        assert report == {
+            "status": "failed",
+            "error_code": "PILOT_VALIDATION_FAILED",
+            "stage": stage,
+        }
+        assert "private source data" not in json.dumps(report)
+    finally:
+        set_pilot_diagnostic_context("startup")
+
+
 def test_failure_report_rejects_unregistered_diagnostic_phase() -> None:
     set_pilot_diagnostic_context("w1_case", 1)
     try:
