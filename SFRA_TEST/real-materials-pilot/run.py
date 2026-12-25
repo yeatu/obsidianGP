@@ -3113,8 +3113,8 @@ def build_pilot_case_specs():
         },
         {
             "label": "dumbledore-protector-role-1944",
-            # The parent list item is the complete, E1-indexed statement for
-            # this role; child policy details remain independently indexed.
+            # The parent list item states Dumbledore's core powers; the
+            # detailed foreign-policy bullet remains a separate child node.
             "query": "полномочия сфокусированы",
             "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
             "expected_heading": "Роль Дамблдора (Защитник Государства) в двойной системе (с 1944 года)",
