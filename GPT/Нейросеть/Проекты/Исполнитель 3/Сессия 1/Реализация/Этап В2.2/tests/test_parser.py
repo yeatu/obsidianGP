@@ -322,13 +322,24 @@ def test_published_search_vault_schema_exposes_structured_path_and_task_filters(
     assert properties["literal_line_markers"]["items"] == {"$ref": "#/$defs/taskMarker"}
     assert "query text alone does not exclude" in properties["excluded_paths"]["description"]
 
-    example_path = (
+    search_example_path = (
+        implementation_root
+        / "Этап А"
+        / "Примеры"
+        / "search_vault.request.json"
+    )
+    search_example = json.loads(search_example_path.read_text(encoding="utf-8"))
+    issue_example_path = (
         implementation_root
         / "Этап А"
         / "Примеры"
         / "issue.search_vault.request.json"
     )
-    example = json.loads(example_path.read_text(encoding="utf-8"))
+    issue_example = json.loads(issue_example_path.read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(search_schema)
-    assert example.get("operation") == "search_vault"
-    Draft202012Validator(search_schema).validate(example["payload"])
+    validator = Draft202012Validator(search_schema)
+    validator.validate(search_example)
+    assert search_example["excluded_paths"]
+    assert search_example["literal_line_markers"] == list(SUPPORTED_LITERAL_TASK_MARKERS)
+    assert issue_example.get("operation") == "search_vault"
+    validator.validate(issue_example["payload"])
