@@ -1,7 +1,7 @@
 # W1 production runbook
 
 **Status:** operational procedure draft; this document does not activate production.  
-**P0 code baseline:** P0 code integration merge commit `d873128e82a3b33f5103f3e690331d4314d49d75` (2026-12-23); integrated candidate HEAD `6640daf866db0f2824d476a10c9940e455e348b2` from PR #2041. Verified `ГП/` subtree SHA at merge commit: `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.  
+**P0 runtime baseline:** canonical SearchVault → B1 → W1 integration PR #2041 merged at `d873128e82a3b33f5103f3e690331d4314d49d75`; exact PR #2041 HEAD `6640daf866db0f2824d476a10c9940e455e348b2`. Live-Issue title-binding correction PR #2049 merged at `4791f777079398977cb3de5b0fa7d730148d5536` from exact HEAD `45e0459c641ba79e948b260fa42f235ccc228f32`. Current main `6a53610ade7f51608d7ba1b44db79a27d45cb515` adds documentation only. `ГП/` subtree SHA remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.  
 **Authority:** [Issue #436](https://github.com/yeatu/obsidianGP/issues/436), [Issue #483](https://github.com/yeatu/obsidianGP/issues/483), SFRA collaboration regulation 2.1.
 
 This runbook describes the existing narrow W1 Issue worker. It does not enable the workflow, change repository settings, authorize a broader data path, or replace the owner-approved scope. A production action is permitted only after every applicable gate below has current, exact evidence.
@@ -13,7 +13,7 @@ The only production route covered here is:
 - Repository: yeatu/obsidianGP, default branch main.
 - Workflow: .github/workflows/sfra-w1-issue-worker.yml.
 - Event: issues.opened only. No issues.edited, issue_comment, schedule, dispatch, repository-dispatch or pull-request production route.
-- Admission: owner-authored Issue by yeatu, in this repository, on the default main ref, title beginning [SFRA], and a valid sfra.issue.v1 body accepted by the application parser.
+- Admission: owner-authored Issue by yeatu, in this repository, on the default main ref, title beginning [SFRA], and a valid sfra.issue.v1 body accepted by the application parser. At every guarded live REST read, the current title must also equal the exact title captured by the authenticated `issues.opened` event.
 - Source: yeatu/obsidianGP@main:ГП/, pinned to the event's full GITHUB_SHA. Do not resolve a moving ref again inside the request.
 - Worker permissions: admission job has no permissions; worker job has only contents: read and issues: write. Checkout uses persist-credentials: false.
 - Writes: only the bounded, provenance-validated response/status comments to the originating Issue. No source/Vault writes, other Issue writes, branch writes, persistent index, cache, artifact upload, PAT, OIDC or external provider.
@@ -356,7 +356,7 @@ For every canary case, record exact main/code SHA, source SHA, workflow run ID, 
 
 The source pilot and production worker have different checkout scopes. The read-only pilot must use an anchored **non-cone** sparse checkout whose configured path list is exactly `/ГП/`; after checkout, the top-level source workspace may contain only `.git` and `ГП`. Assert both using `git sparse-checkout list` and a top-level entry check. Do not replace this with cone mode or a repository-root checkout. The pilot source job has `contents: read` only and no Issue/comment write capability.
 
-For the production path, the early REST re-read before E1/E3 is only a preflight. The final Issue read must be the `IssueReaderPort` actually consumed by `IssueWorkerCore` after indexing. That final GET revalidates the live Issue number and production title, including the reserved `[SFRA] [SYNTHETIC-TEST]` prefix exclusion; invalid live state is routed through the Core's normal terminal REJECTED marker path. The earlier guard alone does not close the final GET-to-core race.
+For the production path, the early REST re-read before E1/E3 is only a preflight. The worker must compare the exact live Issue title with the exact title captured by the authenticated `issues.opened` event, not merely check that both titles begin with `[SFRA]`. This equality check is required at the preflight read, the pre-Core worker read and the final `IssueReaderPort` read actually consumed by `IssueWorkerCore` after indexing. The reserved `[SFRA] [SYNTHETIC-TEST]` prefix remains forbidden. Any changed title or invalid live Issue identity is routed through the Core's normal terminal REJECTED marker path. All three checks close distinct title-change windows; do not remove or weaken one during a restack.
 
 ### 13. Manual read-only source acceptance
 
