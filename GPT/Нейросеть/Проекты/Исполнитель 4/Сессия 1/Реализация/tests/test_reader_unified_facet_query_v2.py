@@ -31,6 +31,62 @@ class CandidateV2Port:
         taxonomy_digest = content_digest(taxonomy_raw)
         self.files[TAXONOMY_PATH] = taxonomy_raw
 
+        # Exact-commit record schemas are part of the immutable memory snapshot;
+        # the Reader must not silently fall back to package-local schemas.
+        self.files["memory/v1/schemas/knowledge-record.schema.json"] = canonical_json_bytes({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "record_kind", "created_at",
+                "source", "body", "facet_assignments", "provenance", "record_id",
+            ],
+            "properties": {
+                "format": {"const": "sfra.knowledge-record.v1"},
+                "schema_version": {"const": 1},
+                "record_kind": {"enum": ["knowledge_note", "entity", "relation", "note"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "source": {"type": ["object", "null"]},
+                "body": {"type": "object"},
+                "facet_assignments": {"type": "array"},
+                "provenance": {"type": "array"},
+                "record_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            },
+        })
+        self.files["memory/v1/schemas/interaction-record.schema.json"] = canonical_json_bytes({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": [
+                "format", "schema_version", "interaction_id", "session_id",
+                "sequence", "capture_mode", "created_at", "participants",
+                "entries", "state",
+            ],
+            "properties": {
+                "format": {"const": "sfra.interaction-record.v1"},
+                "schema_version": {"const": 1},
+                "interaction_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "session_id": {"type": "string"},
+                "sequence": {"type": "integer", "minimum": 1},
+                "capture_mode": {"enum": ["structured", "transcript", "mixed"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "participants": {"type": "array", "items": {"type": "object"}},
+                "entries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["entry_id", "entry_type", "created_at", "content"],
+                        "properties": {
+                            "entry_id": {"type": "string", "minLength": 1},
+                            "entry_type": {"type": "string"},
+                            "created_at": {"type": "string", "format": "date-time"},
+                            "content": {"type": "string"},
+                        },
+                    },
+                },
+                "state": {"enum": ["open", "closed", "archived"]},
+                "facet_assignments": {"type": "array"},
+            },
+        })
+
         family_values = {
             "knowledge_records": [],
             "interaction_records": [],
