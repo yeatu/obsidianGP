@@ -44,7 +44,7 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 ### P0 next sequence
 
 1. Inspect the terminal outcome and sanitized report for the already-dispatched exact-main read-only pilot #51722706689 (code `1140ef009e953106f7cf1eb6366b9c676ec47d5e`, source `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, `confirm_read_only=true`). Do not send a duplicate while it is active. Accept source semantics only if the actual `real-materials-pilot` job concludes SUCCESS and the complete two-build inventory, seven substantive Search→Read and two filter-only cases pass.
-2. Keep the new automatic W1 push validation active; latest main run [#51695727063](https://github.com/yeatu/obsidianGP/actions/runs/51695727063) passed on exact merge SHA `9fab08f...`.
+2. Keep the automatic W1 push validation active; exact current-main harness [#51722594475](https://github.com/yeatu/obsidianGP/actions/runs/51722594475) passed on `1140ef009e953106f7cf1eb6366b9c676ec47d5e` (`harness-tests=SUCCESS`; real-source job skipped on push as designed).
 3. Obtain authorized variable/retention evidence and an independent security review.
 4. Complete fresh-workspace recovery, response readback and monitoring ownership; only then perform the three bounded canary outcomes and verify rollback.
 5. Refresh the runbook/register with actual evidence and publish the first usable release marker/tag.
