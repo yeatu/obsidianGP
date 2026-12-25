@@ -270,9 +270,11 @@ This runbook does not authorize or implement:
 
 
 
-## P0 first release: user instructions and acceptance — 23 December 2026
+## Historical baseline: P0 first release instructions — 23 December 2026
 
-This section is the current operating reference for the first usable release. The P0 code path is integrated: PR #2041 merged candidate HEAD `6640daf866db0f2824d476a10c9940e455e348b2` into canonical `main` at `d873128e82a3b33f5103f3e690331d4314d49d75`. All nine product suites passed on the exact candidate HEAD; post-merge push check #51294557707 succeeded. The actual `real-materials-pilot` job was skipped on the PR event and has **not** yet succeeded on merged main. The `ГП/` subtree at the merge commit is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. Current settings/retention remain unverified; dry-run/recovery, independent security review, monitoring, three-outcome canary and rollback remain open. The C1 emergency maintainer self-audit recorded on #2041 is not an independent review. P0 is **not yet accepted**.
+The following paragraph preserves the operational status as it stood on 23 December 2026. It is a historical snapshot, not the current acceptance status; the current exact-main result and remaining release gates are recorded in the P0 status table and current-main checkpoint above.
+
+At that date, the P0 code path was integrated: PR #2041 merged candidate HEAD `6640daf866db0f2824d476a10c9940e455e348b2` into canonical `main` at `d873128e82a3b33f5103f3e690331d4314d49d75`. All nine product suites passed on the exact candidate HEAD; post-merge push check #51294557707 succeeded. The actual `real-materials-pilot` job had been skipped on the PR event and had **not yet** succeeded on merged main. The `ГП/` subtree at the merge commit was `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. At that time, settings/retention, dry-run/recovery, independent security review, monitoring, three-outcome canary and rollback remained open. The C1 emergency maintainer self-audit recorded on #2041 was not an independent review. P0 was **not yet accepted**.
 
 ### 9. Supported user request
 
