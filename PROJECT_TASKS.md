@@ -12,6 +12,8 @@
 
 This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow remains the controlling **P0**. V3 Memory Store/Reader/Auditor remains **P1**, V1 remains authoritative, and Gateway implementation is explicitly excluded. GitHub-native work is independent of the owner's personal computer under the mandatory [GitHub-first rule in regulation 2.1 §0.3](GPT/Нейросеть/Рабочая%20методология/Регламент%20совместной%20работы%20нейросетей%20над%20SFRA.md), merged in [PR #2050](https://github.com/yeatu/obsidianGP/pull/2050). Desktop Commander is optional, not a P0 dependency.
 
+
+**Mandatory for every AI participant:** no GitHub-native task may require connecting the owner's personal computer. Missing API actions are connector limitations; use GitHub UI/API and correct any legacy task wording that incorrectly asks for Desktop Commander, a local agent, shell or CLI. Local access is an exception only for a proven machine-specific acceptance criterion.
 ### Canonical P0 implementation — MERGED
 
 - [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is **MERGED**. Exact reviewed candidate HEAD: `6640daf866db0f2824d476a10c9940e455e348b2`. Expected-head P0 code integration merge commit (baseline for this release): `d873128e82a3b33f5103f3e690331d4314d49d75`.
