@@ -88,10 +88,10 @@ def set_pilot_diagnostic_context(stage_code: str, case_index=None) -> None:
 def set_pilot_candidate_counts(counts: dict) -> None:
     """Store only bounded aggregate candidate counts; never source-derived values."""
     global _PILOT_DIAGNOSTIC_CANDIDATE_COUNTS
+    if _PILOT_DIAGNOSTIC_STAGE != "w1_case" or _PILOT_DIAGNOSTIC_CASE_INDEX is None:
+        return
     if (
-        _PILOT_DIAGNOSTIC_STAGE != "w1_case"
-        or _PILOT_DIAGNOSTIC_CASE_INDEX is None
-        or type(counts) is not dict
+        type(counts) is not dict
         or set(counts) != _DIAGNOSTIC_CANDIDATE_COUNT_FIELDS | {"term_match_counts"}
     ):
         raise ValueError("invalid pilot candidate diagnostic counts")
