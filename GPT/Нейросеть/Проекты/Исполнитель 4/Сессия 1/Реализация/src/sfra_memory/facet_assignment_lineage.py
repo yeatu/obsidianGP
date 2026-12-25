@@ -1226,10 +1226,15 @@ def validate_cardinality_one_assignment(
                 )
             prior_id = prior.get("assignment_id")
             _require_sha256(prior_id, "cardinality history assignment ID")
-            if cardinality_group_key_for_assignment(
-                prior,
-                cardinality_one=True,
-            ) != group_key:
+            prior_target = prior.get("target")
+            if (
+                not isinstance(prior_target, Mapping)
+                or facet_assignment_cardinality_group_key(
+                    prior_target.get("target_type"),
+                    prior_target.get("target_id"),
+                    prior.get("facet_id"),
+                ) != group_key
+            ):
                 continue
             if reference.assignment_sha256 == representative.assignment_sha256:
                 representative_found = True
