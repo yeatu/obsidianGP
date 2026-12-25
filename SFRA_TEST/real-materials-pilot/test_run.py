@@ -1884,13 +1884,23 @@ def test_find_candidate_reports_only_fixed_failure_phase_codes(
             )
         assert format_failure_report.__globals__["_PILOT_DIAGNOSTIC_PHASE"] == expected_phase
         report = format_failure_report(PilotFailure("private source data must not be emitted"))
-        assert json.loads(report) == {
+        expected_report = {
             "status": "failed",
             "error_code": "PILOT_VALIDATION_FAILED",
             "stage": "w1_case",
             "case": "case-01",
             "phase": expected_phase,
         }
+        if expected_phase == "candidate_body_missing":
+            expected_report["candidate_counts"] = {
+                "candidate_count": 1,
+                "path_match_count": 1,
+                "heading_match_count": 1,
+                "body_match_count": 0,
+                "raw_text_present_count": 1,
+                "term_match_counts": [0],
+            }
+        assert json.loads(report) == expected_report
         assert "private source data" not in report
     finally:
         set_pilot_diagnostic_context("startup")
