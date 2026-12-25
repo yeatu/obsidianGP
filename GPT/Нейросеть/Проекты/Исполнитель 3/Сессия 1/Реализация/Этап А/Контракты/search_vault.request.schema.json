@@ -11,7 +11,7 @@
     "query": {
       "type": "string",
       "minLength": 1,
-      "description": "Search query passed to the external retrieval adapter."
+      "description": "Search text passed to the retrieval adapter. Natural-language text is not automatically decomposed into structured exclusions or task-marker filters."
     },
     "task": {
       "type": "string",
@@ -69,6 +69,26 @@
       },
       "default": [],
       "description": "Explicit coverage aspects. No automatic task decomposition is performed."
+    },
+    "excluded_paths": {
+      "type": "array",
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/excludedSourcePath"
+      },
+      "default": [],
+      "description": "Exact canonical source paths relative to the indexed source root (omit the ГП/ prefix). Matching paths are excluded before E1 source hydration. This is a structured filter; mentioning a path in query text alone does not exclude it."
+    },
+    "literal_line_markers": {
+      "type": "array",
+      "maxItems": 9,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/taskMarker"
+      },
+      "default": [],
+      "description": "Exact standalone task-marker prefixes required on candidate source lines. This is a structured source filter; semantic wording alone is not treated as a task marker."
     }
   },
   "$defs": {
@@ -140,6 +160,26 @@
           "description": "any = at least one non-empty category (entities, facets, terms) matches; all = every non-empty category matches. Within each category any listed value may match. Empty categories are ignored."
         }
       }
+    },
+    "excludedSourcePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?!/)(?!\\s)(?!.*\\s$)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*\\\\)(?!.*//)(?!.*(?:^|/)$)[^\\u0000-\\u001f]{1,1024}$"
+    },
+    "taskMarker": {
+      "type": "string",
+      "enum": [
+        "- [ ] ",
+        "- [x] ",
+        "- [X] ",
+        "* [ ] ",
+        "* [x] ",
+        "TODO:",
+        "FIXME:",
+        "TODO —",
+        "FIXME —"
+      ]
     }
   }
 }
