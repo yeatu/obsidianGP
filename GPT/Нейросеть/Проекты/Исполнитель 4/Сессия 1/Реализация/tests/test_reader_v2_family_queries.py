@@ -196,6 +196,247 @@ def _interaction(sequence: int) -> dict:
     return record
 
 
+def _interaction_record_schema() -> dict:
+    item = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["entry_id", "entry_type", "created_at", "content"],
+        "properties": {
+            "entry_id": {"type": "string", "minLength": 1},
+            "entry_type": {
+                "enum": [
+                    "message", "summary", "decision", "open_question",
+                    "intent", "constraint", "correction", "tool_event",
+                    "attachment_ref",
+                ]
+            },
+            "created_at": {"type": "string", "format": "date-time"},
+            "speaker_id": {"type": ["string", "null"]},
+            "content": {"type": "string"},
+            "content_format": {
+                "enum": ["plain_text", "markdown", "json", "reference"]
+            },
+            "reply_to": {"type": ["string", "null"]},
+            "attachments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["media_type", "reference"],
+                    "properties": {
+                        "media_type": {"type": "string"},
+                        "reference": {"type": "string"},
+                        "sha256": {
+                            "type": ["string", "null"],
+                            "pattern": "^sha256:[0-9a-f]{64}$",
+                        },
+                        "byte_size": {
+                            "type": ["integer", "null"],
+                            "minimum": 0,
+                        },
+                    },
+                },
+            },
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+            "format", "schema_version", "interaction_id", "session_id",
+            "sequence", "capture_mode", "created_at", "participants",
+            "entries", "state",
+        ],
+        "properties": {
+            "format": {"const": "sfra.interaction-record.v1"},
+            "schema_version": {"const": 1},
+            "interaction_id": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$",
+            },
+            "session_id": {"type": "string"},
+            "sequence": {"type": "integer", "minimum": 1},
+            "capture_mode": {"enum": ["structured", "transcript", "mixed"]},
+            "created_at": {"type": "string", "format": "date-time"},
+            "participants": {"type": "array", "items": {"type": "object"}},
+            "entries": {"type": "array", "items": item},
+            "transcript_payload": {"type": "object"},
+            "state": {"enum": ["open", "closed", "archived"]},
+            "facet_assignments": {"type": "array"},
+        },
+    }
+
+
+def _computation_artifact_schema() -> dict:
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+            "format",
+            "schema_version",
+            "artifact_id",
+            "artifact_kind",
+            "created_at",
+            "source_binding",
+            "producer",
+            "payload",
+        ],
+        "properties": {
+            "format": {"const": "sfra.computation-artifact.v1"},
+            "schema_version": {"const": 1},
+            "artifact_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "artifact_kind": {
+                "enum": [
+                    "b1_context_pack",
+                    "e1_index_snapshot",
+                    "e2_search_index",
+                    "retrieval_result",
+                    "other",
+                ]
+            },
+            "created_at": {"type": "string", "format": "date-time"},
+            "source_binding": {
+                "type": "object",
+                "required": ["repository", "branch", "commit_sha", "scope"],
+                "properties": {
+                    "repository": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "commit_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+                    "scope": {"type": "string"},
+                    "snapshot_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                },
+            },
+            "producer": {
+                "type": "object",
+                "required": ["component", "version"],
+                "properties": {
+                    "component": {"type": "string"},
+                    "version": {"type": "string"},
+                    "schema_version": {"type": "integer"},
+                },
+            },
+            "payload": {
+                "type": "object",
+                "required": ["media_type", "sha256", "byte_size", "parts"],
+                "properties": {
+                    "media_type": {"type": "string"},
+                    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                    "byte_size": {"type": "integer", "minimum": 1},
+                    "parts": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "sha256", "byte_size"],
+                            "properties": {
+                                "path": {"type": "string"},
+                                "sha256": {
+                                    "type": "string",
+                                    "pattern": "^sha256:[0-9a-f]{64}$",
+                                },
+                                "byte_size": {"type": "integer", "minimum": 1},
+                                "path_scheme": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+            "node_refs": {"type": "array", "items": {"type": "object"}},
+            "interaction_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+
+
+def _knowledge_record_schema() -> dict:
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": [
+            "format",
+            "schema_version",
+            "record_kind",
+            "created_at",
+            "source",
+            "body",
+            "facet_assignments",
+            "provenance",
+            "record_id",
+        ],
+        "properties": {
+            "format": {"const": "sfra.knowledge-record.v1"},
+            "schema_version": {"const": 1},
+            "record_kind": {
+                "enum": ["knowledge_note", "entity", "relation", "note"]
+            },
+            "created_at": {"type": "string", "format": "date-time"},
+            "source": {
+                "oneOf": [
+                    {"type": "null"},
+                    {
+                        "type": "object",
+                        "required": [
+                            "repository",
+                            "branch",
+                            "commit_sha",
+                            "scope",
+                            "path",
+                            "document_hash",
+                            "node_id",
+                            "content_hash",
+                            "line_start",
+                            "line_end",
+                            "heading_path",
+                        ],
+                        "properties": {
+                            "repository": {"type": "string"},
+                            "branch": {"type": "string"},
+                            "commit_sha": {
+                                "type": "string",
+                                "pattern": "^[0-9a-f]{40}$",
+                            },
+                            "scope": {"type": "string"},
+                            "path": {"type": "string"},
+                            "document_hash": {
+                                "type": "string",
+                                "pattern": "^sha256:[0-9a-f]{64}$",
+                            },
+                            "node_id": {"type": "string"},
+                            "content_hash": {
+                                "type": "string",
+                                "pattern": "^sha256:[0-9a-f]{64}$",
+                            },
+                            "line_start": {"type": "integer", "minimum": 1},
+                            "line_end": {"type": "integer", "minimum": 1},
+                            "heading_path": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                    },
+                ]
+            },
+            "body": {"type": "object"},
+            "facet_assignments": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                },
+            },
+            "provenance": {"type": "array", "items": {"type": "object"}},
+            "record_id": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$",
+            },
+            "supersedes": {
+                "type": ["string", "null"],
+                "pattern": "^sha256:[0-9a-f]{64}$",
+            },
+        },
+    }
+
+
 def _artifact(sequence: int) -> dict:
     marker = f"{sequence + 1000:064x}"
     record = {
@@ -215,7 +456,12 @@ def _artifact(sequence: int) -> dict:
             "media_type": "application/json",
             "sha256": "sha256:" + marker,
             "byte_size": 2,
-            "parts": [],
+            "parts": [{
+                "path": f"memory/v1/artifacts/chunks/{marker}.bin",
+                "sha256": "sha256:" + marker,
+                "byte_size": 2,
+                "path_scheme": "flat-sha256-v1",
+            }],
         },
         "node_refs": [],
         "interaction_refs": [],
@@ -274,6 +520,15 @@ def _object(port: ExactCommitFamilyPort, value: dict) -> str:
 
 def _v2_port(count: int = 130) -> ExactCommitFamilyPort:
     port = ExactCommitFamilyPort()
+    port.files["memory/v1/schemas/computation-artifact.schema.json"] = (
+        canonical_json_bytes(_computation_artifact_schema())
+    )
+    port.files["memory/v1/schemas/knowledge-record.schema.json"] = (
+        canonical_json_bytes(_knowledge_record_schema())
+    )
+    port.files["memory/v1/schemas/interaction-record.schema.json"] = (
+        canonical_json_bytes(_interaction_record_schema())
+    )
     taxonomy = _taxonomy()
     taxonomy_raw = canonical_json_bytes(taxonomy)
     taxonomy_digest = content_digest(taxonomy_raw)
@@ -537,6 +792,70 @@ def test_candidate_v2_family_queries_page_all_search_families_on_one_exact_commi
     assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for _commit, path in port.calls)
 
 
+
+
+def test_artifact_node_identity_and_content_hash_must_match_same_node_ref() -> None:
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    record = json.loads(port.files[object_path])
+    record["artifact_kind"] = "b1_context_pack"
+    record["node_refs"] = [
+        {
+            "node_id": "node-A",
+            "content_hash": "sha256:" + "a" * 64,
+            "role": "included",
+        },
+        {
+            "node_id": "node-B",
+            "content_hash": "sha256:" + "b" * 64,
+            "role": "included",
+        },
+    ]
+    record["artifact_id"] = logical_record_id(record, "artifact_id")
+    _replace_v2_family_object(
+        port,
+        "computation_artifacts",
+        digest,
+        canonical_json_bytes(record),
+    )
+
+    reader = MemoryReader(port)
+    exact_match = reader.query_artifacts(
+        artifact_kind="b1_context_pack",
+        node_id="node-A",
+        node_content_hash="sha256:" + "a" * 64,
+        node_role="included",
+        commit_sha=COMMIT,
+    )
+    crossed_pair = reader.query_artifacts(
+        artifact_kind="b1_context_pack",
+        node_id="node-A",
+        node_content_hash="sha256:" + "b" * 64,
+        node_role="included",
+        commit_sha=COMMIT,
+    )
+    wrong_role = reader.query_artifacts(
+        artifact_kind="b1_context_pack",
+        node_id="node-A",
+        node_content_hash="sha256:" + "a" * 64,
+        node_role="source",
+        commit_sha=COMMIT,
+    )
+
+    assert len(exact_match) == 1
+    assert exact_match[0]["record"]["node_refs"][0]["node_id"] == "node-A"
+    assert crossed_pair == []
+    assert wrong_role == []
+
+
 def test_candidate_v2_unfiltered_artifact_query_uses_newest_timestamp_window(monkeypatch) -> None:
     port = _v2_port(count=130)
     reader = MemoryReader(port)
@@ -661,6 +980,141 @@ def test_candidate_v2_unfiltered_artifact_query_uses_newest_timestamp_window(mon
         "computation_artifacts",
     ]
     assert len(result) == 7
+
+
+
+
+def test_v2_artifact_query_rejects_nested_payload_schema_violation() -> None:
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    record = json.loads(port.files[object_path])
+    record["payload"]["parts"][0]["byte_size"] = 0
+    record["artifact_id"] = logical_record_id(record, "artifact_id")
+    malformed_digest = _replace_v2_family_object(
+        port,
+        "computation_artifacts",
+        digest,
+        canonical_json_bytes(record),
+    )
+
+    with pytest.raises(
+        MemoryReadError,
+        match="v2 computation artifact schema or logical identity is invalid",
+    ):
+        MemoryReader(port).query_artifacts(limit=5, commit_sha=COMMIT)
+
+    assert not any(
+        path.startswith("memory/v1/artifacts/chunks/")
+        for _commit, path in port.calls
+    )
+
+
+def test_v2_artifact_payload_rejects_missing_exact_commit_schema_before_hydration() -> None:
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "computation_artifacts",
+        maximum=5000,
+    )[0]
+    del port.files["memory/v1/schemas/computation-artifact.schema.json"]
+
+    payload_hydrations: list[str] = []
+    reader._read_payload_manifest_bytes = (
+        lambda *args, **kwargs: payload_hydrations.append("called")
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="required computation artifact schema is missing",
+    ):
+        reader.load_artifact_payload(digest, commit_sha=COMMIT)
+
+    assert payload_hydrations == []
+    assert not any(
+        path.startswith("memory/v1/artifacts/chunks/")
+        for _commit, path in port.calls
+    )
+
+
+
+
+def test_v2_knowledge_query_rejects_record_that_violates_exact_commit_schema() -> None:
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "knowledge_records",
+        maximum=5000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    record = json.loads(port.files[object_path])
+    record["record_kind"] = "unsupported-kind"
+    record["record_id"] = logical_record_id(record, "record_id")
+    _replace_v2_family_object(
+        port,
+        "knowledge_records",
+        digest,
+        canonical_json_bytes(record),
+    )
+
+    with pytest.raises(
+        MemoryReadError,
+        match="v2 knowledge record schema or logical identity is invalid at the exact commit",
+    ):
+        MemoryReader(port).query_knowledge_records(limit=5, commit_sha=COMMIT)
+
+
+def test_v2_knowledge_query_fails_closed_when_exact_commit_schema_is_missing() -> None:
+    port = _v2_port(count=1)
+    del port.files["memory/v1/schemas/knowledge-record.schema.json"]
+
+    with pytest.raises(
+        MemoryReadError,
+        match="required knowledge record schema is missing",
+    ):
+        MemoryReader(port).query_knowledge_records(limit=5, commit_sha=COMMIT)
+
+
+
+
+def test_v2_interaction_query_rejects_record_that_violates_exact_commit_schema() -> None:
+    port = _v2_port(count=1)
+    reader = MemoryReader(port)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    digest = reader._catalogue_family_digests(
+        COMMIT,
+        catalogue,
+        "interaction_records",
+        maximum=5000,
+    )[0]
+    object_path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    record = json.loads(port.files[object_path])
+    record["capture_mode"] = "invalid-mode"
+    record["interaction_id"] = logical_record_id(record, "interaction_id")
+    _replace_v2_family_object(
+        port,
+        "interaction_records",
+        digest,
+        canonical_json_bytes(record),
+    )
+
+    with pytest.raises(
+        MemoryReadError,
+        match="v2 interaction record failed its exact-commit schema",
+    ):
+        MemoryReader(port).query_interactions(limit=5, commit_sha=COMMIT)
 
 
 def test_candidate_v2_family_reader_fails_closed_on_corrupt_object_blob():
