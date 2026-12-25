@@ -1828,6 +1828,73 @@ def test_visible_semantic_projection_keeps_reference_label_but_not_its_identifie
     assert "https://example.test" not in visible
 
 
+@pytest.mark.parametrize(
+    ("expected_heading", "expected_content_terms", "candidate", "expected_phase"),
+    [
+        (
+            None,
+            ("visible marker",),
+            SimpleNamespace(
+                source_path="other/note.md",
+                heading_path=(),
+                raw_text="visible marker",
+            ),
+            "candidate_path_missing",
+        ),
+        (
+            "Expected heading",
+            ("visible marker",),
+            SimpleNamespace(
+                source_path="source/note.md",
+                heading_path=("Different heading",),
+                raw_text="visible marker",
+            ),
+            "candidate_heading_missing",
+        ),
+        (
+            "Expected heading",
+            ("visible marker",),
+            SimpleNamespace(
+                source_path="source/note.md",
+                heading_path=("Expected heading",),
+                raw_text="unrelated visible body",
+            ),
+            "candidate_body_missing",
+        ),
+    ],
+    ids=("path-missing", "heading-missing", "body-missing"),
+)
+def test_find_candidate_reports_only_fixed_failure_phase_codes(
+    expected_heading,
+    expected_content_terms,
+    candidate,
+    expected_phase,
+) -> None:
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    set_pilot_diagnostic_context("w1_case", 1)
+    try:
+        result = SimpleNamespace(batch=SimpleNamespace(candidates=[candidate]))
+        with pytest.raises(PilotFailure):
+            find(
+                result,
+                "source/note.md",
+                expected_heading=expected_heading,
+                expected_content_terms=expected_content_terms,
+            )
+        assert format_failure_report.__globals__["_PILOT_DIAGNOSTIC_PHASE"] == expected_phase
+        report = format_failure_report(PilotFailure("private source data must not be emitted"))
+        assert json.loads(report) == {
+            "status": "failed",
+            "error_code": "PILOT_VALIDATION_FAILED",
+            "stage": "w1_case",
+            "case": "case-01",
+            "phase": expected_phase,
+        }
+        assert "private source data" not in report
+    finally:
+        set_pilot_diagnostic_context("startup")
+
+
 def test_find_candidate_rejects_same_path_when_expected_heading_is_absent() -> None:
     find = _RUNNER_NAMESPACE["find_candidate"]
     unrelated = SimpleNamespace(

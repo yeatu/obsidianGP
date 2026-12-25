@@ -41,6 +41,9 @@ _DIAGNOSTIC_PHASE_CODES = frozenset({
     "search_result_validation",
     "structured_filters",
     "candidate_selection",
+    "candidate_path_missing",
+    "candidate_heading_missing",
+    "candidate_body_missing",
     "e1_resolve",
     "e1_document_read",
     "independent_identity",
@@ -587,21 +590,32 @@ def find_candidate(
         folded = _visible_markdown_body_text_for_semantic_checks(raw_text).casefold()
         return all(term.casefold() in folded for term in required_terms)
 
+    def set_candidate_failure_phase(phase_code: str) -> None:
+        # Keep unit tests and non-pilot callers independent of W1 diagnostics.
+        if _PILOT_DIAGNOSTIC_STAGE == "w1_case" and _PILOT_DIAGNOSTIC_CASE_INDEX is not None:
+            set_pilot_diagnostic_phase(phase_code)
+
     path_matches = [
         item for item in candidates
         if getattr(item, "source_path", None) == expected_path
     ]
-    match = next(
-        (
+    heading_matches = path_matches
+    if expected_heading is not None:
+        heading_matches = [
             item for item in path_matches
-            if (
-                expected_heading is None
-                or expected_heading in tuple(getattr(item, "heading_path", ()) or ())
-            )
-            and matches_expected_content(item)
-        ),
-        None,
-    )
+            if expected_heading in tuple(getattr(item, "heading_path", ()) or ())
+        ]
+    body_matches = [
+        item for item in heading_matches
+        if matches_expected_content(item)
+    ]
+    if not path_matches:
+        set_candidate_failure_phase("candidate_path_missing")
+    elif expected_heading is not None and not heading_matches:
+        set_candidate_failure_phase("candidate_heading_missing")
+    elif not body_matches:
+        set_candidate_failure_phase("candidate_body_missing")
+    match = body_matches[0] if body_matches else None
     if match is None:
         observed = [
             {
