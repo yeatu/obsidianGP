@@ -231,7 +231,7 @@ def test_assignment_review_transition_bounds_nested_transition_mappings(
 
     with pytest.raises(
         FacetValidationError,
-        match="reviewed assignment could not be snapshotted safely",
+        match=r"reviewed assignment\\.(target|review) exceeds the configured field-count limit",
     ):
         validate_assignment_review_transition(
             candidate,
