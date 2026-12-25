@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 from html.parser import HTMLParser
 import json
@@ -3466,12 +3467,35 @@ def main():
             "manifest_sha256": snapshot2.ref.manifest_sha256,
             "database_sha256": sha256_file_streaming(snapshot2.database_path),
         }
+        first_index_metadata = {
+            "documents_seen": first.index_result.documents_seen,
+            "documents_indexed": first.index_result.documents_indexed,
+            "documents_skipped": first.index_result.documents_skipped,
+            "nodes_saved": first.index_result.nodes_saved,
+            "passages_saved": first.index_result.passages_saved,
+        }
+        first_implementation_metadata = {
+            "node_id_strategy": snapshot.manifest.get("node_id_strategy"),
+            "node_id_source_identity": snapshot.manifest.get("node_id_source_identity"),
+        }
+
+        # Drop all live objects backed by the old workspace before deleting it.
+        prior_workspaces = (first.workspace_root, second.workspace_root)
+        expected_workspaces = (root / "build-a", root / "build-b")
+        for prior_workspace, expected_workspace in zip(
+            prior_workspaces, expected_workspaces, strict=True
+        ):
+            if (
+                prior_workspace.resolve() != expected_workspace.resolve()
+                or prior_workspace.is_symlink()
+                or not prior_workspace.is_dir()
+            ):
+                raise PilotFailure("a prior disposable workspace failed its path guard")
+        del runtime, runtime2, snapshot, snapshot2, first, second
+        gc.collect()
 
         set_pilot_diagnostic_context("recovery_workspace_cleanup")
-        prior_workspaces = (first.workspace_root, second.workspace_root)
         for prior_workspace in prior_workspaces:
-            if prior_workspace.is_symlink() or not prior_workspace.is_dir():
-                raise PilotFailure("a prior disposable workspace is not a regular directory")
             shutil.rmtree(prior_workspace)
         if any(workspace.exists() for workspace in prior_workspaces):
             raise PilotFailure("prior disposable workspaces remained available before recovery")
@@ -3513,16 +3537,23 @@ def main():
             "source_nodes_verified": recovered_source_nodes,
             "prior_workspaces_unavailable_before_rebuild": True,
         }
+        recovery_workspace = recovered.workspace_root
         if git(source_git, "rev-parse", "HEAD") != source_sha:
             raise PilotFailure("source HEAD changed during fresh-workspace recovery")
         if git(source_git, "status", "--porcelain", "--untracked-files=all"):
             raise PilotFailure("source checkout changed during fresh-workspace recovery")
 
         set_pilot_diagnostic_context("recovery_workspace_cleanup")
-        if recovered.workspace_root.is_symlink() or not recovered.workspace_root.is_dir():
-            raise PilotFailure("recovery workspace is not a regular disposable directory")
-        shutil.rmtree(recovered.workspace_root)
-        if recovered.workspace_root.exists():
+        if (
+            recovery_workspace.resolve() != (root / "recovery").resolve()
+            or recovery_workspace.is_symlink()
+            or not recovery_workspace.is_dir()
+        ):
+            raise PilotFailure("recovery workspace failed its path guard")
+        del recovered
+        gc.collect()
+        shutil.rmtree(recovery_workspace)
+        if recovery_workspace.exists():
             raise PilotFailure("fresh recovery workspace cleanup did not complete")
         recovery_metadata["recovery_workspace_removed_after_verification"] = True
 
@@ -3543,11 +3574,11 @@ def main():
             "source": {
                 "repository": "yeatu/obsidianGP", "ref": "main", "path": "ГП/",
                 "commit_sha": source_sha,
-                "documents_seen": first.index_result.documents_seen,
-                "documents_indexed": first.index_result.documents_indexed,
-                "documents_skipped": first.index_result.documents_skipped,
-                "nodes_saved": first.index_result.nodes_saved,
-                "passages_saved": first.index_result.passages_saved,
+                "documents_seen": first_index_metadata["documents_seen"],
+                "documents_indexed": first_index_metadata["documents_indexed"],
+                "documents_skipped": first_index_metadata["documents_skipped"],
+                "nodes_saved": first_index_metadata["nodes_saved"],
+                "passages_saved": first_index_metadata["passages_saved"],
                 "active_documents": counts["active_documents"],
                 "active_nodes": counts["active_nodes"],
                 "passages": counts["passages"],
@@ -3555,8 +3586,8 @@ def main():
             },
             "implementation": {
                 "code_commit_sha": code_sha,
-                "node_id_strategy": snapshot.manifest.get("node_id_strategy"),
-                "node_id_source_identity": snapshot.manifest.get("node_id_source_identity"),
+                "node_id_strategy": first_implementation_metadata["node_id_strategy"],
+                "node_id_source_identity": first_implementation_metadata["node_id_source_identity"],
             },
             "full_corpus_identity_stability": full_corpus_identity_stability,
             "snapshots": {
