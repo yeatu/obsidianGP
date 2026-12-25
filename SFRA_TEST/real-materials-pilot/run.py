@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 from html.parser import HTMLParser
 import json
 import os
 import re
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -28,6 +30,8 @@ _DIAGNOSTIC_STAGE_CODES = frozenset({
     "identity_scan",
     "snapshot_build_a",
     "snapshot_build_b",
+    "recovery_workspace_cleanup",
+    "recovery_snapshot_build",
     "inventory_validation",
     "source_identity_validation",
     "runtime_initialization",
@@ -3450,6 +3454,117 @@ def main():
         if git(source_git, "status", "--porcelain", "--untracked-files=all"):
             raise PilotFailure("source checkout changed during the pilot")
 
+        # Capture only stable, non-source-derived metadata before deliberately
+        # removing both original workspaces. The recovery build below must not
+        # be able to read either prior E1 database or E3 sidecar.
+        first_snapshot_metadata = {
+            "snapshot_id": snapshot.ref.snapshot_id,
+            "manifest_sha256": snapshot.ref.manifest_sha256,
+            "database_sha256": sha256_file_streaming(snapshot.database_path),
+        }
+        second_snapshot_metadata = {
+            "snapshot_id": snapshot2.ref.snapshot_id,
+            "manifest_sha256": snapshot2.ref.manifest_sha256,
+            "database_sha256": sha256_file_streaming(snapshot2.database_path),
+        }
+        first_index_metadata = {
+            "documents_seen": first.index_result.documents_seen,
+            "documents_indexed": first.index_result.documents_indexed,
+            "documents_skipped": first.index_result.documents_skipped,
+            "nodes_saved": first.index_result.nodes_saved,
+            "passages_saved": first.index_result.passages_saved,
+        }
+        first_implementation_metadata = {
+            "node_id_strategy": snapshot.manifest.get("node_id_strategy"),
+            "node_id_source_identity": snapshot.manifest.get("node_id_source_identity"),
+        }
+
+        # Drop all live objects backed by the old workspace before deleting it.
+        prior_workspaces = (first.workspace_root, second.workspace_root)
+        expected_workspaces = (root / "build-a", root / "build-b")
+        for prior_workspace, expected_workspace in zip(
+            prior_workspaces, expected_workspaces, strict=True
+        ):
+            if (
+                prior_workspace.resolve() != expected_workspace.resolve()
+                or prior_workspace.is_symlink()
+                or not prior_workspace.is_dir()
+            ):
+                raise PilotFailure("a prior disposable workspace failed its path guard")
+        del runtime, runtime2, snapshot, snapshot2, first, second
+        gc.collect()
+
+        set_pilot_diagnostic_context("recovery_workspace_cleanup")
+        for prior_workspace in prior_workspaces:
+            shutil.rmtree(prior_workspace)
+        if any(workspace.exists() for workspace in prior_workspaces):
+            raise PilotFailure("prior disposable workspaces remained available before recovery")
+
+        # Rebuild from the pinned source only, after both earlier workspaces
+        # have been removed. This exercises the actual restart/recovery boundary.
+        set_pilot_diagnostic_context("recovery_snapshot_build")
+        recovered = build_ephemeral_pinned_snapshot(
+            vault_git_root=source_git,
+            vault_root=source_root,
+            workspace_root=root / "recovery",
+            source_commit_sha=source_sha,
+            workflow_run_id=run_id + "-recovery",
+            markdown_files=markdown_files,
+        )
+        recovered.snapshot.verify_current()
+        recovered_inventory = load_node_identity_inventory(
+            recovered.index_result.database_path
+        )
+        if recovered_inventory != first_inventory:
+            raise PilotFailure(
+                "fresh-workspace recovery produced a different source-path/Node-ID/Content-Hash inventory"
+            )
+        recovered_source_nodes = verify_source_node_identity_inventory(
+            recovered.index_result.database_path,
+            source_root,
+            markdown_files,
+        )
+        if recovered_source_nodes != first_inventory["node_count"]:
+            raise PilotFailure(
+                "fresh-workspace recovery did not verify every persisted E1 source node"
+            )
+        recovery_metadata = {
+            "snapshot_id": recovered.snapshot.ref.snapshot_id,
+            "manifest_sha256": recovered.snapshot.ref.manifest_sha256,
+            "database_sha256": sha256_file_streaming(recovered.snapshot.database_path),
+            "node_count": recovered_inventory["node_count"],
+            "inventory_matches_prior_builds": True,
+            "source_nodes_verified": recovered_source_nodes,
+            "prior_workspaces_unavailable_before_rebuild": True,
+        }
+        recovery_workspace = recovered.workspace_root
+        if git(source_git, "rev-parse", "HEAD") != source_sha:
+            raise PilotFailure("source HEAD changed during fresh-workspace recovery")
+        if git(source_git, "status", "--porcelain", "--untracked-files=all"):
+            raise PilotFailure("source checkout changed during fresh-workspace recovery")
+
+        set_pilot_diagnostic_context("recovery_workspace_cleanup")
+        if (
+            recovery_workspace.resolve() != (root / "recovery").resolve()
+            or recovery_workspace.is_symlink()
+            or not recovery_workspace.is_dir()
+        ):
+            raise PilotFailure("recovery workspace failed its path guard")
+        del recovered
+        gc.collect()
+        shutil.rmtree(recovery_workspace)
+        if recovery_workspace.exists():
+            raise PilotFailure("fresh recovery workspace cleanup did not complete")
+        recovery_metadata["recovery_workspace_removed_after_verification"] = True
+
+        full_corpus_identity_stability["fresh_workspace_recovery"] = {
+            "prior_workspaces_unavailable_before_rebuild": True,
+            "recovered_node_count": recovered_inventory["node_count"],
+            "recovered_inventory_matches_prior_builds": True,
+            "recovered_source_nodes_verified": recovered_source_nodes,
+            "recovery_workspace_removed_after_verification": True,
+        }
+
         set_pilot_diagnostic_context("report_projection")
         report = {
             "status": "success",
@@ -3459,11 +3574,11 @@ def main():
             "source": {
                 "repository": "yeatu/obsidianGP", "ref": "main", "path": "ГП/",
                 "commit_sha": source_sha,
-                "documents_seen": first.index_result.documents_seen,
-                "documents_indexed": first.index_result.documents_indexed,
-                "documents_skipped": first.index_result.documents_skipped,
-                "nodes_saved": first.index_result.nodes_saved,
-                "passages_saved": first.index_result.passages_saved,
+                "documents_seen": first_index_metadata["documents_seen"],
+                "documents_indexed": first_index_metadata["documents_indexed"],
+                "documents_skipped": first_index_metadata["documents_skipped"],
+                "nodes_saved": first_index_metadata["nodes_saved"],
+                "passages_saved": first_index_metadata["passages_saved"],
                 "active_documents": counts["active_documents"],
                 "active_nodes": counts["active_nodes"],
                 "passages": counts["passages"],
@@ -3471,17 +3586,18 @@ def main():
             },
             "implementation": {
                 "code_commit_sha": code_sha,
-                "node_id_strategy": snapshot.manifest.get("node_id_strategy"),
-                "node_id_source_identity": snapshot.manifest.get("node_id_source_identity"),
+                "node_id_strategy": first_implementation_metadata["node_id_strategy"],
+                "node_id_source_identity": first_implementation_metadata["node_id_source_identity"],
             },
             "full_corpus_identity_stability": full_corpus_identity_stability,
             "snapshots": {
-                "first_id": snapshot.ref.snapshot_id,
-                "second_id": snapshot2.ref.snapshot_id,
-                "first_manifest_sha256": snapshot.ref.manifest_sha256,
-                "first_database_sha256": sha256_file_streaming(snapshot.database_path),
-                "second_manifest_sha256": snapshot2.ref.manifest_sha256,
-                "second_database_sha256": sha256_file_streaming(snapshot2.database_path),
+                "first_id": first_snapshot_metadata["snapshot_id"],
+                "second_id": second_snapshot_metadata["snapshot_id"],
+                "first_manifest_sha256": first_snapshot_metadata["manifest_sha256"],
+                "first_database_sha256": first_snapshot_metadata["database_sha256"],
+                "second_manifest_sha256": second_snapshot_metadata["manifest_sha256"],
+                "second_database_sha256": second_snapshot_metadata["database_sha256"],
+                "fresh_workspace_recovery": recovery_metadata,
             },
             "queries": [
                 project_query_case_for_report(item, index)
