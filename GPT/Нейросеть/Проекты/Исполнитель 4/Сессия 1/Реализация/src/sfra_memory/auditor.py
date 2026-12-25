@@ -320,10 +320,19 @@ class _BudgetedMemoryAuditPort:
                         "memory audit inventory returned a non-canonical Git blob entry"
                     )
                 path = entry.path
+                if type(path) is not str:
+                    raise MemoryAuditError(
+                        "memory audit inventory contains an invalid or duplicate exact-commit entry"
+                    )
+                # Enforce the per-path ceiling before hashing, splitting, or
+                # otherwise allocating work proportional to an adapter path.
+                if len(path) > MAX_MEMORY_PATH_LENGTH:
+                    raise MemoryAuditError(
+                        "network-backed memory audit path exceeds the configured path length limit"
+                    )
                 if (
                     type(entry.commit_sha) is not str
                     or entry.commit_sha != commit_sha
-                    or type(path) is not str
                     or not path.startswith(MEMORY_ROOT)
                     or "\\" in path
                     or "\x00" in path
@@ -341,10 +350,6 @@ class _BudgetedMemoryAuditPort:
                 ):
                     raise MemoryAuditError(
                         "memory audit inventory contains an invalid or duplicate exact-commit entry"
-                    )
-                if len(path) > MAX_MEMORY_PATH_LENGTH:
-                    raise MemoryAuditError(
-                        "network-backed memory audit path exceeds the configured path length limit"
                     )
                 try:
                     path_size = len(path.encode("utf-8", errors="strict"))
