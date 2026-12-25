@@ -23,7 +23,7 @@ No manual 10-requests/day cap was set for the initial monitored pilot. Expected 
 
 ## Current P0 release state — 2026-12-25
 
-The canonical SearchVault → B1 → W1 implementation is merged in [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041). The subsequent live-Issue identity correction is merged in [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049), runtime merge commit `4791f777079398977cb3de5b0fa7d730148d5536` (exact PR HEAD `45e0459c641ba79e948b260fa42f235ccc228f32`). Current documentation-only `main` is `6247d4939c36c92cc857a096a75187bb2a3f72d8`.
+The canonical SearchVault → B1 → W1 implementation is merged in [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041). The subsequent live-Issue identity correction is merged in [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049), runtime merge commit `4791f777079398977cb3de5b0fa7d730148d5536` (exact PR HEAD `45e0459c641ba79e948b260fa42f235ccc228f32`). Documentation PR #2054 is based on parent `main` `6247d4939c36c92cc857a096a75187bb2a3f72d8` and changes documentation only.
 
 PR #2049 exact-head W1 fixture tests passed [#51690515088](https://github.com/yeatu/obsidianGP/actions/runs/51690515088); W1 synthetic regression tests passed [#51690515078](https://github.com/yeatu/obsidianGP/actions/runs/51690515078), with its live synthetic job skipped by PR policy. The pilot wrapper [#51690515114](https://github.com/yeatu/obsidianGP/actions/runs/51690515114) passed `harness-tests`, while the actual `real-materials-pilot` job was **SKIPPED**. No post-merge push check is recorded for #2049's merge SHA. These are not current-main real-source acceptance.
 
