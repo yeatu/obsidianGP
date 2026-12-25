@@ -135,7 +135,16 @@ class FakeGitDataPort:
                         "capture_mode": {"enum": ["full_transcript","structured","summary","decision_log","mixed"]},
                         "created_at": {"type": "string", "format":"date-time"},
                         "participants": {"type":"array", "minItems":1},
-                        "entries": {"type":"array"},
+                        "entries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["entry_id"],
+                                "properties": {
+                                    "entry_id": {"type": "string", "minLength": 1}
+                                },
+                            },
+                        },
                         "state": {"enum":["open","closed","superseded","archived"]},
                         "interaction_id": {"type":"string"}
                     }
