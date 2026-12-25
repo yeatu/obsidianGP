@@ -1358,6 +1358,50 @@ def test_network_audit_rejects_unexpected_path_before_blob_hydration():
     assert port.legacy_reads == 0
 
 
+def test_network_backed_audit_enforces_per_path_length_before_blob_hydration():
+    from sfra_memory.github_gitdata import MAX_MEMORY_PATH_LENGTH, GitBlobEntry
+
+    commit_sha = "b" * 40
+    path = "memory/v1/" + "x" * (MAX_MEMORY_PATH_LENGTH - len("memory/v1/") + 1)
+
+    class OverlongInventoryPort:
+        network_backed = True
+
+        def __init__(self):
+            self.yielded = 0
+            self.blob_reads = 0
+
+        def iter_file_entries(
+            self,
+            requested_commit,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert requested_commit == commit_sha
+            assert prefix == "memory/v1/"
+            tree_get_budget.consume()
+            self.yielded += 1
+            yield GitBlobEntry(
+                commit_sha=commit_sha,
+                path=path,
+                blob_sha="a" * 40,
+                size=1,
+            )
+
+        def read_blob_entry(self, entry, *, request_budget):
+            self.blob_reads += 1
+            raise AssertionError("an overlong inventory path must fail before blob hydration")
+
+    port = OverlongInventoryPort()
+    with pytest.raises(MemoryAuditError, match="configured path length limit"):
+        MemoryAuditor(port, max_api_gets=16).audit(commit_sha=commit_sha)
+
+    assert port.yielded == 1
+    assert port.blob_reads == 0
+
+
 def test_network_backed_audit_bounds_aggregate_path_bytes(monkeypatch):
     import sfra_memory.auditor as auditor_module
     from sfra_memory.github_gitdata import GitBlobEntry
