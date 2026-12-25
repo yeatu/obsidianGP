@@ -1,8 +1,14 @@
 import json
+import sys
 
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.payload_chunk_manifest import (
+    PayloadChunkManifestPart,
+    build_payload_chunk_manifest_v2,
+)
+from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.reader import MemoryReadError, MemoryReader
 
 
@@ -17,6 +23,58 @@ class ReaderPort:
         raw = canonical_json_bytes(record)
         digest = content_digest(raw)
         self.files[f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"] = raw
+        self.files["memory/v1/schemas/interaction-record.schema.json"] = canonical_json_bytes({
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+        "entries": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["entry_id", "entry_type", "created_at", "content"],
+                "properties": {
+                    "entry_id": {"type": "string", "minLength": 1},
+                    "entry_type": {
+                        "enum": [
+                            "message", "summary", "decision", "open_question",
+                            "intent", "constraint", "correction", "tool_event",
+                            "attachment_ref"
+                        ]
+                    },
+                    "created_at": {"type": "string", "format": "date-time"},
+                    "speaker_id": {"type": ["string", "null"]},
+                    "content": {"type": "string"},
+                    "content_format": {
+                        "enum": ["plain_text", "markdown", "json", "reference"]
+                    },
+                    "reply_to": {"type": ["string", "null"]},
+                    "attachments": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["media_type", "reference"],
+                            "properties": {
+                                "media_type": {"type": "string"},
+                                "reference": {"type": "string"},
+                                "sha256": {
+                                    "type": ["string", "null"],
+                                    "pattern": "^sha256:[0-9a-f]{64}$"
+                                },
+                                "byte_size": {
+                                    "type": ["integer", "null"],
+                                    "minimum": 0
+                                }
+                            }
+                        }
+                    },
+                    "tags": {"type": "array", "items": {"type": "string"}}
+                }
+            }
+        }
+    }
+})
         self.files[CATALOGUE] = canonical_json_bytes({
             "format": "sfra.memory.catalogue.v1",
             "schema_version": 1,
@@ -89,6 +147,169 @@ def sample_record():
     }
     body["interaction_id"] = logical_record_id(body, "interaction_id")
     return body
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(
+            b'{"value":1,"value":2}',
+            id="duplicate-object-key",
+        ),
+    ],
+)
+def test_memory_reader_json_object_rejects_ambiguous_or_over_bound_json(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(raw, "synthetic reader object")
+
+
+def test_memory_reader_json_object_has_an_explicit_depth_boundary() -> None:
+    maximum_array_depth = 63  # plus the root object: 64 nested containers total
+    accepted = b'{"value":' + b"[" * maximum_array_depth + b"0" + b"]" * maximum_array_depth + b"}"
+    rejected = b'{"value":' + b"[" * (maximum_array_depth + 1) + b"0" + b"]" * (maximum_array_depth + 1) + b"}"
+
+    assert isinstance(MemoryReader._json_object(accepted, "bounded reader object"), dict)
+    with pytest.raises(
+        MemoryReadError,
+        match="bounded reader object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(rejected, "bounded reader object")
+
+
+def test_memory_reader_integer_limit_is_independent_of_cpython_setting() -> None:
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(0)
+        accepted = b'{"value":' + b"9" * 4300 + b"}"
+        parsed = MemoryReader._json_object(accepted, "bounded reader object")
+        assert parsed["value"].bit_length() > 0
+
+        for digit_count in (4301, 5000):
+            rejected = b'{"value":' + b"9" * digit_count + b"}"
+            with pytest.raises(
+                MemoryReadError,
+                match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+            ):
+                MemoryReader._json_object(rejected, "synthetic reader object")
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan-constant"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity-constant"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity-constant"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_memory_reader_json_object_rejects_non_finite_numbers(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(raw, "synthetic reader object")
+
+
+def test_memory_reader_json_depth_scanner_ignores_brackets_inside_strings() -> None:
+    raw = b'{"value":"' + b"[" * 100 + b'"}'
+    assert MemoryReader._json_object(raw, "synthetic reader object") == {
+        "value": "[" * 100
+    }
+
+
+def test_memory_reader_catalogue_schema_loader_normalizes_recursive_schema_walker(
+    monkeypatch,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class PackagedResource:
+        def read_bytes(self):
+            return b'{"type":"object"}'
+
+    class PackagedFiles:
+        def joinpath(self, *_parts):
+            return PackagedResource()
+
+    def fail_check_schema(*_args, **_kwargs):
+        raise RecursionError("synthetic catalogue schema recursion overflow")
+
+    monkeypatch.setattr(reader_module, "files", lambda _package: PackagedFiles())
+    monkeypatch.setattr(
+        reader_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+    reader_module._catalogue_v2_validator.cache_clear()
+    try:
+        with pytest.raises(
+            MemoryReadError,
+            match="packaged v2 catalogue schema is missing or invalid",
+        ):
+            reader_module._catalogue_v2_validator()
+    finally:
+        reader_module._catalogue_v2_validator.cache_clear()
+
+
+def test_memory_reader_catalogue_schema_loader_rejects_duplicate_schema_keys(
+    monkeypatch,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class PackagedResource:
+        def read_bytes(self):
+            return b'{"type":"object","type":"array"}'
+
+    class PackagedFiles:
+        def joinpath(self, *_parts):
+            return PackagedResource()
+
+    monkeypatch.setattr(reader_module, "files", lambda _package: PackagedFiles())
+    reader_module._catalogue_v2_validator.cache_clear()
+    try:
+        with pytest.raises(
+            MemoryReadError,
+            match="packaged v2 catalogue schema is missing or invalid",
+        ):
+            reader_module._catalogue_v2_validator()
+    finally:
+        reader_module._catalogue_v2_validator.cache_clear()
+
+
+def test_memory_reader_catalogue_validator_normalizes_recursive_validation(
+    monkeypatch,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class RecursiveValidator:
+        @staticmethod
+        def validate(_catalogue):
+            raise RecursionError("synthetic catalogue validation recursion overflow")
+
+    monkeypatch.setattr(
+        reader_module,
+        "_catalogue_v2_validator",
+        lambda: RecursiveValidator(),
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="v2 catalogue failed strict schema validation",
+    ):
+        reader_module._validate_catalogue_v2({})
+
 
 
 def test_reader_restores_full_transcript_and_compact_context():
@@ -470,3 +691,225 @@ def test_reader_rejects_oversized_explicit_commit_sha_before_copy(tmp_path) -> N
 
     assert branch_head_calls == []
     assert read_calls == []
+
+
+def test_assignment_targets_entity_record_require_matching_type_and_stable_id() -> None:
+    entity_id = "ent:synthetic"
+    record = {
+        "record_kind": "entity",
+        "record_id": "sha256:" + "1" * 64,
+        "body": {"entity": {"entity_id": entity_id}},
+    }
+
+    assert MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": record["record_id"]}},
+        record,
+    )
+
+
+def test_assignment_targets_relation_record_require_matching_type_and_stable_id() -> None:
+    relation_id = "rel:synthetic"
+    record = {
+        "record_kind": "relation",
+        "record_id": "sha256:" + "2" * 64,
+        "body": {"relation": {"relation_id": relation_id}},
+    }
+
+    assert MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": record["record_id"]}},
+        record,
+    )
+
+
+def test_generic_knowledge_record_cannot_match_typed_registry_targets() -> None:
+    entity_id = "ent:embedded-but-not-typed"
+    relation_id = "rel:embedded-but-not-typed"
+    record = {
+        "record_kind": "knowledge_note",
+        "record_id": "sha256:" + "3" * 64,
+        "body": {
+            "entity": {"entity_id": entity_id},
+            "relation": {"relation_id": relation_id},
+        },
+    }
+
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": entity_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "relation", "target_id": relation_id}},
+        record,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        {"target": {"target_type": "entity", "target_id": record["record_id"]}},
+        record,
+    )
+
+
+
+def test_reader_rejects_hostile_bytes_subclasses_before_any_byte_hooks() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("caller-defined bytes truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined bytes length must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined bytes decode must not run")
+
+    hostile = HostileBytes(b'{"value":1}')
+
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic reader object is not exact built-in bytes",
+    ):
+        MemoryReader._json_object(hostile, "synthetic reader object")
+
+    port = ReaderPort(sample_record())
+
+    def hostile_read_file(commit_sha, path):
+        assert commit_sha == HEAD
+        assert path == CATALOGUE
+        return hostile
+
+    port.read_file = hostile_read_file
+    with pytest.raises(
+        MemoryReadError,
+        match="exact-commit memory reader returned non-exact bytes",
+    ):
+        MemoryReader(port)._read_exact_file(HEAD, CATALOGUE)
+
+
+def _reader_chunked_manifest(entries_raw):
+    digest = content_digest(entries_raw)
+    path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=digest,
+        byte_size=len(entries_raw),
+        parts=[
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(entries_raw),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        ],
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+    return path, manifest
+
+
+def _reader_port_with_chunked_interaction_entry(entry):
+    record = sample_record()
+    record["entries"] = []
+    entries_raw = canonical_json_bytes([entry])
+    path, manifest = _reader_chunked_manifest(entries_raw)
+    record["transcript_payload"] = manifest
+    record["interaction_id"] = logical_record_id(record, "interaction_id")
+    port = ReaderPort(record)
+    port.files[path] = entries_raw
+    return port
+
+
+def test_reader_rejects_inline_interaction_entry_outside_exact_commit_schema():
+    record = sample_record()
+    record["entries"][0]["unexpected"] = "not in the persisted entry schema"
+    record["interaction_id"] = logical_record_id(record, "interaction_id")
+    reader = MemoryReader(ReaderPort(record))
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript entry failed its exact-commit schema",
+    ):
+        reader.restore_session("session-restored")
+
+
+def test_reader_rejects_chunked_interaction_entry_outside_exact_commit_schema():
+    entry = {
+        "entry_id": "invalid-attachment",
+        "entry_type": "attachment_ref",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "attached file",
+        "attachments": [{
+            "media_type": "application/pdf",
+            "reference": "attachments/file.pdf",
+            "unexpected": True,
+        }],
+    }
+    reader = MemoryReader(_reader_port_with_chunked_interaction_entry(entry))
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript entry failed its exact-commit schema",
+    ):
+        reader.restore_session("session-restored")
+
+
+def test_reader_decision_projection_validates_every_chunked_entry():
+    valid_decision = {
+        "entry_id": "decision",
+        "entry_type": "decision",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "valid",
+    }
+    invalid_message = {
+        "entry_id": "message",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "invalid",
+        "unrecognized": "must fail even when projecting decisions",
+    }
+    # The first chunk contains a decision, but the full stream must still be
+    # validated before a partial decision projection is returned.
+    entries_raw = canonical_json_bytes([valid_decision, invalid_message])
+    record = sample_record()
+    record["entries"] = []
+    path, manifest = _reader_chunked_manifest(entries_raw)
+    record["transcript_payload"] = manifest
+    record["interaction_id"] = logical_record_id(record, "interaction_id")
+    port = ReaderPort(record)
+    port.files[path] = entries_raw
+
+    reader = MemoryReader(port)
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript entry failed its exact-commit schema",
+    ):
+        reader.build_recent_context(limit=5, include_transcripts=False)
+
+
+def test_reader_requires_exact_commit_interaction_item_schema():
+    port = ReaderPort(sample_record())
+    port.files["memory/v1/schemas/interaction-record.schema.json"] = canonical_json_bytes({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"entries": {"type": "array"}},
+    })
+    reader = MemoryReader(port)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction record schema has no valid exact entries.items contract",
+    ):
+        reader.restore_session("session-restored")
+
