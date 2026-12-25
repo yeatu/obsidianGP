@@ -2893,7 +2893,8 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(m
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
-    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.taxonomy_snapshots_verified == 2
     assert audited.facet_assignment_events_verified == 2
     assert audited.facet_assignment_reviews_verified == 1
     assert audited.facet_assignment_cardinality_groups_verified == 1
@@ -3589,7 +3590,7 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
         created_at=replacement["created_at"],
         target_type="facet_assignment",
     )
-    assert appended.sequence == 5
+    assert appended.sequence == 3
 
     audited = audit_event_ledger_stream(
         port,
@@ -3600,7 +3601,8 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
-    assert audited.event_count == audited.verified_event_count == 5
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.taxonomy_snapshots_verified == 2
     assert audited.facet_assignment_events_verified == 3
     assert audited.facet_assignment_reviews_verified == 1
 

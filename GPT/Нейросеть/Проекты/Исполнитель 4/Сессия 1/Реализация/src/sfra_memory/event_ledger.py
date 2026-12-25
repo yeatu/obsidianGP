@@ -50,6 +50,7 @@ from .facet_engine import (
     assignment_validity_intervals_overlap,
     validate_assignment_review_transition,
     validate_facet_assignment,
+    validate_facet_taxonomy_continuity,
     validate_taxonomy,
 )
 from .entity_registry_stream import (
@@ -2942,6 +2943,113 @@ def audit_event_ledger_stream(
             )
         return snapshot, raw
 
+    def bootstrap_active_taxonomy_for_first_assignment(
+        assignment: Mapping[str, Any],
+    ) -> None:
+        """Adopt a reviewed direct V1->V2 snapshot only for empty-history bootstrap."""
+        nonlocal timeline_taxonomy, timeline_taxonomy_digest, timeline_taxonomy_path
+        nonlocal taxonomy_snapshots_verified
+
+        if timeline_taxonomy is None or timeline_taxonomy_digest is None:
+            raise EventLedgerStreamAuditError(
+                "initial taxonomy timeline is unavailable for candidate bootstrap"
+            )
+        if (
+            taxonomy_snapshots_verified != 1
+            or taxonomy_snapshot_paths != {TAXONOMY_INITIAL_PATH}
+            or facet_assignment_events_verified != 0
+            or catalogue is None
+        ):
+            raise FacetValidationError(
+                "assignment taxonomy differs from the event-time taxonomy without a preceding transition"
+            )
+
+        current_ref = catalogue.get("taxonomy")
+        if (
+            not isinstance(current_ref, Mapping)
+            or set(current_ref) != {"taxonomy_id", "version", "path", "sha256", "status"}
+            or current_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+            or type(current_ref.get("version")) is not int
+            or current_ref.get("version") != 2
+            or current_ref.get("status") != "active"
+            or assignment.get("taxonomy") != {
+                "taxonomy_id": current_ref.get("taxonomy_id"),
+                "version": current_ref.get("version"),
+                "taxonomy_sha256": current_ref.get("sha256"),
+            }
+        ):
+            raise FacetValidationError(
+                "assignment taxonomy does not match the permitted active V2 bootstrap pointer"
+            )
+
+        snapshot, snapshot_bytes = read_taxonomy_snapshot(
+            current_ref.get("path"),
+            current_ref.get("sha256"),
+            current_ref.get("taxonomy_id"),
+            current_ref.get("version"),
+            "active",
+        )
+        parent = snapshot.get("parent_taxonomy")
+        review = snapshot.get("review")
+        if (
+            not isinstance(parent, Mapping)
+            or set(parent) != {"taxonomy_id", "version", "sha256"}
+            or parent.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+            or type(parent.get("version")) is not int
+            or parent.get("version") != 1
+            or parent.get("sha256") != timeline_taxonomy_digest
+            or not isinstance(review, Mapping)
+            or set(review) != {"reviewer", "reviewed_at", "outcome"}
+            or not isinstance(review.get("reviewer"), str)
+            or not review.get("reviewer").strip()
+            or not isinstance(review.get("reviewed_at"), str)
+            or not review.get("reviewed_at")
+            or review.get("outcome") != "approved"
+        ):
+            raise FacetValidationError(
+                "active V2 bootstrap taxonomy lacks its exact parent or approved review metadata"
+            )
+
+        previous_facets = timeline_taxonomy.get("facets")
+        if not isinstance(previous_facets, list):
+            raise FacetValidationError("initial taxonomy facets are malformed")
+        current_digest = content_digest(snapshot_bytes)
+        for previous_facet in previous_facets:
+            if not isinstance(previous_facet, Mapping):
+                raise FacetValidationError("initial taxonomy contains a malformed facet")
+            facet_id = previous_facet.get("facet_id")
+            assignment_value: Any = None
+            if previous_facet.get("value_type") == "controlled":
+                values = previous_facet.get("values")
+                if not isinstance(values, list) or not values:
+                    raise FacetValidationError(
+                        "controlled bootstrap facet has no preserved values"
+                    )
+                first_value = values[0]
+                if (
+                    not isinstance(first_value, Mapping)
+                    or not isinstance(first_value.get("value_id"), str)
+                    or not first_value.get("value_id")
+                ):
+                    raise FacetValidationError(
+                        "controlled bootstrap facet has an invalid first value"
+                    )
+                assignment_value = first_value.get("value_id")
+            validate_facet_taxonomy_continuity(
+                timeline_taxonomy,
+                snapshot,
+                previous_sha256=timeline_taxonomy_digest,
+                current_sha256=current_digest,
+                facet_id=facet_id,
+                assignment_value=assignment_value,
+            )
+
+        timeline_taxonomy = snapshot
+        timeline_taxonomy_digest = current_digest
+        timeline_taxonomy_path = current_ref.get("path")
+        taxonomy_snapshot_paths.add(timeline_taxonomy_path)
+        taxonomy_snapshots_verified += 1
+
     while next_cursor is not None:
         try:
             page = pair.page_from_cursor(next_cursor, page_size)
@@ -3223,6 +3331,14 @@ def audit_event_ledger_stream(
                                 format_checker=FormatChecker(),
                             )
                         facet_assignment_schema_validator.validate(payload_record)
+                        assignment_taxonomy_ref = payload_record.get("taxonomy")
+                        if (
+                            not isinstance(assignment_taxonomy_ref, Mapping)
+                            or assignment_taxonomy_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+                            or assignment_taxonomy_ref.get("version") != timeline_taxonomy.get("version")
+                            or assignment_taxonomy_ref.get("taxonomy_sha256") != timeline_taxonomy_digest
+                        ):
+                            bootstrap_active_taxonomy_for_first_assignment(payload_record)
                         validate_facet_assignment(
                             payload_record,
                             timeline_taxonomy,
