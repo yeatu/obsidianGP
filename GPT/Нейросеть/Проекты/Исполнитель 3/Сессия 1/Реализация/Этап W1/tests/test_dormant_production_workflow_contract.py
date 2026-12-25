@@ -26,6 +26,40 @@ def _w1_adapter_source_root():
     )
 
 
+
+
+def test_w1_production_and_pilot_actions_are_pinned_to_verified_commits():
+    worker = (
+        _repo_root() / ".github" / "workflows" / "sfra-w1-issue-worker.yml"
+    ).read_text(encoding="utf-8")
+    pilot = (
+        _repo_root() / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
+    ).read_text(encoding="utf-8")
+
+    verified_actions = {
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+        "actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd",
+    }
+    worker_uses = {
+        line.strip().removeprefix("uses: ").split(" #", 1)[0]
+        for line in worker.splitlines()
+        if line.strip().startswith("uses:")
+    }
+    pilot_uses = {
+        line.strip().removeprefix("uses: ").split(" #", 1)[0]
+        for line in pilot.splitlines()
+        if line.strip().startswith("uses:")
+    }
+
+    assert worker_uses == {
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+    }
+    assert pilot_uses == verified_actions
+    assert all(len(value.rsplit("@", 1)[1]) == 40 for value in worker_uses | pilot_uses)
+
+
 def test_production_worker_workflow_is_dedicated_and_default_off():
     workflow_path = _repo_root() / ".github" / "workflows" / "sfra-w1-issue-worker.yml"
     text = workflow_path.read_text(encoding="utf-8")
