@@ -25,15 +25,14 @@ No manual 10-requests/day cap was set for the initial monitored pilot. Expected 
 
 This snapshot supersedes older readiness claims below. The first usable SFRA Web workflow remains P0; V1 remains authoritative; V3 Memory/migration is P1; Gateway is outside release scope.
 
-- Canonical P0 SearchVault → B1 → W1 integration [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is merged at `d873128e82a3b33f5103f3e690331d4314d49d75`.
-- The later exact live-Issue title-binding correction [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) is merged at `4791f777079398977cb3de5b0fa7d730148d5536`. It checks the current Issue title against the authenticated `issues.opened` title at pre-index, pre-Core and Core-consumed reads.
-- Current `main` at this checkpoint is `6247d4939c36c92cc857a096a75187bb2a3f72d8`. The read-only pilot source anchor `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is reachable from it; the `ГП/` tree SHA is unchanged at `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
-- PR #2049 exact-head W1 synthetic round-trip [#51690515078](https://github.com/yeatu/obsidianGP/actions/runs/51690515078) passed its synthetic test job; the live synthetic Issue job was SKIPPED. W1 fixture [#51690515088](https://github.com/yeatu/obsidianGP/actions/runs/51690515088) passed. Pilot wrapper [#51690515114](https://github.com/yeatu/obsidianGP/actions/runs/51690515114) passed `harness-tests`, but its actual `real-materials-pilot` job was SKIPPED. None is a real-source pilot.
-- No push workflow run or combined status is attached to current `main` at `6247d493...`; exact post-merge validation for #2049 remains pending. Do not transfer PR-head checks to the merge SHA.
-- The manual read-only pilot remains unrun. Launch [the GitHub Actions workflow](https://github.com/yeatu/obsidianGP/actions/workflows/sfra-w1-real-materials-pilot.yml) from `main` with `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`. The workflow pins its code checkout to `github.sha` from the dispatching `main` commit and uses `contents: read` for the separate `/ГП/` checkout.
-- Current `SFRA_W1_PRODUCTION_ENABLED` value and effective Actions retention remain unverified. An independent APPROVED security review, fresh-workspace recovery, live response readback, monitoring ownership, three canary outcomes and rollback evidence are also outstanding.
+- Canonical P0 SearchVault → B1 → W1 integration [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) and the live-Issue title-binding correction [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) are merged. The production W1 worker/runtime and workflows are unchanged by the later pilot-harness and documentation commits.
+- Current canonical `main`: `624c167676929333542326321eb79a217d0d0991`. The real-source pilot ran against code SHA `a89821b3bfd1cd9809c91360986cef634a53cfc9` and immutable source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`; the only descendant commit after that code tree changed documentation.
+- **Technical read-only pilot passed** in [run #51716279438](https://github.com/yeatu/obsidianGP/actions/runs/51716279438): 66 Markdown documents, 9,080 nodes, matching independent source-path/Node-ID/content-hash inventories, six semantic SearchVault → B1 → W1 read pairs and two filter-only cases. The full sanitized evidence appears below.
+- **P0 execution-channel gate remains OPEN.** Owner record [#8054633073](https://github.com/yeatu/obsidianGP/issues/2035#issuecomment-8054633073) states that the dispatch used local RDC/PowerShell despite the controlling rule requiring GitHub Actions UI or an authorized GitHub API integration. The technical report is valid evidence, but this run does not satisfy the process gate. A compliant UI/API dispatch is still required; no further RDC/Desktop Commander/local-computer execution.
+- `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain UNVERIFIED. Independent security APPROVED review, fresh-workspace recovery, response readback, monitoring ownership, three canary outcomes, rollback verification and the first release marker remain outstanding.
 
-**Disposition: implementation merged; P0 release acceptance pending.** Do not activate the production worker, create a live request or claim release completion until the gates in [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035) and [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) have exact evidence.
+**Disposition: implementation and technical read-only pilot passed; formal P0 acceptance and production release remain blocked.** Do not activate the production worker, create a live request or claim release completion until every gate in [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035) and [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) has exact evidence.
+
 ## Historical readiness snapshot — 2026-12-20
 
 - Historical read-only full-corpus pilot [#48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891) passed on harness SHA `f6e4ffab1b04b5b7d821318cc97ad0e9aeae6a85` and source SHA `a0f68907e7adc0515041971326fd3fa66a33fcd3`: 66 Markdown files, 9,080 structural nodes, 21 passages, no unresolved Node ID collisions and identical independent identity inventories. This is historical evidence, not acceptance of current main/source.
@@ -436,14 +435,14 @@ Post-merge W1 mainline validation [#51695727063](https://github.com/yeatu/obsidi
 
 ### Source and release gates still open
 
-- **Source tree identity:** the `ГП/` subtree SHA at the P0 code merge commit is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`, verified directly from the merge commit's Git tree. The full-corpus two-build source-path/Node-ID/Content-Hash inventory parity still needs the manual pilot.
-- **Manual real-source pilot:** dispatch `.github/workflows/sfra-w1-real-materials-pilot.yml` from canonical `main`, pin the exact full code SHA and exact full `source_sha`, set `confirm_read_only=true`, and require the actual `real-materials-pilot` job to finish SUCCESS. A PR event with the source job skipped does not count.
+- **Source tree identity:** the `ГП/` subtree SHA is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. Technical pilot #51716279438 verified 66/66 Markdown documents, 9,080 structural nodes, zero unresolved collisions and matching two-build source-path/Node-ID/Content-Hash inventory digest `sha256:45b9a88d5e18f6616bbf315edb435610cf35a0da22bbb5a91eb41cd68d1c9a4c`; all 9,080 source nodes matched persisted E1.
+- **Manual real-source pilot:** actual source job in #51716279438 completed SUCCESS on code SHA `a89821b3bfd1cd9809c91360986cef634a53cfc9` and source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, with `confirm_read_only=true`. The owner recorded an RDC/PowerShell dispatch contrary to the P0 channel rule; therefore technical success is recorded, but a separate compliant GitHub Actions UI/authorized-API run is still required. Do not use RDC/Desktop Commander.
 - **Settings:** `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention remain **UNVERIFIED**. Do not infer settings from workflow YAML or historical comments.
 - **Review:** PR #2041 contains a transparent owner-authorized C1 emergency self-audit, not an independent APPROVED review. Obtain an independent security review before a monitored canary.
 - **Operational proof:** dry-run, fresh-workspace recovery/rebuild, response readback, monitoring ownership, a bounded three-outcome canary and verified rollback must be recorded before release.
 - **Release marker:** no first usable P0 release/tag exists yet.
 
-No manual current-main/source-SHA pilot, successful current-code live Issue, production worker activation, canary or rollback rehearsal is claimed in this checkpoint.
+Technical read-only source acceptance is recorded from #51716279438, but the dispatch-channel deviation means the formal P0 execution-channel gate remains OPEN. No successful current-code live Issue, production worker activation, canary or rollback rehearsal is claimed in this checkpoint.
 
 ### Three required canary outcomes
 
@@ -462,7 +461,7 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 ### Current P0 merge and release sequence
 
 1. Code is merged. P0 code integration commit is `d873128e82a3b33f5103f3e690331d4314d49d75`; exact candidate tests and the single post-merge push check are linked above.
-2. Run the separate manual read-only pilot against merged main using exact code/source SHAs; require actual source job SUCCESS and matching two-build source identity inventories.
+2. Complete one compliant read-only pilot dispatch through GitHub Actions UI or an authorized GitHub API integration only; the technical SUCCESS from #51716279438 used local RDC/PowerShell and does not satisfy the P0 execution-channel rule. Require the actual source job SUCCESS and matching two-build source identity inventories.
 3. Verify current settings/retention, then complete dry-run/rebuild/recovery, response readback, independent security review and monitoring ownership.
 4. Perform the bounded three-outcome canary only after all gates pass; verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
 
