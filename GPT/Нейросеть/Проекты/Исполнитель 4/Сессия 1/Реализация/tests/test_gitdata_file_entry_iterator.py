@@ -277,6 +277,14 @@ def test_gitdata_path_validator_enforces_the_shared_4096_character_limit():
         GitHubGitDataPort._validate_memory_path(accepted + "x")
 
 
+def test_file_entry_iterator_rejects_overlong_prefix_before_api_calls():
+    port = object.__new__(GitHubGitDataPort)
+    prefix = "memory/v1/" + ("x" * (MAX_MEMORY_PATH_LENGTH + 1))
+
+    with pytest.raises(ValueError, match="path prefix exceeds the configured path length limit"):
+        list(port.iter_file_entries(COMMIT_SHA, prefix))
+
+
 def test_file_entry_iterator_rejects_overlong_path_before_blob_hydration(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
