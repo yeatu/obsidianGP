@@ -1060,3 +1060,36 @@ def test_handler_accepts_only_digest_bound_live_title_rejection_from_core():
     )
     with pytest.raises(ValueError, match="preflight rejection"):
         _bind_status_to_event(result_bearing_body_change, request, worker_sha)
+
+def test_render_status_escapes_backticks_in_untrusted_source_content():
+    import json
+    import re
+
+    from sfra_web_adapter.content_response import SCHEMA_VERSION
+    from sfra_web_adapter.handler import _render_status
+
+    source_text = "before ```json @everyone ``` after"
+    status = {
+        "status_schema_version": 2,
+        "transport_status": "COMPLETED",
+    }
+    projection = {
+        "schema_version": SCHEMA_VERSION,
+        "operation": "search_vault",
+        "items": [{"raw_text": source_text}],
+    }
+
+    rendered = _render_status(
+        status,
+        "<!-- sfra-web-v1 issue=21 body_sha256=" + "a" * 64 + " state=COMPLETED -->",
+        projection,
+    )
+
+    # Only the two intended JSON fences remain; embedded source fences are
+    # serialized as JSON escapes and round-trip to their original content.
+    assert rendered.count("```") == 4
+    blocks = re.findall(r"```json\n(.*?)\n```", rendered, flags=re.DOTALL)
+    assert len(blocks) == 2
+    assert "```" not in blocks[1]
+    decoded = json.loads(blocks[1])
+    assert decoded["items"][0]["raw_text"] == source_text

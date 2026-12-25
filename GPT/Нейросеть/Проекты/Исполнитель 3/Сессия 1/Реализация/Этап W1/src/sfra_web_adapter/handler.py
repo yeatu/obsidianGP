@@ -278,12 +278,18 @@ def _safe_synthetic_projection(value: object, operation: str) -> dict[str, objec
 
 def _render_status(status: Mapping[str, object], marker: str,
                    projection: Mapping[str, object] | None = None) -> str:
-    encoded = json.dumps(status, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    # Source text is untrusted Markdown. Encode literal backticks as JSON Unicode escapes
+    # so it cannot terminate the surrounding fenced JSON block in the Issue comment.
+    encoded = json.dumps(
+        status, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).replace("`", "\\u0060")
     fence = chr(96) * 3
     version = status["status_schema_version"]
     parts = [marker, f"SFRA transport status v{version}", "", fence + "json", encoded, fence]
     if projection is not None:
-        projected = json.dumps(projection, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        projected = json.dumps(
+            projection, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        ).replace("`", "\\u0060")
         heading = (
             "SFRA source content v1"
             if projection.get("schema_version") == CONTENT_RESPONSE_SCHEMA
