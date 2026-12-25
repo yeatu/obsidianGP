@@ -1881,7 +1881,7 @@ def test_find_candidate_reports_only_fixed_failure_phase_codes(
                 expected_heading=expected_heading,
                 expected_content_terms=expected_content_terms,
             )
-        assert _RUNNER_NAMESPACE["_PILOT_DIAGNOSTIC_PHASE"] == expected_phase
+        assert format_failure_report.__globals__["_PILOT_DIAGNOSTIC_PHASE"] == expected_phase
         report = format_failure_report(PilotFailure("private source data must not be emitted"))
         assert json.loads(report) == {
             "status": "failed",
