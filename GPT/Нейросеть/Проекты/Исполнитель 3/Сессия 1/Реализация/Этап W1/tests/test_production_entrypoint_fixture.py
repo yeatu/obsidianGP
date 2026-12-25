@@ -26,6 +26,7 @@ class InMemoryGitHubClient:
         self.issue = issue
         self.comments: list[dict[str, object]] = []
         self.issue_reads = 0
+        self.comment_issue_numbers: list[int] = []
 
     def get_issue(self, issue_number: int) -> dict[str, object]:
         assert issue_number == self.issue["number"]
@@ -38,6 +39,7 @@ class InMemoryGitHubClient:
 
     def create_comment(self, issue_number: int, body: str) -> None:
         assert issue_number == self.issue["number"]
+        self.comment_issue_numbers.append(issue_number)
         self.comments.append({"body": body, "user": dict(BOT)})
 
 
@@ -143,13 +145,13 @@ def test_production_entrypoint_completes_search_using_only_synthetic_ports_and_s
         return client
 
     execution = run_enabled_worker(
-        _environment(checkout, runner_temp, WORKER_SHA),
+        _environment(checkout, runner_temp, source_sha),
         event_reader=lambda event_path: event,
         client_factory=client_factory,
     )
 
     assert execution.outcome == "COMPLETED"
-    assert execution.source_commit_sha == WORKER_SHA
+    assert execution.source_commit_sha == source_sha
     assert client.issue_reads >= 2
     assert len(client.comments) >= 2
     assert all("SFRA transport status v2" in str(item["body"]) for item in client.comments[-1:])
@@ -158,7 +160,7 @@ def test_production_entrypoint_completes_search_using_only_synthetic_ports_and_s
     assert _git(checkout, "rev-parse", "HEAD") == source_sha
     assert _git(checkout, "status", "--porcelain", "--", "ГП/") == ""
     assert not (runner_temp / "sfra-w1-733001-attempt-1").exists()
-    assert {issue_number} == {issue["number"]}
+    assert set(client.comment_issue_numbers) == {issue_number}
 
 
 def test_disabled_entrypoint_does_not_read_event_or_construct_client() -> None:
