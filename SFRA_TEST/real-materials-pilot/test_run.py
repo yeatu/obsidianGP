@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 import runpy
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 
 _RUNNER = Path(__file__).with_name("run.py")
@@ -25,6 +26,79 @@ validate_expected_pilot_source_paths = _RUNNER_NAMESPACE["validate_expected_pilo
 build_pilot_case_specs = _RUNNER_NAMESPACE["build_pilot_case_specs"]
 validate_semantic_case_specs = _RUNNER_NAMESPACE["validate_semantic_case_specs"]
 resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
+
+
+def test_pilot_adapter_uses_production_search_limit_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class Dummy:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+    class FakeE2SearchAdapter:
+        def __init__(
+            self,
+            *_args,
+            search_call=None,
+            search_limit: int = 100,
+            **_kwargs,
+        ) -> None:
+            captured["search_limit"] = search_limit
+            captured["search_call"] = search_call
+
+    def fake_module(name: str, **attributes):
+        module = ModuleType(name)
+        for key, value in attributes.items():
+            setattr(module, key, value)
+        return module
+
+    indexer = fake_module(
+        "sfra_indexer",
+        read_source_scope=lambda *_args: [],
+        resolve_current_node=lambda *_args: None,
+    )
+    search_package = fake_module("sfra_search")
+    search_package.__path__ = []
+    search_runtime = fake_module(
+        "sfra_search.runtime",
+        search_structural_database=lambda *_args, **_kwargs: None,
+    )
+    context_builder = fake_module(
+        "sfra_context_builder",
+        ContextBuilder=Dummy,
+        TiktokenCounter=Dummy,
+    )
+    integrations = fake_module(
+        "sfra_context_integrations",
+        E1DependencyResolver=Dummy,
+        E1SourceReader=Dummy,
+        E2SearchAdapter=FakeE2SearchAdapter,
+        SearchVaultService=Dummy,
+    )
+    integrations.__path__ = []
+    pipeline = fake_module(
+        "sfra_context_integrations.pipeline",
+        ContextIntegrationPipeline=Dummy,
+        SourceReadRequest=Dummy,
+    )
+
+    for name, module in (
+        ("sfra_indexer", indexer),
+        ("sfra_search", search_package),
+        ("sfra_search.runtime", search_runtime),
+        ("sfra_context_builder", context_builder),
+        ("sfra_context_integrations", integrations),
+        ("sfra_context_integrations.pipeline", pipeline),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+    result = _RUNNER_NAMESPACE["make_runtime"](object())
+
+    assert len(result) == 4
+    assert captured["search_limit"] == 100
+    assert callable(captured["search_call"])
 
 
 def test_pilot_rejects_markdown_outside_the_pinned_git_inventory(

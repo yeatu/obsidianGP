@@ -524,8 +524,10 @@ def make_runtime(snapshot):
         resolve_current_node=resolve_current_node,
     )
     reader = E1SourceReader(api, snapshot, counter)
+    # Use the deployed adapter's default result window; a smaller pilot-only
+    # cap can hide relevant source nodes from the semantic acceptance cases.
     adapter = E2SearchAdapter(
-        snapshot, reader, search_call=search_structural_database, search_limit=30
+        snapshot, reader, search_call=search_structural_database
     )
     pipeline = ContextIntegrationPipeline(
         pinned_snapshot=snapshot,
