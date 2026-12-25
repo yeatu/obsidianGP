@@ -3089,18 +3089,20 @@ def build_pilot_case_specs():
     return (
         {
             "label": "crown-role-1944",
-            "query": "роль Короны полномочия помилования королевская санкция законопроектов",
+            # Keep FTS AND terms identical to visible terms in the same indexed parent item.
+            "query": "полномочия помилования",
             "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
             "expected_heading": "Роль Короны в двойной системе (с 1944 года)",
-            "expected_content_terms": ["полномоч", "помилован"],
+            "expected_content_terms": ["полномочия", "помилования"],
             "search_budget_tokens": 3000,
         },
         {
             "label": "dumbledore-protector-role-1944",
-            "query": "Дамблдор Защитник Государства контроль внешней политики кризисные угрозы",
+            # Both query terms are present in the same visible body list item.
+            "query": "контроль внешней политики",
             "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
             "expected_heading": "Роль Дамблдора (Защитник Государства) в двойной системе (с 1944 года)",
-            "expected_content_terms": ["контроль", "внешней"],
+            "expected_content_terms": ["контроль внешней политики"],
             "search_budget_tokens": 3000,
         },
         {

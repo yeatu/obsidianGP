@@ -3903,8 +3903,8 @@ def test_every_substantive_pilot_case_requires_visible_body_evidence() -> None:
 
     by_label = {spec["label"]: spec for spec in specs}
     expected = {
-        "crown-role-1944": ("полномоч", "помилован"),
-        "dumbledore-protector-role-1944": ("контроль", "внешней"),
+        "crown-role-1944": ("полномочия", "помилования"),
+        "dumbledore-protector-role-1944": ("контроль внешней политики",),
         "hogwarts-profile-and-faculties": ("профиль", "факультет"),
         "harry-potter-character-profile": ("импульсив", "неудач"),
         "postwar-portal-network": ("портальн", "священн"),
