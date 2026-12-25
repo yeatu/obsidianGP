@@ -8,57 +8,71 @@
 
 # SFRA — оперативная панель проекта
 
-## Current release override — 2026-12-25 (P0 real-source acceptance PASS; production release blocked)
+## Current release override — 2026-12-25 (P0 implementation and read-only acceptance PASS; production release BLOCKED)
 
 This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow remains the controlling **P0**. V1 remains authoritative; V3 Memory Store/Reader/Auditor remains **P1**; Gateway is outside release scope.
 
 ### Canonical P0 implementation — MERGED
 
-- Canonical SearchVault → B1 → W1 integration [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) and exact live-Issue title binding [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) are merged. The pilot hardening in #2080, #2084, #2087, #2089, #2095, #2097, #2098, #2101/#2102 and the bounded diagnostic correction in commit #1140ef is confined to the read-only pilot harness/tests and its validation workflow; it does not change the production W1 worker, production trigger, worker permissions or `ГП/` source.
-- Current canonical `main`: `8c04b8500fe7fc4e45396143bd5ce0be5ac3e360`. The production worker/runtime SHA proven by the manual semantic pilot is `1140ef009e953106f7cf1eb6366b9c676ec47d5`; PR #2118 changes only the read-only pilot harness to add fresh-workspace recovery. Immutable source SHA: `0905644488c4a8b92e2273e4479ec5a0c183f4c9`; `ГП/` remains unchanged.
-- Exact-main push harness [#51722594475](https://github.com/yeatu/obsidianGP/actions/runs/51722594475) completed **SUCCESS**: 279 tests passed; the source job was correctly skipped on the push event.
-- Exact-main manual real-source pilot [#51722706689](https://github.com/yeatu/obsidianGP/actions/runs/51722706689) completed **SUCCESS** on code SHA `1140ef009e953106f7cf1eb6366b9c676ec47d5e` and source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, workflow 444817053, event `workflow_dispatch`, branch `main`, `confirm_read_only=true`. The actual `real-materials-pilot` job itself was SUCCESS, not skipped. Elapsed time: 352.745 s.
-- Dispatch channel: the connected GitHub integration had no `workflow_dispatch` action and no UI/browser interaction was available. The conditional RDC/PowerShell break-glass route explicitly authorized by Issue #2035 was used after GitHub-native routes were checked. One POST only; exact-SHA GitHub readback recovered the unique matching run. No token/credential was emitted or committed; the reason, run ID and SHA pair are recorded in #2035.
+- Canonical SearchVault → B1 → W1 integration [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) and exact live-Issue title binding [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) are merged. Production W1 admission remains restricted to the existing `issues.opened` route and its narrow job-scoped permissions.
+- Current canonical `main`: `b904d5154b40701d4eb4305ec75d9ae4a6d85dd2`. This commit adds only `tests/test_production_entrypoint_fixture_dry_run.py`; it does not change the production worker, workflow trigger, permissions, source or read-only pilot harness. Production worker/runtime semantic code remains `1140ef009e953106f7cf1eb6366b9c676ec47d5`. Immutable source SHA: `0905644488c4a8b92e2273e4479ec5a0c183f4c9`; the `ГП/` tree remains unchanged.
+- The duplicate fixture-test PR [#2122](https://github.com/yeatu/obsidianGP/pull/2122) was closed without merging because the equivalent test landed independently on `main` first.
 
-### Exact-main source acceptance evidence — PASS
+### Exact-code/source read-only acceptance — PASS
 
-- Full source inventory: 66/66 Markdown documents indexed; 9,080 structural nodes; 9,080 final unique Node IDs.
-- Collision handling: 44 duplicate base addresses disambiguated; 0 unresolved collisions.
-- Two independent disposable builds each contained 9,080 nodes and produced the same source-path/Node-ID/Content-Hash inventory digest: `sha256:45b9a88d5e18f6616bbf315edb435610cf35a0da22bbb5a91eb41cd68d1c9a4c`.
-- Source scan matched the persisted inventory; all 9,080 source nodes were verified against E1.
-- Nine W1 scenarios: seven substantive SearchVault → B1 → W1 → Read pairs completed with identity continuity; two filter-only scenarios correctly returned `NOT_RUN_FILTER_ONLY` and performed no source Read.
-- Filter-only path-exclusion and task-marker checks passed. The task-marker filter checked 54 candidates and rejected all 54 without a literal marker.
-- `network_requests=0`; `github_issue_comments_written=0`.
-- Read-only invariants: source HEAD unchanged, source checkout clean, no source text emitted, no source/index artifact uploaded, both temporary builds removed on exit. No production setting, workflow permission, secret, source file, persistent index, live Issue or canary was changed by the pilot.
+- Manual full-corpus semantic pilot [#51722706689](https://github.com/yeatu/obsidianGP/actions/runs/51722706689) completed SUCCESS on production runtime SHA `1140ef009e953106f7cf1eb6366b9c676ec47d5` and immutable source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`.
+- Full source inventory: 66/66 Markdown documents, 9,080 structural nodes, 9,080 unique Node IDs. 44 duplicate base addresses were disambiguated; 0 unresolved collisions.
+- Two independent disposable builds produced the same source-path/Node-ID/Content-Hash inventory digest: `sha256:45b9a88d5e18f6616bbf315edb435610cf35a0da22bbb5a91eb41cd68d1c9a4c`. Source scan matched persisted E1 and all 9,080 source nodes were verified.
+- Nine W1 scenarios: seven substantive SearchVault → B1 → W1 → Read pairs completed with identity continuity; two filter-only scenarios returned `NOT_RUN_FILTER_ONLY` and performed no source Read. Task-marker filtering examined 54 candidates and rejected all 54 without a literal marker.
+- Read-only guarantees: `network_requests=0`, `github_issue_comments_written=0`, source HEAD unchanged, source checkout clean, no source text or index artifact emitted/uploaded, temporary builds removed.
+
+### Exact-main fresh-workspace recovery — PASS
+
+- [Run #51725787948](https://github.com/yeatu/obsidianGP/actions/runs/51725787948) completed SUCCESS on then-current canonical `main` code SHA `8c04b8500fe7fc4e45396143bd5ce0be5ac3e360`, source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, `workflow_dispatch/main`, `confirm_read_only=true`. The actual `real-materials-pilot` job completed SUCCESS.
+- The run removed both previous E1/E3 workspace trees and released their runtime references, verified both were unavailable, rebuilt E1/E3 from the same exact source commit into a third workspace, matched the full inventory, verified all 9,080 source nodes, and removed the recovery workspace.
+- Terminal evidence: inventory digest `sha256:45b9a88d5e18f6616bbf315edb435610cf35a0da22bbb5a91eb41cd68d1c9a4c`; `prior_workspaces_unavailable_before_rebuild=true`; `recovered_inventory_matches_prior_builds=true`; `recovered_source_nodes_verified=9080`; `recovery_workspace_removed_after_verification=true`. Zero network requests, zero Issue comments, unchanged source HEAD, clean checkout, no source text/artifacts.
+- The subsequent `b904d515` main commit only added the fixture test file and did not change the pilot harness, worker/runtime, permissions or source. The accepted read-only recovery run remains tied to its exact recorded SHA; no result is silently transferred to a different code SHA.
+
+### Fixture-only production-entrypoint dry-run — PASS
+
+- Exact-main W1 fixture workflow [#51727531720](https://github.com/yeatu/obsidianGP/actions/runs/51727531720) completed SUCCESS on `b904d5154b40701d4eb4305ec75d9ae4a6d85dd2`; job `fixture-tests` passed.
+- The new test invokes the real `run_enabled_worker()` entrypoint with its runtime kill-switch enabled, an exact disposable synthetic Git checkout, injected in-memory Issue/comment ports, and the actual E1/E2/E3/B1/V2.1/V2.2 W1 composition. It checks STARTED/COMPLETED markers and response projection on the originating Issue, exact body digest, source immutability and temporary workspace cleanup. A separate test confirms the disabled kill-switch exits before reading the event or constructing a client.
+- Exact job logs report 238 passed in the adapter/worker suite and 132 passed in cross-layer regressions. The fixture does not call GitHub, use a real credential or access the real `ГП/` corpus.
+- Exact-main read-only pilot harness [#51727531741](https://github.com/yeatu/obsidianGP/actions/runs/51727531741): `harness-tests=SUCCESS`; `real-materials-pilot=SKIPPED` on the push event, as designed. This is not a second manual source pilot.
+
+### Synthetic Issue transport and readback — PASS (synthetic only)
+
+- [Issue #2113 / run #51724492996](https://github.com/yeatu/obsidianGP/actions/runs/51724492996): synthetic SearchVault → B1 → response/readback.
+- [Issue #2115 / run #51724694640](https://github.com/yeatu/obsidianGP/actions/runs/51724694640): synthetic exact-node `read_source` → B1 → bounded response/readback.
+- [Issue #2116 / run #51724704147](https://github.com/yeatu/obsidianGP/actions/runs/51724704147): duplicate/retry suppression and independent request identity.
+- These tests used generated fixtures only; production worker jobs were SKIPPED and `production_data_accessed=false`. They are not a production canary.
 
 ### Release gate status
 
 | Gate | Status | Next action |
 |---|---|---|
-| Canonical P0 runtime and worker integration | **MERGED** | #2041/#2049 remain canonical; later pilot-only changes did not alter the production worker. |
-| Exact-current-main pilot harness | **PASS — RECOVERY EXTENSION HARNESS** | PR #2118 exact-head harness [#51725382865](https://github.com/yeatu/obsidianGP/actions/runs/51725382865) and post-merge push harness [#51725477307](https://github.com/yeatu/obsidianGP/actions/runs/51725477307) completed SUCCESS. Their real-materials job was skipped on PR/push events by design. |
-| Manual real-source acceptance | **PASS — PRODUCTION SEMANTICS ON RUNTIME SHA `1140ef0`** | [#51722706689](https://github.com/yeatu/obsidianGP/actions/runs/51722706689) actual source job SUCCESS on runtime code `1140ef009e953106f7cf1eb6366b9c676ec47d5` and immutable source `0905644488c4a8b92e2273e4479ec5a0c183f4c9`. PR #2118 does not change production worker/runtime. The new recovery harness stage is not yet accepted on a manual real-source run. |
-| Full-corpus identity and semantic parity | **PASS** | 66 documents, 9,080 nodes, 44 disambiguated, 0 unresolved; two-build inventory match; seven substantive Search/Read pairs; two filter-only no-read cases. |
-| `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention | **UNVERIFIED** | The only authorized read endpoints returned HTTP 403 under the available credential. Obtain a read-capable administrator route; do not infer or change either value. |
-| Independent security review | **OUTSTANDING** | Obtain an actual independent APPROVED review of the exact integrated runtime/worker. This session authenticates as `yeatu`, author of #2041/#2049, and must not self-approve. |
-| Fixture-only production-worker dry-run | **NOT RE-EVIDENCED ON CURRENT SHA** | Post-merge fixture suite [#51724249114](https://github.com/yeatu/obsidianGP/actions/runs/51724249114) passed E1, W1 adapter, cloud query and V1/V2.2 tests, but it does not execute production-worker admission. Synthetic Issue run #2113 intentionally skipped the production worker. |
-| Synthetic W1 Issue transport and originating-Issue response readback | **PASS** | Reserved synthetic Issue [#2113](https://github.com/yeatu/obsidianGP/issues/2113), run [#51724492996](https://github.com/yeatu/obsidianGP/actions/runs/51724492996): actual synthetic-issue job SUCCESS; STARTED/COMPLETED markers and response/content comments read back from the same Issue; exact body digest; four synthetic items; production_data_accessed=false. Production worker [#51724492985](https://github.com/yeatu/obsidianGP/actions/runs/51724492985) was correctly SKIPPED. This is not a production canary. |
-| Fresh-workspace restart recovery | **IMPLEMENTED; CURRENT-MAIN SOURCE EXECUTION PENDING** | PR #2118 merged at `8c04b8500fe7fc4e45396143bd5ce0be5ac3e360`. The pilot now releases both old workspace/runtime trees, verifies they are unavailable, rebuilds E1/E3 from pinned source in a fresh workspace, compares full inventory, verifies all source nodes, and removes the recovery workspace. Current-main push [#51725477307](https://github.com/yeatu/obsidianGP/actions/runs/51725477307) passed harness tests but skipped real materials. One manual `workflow_dispatch/main` with source `0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true` remains required; no matching manual run exists. |
-| Monitoring ownership | **NOT ASSIGNED** | Name an authorized operator to observe Actions and the originating Issue before canary. |
-| Three-outcome monitored canary and rollback | **NOT STARTED** | Execute only after settings, independent review, dry-run, recovery/readback, monitoring and rollback preparation are evidenced. |
-| First release marker/tag | **NOT STARTED** | Publish only after all #2035 acceptance criteria pass. |
+| Canonical P0 SearchVault → B1 → W1 implementation | **MERGED** | #2041/#2049 remain canonical; no competing runtime stack. |
+| Real-source semantic acceptance | **PASS** | #51722706689; exact runtime/source SHA pair recorded above. |
+| Fresh-workspace source rebuild/recovery | **PASS** | #51725787948; exact code/source SHA pair and sanitized recovery evidence recorded above. |
+| Fixture-only production-worker entrypoint dry-run | **PASS** | #51727531720; actual production entrypoint and application composition exercised only with synthetic source and in-memory ports. |
+| Synthetic Issue transport, exact-node read and retry/readback | **PASS — SYNTHETIC ONLY** | #2113/#2115/#2116; no production worker or live `ГП/` operation. |
+| Current `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention | **UNVERIFIED** | Exact authorized reads returned HTTP 403. Obtain a principal/token with repository `Variables: read` and `Administration: read`; inspect only the named variable and effective retention. Do not change settings or query secrets. |
+| Independent security review | **OUTSTANDING** | Obtain a genuinely independent `APPROVED` review of the integrated worker/runtime and safety boundaries. Owner-authored comments/self-audits do not satisfy this gate. |
+| Named monitoring owner | **NOT ASSIGNED** | An authorized operator must accept observation of the canary Actions run and originating Issue before canary authorization. |
+| Three-outcome monitored canary and rollback verification | **NOT STARTED** | Only after settings, independent review, monitoring, recovery/readback and rollback preparations are evidenced. |
+| First release marker/tag | **NOT STARTED** | Publish only after every #2035 acceptance criterion passes. |
 
 ### P0 next sequence
 
-1. Obtain authorized readback of `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention. Both remain unknown because the allowed GETs returned HTTP 403.
-2. Obtain an independent security APPROVED review of the exact integrated runtime and worker SHA. Owner-authored comments/self-audits do not satisfy this gate.
-3. Execute one manual read-only pilot on current `main` `8c04b8500fe7fc4e45396143bd5ce0be5ac3e360`, with source `0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`. Require the actual real-materials job SUCCESS and inspect `fresh_workspace_recovery` for prior-workspace removal, fresh rebuild parity, source-node verification and cleanup. The push run is not source acceptance.
-4. Assign a named monitoring owner and verify the rollback procedure using authorized settings access; do not change the production gate as part of this engineering session.
-5. Only after all gates pass may the release owner authorize the three bounded canary outcomes and release marker.
+1. Obtain authorized read access for `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention. Both values remain unknown; do not infer them from historical owner reports or workflow YAML.
+2. Obtain an independent security `APPROVED` review of the exact integrated worker/runtime. Do not self-approve or treat COMMENTED reviews as approval.
+3. Assign a named monitoring operator and have them accept responsibility before any live canary.
+4. After the preceding gates and rollback preparation pass, run the three bounded outcomes defined in [#2035](https://github.com/yeatu/obsidianGP/issues/2035): meaningful success, safe no-result/unsupported handling, and duplicate/retry/interruption recovery without cross-Issue publication. Record exact Issue IDs, code/source SHAs and workflow run IDs.
+5. Verify the documented rollback with authorized settings access; only then publish the first release marker and freeze P0 scope.
 
-The current ChatGPT GitHub connector has no `workflow_dispatch` action and no authorized repository-variable/retention read. The narrow break-glass exception for the read-only source pilot was used only as authorized by Issue #2035. Do not query secrets or change settings; both settings gates remain UNVERIFIED.
+No production setting, secret, worker trigger, permission, persistent index, source file, live production Issue or canary was changed by the accepted read-only/fixture tests. Do not activate production while settings, independent review, monitoring, canary and rollback gates remain outstanding. Historical live requests #558/#645 must not be replayed; use a fresh linked Issue and UUIDv4 only after all gates authorize live acceptance.
 
-Do not replay historical #558/#645 requests from stale worker runs; use a fresh linked Issue and UUIDv4 only after gates authorize live acceptance. P1 Memory/V3, migration, session registry and optional local MCP remain deferred. V1 remains authoritative. Gateway remains outside scope and is not a P0 dependency.
+P1 Memory/V3, migration, session registry and optional local MCP remain deferred. V1 remains authoritative. Gateway remains outside scope and is not a P0 dependency.
 
 ## Historical live-state snapshot — 2026-12-23 03:47 UTC
 
