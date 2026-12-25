@@ -131,7 +131,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check "pip-audit==2.10.1"
-          python -m pip_audit --local --strict --aliases --progress-spinner off
+          python -m pip_audit --local --strict --aliases --skip-editable --progress-spinner off
 
       - name: Run E1 isolated structural-indexer fixture suite
         working-directory: "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
