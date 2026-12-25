@@ -1,5 +1,14 @@
 # W1 production runbook
 
+
+## Current P0 release gate snapshot — 25 December 2026
+
+Canonical `main`: `6247d4939c36c92cc857a096a75187bb2a3f72d8`. The SearchVault → B1 → W1 implementation is merged in [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041); exact live-Issue title binding is merged in [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049), merge commit `4791f777079398977cb3de5b0fa7d730148d5536`. The documentation/runbook set is merged in [PR #1455](https://github.com/yeatu/obsidianGP/pull/1455). GitHub-first execution is mandatory under [PR #2050](https://github.com/yeatu/obsidianGP/pull/2050); Desktop Commander or the owner's computer is not a dependency.
+
+The manual read-only pilot workflow is active. Its pinned source anchor is `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, reachable from current `main`; the immutable `ГП/` tree SHA is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. No `workflow_dispatch` run exists for current `main`, so neither the actual `real-materials-pilot` job nor the two independent full-corpus inventory comparison has been accepted. The PR #2049 checks passed on its exact PR HEAD, but post-merge exact-SHA validation is not evidenced.
+
+**Release remains BLOCKED** pending: manual source pilot SUCCESS and inventory parity; authorized production-variable and Actions-retention readback; an independent APPROVED security review; fresh-workspace recovery/rebuild, response readback and monitoring ownership; three bounded canary outcomes; verified rollback; and the release marker/tag. Do not enable the worker or start a canary while any gate is unknown. Dispatch route: [SFRA real-materials pilot](https://github.com/yeatu/obsidianGP/actions/workflows/sfra-w1-real-materials-pilot.yml), branch `main`, `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9`, `confirm_read_only=true`. Track evidence in [#2035](https://github.com/yeatu/obsidianGP/issues/2035) and [#1610](https://github.com/yeatu/obsidianGP/issues/1610).
+
 **Status:** operational procedure draft; this document does not activate production.  
 **P0 code baseline:** P0 code integration merge commit `d873128e82a3b33f5103f3e690331d4314d49d75` (2026-12-23); integrated candidate HEAD `6640daf866db0f2824d476a10c9940e455e348b2` from PR #2041. Verified `ГП/` subtree SHA at merge commit: `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.  
 **Authority:** [Issue #436](https://github.com/yeatu/obsidianGP/issues/436), [Issue #483](https://github.com/yeatu/obsidianGP/issues/483), SFRA collaboration regulation 2.1.
