@@ -70,8 +70,14 @@ def _fixture_checkout(tmp_path: Path) -> tuple[Path, Path, str]:
 class InMemoryGitHubClient:
     """GitHubREST-compatible Issue/comment port that never opens a network socket."""
 
-    def __init__(self, *, body: str) -> None:
+    def __init__(
+        self,
+        *,
+        body: str,
+        title: str = "[SFRA] fixture production entrypoint dry-run",
+    ) -> None:
         self.body = body
+        self.title = title
         self.issue_reads = 0
         self.comment_writes = 0
         self.comments: list[dict[str, object]] = []
@@ -81,7 +87,7 @@ class InMemoryGitHubClient:
         self.issue_reads += 1
         return {
             "number": ISSUE_NUMBER,
-            "title": "[SFRA] fixture production entrypoint dry-run",
+            "title": self.title,
             "body": self.body,
             "user": {"login": "yeatu"},
         }
@@ -228,6 +234,10 @@ def test_production_entrypoint_completes_fixture_issue_with_in_memory_github_por
             '"operation":"unsupported_operation","payload":{}}',
             "unsupported_operation",
         ),
+        (
+            '{"protocol_version":"sfra.issue.v1","request_id":"6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14","operation":"search_vault","payload":null}',
+            "invalid_payload",
+        ),
     ],
 )
 def test_invalid_request_is_rejected_before_source_snapshot_build(
@@ -256,7 +266,10 @@ def test_invalid_request_is_rejected_before_source_snapshot_build(
         encoding="utf-8",
         newline="",
     )
-    client = InMemoryGitHubClient(body=body)
+    client = InMemoryGitHubClient(
+        body=body,
+        title=issue_event["issue"]["title"],
+    )
 
     def forbidden_snapshot_build(**_kwargs):
         raise AssertionError("invalid requests must be rejected before E1/E3 snapshot construction")
