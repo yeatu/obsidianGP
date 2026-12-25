@@ -19,6 +19,7 @@ PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
 format_failure_report = _RUNNER_NAMESPACE["format_failure_report"]
 set_pilot_diagnostic_context = _RUNNER_NAMESPACE["set_pilot_diagnostic_context"]
 set_pilot_diagnostic_phase = _RUNNER_NAMESPACE["set_pilot_diagnostic_phase"]
+set_pilot_candidate_counts = _RUNNER_NAMESPACE["set_pilot_candidate_counts"]
 format_query_summary_row = _RUNNER_NAMESPACE["format_query_summary_row"]
 format_w1_offline_summary_row = _RUNNER_NAMESPACE["format_w1_offline_summary_row"]
 count_completed_search_read_pairs = _RUNNER_NAMESPACE["count_completed_search_read_pairs"]
@@ -3943,6 +3944,85 @@ def test_failure_report_exposes_only_fixed_stage_case_and_phase_codes() -> None:
             "source text",
         ):
             assert private_value not in report
+    finally:
+        set_pilot_diagnostic_context("startup")
+
+
+def test_find_candidate_reports_only_fixed_phase_and_aggregate_counts_for_split_terms() -> None:
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    candidates = [
+        SimpleNamespace(
+            source_path="source/note.md",
+            heading_path=("Expected heading",),
+            raw_text="first marker only",
+        ),
+        SimpleNamespace(
+            source_path="source/note.md",
+            heading_path=("Expected heading",),
+            raw_text="second marker only",
+        ),
+        SimpleNamespace(
+            source_path="other/note.md",
+            heading_path=("Expected heading",),
+            raw_text="private unrelated material",
+        ),
+    ]
+    set_pilot_diagnostic_context("w1_case", 2)
+    try:
+        with pytest.raises(PilotFailure):
+            find(
+                SimpleNamespace(batch=SimpleNamespace(candidates=candidates)),
+                "source/note.md",
+                expected_heading="Expected heading",
+                expected_content_terms=("first marker", "second marker"),
+            )
+        report = json.loads(
+            format_failure_report(PilotFailure("private source data must not be emitted"))
+        )
+        assert report == {
+            "status": "failed",
+            "error_code": "PILOT_VALIDATION_FAILED",
+            "stage": "w1_case",
+            "case": "case-02",
+            "phase": "candidate_body_missing",
+            "candidate_counts": {
+                "candidate_count": 3,
+                "path_match_count": 2,
+                "heading_match_count": 2,
+                "body_match_count": 0,
+                "raw_text_present_count": 3,
+                "term_match_counts": [1, 1],
+            },
+        }
+        assert "first marker" not in json.dumps(report)
+        assert "second marker" not in json.dumps(report)
+        assert "private source data" not in json.dumps(report)
+    finally:
+        set_pilot_diagnostic_context("startup")
+
+
+def test_pilot_candidate_diagnostic_counts_reject_private_or_unbounded_values() -> None:
+    set_pilot_diagnostic_context("w1_case", 1)
+    try:
+        with pytest.raises(ValueError, match="invalid pilot candidate diagnostic counts"):
+            set_pilot_candidate_counts({
+                "candidate_count": 1,
+                "path_match_count": 1,
+                "heading_match_count": 1,
+                "body_match_count": 0,
+                "raw_text_present_count": 1,
+                "term_match_counts": [1],
+                "source_path": "private/path.md",
+            })
+        with pytest.raises(ValueError, match="invalid pilot candidate diagnostic counts"):
+            set_pilot_candidate_counts({
+                "candidate_count": 1000,
+                "path_match_count": 1,
+                "heading_match_count": 1,
+                "body_match_count": 0,
+                "raw_text_present_count": 1,
+                "term_match_counts": [1],
+            })
     finally:
         set_pilot_diagnostic_context("startup")
 
