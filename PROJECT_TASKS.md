@@ -8,6 +8,18 @@
 
 # SFRA — оперативная панель проекта
 
+
+## Current operating status — 25 December 2026
+
+**This is the controlling current snapshot. Older status rows below are retained as historical checkpoints and must not override this block.**
+
+- Canonical repository `main`: `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4`. Current W1 production worker/runtime component: `25cc7de7ad7f551bdafcc51dba5276249f808414`. The latest full-corpus W1 pilot ran on code/pilot-workflow SHA `f9115791ffae29a0658ccc6af48555626f57761c` and immutable source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`. The exact Git comparison from `f9115791...` to current `main` changes only `.github/workflows/sfra-w1-scheduler-probe.yml`; the production worker and manual real-materials workflow are unchanged.
+- Full-corpus read-only source/semantic acceptance [#51762444978](https://github.com/yeatu/obsidianGP/actions/runs/51762444978): **SUCCESS**. 66 Markdown documents, 9,080 structural nodes, 21 passages; 44 base-address disambiguations, 0 unresolved collisions; two independent inventories matched; all 9,080 nodes verified; seven Search→Read pairs and two filter-only no-read cases passed; fresh-workspace recovery and cleanup passed. `network_requests=0`, `github_issue_comments_written=0`, source unchanged/clean, no source text or index artifact emitted/uploaded; elapsed 352.383 seconds. This is read-only/in-memory acceptance, not live production Issue transport or a canary.
+- Owner-authorized W1 automated AI security self-review under [#2160](https://github.com/yeatu/obsidianGP/pull/2160) / regulation §0.5.2 is recorded in [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035): **PASS**, no critical/high-severity finding in the reviewed admission, Issue identity/idempotency, exact source boundary, disposable workspace/recovery, response fencing or immutable Actions pins. This is transparent AI self-review, not external certification. Current-main W1 dependency audit [#51760874774](https://github.com/yeatu/obsidianGP/actions/runs/51760874774) reported `No known vulnerabilities found` with 245 adapter and 133 V2.2 tests passed.
+- Exact-current-main permission-empty configuration/scheduler readback [#51763056413](https://github.com/yeatu/obsidianGP/actions/runs/51763056413): **SUCCESS** on `88476509...`; `SFRA_W1_PRODUCTION_ENABLED="1"`, `GITHUB_RETENTION_DAYS=90`; all five synthetic scheduler cases **SUCCESS**.
+- A single owner-authorized PATCH was attempted solely to set `SFRA_W1_PRODUCTION_ENABLED="0"` after confirming the prior value was `1`. GitHub returned **HTTP 403 Forbidden**. No change was accepted, no other setting was changed, and no permission/scope was expanded. The latest readback remains `1`.
+- **Production disposition: BLOCKED.** Do not create a live production Issue or execute a canary while the gate is `1`. The remaining blocker is an already-authorized Variables-write route for this one variable, followed by readback confirmation of `0` and a successful gate-off/rollback admission-skip rehearsal. No live Issue, canary, source write, migration or release marker has been performed.
+
 ## Current release override — 2026-12-25 (W1 security review and dependency audit PASS; current-main real-source re-run and production gates still open)
 
 This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow remains the controlling **P0**. V1 remains authoritative; V3 Memory Store/Reader/Auditor remains **P1**; Gateway is outside release scope.
