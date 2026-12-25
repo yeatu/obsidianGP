@@ -302,8 +302,13 @@ def test_invalid_request_is_rejected_before_source_snapshot_build(
     markers = authenticated_markers(ISSUE_NUMBER, client.comments)
     assert [item.state for item in markers] == ["STARTED", "REJECTED"]
     terminal = str(client.comments[-1]["body"])
-    assert f'"error_code":"{expected_error_code}"' in terminal
-    assert '"transport_status":"REJECTED"' in terminal
+    status_block = terminal.split("```json\\n", maxsplit=1)[1].split("\\n```", maxsplit=1)[0]
+    terminal_status = json.loads(status_block)
+    assert terminal_status["error_code"] == expected_error_code
+    assert terminal_status["transport_status"] == "REJECTED"
+    assert terminal_status["request_id"] is None
+    assert terminal_status["operation"] is None
+    assert terminal_status["result"] is None
     assert "SFRA source content v1" not in terminal
     assert FIXTURE_TOKEN not in terminal
 
