@@ -243,6 +243,31 @@ def test_file_entry_rejects_tree_entry_size_mismatch(monkeypatch):
         port.read_blob_entry(entry)
 
 
+def test_gitdata_paths_reject_str_subclasses_before_caller_hooks():
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled startswith must not run")
+
+        def endswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled endswith must not run")
+
+        def split(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled split must not run")
+
+    with pytest.raises(ValueError, match="writes are restricted"):
+        GitHubGitDataPort._validate_memory_path(HostileString("memory/v1/objects/test.json"))
+
+    port = object.__new__(GitHubGitDataPort)
+    with pytest.raises(ValueError, match="safe memory/v1 prefix"):
+        list(port.iter_file_entries(
+            COMMIT_SHA,
+            HostileString("memory/v1/objects/"),
+        ))
+
+
 def test_gitdata_path_validator_enforces_the_shared_4096_character_limit():
     prefix = "memory/v1/"
     accepted = prefix + "x" * (MAX_MEMORY_PATH_LENGTH - len(prefix))
