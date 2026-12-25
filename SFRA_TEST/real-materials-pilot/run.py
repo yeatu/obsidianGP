@@ -3114,10 +3114,10 @@ def build_pilot_case_specs():
         {
             "label": "dumbledore-protector-role-1944",
             # Both query terms are present in the same visible body list item.
-            "query": "контроль внешней политики",
+            "query": "контроль внешней политики кризисной ситуации",
             "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
             "expected_heading": "Роль Дамблдора (Защитник Государства) в двойной системе (с 1944 года)",
-            "expected_content_terms": ["контроль внешней политики"],
+            "expected_content_terms": ["контроль внешней политики", "кризисной ситуации"],
             "search_budget_tokens": 3000,
         },
         {
