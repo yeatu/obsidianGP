@@ -7,6 +7,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -28,6 +29,8 @@ _DIAGNOSTIC_STAGE_CODES = frozenset({
     "identity_scan",
     "snapshot_build_a",
     "snapshot_build_b",
+    "recovery_workspace_cleanup",
+    "recovery_snapshot_build",
     "inventory_validation",
     "source_identity_validation",
     "runtime_initialization",
@@ -3450,6 +3453,87 @@ def main():
         if git(source_git, "status", "--porcelain", "--untracked-files=all"):
             raise PilotFailure("source checkout changed during the pilot")
 
+        # Capture only stable, non-source-derived metadata before deliberately
+        # removing both original workspaces. The recovery build below must not
+        # be able to read either prior E1 database or E3 sidecar.
+        first_snapshot_metadata = {
+            "snapshot_id": snapshot.ref.snapshot_id,
+            "manifest_sha256": snapshot.ref.manifest_sha256,
+            "database_sha256": sha256_file_streaming(snapshot.database_path),
+        }
+        second_snapshot_metadata = {
+            "snapshot_id": snapshot2.ref.snapshot_id,
+            "manifest_sha256": snapshot2.ref.manifest_sha256,
+            "database_sha256": sha256_file_streaming(snapshot2.database_path),
+        }
+
+        set_pilot_diagnostic_context("recovery_workspace_cleanup")
+        prior_workspaces = (first.workspace_root, second.workspace_root)
+        for prior_workspace in prior_workspaces:
+            if prior_workspace.is_symlink() or not prior_workspace.is_dir():
+                raise PilotFailure("a prior disposable workspace is not a regular directory")
+            shutil.rmtree(prior_workspace)
+        if any(workspace.exists() for workspace in prior_workspaces):
+            raise PilotFailure("prior disposable workspaces remained available before recovery")
+
+        # Rebuild from the pinned source only, after both earlier workspaces
+        # have been removed. This exercises the actual restart/recovery boundary.
+        set_pilot_diagnostic_context("recovery_snapshot_build")
+        recovered = build_ephemeral_pinned_snapshot(
+            vault_git_root=source_git,
+            vault_root=source_root,
+            workspace_root=root / "recovery",
+            source_commit_sha=source_sha,
+            workflow_run_id=run_id + "-recovery",
+            markdown_files=markdown_files,
+        )
+        recovered.snapshot.verify_current()
+        recovered_inventory = load_node_identity_inventory(
+            recovered.index_result.database_path
+        )
+        if recovered_inventory != first_inventory:
+            raise PilotFailure(
+                "fresh-workspace recovery produced a different source-path/Node-ID/Content-Hash inventory"
+            )
+        recovered_source_nodes = verify_source_node_identity_inventory(
+            recovered.index_result.database_path,
+            source_root,
+            markdown_files,
+        )
+        if recovered_source_nodes != first_inventory["node_count"]:
+            raise PilotFailure(
+                "fresh-workspace recovery did not verify every persisted E1 source node"
+            )
+        recovery_metadata = {
+            "snapshot_id": recovered.snapshot.ref.snapshot_id,
+            "manifest_sha256": recovered.snapshot.ref.manifest_sha256,
+            "database_sha256": sha256_file_streaming(recovered.snapshot.database_path),
+            "node_count": recovered_inventory["node_count"],
+            "inventory_matches_prior_builds": True,
+            "source_nodes_verified": recovered_source_nodes,
+            "prior_workspaces_unavailable_before_rebuild": True,
+        }
+        if git(source_git, "rev-parse", "HEAD") != source_sha:
+            raise PilotFailure("source HEAD changed during fresh-workspace recovery")
+        if git(source_git, "status", "--porcelain", "--untracked-files=all"):
+            raise PilotFailure("source checkout changed during fresh-workspace recovery")
+
+        set_pilot_diagnostic_context("recovery_workspace_cleanup")
+        if recovered.workspace_root.is_symlink() or not recovered.workspace_root.is_dir():
+            raise PilotFailure("recovery workspace is not a regular disposable directory")
+        shutil.rmtree(recovered.workspace_root)
+        if recovered.workspace_root.exists():
+            raise PilotFailure("fresh recovery workspace cleanup did not complete")
+        recovery_metadata["recovery_workspace_removed_after_verification"] = True
+
+        full_corpus_identity_stability["fresh_workspace_recovery"] = {
+            "prior_workspaces_unavailable_before_rebuild": True,
+            "recovered_node_count": recovered_inventory["node_count"],
+            "recovered_inventory_matches_prior_builds": True,
+            "recovered_source_nodes_verified": recovered_source_nodes,
+            "recovery_workspace_removed_after_verification": True,
+        }
+
         set_pilot_diagnostic_context("report_projection")
         report = {
             "status": "success",
@@ -3476,12 +3560,13 @@ def main():
             },
             "full_corpus_identity_stability": full_corpus_identity_stability,
             "snapshots": {
-                "first_id": snapshot.ref.snapshot_id,
-                "second_id": snapshot2.ref.snapshot_id,
-                "first_manifest_sha256": snapshot.ref.manifest_sha256,
-                "first_database_sha256": sha256_file_streaming(snapshot.database_path),
-                "second_manifest_sha256": snapshot2.ref.manifest_sha256,
-                "second_database_sha256": sha256_file_streaming(snapshot2.database_path),
+                "first_id": first_snapshot_metadata["snapshot_id"],
+                "second_id": second_snapshot_metadata["snapshot_id"],
+                "first_manifest_sha256": first_snapshot_metadata["manifest_sha256"],
+                "first_database_sha256": first_snapshot_metadata["database_sha256"],
+                "second_manifest_sha256": second_snapshot_metadata["manifest_sha256"],
+                "second_database_sha256": second_snapshot_metadata["database_sha256"],
+                "fresh_workspace_recovery": recovery_metadata,
             },
             "queries": [
                 project_query_case_for_report(item, index)
