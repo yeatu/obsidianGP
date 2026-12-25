@@ -135,37 +135,61 @@ jobs:
                   time.sleep(1)
                   continue
 
+              def is_overflow_rejection(job):
+                  return (
+                      job.get("status") == "completed"
+                      and job.get("runner_id") is None
+                      and not job.get("steps")
+                  )
+
+              overflow_rejected = sum(is_overflow_rejection(job) for job in jobs)
               successful = sum(
-                  job.get("status") == "completed" and job.get("conclusion") == "success"
+                  job.get("status") == "completed"
+                  and job.get("runner_id") is not None
+                  and job.get("conclusion") == "success"
+                  and not any(
+                      step.get("conclusion") in {"failure", "cancelled", "timed_out"}
+                      for step in job.get("steps", [])
+                  )
                   for job in jobs
               )
               cancelled = sum(
-                  job.get("status") == "completed" and job.get("conclusion") == "cancelled"
+                  job.get("status") == "completed"
+                  and job.get("runner_id") is not None
+                  and job.get("conclusion") == "cancelled"
                   for job in jobs
               )
-              queued = sum(job.get("status") == "queued" for job in jobs)
+              pending = sum(job.get("status") in {"pending", "queued"} for job in jobs)
               running = sum(job.get("status") == "in_progress" for job in jobs)
               failed = sum(
                   job.get("status") == "completed"
-                  and job.get("conclusion") not in {"success", "cancelled", "skipped"}
+                  and not is_overflow_rejection(job)
+                  and (
+                      job.get("conclusion") not in {"success", "cancelled", "skipped"}
+                      or any(
+                          step.get("conclusion") in {"failure", "cancelled", "timed_out"}
+                          for step in job.get("steps", [])
+                      )
+                  )
                   for job in jobs
               )
 
               if successful == 0:
-                  if queued == 100 and running == 1 and cancelled == 1 and failed == 0:
+                  if pending == 100 and running == 1 and overflow_rejected == 1 and failed == 0 and cancelled == 0:
                       print("W1_QUEUE_PENDING_CAP=100")
-                      print("W1_QUEUE_OVERFLOW_CANCELLED=1")
+                      print("W1_QUEUE_OVERFLOW_REJECTED_BEFORE_RUNNER=1")
                       print("W1_QUEUE_PROBE_TOTAL=102")
                       break
-              elif cancelled == 1 and failed == 0:
+              elif overflow_rejected == 1 and failed == 0 and cancelled == 0:
                   print("W1_QUEUE_OVERFLOW_ALREADY_CONFIRMED=1")
                   break
 
               if time.monotonic() >= deadline:
                   raise SystemExit(
                       "QUEUE_OVERFLOW_NOT_CONFIRMED: "
-                      f"jobs={len(jobs)} queued={queued} running={running} "
-                      f"success={successful} cancelled={cancelled} failed={failed}"
+                      f"jobs={len(jobs)} pending={pending} running={running} "
+                      f"success={successful} overflow_rejected={overflow_rejected} "
+                      f"cancelled={cancelled} failed={failed}"
                   )
               time.sleep(1)
           PY
@@ -220,29 +244,53 @@ jobs:
                   break
               page += 1
 
+          def is_overflow_rejection(job):
+              return (
+                  job.get("status") == "completed"
+                  and job.get("runner_id") is None
+                  and not job.get("steps")
+              )
+
           counts = {
               "total": len(jobs),
               "success": sum(
-                  job.get("status") == "completed" and job.get("conclusion") == "success"
+                  job.get("status") == "completed"
+                  and job.get("runner_id") is not None
+                  and job.get("conclusion") == "success"
+                  and not any(
+                      step.get("conclusion") in {"failure", "cancelled", "timed_out"}
+                      for step in job.get("steps", [])
+                  )
                   for job in jobs
               ),
+              "overflow_rejected": sum(is_overflow_rejection(job) for job in jobs),
               "cancelled": sum(
-                  job.get("status") == "completed" and job.get("conclusion") == "cancelled"
+                  job.get("status") == "completed"
+                  and job.get("runner_id") is not None
+                  and job.get("conclusion") == "cancelled"
                   for job in jobs
               ),
               "failed": sum(
                   job.get("status") == "completed"
-                  and job.get("conclusion") not in {"success", "cancelled", "skipped"}
+                  and not is_overflow_rejection(job)
+                  and (
+                      job.get("conclusion") not in {"success", "cancelled", "skipped"}
+                      or any(
+                          step.get("conclusion") in {"failure", "cancelled", "timed_out"}
+                          for step in job.get("steps", [])
+                      )
+                  )
                   for job in jobs
               ),
-              "pending": sum(job.get("status") == "queued" for job in jobs),
+              "pending": sum(job.get("status") in {"pending", "queued"} for job in jobs),
               "running": sum(job.get("status") == "in_progress" for job in jobs),
           }
           print("W1_QUEUE_OVERFLOW_COUNTS=" + json.dumps(counts, sort_keys=True))
           expected = {
               "total": 102,
               "success": 101,
-              "cancelled": 1,
+              "overflow_rejected": 1,
+              "cancelled": 0,
               "failed": 0,
               "pending": 0,
               "running": 0,
