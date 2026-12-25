@@ -1674,11 +1674,12 @@ def append_candidate_taxonomy_event(
     reviewer: str | None = None,
     reviewed_at: str | None = None,
     actor_id: str = "yeatu",
+    snapshot_raw: bytes | None = None,
 ) -> str:
     from sfra_memory.event_ledger import prepare_event_ledger_commit
 
     pair = load_pair_from_atomic_port(port)
-    snapshot_bytes = canonical_json_bytes(snapshot)
+    snapshot_bytes = canonical_json_bytes(snapshot) if snapshot_raw is None else snapshot_raw
     snapshot_digest = content_digest(snapshot_bytes)
     taxonomy_id = snapshot["taxonomy_id"]
     version = snapshot["version"]
@@ -1809,6 +1810,82 @@ def test_streaming_event_audit_replays_taxonomy_proposal_activation_and_snapshot
     assert report.orphan_taxonomy_snapshot_count == 0
     assert report.event_record_file_count == 2
     assert report.orphan_event_record_count == 0
+
+
+def test_streaming_event_audit_requires_canonical_taxonomy_schema_bytes() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    schema_bytes = port.snapshots[port.head][schema_path]
+    # Valid JSON with unique keys must still match the canonical byte encoding.
+    port.snapshots[port.head][schema_path] = b" " + schema_bytes
+
+    with pytest.raises(EventLedgerStreamAuditError, match="facet taxonomy schema is invalid"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_initial_taxonomy_snapshot() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    initial_path = "memory/v1/taxonomy/core-v1.json"
+    raw = port.snapshots[port.head][initial_path]
+    assert b'"version":1' in raw
+    port.snapshots[port.head][initial_path] = raw.replace(
+        b'"version":1',
+        b'"version":2,"version":1',
+        1,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="initial facet taxonomy snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_historical_taxonomy_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Synthetic duplicate-key review proposal.",
+    })
+    raw = canonical_json_bytes(proposed)
+    assert b'"version":2' in raw
+    raw = raw.replace(b'"version":2', b'"version":3,"version":2', 1)
+
+    # Reproduce an immutable historical payload created before the strict
+    # canonical-JSON writer boundary existed. Current writer validation must
+    # remain strict; only this fixture's historical commit bypasses it.
+    with monkeypatch.context() as legacy_writer:
+        legacy_writer.setattr(
+            event_ledger_module,
+            "_strict_json_object",
+            lambda raw_bytes, _label: json.loads(raw_bytes.decode("utf-8")),
+        )
+        append_candidate_taxonomy_event(
+            port,
+            proposed,
+            event_id="taxonomy-proposal-duplicate-key",
+            event_type="facet_taxonomy_proposed",
+            created_at=created_at,
+            snapshot_raw=raw,
+        )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="taxonomy event snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(port, port.head, page_size=1)
 
 
 def test_streaming_event_audit_rejects_taxonomy_proposal_with_wrong_parent_digest():
@@ -7200,3 +7277,95 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
     assert read_summary["all_exact_commit"] is True
     assert read_summary["first_event"] is True
     assert read_summary["last_event"] is True
+
+
+@pytest.mark.parametrize(
+    ("target_type", "target_id"),
+    [
+        pytest.param("entity", "ent:" + "a" * 64, id="missing-entity"),
+        pytest.param("relation", "rel:" + "b" * 64, id="missing-relation"),
+    ],
+)
+def test_streaming_event_audit_rejects_typed_assignment_without_prior_registry_event(
+    target_type: str,
+    target_id: str,
+) -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    parent_taxonomy_raw = port.read_file(port.head, catalogue["taxonomy"]["path"])
+    assert parent_taxonomy_raw is not None
+    parent_taxonomy = json.loads(parent_taxonomy_raw)
+
+    # Introduce an event-time taxonomy which permits this typed target. This
+    # keeps the test focused on the missing prior Entity Registry event rather
+    # than failing earlier on taxonomy applies_to validation.
+    taxonomy_time = "2026-12-10T10:30:00Z"
+    proposed_taxonomy = dict(parent_taxonomy)
+    proposed_taxonomy.update(
+        {
+            "version": 3,
+            "status": "review",
+            "created_at": taxonomy_time,
+            "parent_taxonomy": {
+                "taxonomy_id": catalogue["taxonomy"]["taxonomy_id"],
+                "version": catalogue["taxonomy"]["version"],
+                "sha256": catalogue["taxonomy"]["sha256"],
+            },
+            "facets": [
+                {
+                    **dict(facet),
+                    "applies_to": [target_type],
+                }
+                if facet.get("facet_id") == "subject"
+                else dict(facet)
+                for facet in parent_taxonomy["facets"]
+            ],
+        }
+    )
+    proposed_taxonomy.pop("review", None)
+    append_candidate_taxonomy_event(
+        port,
+        proposed_taxonomy,
+        event_id=f"taxonomy-proposal-v3-{target_type}-missing-target",
+        event_type="facet_taxonomy_proposed",
+        created_at=taxonomy_time,
+    )
+
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    assignment_time = "2026-12-10T10:45:00Z"
+    assignment = make_candidate_assignment_record(
+        catalogue["taxonomy"]["sha256"],
+        state="proposed",
+        created_at=assignment_time,
+    )
+    assignment["taxonomy"]["version"] = 3
+    assignment["target"] = {
+        "target_type": target_type,
+        "target_id": target_id,
+        "content_hash": "sha256:" + "d" * 64,
+        "source_commit_sha": "b" * 40,
+    }
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    append_candidate_assignment(
+        port,
+        assignment,
+        event_id=f"assignment-without-prior-{target_type}",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=assignment_time,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=rf"{target_type} target is missing from prior Entity Registry events",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_facet_assignment_references=True,
+        )
