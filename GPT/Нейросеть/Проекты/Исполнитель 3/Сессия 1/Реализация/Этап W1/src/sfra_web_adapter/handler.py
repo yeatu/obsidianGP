@@ -154,7 +154,8 @@ def _bind_status_to_event(
         status["request_body_sha256"] == "sha256:" + request.body_sha256
     )
     preflight_rejection = (
-        status["transport_status"] == "REJECTED"
+        status["status_schema_version"] == 2
+        and status["transport_status"] == "REJECTED"
         and status["error_code"] in _PREFLIGHT_REJECTION_CODES
     )
     if preflight_rejection and any(
