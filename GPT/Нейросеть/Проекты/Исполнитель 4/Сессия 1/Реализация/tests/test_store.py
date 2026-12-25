@@ -1582,56 +1582,6 @@ def seed_auditable_candidate_assignment_environment(port: FakeGitDataPort) -> st
 
 
 
-def seed_v2_active_candidate_assignment_environment(port: FakeGitDataPort) -> str:
-    """Seed active v2 fixture state while retaining the canonical v1 draft."""
-    seed_candidate_assignment_environment(port)
-    snapshot = port.snapshots[port.head]
-    base_path = "memory/v1/taxonomy/core-v1.json"
-    base = json.loads(snapshot[base_path])
-    draft = dict(base)
-    draft.update({
-        "version": 1,
-        "status": "draft",
-        "review": None,
-        "parent_taxonomy": None,
-    })
-    draft_raw = canonical_json_bytes(draft)
-    base_sha = content_digest(draft_raw)
-    snapshot[base_path] = draft_raw
-
-    active = dict(draft)
-    active.update({
-        "version": 2,
-        "status": "active",
-        "created_at": "2026-12-09T09:45:00Z",
-        "parent_taxonomy": {
-            "taxonomy_id": "sfra.core",
-            "version": 1,
-            "sha256": base_sha,
-        },
-        "review": {
-            "reviewer": "owner",
-            "reviewed_at": "2026-12-09T09:50:00Z",
-            "outcome": "approved",
-        },
-    })
-    active_path = "memory/v1/taxonomy/core-v2.json"
-    active_raw = canonical_json_bytes(active)
-    active_sha = content_digest(active_raw)
-    snapshot[active_path] = active_raw
-
-    catalogue = json.loads(snapshot[CATALOGUE])
-    catalogue["taxonomy"] = {
-        "taxonomy_id": "sfra.core",
-        "version": 2,
-        "path": active_path,
-        "sha256": active_sha,
-        "status": "active",
-    }
-    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
-    return active_sha
-
-
 def make_candidate_assignment(value="artifact.kind.one", *, state="proposed", origin="model",
                               created_at="2026-12-09T10:00:00Z", supersedes=None,
                               review=None):
@@ -2866,10 +2816,9 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(m
     )
 
     port = make_v2_fake_port()
-    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
+    taxonomy_sha = seed_candidate_assignment_environment(port)
     store = MemoryStore(port)
     proposal = make_candidate_assignment()
-    proposal["taxonomy"]["version"] = 2
     proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
     proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
 
@@ -3588,10 +3537,9 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
     port = make_v2_fake_port()
-    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
+    taxonomy_sha = seed_candidate_assignment_environment(port)
     store = MemoryStore(port)
     proposal = make_candidate_assignment("artifact.kind.one")
-    proposal["taxonomy"]["version"] = 2
     proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
     proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
     store.append_record_v2(
@@ -3633,7 +3581,6 @@ def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None
         "artifact.kind.two",
         created_at="2026-12-09T10:20:00Z",
     )
-    replacement["taxonomy"]["version"] = 2
     replacement["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
     replacement["assignment_id"] = logical_record_id(replacement, "assignment_id")
     appended = store.append_record_v2(
