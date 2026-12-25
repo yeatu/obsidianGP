@@ -1359,10 +1359,14 @@ def test_network_audit_rejects_unexpected_path_before_blob_hydration():
 
 
 def test_network_backed_audit_enforces_per_path_length_before_blob_hydration():
+    import tracemalloc
+
     from sfra_memory.github_gitdata import MAX_MEMORY_PATH_LENGTH, GitBlobEntry
 
     commit_sha = "b" * 40
-    path = "memory/v1/" + "x" * (MAX_MEMORY_PATH_LENGTH - len("memory/v1/") + 1)
+    # More than half a million path components catches a late split-before-limit
+    # regression while keeping the input string itself outside traced allocations.
+    path = "memory/v1/" + ("xy/" * 300_000) + "xy"
 
     class OverlongInventoryPort:
         network_backed = True
@@ -1395,9 +1399,20 @@ def test_network_backed_audit_enforces_per_path_length_before_blob_hydration():
             raise AssertionError("an overlong inventory path must fail before blob hydration")
 
     port = OverlongInventoryPort()
-    with pytest.raises(MemoryAuditError, match="configured path length limit"):
-        MemoryAuditor(port, max_api_gets=16).audit(commit_sha=commit_sha)
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(MemoryAuditError, match="configured path length limit"):
+            MemoryAuditor(port, max_api_gets=16).audit(commit_sha=commit_sha)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
 
+    assert len(path) > MAX_MEMORY_PATH_LENGTH
     assert port.yielded == 1
     assert port.blob_reads == 0
 
