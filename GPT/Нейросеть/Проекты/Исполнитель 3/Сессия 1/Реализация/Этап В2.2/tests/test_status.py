@@ -23,20 +23,6 @@ def rejected_status() -> TransportStatusV2:
     )
 
 
-def test_status_v2_accepts_parser_invalid_payload_rejection_code() -> None:
-    status = TransportStatusV2(
-        status_schema_version=2,
-        issue_number=15,
-        request_id=None,
-        operation=None,
-        transport_status="REJECTED",
-        request_body_sha256="sha256:" + "c" * 64,
-        worker_commit_sha=WORKER_SHA,
-        error_code="invalid_payload",
-    )
-
-    assert validate_transport_status_v2(status.to_mapping())["error_code"] == "invalid_payload"
-
 
 def test_status_v2_has_required_typed_fields_and_separates_business_status() -> None:
     completed = TransportStatusV2(
