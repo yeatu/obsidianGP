@@ -398,7 +398,7 @@ The E2 canonical relative POSIX source-path validator is included in the canonic
 
 
 
-## P0 release status — 23 December 2026 (after canonical code merge)
+## P0 release status — canonical implementation and current acceptance state
 
 The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The runtime integration is merged; real-source and operational acceptance are still open.
 
@@ -431,6 +431,8 @@ All nine product suites passed on exact candidate HEAD `6640daf866db0f2824d476a1
 Pilot wrapper [#51290898129](https://github.com/yeatu/obsidianGP/actions/runs/51290898129): `harness-tests` SUCCESS; actual `real-materials-pilot` SKIPPED because this was a pull-request event. This is not real-source acceptance.
 
 Post-merge push check [#51294557707](https://github.com/yeatu/obsidianGP/actions/runs/51294557707), `SFRA search kernel synthetic tests`, completed SUCCESS on merge commit `d873128e82a3b33f5103f3e690331d4314d49d75`. This is one post-merge check, not a post-merge full 9-suite matrix.
+
+Post-merge W1 mainline validation [#51695727063](https://github.com/yeatu/obsidianGP/actions/runs/51695727063) completed SUCCESS on exact main commit `9fab08f307a8a0d2d8943cab0e0f0510301ff976`, covering E1 fixtures, W1 adapter fixtures and V1/V2.2 cross-layer checks. Current main baseline `bb2036466237b3a9ed6dcb4c04a748bdacb6ca42` is 7 commits ahead of that run and 0 behind. The intervening paths are governance/docs plus the isolated real-materials pilot runner/tests; [PR #2071](https://github.com/yeatu/obsidianGP/pull/2071) corrected one expected-path literal in the harness. No production W1 worker runtime, issue-worker workflow, manual pilot workflow or `ГП/` source path changed. Exact-head harness run [#51715808661](https://github.com/yeatu/obsidianGP/actions/runs/51715808661) passed for #2071; the actual real-materials job was SKIPPED because this was a pull-request event.
 
 ### Source and release gates still open
 
@@ -465,3 +467,12 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 4. Perform the bounded three-outcome canary only after all gates pass; verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
 
 No P1 Memory expansion, migration, taxonomy activation or Gateway work should displace this P0 sequence.
+
+### Current-main checkpoint — 25 December 2026
+
+- Current main baseline: `bb2036466237b3a9ed6dcb4c04a748bdacb6ca42`. [PR #2071](https://github.com/yeatu/obsidianGP/pull/2071) merged a one-line correction to the read-only pilot's expected source path. Exact-head harness run [#51715808661](https://github.com/yeatu/obsidianGP/actions/runs/51715808661) completed SUCCESS; the source job was correctly SKIPPED because the event was a pull request. This is harness validation, not real-source acceptance.
+- Compare from W1 mainline validation commit `9fab08f307a8a0d2d8943cab0e0f0510301ff976` to current main is 7 commits ahead / 0 behind. Changed paths are governance/docs and isolated pilot runner/tests; no production W1 worker, issue-worker/manual pilot workflow or `ГП/` source path changed.
+- The immutable source anchor `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is an ancestor of current main (20 commits behind / 0 ahead); the `ГП/` subtree SHA remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
+- **Three real-source attempts FAILED; fixture expectation is now corrected.** [#51711815674](https://github.com/yeatu/obsidianGP/actions/runs/51711815674) failed with the original redacted error after checkout/read-only preflight. [#51714772618](https://github.com/yeatu/obsidianGP/actions/runs/51714772618) failed at the expected-candidate guard. Exact-current-main [#51714960638](https://github.com/yeatu/obsidianGP/actions/runs/51714960638) reported only `stage=w1_case, case=case-06`. A Git tree check against the immutable source anchor showed the postwar portal test's expected-path literal was misspelled; it did not indicate a ranking/query defect. [PR #2071](https://github.com/yeatu/obsidianGP/pull/2071) corrected that single expectation and merged at `bb2036466237b3a9ed6dcb4c04a748bdacb6ca42`. No source file, retrieval implementation, query, ranking or threshold was changed.
+- **Next acceptance step:** one manual read-only `workflow_dispatch` from current `main` code SHA `bb2036466237b3a9ed6dcb4c04a748bdacb6ca42`, with `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`. Issue #2035 requires GitHub Actions UI or an authorized GitHub API integration only. The available connector does not expose dispatch, so this invocation remains pending that channel; no further dispatch has been sent.
+- `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain unverified. Independent security approval, dry-run/fresh-workspace recovery, response readback, monitoring ownership, three canary outcomes, rollback evidence and the first release marker remain outstanding.
