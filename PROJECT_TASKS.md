@@ -40,6 +40,7 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 | Independent security review | **OUTSTANDING** | Obtain an actual independent APPROVED review of the integrated P0 runtime from a distinct authorized collaborator/security reviewer. Owner-authored COMMENTED/self-audit notes do not satisfy this. |
 | Dry-run, fresh-workspace recovery, response readback and monitoring ownership | **NOT EVIDENCED** | Complete a fresh-workspace rebuild/recovery rehearsal, originating-Issue response readback and assign monitoring ownership before canary. |
 | Three-outcome monitored canary and rollback | **NOT STARTED** | Only after channel compliance, settings/retention, independent review, recovery, response readback and monitoring pass. Then prove success, safe no-result/unsupported handling, and duplicate/retry/interruption recovery; verify rollback. |
+| First usable release marker/tag | **NOT STARTED** | Publish only after the compliant current-main source pilot, settings/retention, independent APPROVED review, recovery, response readback, monitoring, three-outcome canary and rollback evidence are complete. Record exact code/source SHAs and workflow run IDs. |
 
 ### P0 next sequence
 
@@ -49,7 +50,7 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 4. Only after all gates pass, perform the bounded three-outcome monitored canary, verify rollback and publish the first usable release marker/tag.
 5. Keep V3 Memory/P1 and Gateway deferred; V1 remains authoritative until a separately gated migration is accepted.
 
-The current ChatGPT GitHub connector has no `workflow_dispatch` action or authorized repository-variable/retention read. Regulation §0.4 permits RDC only as a narrow fallback for the missing dispatch when the already-connected device is Online; it does not make the owner's computer a required project component. Do not infer repository settings or retention from workflow YAML, and do not claim the pilot accepted until the source job and its evidence complete.
+The current ChatGPT GitHub connector has no `workflow_dispatch` action or authorized repository-variable/retention read. The P0-specific instruction in Issue #2035 requires GitHub Actions UI or an authorized GitHub API integration and explicitly excludes RDC/Desktop Commander/local-computer execution for this work; it supersedes any general fallback wording elsewhere. Use the workflow link above for the compliant dispatch and the repository Settings pages for the read-only variable/retention checks. Do not infer settings from workflow YAML or claim full P0 release acceptance until the compliant source run and every remaining operational gate have evidence.
 
 Do not replay historical #558/#645 requests from stale worker runs; use a fresh linked Issue and UUIDv4 only after gates authorize live acceptance. P1 Memory/V3, migration, session registry and optional local MCP remain deferred. V1 remains authoritative. Gateway remains outside scope and is not a P0 dependency.
 
