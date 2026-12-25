@@ -550,7 +550,7 @@ def find_candidate(
         raw_text = getattr(item, "raw_text", "")
         if type(raw_text) is not str:
             return False
-        folded = _visible_markdown_text_for_semantic_checks(raw_text).casefold()
+        folded = _visible_markdown_body_text_for_semantic_checks(raw_text).casefold()
         return all(term.casefold() in folded for term in required_terms)
 
     path_matches = [
@@ -578,7 +578,7 @@ def find_candidate(
                     if (
                         type(getattr(item, "raw_text", None)) is str
                         and term.casefold()
-                        in _visible_markdown_text_for_semantic_checks(item.raw_text).casefold()
+                        in _visible_markdown_body_text_for_semantic_checks(item.raw_text).casefold()
                     )
                 ],
             }
@@ -1747,6 +1747,25 @@ def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
     return parser.visible_text()
 
 
+def _visible_markdown_body_text_for_semantic_checks(raw_text: str) -> str:
+    """Return visible semantic text without Markdown ATX heading lines."""
+    visible_text = _visible_markdown_text_for_semantic_checks(raw_text)
+    body_lines = []
+    for line in visible_text.splitlines():
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        marker_count = len(stripped) - len(stripped.lstrip("#"))
+        is_atx_heading = (
+            indent <= 3
+            and 1 <= marker_count <= 6
+            and marker_count < len(stripped)
+            and stripped[marker_count] in " \t"
+        )
+        if not is_atx_heading:
+            body_lines.append(line)
+    return "\n".join(body_lines)
+
+
 def _visible_markdown_lines_for_structural_checks(raw_text):
     """Return Markdown lines after fences, comments, code spans and hidden HTML are removed."""
     markdown_lines = _markdown_lines_outside_fenced_blocks(raw_text)
@@ -1914,10 +1933,10 @@ def require_expected_search_content(
             # Semantic evidence must be visible Markdown, not text hidden in a
             # fenced example or an HTML comment. Reuse the same bounded scanner
             # used for headings and task bullets on every retrieval surface.
-            visible_text = _visible_markdown_text_for_semantic_checks(raw_text)
-            if folded not in visible_text.casefold():
+            visible_body = _visible_markdown_body_text_for_semantic_checks(raw_text)
+            if folded not in visible_body.casefold():
                 raise PilotFailure(
-                    case_label + ": " + label + " omitted expected visible content term " + term
+                    case_label + ": " + label + " omitted expected visible body content term " + term
                 )
 
     # Only emit aggregate verification metadata. Heading names, subheadings,
@@ -2994,63 +3013,20 @@ def summarize_full_corpus_preflight(collision_scan, first_inventory):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--source-git-root", type=Path, required=True)
-    parser.add_argument("--source-root", type=Path, required=True)
-    args = parser.parse_args()
-    set_pilot_diagnostic_context("source_preflight")
-
-    # Preserve the user-supplied path until every ancestor is checked.
-    # Resolving first would erase evidence that an input traversed a symlink.
-    source_git = resolve_path_without_symlinks(
-        args.source_git_root,
-        "source Git checkout",
-    )
-    source_root = resolve_path_without_symlinks(
-        args.source_root,
-        "source root",
-    )
-    source_sha = validate_full_commit_sha(os.environ["SFRA_SOURCE_SHA"], "source SHA")
-    code_sha = validate_full_commit_sha(os.environ["SFRA_CODE_SHA"], "code SHA")
-    run_id = os.environ["SFRA_RUN_ID"]
-
-    code_git = Path.cwd().resolve(strict=True)
-    if git(code_git, "rev-parse", "HEAD") != code_sha:
-        raise PilotFailure("code checkout differs from pinned code SHA")
-    if git(code_git, "remote", "get-url", "origin") not in {
-        "https://github.com/yeatu/obsidianGP",
-        "https://github.com/yeatu/obsidianGP.git",
-    }:
-        raise PilotFailure("code origin is not the canonical repository")
-    if git(source_git, "rev-parse", "HEAD") != source_sha:
-        raise PilotFailure("source checkout differs from pinned base SHA")
-    if source_root != source_git / "ГП":
-        raise PilotFailure("source root is not the exact ГП subtree")
-    if git(source_git, "remote", "get-url", "origin") not in {
-        "https://github.com/yeatu/obsidianGP",
-        "https://github.com/yeatu/obsidianGP.git",
-    }:
-        raise PilotFailure("source origin is not the canonical repository")
-    if git(source_git, "status", "--porcelain", "--untracked-files=all"):
-        raise PilotFailure("source checkout is not clean before the pilot")
-
-    from sfra_web_adapter.ephemeral_snapshot import (
-        build_ephemeral_pinned_snapshot,
-        _tracked_markdown_inventory,
-    )
-    from sfra_indexer import get_database_summary
-
-    specs = (
+def build_pilot_case_specs():
+    """Return bounded real-source cases with explicit visible-content evidence."""
+    return (
         {
             "label": "government-reform-1944",
             "query": "роль короны Дамблдор двойная система полномочия 1944",
             "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
+            "expected_content_terms": ["Дамблдор", "корон"],
         },
         {
             "label": "hogwarts-profile-and-faculties",
             "query": "магический профиль ученика факультетская система распределяющая шляпа",
             "expected_path": "Хоггвартс/Устройство Хогвартса.md",
+            "expected_content_terms": ["профиль", "факультет"],
         },
         {
             "label": "structured-exact-source-exclusion",
@@ -3064,6 +3040,7 @@ def main():
             "label": "harry-potter-character-profile",
             "query": "Гарри Поттер лидерские качества импульсивность страх неудачи",
             "expected_path": "персонажи/ученики/Аристократия/Гарри и Адель Поттер/Гарри Поттер.md",
+            "expected_content_terms": ["импульсив", "неудач"],
         },
         {
             "label": "structured-explicit-task-marker-search",
@@ -3084,6 +3061,7 @@ def main():
             "label": "postwar-portal-network",
             "query": "портальная сеть Священные маги Великобритания 1944",
             "expected_path": "История/великобритания/Великобритании после 1944.md",
+            "expected_content_terms": ["портальн", "священн"],
         },
         {
             "label": "student-memory-intervention-open-questions",
@@ -3146,6 +3124,79 @@ def main():
             "read_budget_tokens": 1200,
         },
     )
+
+
+def validate_semantic_case_specs(specs):
+    """Require each substantive search case to assert visible body content."""
+    substantive_count = 0
+    for spec in specs:
+        if type(spec) is not dict:
+            raise PilotFailure("pilot semantic case specification is malformed")
+        if spec.get("filter_only") is True:
+            continue
+        terms = spec.get("expected_content_terms", ())
+        bullets = spec.get("expected_bullets", ())
+        if type(terms) not in (list, tuple) or type(bullets) not in (list, tuple):
+            raise PilotFailure("pilot semantic evidence specification is malformed")
+        if any(type(term) is not str or len(term.strip()) < 4 for term in terms):
+            raise PilotFailure("pilot semantic content term is malformed")
+        if any(type(bullet) is not str or not bullet.strip().startswith("- ") for bullet in bullets):
+            raise PilotFailure("pilot semantic content bullet is malformed")
+        if not terms and not bullets:
+            raise PilotFailure("pilot semantic case has no visible body content assertion")
+        substantive_count += 1
+    return substantive_count
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source-git-root", type=Path, required=True)
+    parser.add_argument("--source-root", type=Path, required=True)
+    args = parser.parse_args()
+    set_pilot_diagnostic_context("source_preflight")
+
+    # Preserve the user-supplied path until every ancestor is checked.
+    # Resolving first would erase evidence that an input traversed a symlink.
+    source_git = resolve_path_without_symlinks(
+        args.source_git_root,
+        "source Git checkout",
+    )
+    source_root = resolve_path_without_symlinks(
+        args.source_root,
+        "source root",
+    )
+    source_sha = validate_full_commit_sha(os.environ["SFRA_SOURCE_SHA"], "source SHA")
+    code_sha = validate_full_commit_sha(os.environ["SFRA_CODE_SHA"], "code SHA")
+    run_id = os.environ["SFRA_RUN_ID"]
+
+    code_git = Path.cwd().resolve(strict=True)
+    if git(code_git, "rev-parse", "HEAD") != code_sha:
+        raise PilotFailure("code checkout differs from pinned code SHA")
+    if git(code_git, "remote", "get-url", "origin") not in {
+        "https://github.com/yeatu/obsidianGP",
+        "https://github.com/yeatu/obsidianGP.git",
+    }:
+        raise PilotFailure("code origin is not the canonical repository")
+    if git(source_git, "rev-parse", "HEAD") != source_sha:
+        raise PilotFailure("source checkout differs from pinned base SHA")
+    if source_root != source_git / "ГП":
+        raise PilotFailure("source root is not the exact ГП subtree")
+    if git(source_git, "remote", "get-url", "origin") not in {
+        "https://github.com/yeatu/obsidianGP",
+        "https://github.com/yeatu/obsidianGP.git",
+    }:
+        raise PilotFailure("source origin is not the canonical repository")
+    if git(source_git, "status", "--porcelain", "--untracked-files=all"):
+        raise PilotFailure("source checkout is not clean before the pilot")
+
+    from sfra_web_adapter.ephemeral_snapshot import (
+        build_ephemeral_pinned_snapshot,
+        _tracked_markdown_inventory,
+    )
+    from sfra_indexer import get_database_summary
+
+    specs = build_pilot_case_specs()
+    validate_semantic_case_specs(specs)
 
     # Inspect every Markdown file before E1 persistence, then confirm that
     # collision-aware source-address IDs uniquely represent the full tree.
