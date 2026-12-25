@@ -264,7 +264,7 @@ This runbook does not authorize or implement:
 
 ## P0 first release: user instructions and acceptance — 23 December 2026
 
-This section is the current operating reference for the first usable release. The P0 code path is integrated: PR #2041 merged candidate HEAD `6640daf866db0f2824d476a10c9940e455e348b2` into canonical `main` at `d873128e82a3b33f5103f3e690331d4314d49d75`. All nine product suites passed on the exact candidate HEAD; post-merge push check #51294557707 succeeded. The actual `real-materials-pilot` job was skipped on the PR event and has **not** yet succeeded on merged main. The `ГП/` subtree at the merge commit is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. Current settings/retention remain unverified; dry-run/recovery, independent security review, monitoring, three-outcome canary and rollback remain open. The C1 emergency maintainer self-audit recorded on #2041 is not an independent review. P0 is **not yet accepted**.
+This paragraph is a historical implementation snapshot from 23 December 2026 and is superseded by the exact-current evidence in Section 2 above. Since this snapshot, manual real-source acceptance passed on exact main code SHA `1140ef009e953106f7cf1eb6366b9c676ec47d5e` and source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9` in run [#51722706689](https://github.com/yeatu/obsidianGP/actions/runs/51722706689). The earlier statements below about the pilot being unrun and P0 source acceptance being pending are historical only. The remaining production blockers are still current: settings/retention are unverified, independent security review is outstanding, fresh-workspace recovery and response readback/monitoring ownership are not evidenced, and canary/rollback have not started.
 
 ### 9. Supported user request
 
