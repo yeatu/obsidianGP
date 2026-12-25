@@ -124,7 +124,6 @@ Use the body exactly as shown apart from the fresh `request_id`. Do not add prop
 A no-result search must remain an honest no-result: it must not be presented as a meaningful answer, must not synthesize source content, and must not publish material from another Issue or snapshot. For a schema/operation rejection, read the safe rejection code and correct the request in a **new** Issue only after the supported contract is understood.
 
 
-## Historical evidence snapshot — pre-#2159 main `0374f128` —
 ## Current evidence snapshot — canonical main `88476509` / accepted W1 runtime `7c4150c` —
 
 | Gate | Exact evidence | Disposition |
@@ -138,7 +137,11 @@ A no-result search must remain an honest no-result: it must not be presented as 
 | Hosted queue-overflow cap | [#51762755151](https://github.com/yeatu/obsidianGP/actions/runs/51762755151): first holder observed 100 pending and one no-runner overflow rejection; remaining matrix and summary still pending. | **IN PROGRESS.** Not counted as PASS until the final summary is SUCCESS with exact totals. |
 | Live originating-Issue response, three-outcome canary and first release marker | No successful live content response/canary exists; historical Issue #914 was rejected before operation selection. | **NOT STARTED / BLOCKED** while gate remains `1`. |
 
-This is the current P0 status for [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). Evidence is tied to exact code/source commits. A PR-event harness success is not a real-source pass, and a skipped source job is never acceptance.
+## Historical evidence snapshot — prior main `0374f128` and pre-owner/queue updates
+
+The table below records a historical P0 state before the later owner-authority update, response-renderer correction, current-main source pilot, dependency audit and hosted queue probe. Its SHAs and gate states are not current status; use the current evidence snapshot above.
+
+This historical status snapshot was recorded for [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). It is retained for audit history only. Evidence is tied to the exact code/source commits stated in each row; a PR-event harness success is not a real-source pass, and a skipped source job is never acceptance.
 
 | Gate | Exact evidence | Disposition |
 |---|---|---|
