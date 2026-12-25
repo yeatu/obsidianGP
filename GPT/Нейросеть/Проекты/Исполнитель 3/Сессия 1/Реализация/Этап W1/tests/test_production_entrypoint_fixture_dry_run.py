@@ -246,7 +246,7 @@ def test_invalid_request_is_rejected_before_source_snapshot_build(
         "sender": {"login": "yeatu"},
         "issue": {
             "number": ISSUE_NUMBER,
-            "title": " [SFRA] preflight request validation fixture".strip(),
+            "title": "[SFRA] fixture production entrypoint dry-run",
             "body": body,
             "user": {"login": "yeatu"},
         },
