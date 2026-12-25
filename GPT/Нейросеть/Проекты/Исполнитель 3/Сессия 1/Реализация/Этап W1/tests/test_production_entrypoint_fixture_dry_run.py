@@ -11,6 +11,7 @@ from sfra_web_adapter.entrypoint import (
     WorkerEntrypointDisabled,
     run_enabled_worker,
 )
+import sfra_web_adapter.github_worker as github_worker
 from sfra_web_adapter.ledger import authenticated_markers
 
 
@@ -69,8 +70,14 @@ def _fixture_checkout(tmp_path: Path) -> tuple[Path, Path, str]:
 class InMemoryGitHubClient:
     """GitHubREST-compatible Issue/comment port that never opens a network socket."""
 
-    def __init__(self, *, body: str) -> None:
+    def __init__(
+        self,
+        *,
+        body: str,
+        title: str = "[SFRA] fixture production entrypoint dry-run",
+    ) -> None:
         self.body = body
+        self.title = title
         self.issue_reads = 0
         self.comment_writes = 0
         self.comments: list[dict[str, object]] = []
@@ -80,7 +87,7 @@ class InMemoryGitHubClient:
         self.issue_reads += 1
         return {
             "number": ISSUE_NUMBER,
-            "title": "[SFRA] fixture production entrypoint dry-run",
+            "title": self.title,
             "body": self.body,
             "user": {"login": "yeatu"},
         }
@@ -216,3 +223,123 @@ def test_production_entrypoint_completes_fixture_issue_with_in_memory_github_por
     assert not (checkout / "sfra-state").exists()
     assert not expected_workspace.exists()
     assert list(runner_temp.iterdir()) == []
+
+@pytest.mark.parametrize(
+    ("body", "expected_error_code"),
+    [
+        ("this is a diagnostic note, not an SFRA JSON request", "invalid_json"),
+        (
+            '{"protocol_version":"sfra.issue.v1",'
+            '"request_id":"6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14",'
+            '"operation":"unsupported_operation","payload":{}}',
+            "unsupported_operation",
+        ),
+        (
+            '{"protocol_version":"sfra.issue.v1","request_id":"6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14","operation":"search_vault","payload":null}',
+            "invalid_payload",
+        ),
+        (
+            '{"protocol_version":"sfra.issue.v2","snapshot_schema_version":2,'
+            '"snapshot_id":"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",'
+            '"request_id":"6f2f5b1e-6ab7-4a9e-9c2b-c0c9846c7d14",'
+            '"operation":"search_vault","payload":{"query":"synthetic"}}',
+            "unsupported_protocol",
+        ),
+    ],
+)
+def test_invalid_request_is_rejected_before_source_snapshot_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    body: str,
+    expected_error_code: str,
+) -> None:
+    checkout, source, source_sha = _fixture_checkout(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    event_path = tmp_path / "event.json"
+    issue_event = {
+        "action": "opened",
+        "repository": {"full_name": "yeatu/obsidianGP"},
+        "sender": {"login": "yeatu"},
+        "issue": {
+            "number": ISSUE_NUMBER,
+            "title": "[SFRA] fixture production entrypoint dry-run",
+            "body": body,
+            "user": {"login": "yeatu"},
+        },
+    }
+    event_path.write_text(
+        json.dumps(issue_event, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+        newline="",
+    )
+    client = InMemoryGitHubClient(
+        body=body,
+        title=issue_event["issue"]["title"],
+    )
+
+    def forbidden_snapshot_build(**_kwargs):
+        raise AssertionError("invalid requests must be rejected before E1/E3 snapshot construction")
+
+    monkeypatch.setattr(
+        github_worker,
+        "build_ephemeral_w1_composition",
+        forbidden_snapshot_build,
+    )
+
+    source_before = {
+        path.relative_to(source).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in source.rglob("*")
+        if path.is_file()
+    }
+    env = {
+        "SFRA_GITHUB_WORKER_ENABLED": "1",
+        "GITHUB_REPOSITORY": "yeatu/obsidianGP",
+        "GITHUB_EVENT_NAME": "issues",
+        "GITHUB_EVENT_ACTION": "opened",
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_SHA": source_sha,
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_WORKSPACE": str(checkout),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_RUN_ID": RUN_ID,
+        "GITHUB_RUN_ATTEMPT": RUN_ATTEMPT,
+        "GITHUB_TOKEN": FIXTURE_TOKEN,
+    }
+
+    result = run_enabled_worker(
+        env,
+        client_factory=lambda _token, _repository: client,
+    )
+
+    expected_workspace = runner_temp / f"sfra-w1-{RUN_ID}-attempt-{RUN_ATTEMPT}"
+    assert result.outcome == "REJECTED"
+    assert result.snapshot_id is None
+    assert result.source_commit_sha == source_sha
+    assert client.issue_reads >= 1
+    assert client.comment_writes == 2
+
+    markers = authenticated_markers(ISSUE_NUMBER, client.comments)
+    assert [item.state for item in markers] == ["STARTED", "REJECTED"]
+    terminal = str(client.comments[-1]["body"])
+    status_block = terminal.split("```json\n", maxsplit=1)[1].split("\n```", maxsplit=1)[0]
+    terminal_status = json.loads(status_block)
+    assert terminal_status["error_code"] == expected_error_code
+    assert terminal_status["transport_status"] == "REJECTED"
+    assert terminal_status["request_id"] is None
+    assert terminal_status["operation"] is None
+    assert terminal_status["result"] is None
+    assert "SFRA source content v1" not in terminal
+    assert FIXTURE_TOKEN not in terminal
+
+    source_after = {
+        path.relative_to(source).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in source.rglob("*")
+        if path.is_file()
+    }
+    assert source_after == source_before
+    assert _git(checkout, "rev-parse", "HEAD") == source_sha
+    assert _git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+    assert not expected_workspace.exists()
+    assert list(runner_temp.iterdir()) == []
+
