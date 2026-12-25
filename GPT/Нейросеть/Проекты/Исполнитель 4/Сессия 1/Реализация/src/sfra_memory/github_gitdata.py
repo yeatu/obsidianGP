@@ -18,11 +18,30 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+
+def _safe_isinstance(value: Any, expected_type: type) -> bool:
+    """Check caller-controlled values without reading their __class__ attribute."""
+    return issubclass(type(value), expected_type)
+
+
 MEMORY_BRANCH = "sfra-memory"
 MEMORY_ROOT = "memory/v1/"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+# V3 catalogue heights are trusted only across the repository memory writer chain.
+# Trusted memory commits use GraphQL createCommitOnBranch on a temporary ref so GitHub
+# signs them before the dedicated memory branch is updated.
+GITHUB_ACTIONS_BOT_LOGIN = "github-actions[bot]"
+GITHUB_ACTIONS_BOT_ID = 41898282
+GITHUB_WEB_FLOW_LOGIN = "web-flow"
+GITHUB_WEB_FLOW_ID = 19864447
+GITHUB_ACTIONS_BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+GITHUB_WEB_FLOW_EMAIL = "noreply@github.com"
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# Keep the GraphQL mutation request (including base64 expansion) bounded. Very large
+# atomic writes fail closed rather than falling back to unsigned Git Data REST commits.
+MAX_TRUSTED_GRAPHQL_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_BLOB_BYTES = 512 * 1024
 # Keep each API tree response and the traversal frontier bounded. The iterator has no
 # global path-count ceiling; MAX_TREE_ENTRIES applies to one directory response only.
@@ -307,6 +326,8 @@ class GitHubGitDataPort:
                 raise GitDataError("GitHub Git-data request failed or timed out") from None
         if raw is None:
             raise GitDataError("GitHub Git-data request returned no response")
+        if not raw and method == "DELETE":
+            return {}
         try:
             value = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -314,6 +335,61 @@ class GitHubGitDataPort:
         if not isinstance(value, dict):
             raise GitDataError("GitHub returned an unexpected response shape")
         return value
+
+    def _graphql_request(self, query: str, variables: Mapping[str, Any]) -> dict[str, Any]:
+        """Issue one bounded, non-retried GitHub GraphQL request."""
+        payload = {"query": query, "variables": dict(variables)}
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if len(body) > MAX_TRUSTED_GRAPHQL_REQUEST_BYTES:
+            raise GitDataError("GitHub GraphQL request exceeded the configured size limit")
+        if self.api_url.endswith("/api/v3"):
+            endpoint = self.api_url[:-7] + "/api/graphql"
+        else:
+            endpoint = self.api_url + "/graphql"
+        request = Request(
+            endpoint,
+            data=body,
+            method="POST",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self._token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+                "User-Agent": "sfra-memory/0.1",
+            },
+        )
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise GitDataError("GitHub GraphQL response exceeded the configured size limit")
+        except HTTPError as exc:
+            message = f"GitHub GraphQL request failed with HTTP {exc.code}"
+            if exc.code == 429 or (
+                exc.code == 403
+                and exc.headers is not None
+                and (
+                    exc.headers.get("X-RateLimit-Remaining") == "0"
+                    or exc.headers.get("Retry-After") is not None
+                )
+            ):
+                message += _rate_limit_backoff_guidance(exc)
+            raise GitDataError(message) from None
+        except (URLError, TimeoutError, OSError):
+            raise GitDataError("GitHub GraphQL request failed or timed out") from None
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise GitDataError("GitHub returned an invalid GraphQL response") from None
+        if not _safe_isinstance(value, dict):
+            raise GitDataError("GitHub returned an unexpected GraphQL response shape")
+        errors = value.get("errors")
+        if errors:
+            raise GitDataError("GitHub GraphQL operation was rejected")
+        data = value.get("data")
+        if not _safe_isinstance(data, dict):
+            raise GitDataError("GitHub GraphQL response omitted operation data")
+        return data
 
     @staticmethod
     def _validate_memory_path(path: str) -> str:
@@ -325,14 +401,95 @@ class GitHubGitDataPort:
             raise ValueError("memory path contains an unsafe component")
         return path
 
-    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+    def branch_head(
+        self,
+        branch: str = MEMORY_BRANCH,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> str:
         if branch != MEMORY_BRANCH:
             raise ValueError("only the sfra-memory branch is supported")
-        ref = self._request("GET", f"{self._repo_api}/git/ref/heads/{quote(branch, safe='')}")
+        ref = self._request(
+            "GET",
+            f"{self._repo_api}/git/ref/heads/{quote(branch, safe='')}",
+            request_budget=request_budget,
+        )
         sha = ref.get("object", {}).get("sha")
         if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
             raise GitDataError("GitHub returned an invalid memory branch head")
         return sha
+
+    def verify_trusted_memory_commit(
+        self,
+        commit_sha: str,
+        *,
+        expected_parent_sha: str | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bool:
+        """Check the exact signed, single-parent commit produced by the memory writer.
+
+        V3 subtree heights are inherited without an O(N) read of untouched
+        branches. Their trust therefore depends on writer chain-of-custody:
+        every accepted parent and every newly published child commit must be
+        GitHub-verified, attributed to the canonical Actions bot, and linked by
+        one exact parent. The independent Historical Index Auditor still
+        recomputes every stored height from the immutable graph.
+        """
+        if not _safe_isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
+        if expected_parent_sha is not None and (
+            not _safe_isinstance(expected_parent_sha, str)
+            or not _SHA_RE.fullmatch(expected_parent_sha)
+        ):
+            raise ValueError("expected_parent_sha must be a full Git SHA")
+
+        value = self._request(
+            "GET",
+            f"{self._repo_api}/commits/{commit_sha}",
+            request_budget=request_budget,
+        )
+        author = value.get("author")
+        committer = value.get("committer")
+        commit = value.get("commit")
+        if not isinstance(commit, dict):
+            return False
+        git_author = commit.get("author")
+        git_committer = commit.get("committer")
+        verification = commit.get("verification")
+        parents = value.get("parents")
+        if not all(
+            isinstance(item, dict)
+            for item in (author, committer, git_author, git_committer, verification)
+        ):
+            return False
+        if not isinstance(parents, list) or len(parents) != 1:
+            return False
+        parent_sha = parents[0].get("sha")
+        if (
+            not isinstance(parent_sha, str)
+            or not _SHA_RE.fullmatch(parent_sha)
+            or (
+                expected_parent_sha is not None
+                and parent_sha != expected_parent_sha
+            )
+        ):
+            return False
+
+        return (
+            value.get("sha") == commit_sha
+            and author.get("login") == GITHUB_ACTIONS_BOT_LOGIN
+            and type(author.get("id")) is int
+            and author.get("id") == GITHUB_ACTIONS_BOT_ID
+            and committer.get("login") == GITHUB_WEB_FLOW_LOGIN
+            and type(committer.get("id")) is int
+            and committer.get("id") == GITHUB_WEB_FLOW_ID
+            and git_author.get("name") == GITHUB_ACTIONS_BOT_LOGIN
+            and git_author.get("email") == GITHUB_ACTIONS_BOT_EMAIL
+            and git_committer.get("name") == "GitHub"
+            and git_committer.get("email") == GITHUB_WEB_FLOW_EMAIL
+            and verification.get("verified") is True
+            and verification.get("reason") == "valid"
+        )
 
     def _commit_tree_sha(
         self,
@@ -916,6 +1073,291 @@ class GitHubGitDataPort:
             return content
         return None
 
+    def _require_trusted_memory_writer_identity(self) -> None:
+        """Authenticate the GraphQL viewer before any write-budget preflight or publication."""
+        viewer_data = self._graphql_request(
+            "query TrustedMemoryWriterIdentity { viewer { login databaseId } }",
+            {},
+        )
+        viewer = viewer_data.get("viewer")
+        if (
+            not _safe_isinstance(viewer, dict)
+            or viewer.get("login") != GITHUB_ACTIONS_BOT_LOGIN
+            or viewer.get("databaseId") != GITHUB_ACTIONS_BOT_ID
+        ):
+            raise GitDataError("trusted memory writes require the GitHub Actions bot identity")
+
+    def _verify_files_at_commit(
+        self,
+        commit_sha: str,
+        updates: Mapping[str, bytes],
+        *,
+        tree_get_budget: GitTreeRequestBudget | None,
+        request_budget: GitHubGetRequestBudget | None,
+    ) -> None:
+        """Verify many exact paths while reading each shared directory tree once.
+
+        A trie groups paths by directory. The walk therefore performs one
+        non-recursive Tree GET per unique directory prefix, followed by one
+        exact blob GET per updated file. It does not depend on the adapter's
+        small process-wide tree cache to avoid repeated reads.
+        """
+        if not updates:
+            raise ValueError("at least one memory file update is required")
+
+        trie: dict[str, Any] = {}
+        missing = object()
+        for path, expected in updates.items():
+            self._validate_memory_path(path)
+            if not isinstance(expected, bytes) or not expected:
+                raise ValueError("Git blobs must be non-empty bytes")
+            parts = path.split("/")
+            node = trie
+            for part in parts[:-1]:
+                existing = node.get(part, missing)
+                if existing is missing:
+                    child: dict[str, Any] = {}
+                    node[part] = child
+                    node = child
+                elif isinstance(existing, dict):
+                    node = existing
+                else:
+                    raise GitDataError("memory read-back paths conflict as file and directory")
+            leaf = parts[-1]
+            existing = node.get(leaf, missing)
+            if existing is not missing:
+                raise GitDataError("memory read-back paths contain a duplicate or file/directory conflict")
+            node[leaf] = None
+
+        root_tree_sha = self._commit_tree_sha(
+            commit_sha,
+            request_budget=request_budget,
+        )
+        pending: list[tuple[str, dict[str, Any], str]] = [
+            (root_tree_sha, trie, "")
+        ]
+        while pending:
+            tree_sha, wanted_children, prefix = pending.pop()
+            entries = self._tree_entries(
+                tree_sha,
+                tree_get_budget=tree_get_budget,
+            )
+            matched: dict[str, dict[str, Any]] = {}
+            for entry in entries:
+                name = entry["path"]
+                if name in wanted_children:
+                    if name in matched:
+                        raise GitDataError("GitHub returned duplicate read-back tree entries")
+                    matched[name] = entry
+            if len(matched) != len(wanted_children):
+                raise GitDataError("memory commit read-back is missing an updated path")
+
+            for name, child in wanted_children.items():
+                entry = matched[name]
+                full_path = f"{prefix}/{name}" if prefix else name
+                if child is not None:
+                    if (
+                        entry.get("type") != "tree"
+                        or entry.get("mode") != "040000"
+                    ):
+                        raise GitDataError("memory commit read-back path is not a regular directory")
+                    child_sha = entry.get("sha")
+                    if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                        raise GitDataError("GitHub returned an invalid read-back subtree identity")
+                    pending.append((child_sha, child, full_path))
+                    continue
+
+                if (
+                    entry.get("type") != "blob"
+                    or entry.get("mode") != "100644"
+                ):
+                    raise GitDataError("memory commit read-back path is not a regular file")
+                blob_sha = entry.get("sha")
+                if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
+                    raise GitDataError("GitHub returned an invalid read-back blob identity")
+                blob = (
+                    self._request("GET", f"{self._repo_api}/git/blobs/{blob_sha}")
+                    if request_budget is None
+                    else self._request(
+                        "GET",
+                        f"{self._repo_api}/git/blobs/{blob_sha}",
+                        request_budget=request_budget,
+                    )
+                )
+                if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
+                    raise GitDataError("GitHub read-back blob is not base64 encoded")
+                try:
+                    observed = base64.b64decode(blob["content"], validate=False)
+                except (ValueError, TypeError):
+                    raise GitDataError("GitHub returned an invalid read-back blob payload") from None
+                if len(observed) > MAX_BLOB_BYTES:
+                    raise GitDataError("memory read-back blob exceeds the configured size limit")
+                expected = updates[full_path]
+                if observed != expected:
+                    raise GitDataError("memory commit read-back verification failed")
+
+    def _temporary_branch_head(
+        self,
+        branch: str,
+        *,
+        request_budget: GitHubGetRequestBudget,
+    ) -> str:
+        ref = self._request(
+            "GET",
+            f"{self._repo_api}/git/ref/heads/{quote(branch, safe='')}",
+            request_budget=request_budget,
+        )
+        sha = ref.get("object", {}).get("sha")
+        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+            raise GitDataError("GitHub returned an invalid temporary branch head")
+        return sha
+
+    def _commit_trusted_files_with_graphql(
+        self,
+        updates: Mapping[str, bytes],
+        *,
+        expected_head: str,
+        message: str,
+        request_budget: GitHubGetRequestBudget,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> str:
+        """Create and verify a signed commit off-branch before publishing memory HEAD."""
+        additions: list[dict[str, str]] = []
+        total_content_bytes = 0
+        # Snapshot the mapping once. The request size check below includes JSON
+        # framing and base64 expansion, so one commit stays under a fixed ceiling.
+        items = list(updates.items())
+        if not items:
+            raise ValueError("at least one memory file update is required")
+        for path, content in items:
+            self._validate_memory_path(path)
+            if not isinstance(content, bytes) or not content:
+                raise ValueError("Git blobs must be non-empty bytes")
+            if len(content) > MAX_BLOB_BYTES:
+                raise ValueError("memory blob exceeds the configured size limit")
+            total_content_bytes += len(content)
+            if total_content_bytes > MAX_TRUSTED_GRAPHQL_REQUEST_BYTES:
+                raise GitDataError("trusted memory commit exceeds the bounded write size")
+            additions.append({
+                "path": path,
+                "contents": base64.b64encode(content).decode("ascii"),
+            })
+        additions.sort(key=lambda item: item["path"])
+        message_lines = message.splitlines()
+        if not message_lines or not message_lines[0].strip():
+            raise ValueError("memory commit message must have a non-empty headline")
+        commit_message: dict[str, str] = {"headline": message_lines[0]}
+        if len(message_lines) > 1:
+            commit_message["body"] = "\n".join(message_lines[1:])
+
+        staging_branch = f"{MEMORY_BRANCH}-staging-{secrets.token_hex(16)}"
+        created_staging_ref = False
+        try:
+            self._request(
+                "POST",
+                f"{self._repo_api}/git/refs",
+                {"ref": f"refs/heads/{staging_branch}", "sha": expected_head},
+            )
+            created_staging_ref = True
+            mutation = """
+                mutation CreateTrustedMemoryCommit($input: CreateCommitOnBranchInput!) {
+                  createCommitOnBranch(input: $input) {
+                    commit { oid }
+                    ref { name target { oid } }
+                  }
+                }
+            """
+            result = self._graphql_request(
+                mutation,
+                {
+                    "input": {
+                        "branch": {
+                            "repositoryNameWithOwner": self.repository,
+                            "branchName": staging_branch,
+                        },
+                        "expectedHeadOid": expected_head,
+                        "message": commit_message,
+                        "fileChanges": {"additions": additions},
+                    }
+                },
+            )
+
+            mutation_result = result.get("createCommitOnBranch")
+            if not _safe_isinstance(mutation_result, dict):
+                raise GitDataError("GitHub GraphQL did not acknowledge the signed memory commit")
+            commit = mutation_result.get("commit")
+            updated_ref = mutation_result.get("ref")
+            commit_sha = commit.get("oid") if _safe_isinstance(commit, dict) else None
+            returned_ref_name = (
+                updated_ref.get("name") if _safe_isinstance(updated_ref, dict) else None
+            )
+            target = updated_ref.get("target") if _safe_isinstance(updated_ref, dict) else None
+            target_sha = target.get("oid") if _safe_isinstance(target, dict) else None
+            if (
+                not isinstance(commit_sha, str)
+                or not _SHA_RE.fullmatch(commit_sha)
+                or returned_ref_name != staging_branch
+                or target_sha != commit_sha
+            ):
+                raise GitDataError("GitHub GraphQL returned an invalid signed commit reference")
+
+            if self._temporary_branch_head(
+                staging_branch,
+                request_budget=request_budget,
+            ) != commit_sha:
+                raise GitDataError("temporary signed memory branch changed unexpectedly")
+            if not self.verify_trusted_memory_commit(
+                commit_sha,
+                expected_parent_sha=expected_head,
+                request_budget=request_budget,
+            ):
+                raise GitDataError(
+                    "new memory commit is not a verified single-parent GitHub Actions commit"
+                )
+
+            # Verify the exact immutable commit while it is still reachable
+            # from the temporary staging ref. A failed read-back must not move
+            # the authoritative sfra-memory branch.
+            self._verify_files_at_commit(
+                commit_sha,
+                updates,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+
+            # The verified commit is a child of expected_head. A non-forced ref
+            # update publishes it only while sfra-memory is still on that parent.
+            try:
+                self._request(
+                    "PATCH",
+                    f"{self._repo_api}/git/refs/heads/{quote(MEMORY_BRANCH, safe='')}",
+                    {"sha": commit_sha, "force": False},
+                )
+            except BranchConflict:
+                raise
+            except GitDataError:
+                # A timeout may happen after GitHub has accepted the fast-forward.
+                # Resolve that ambiguous response without replaying the write.
+                current = self._request(
+                    "GET",
+                    f"{self._repo_api}/git/ref/heads/{quote(MEMORY_BRANCH, safe='')}",
+                    request_budget=request_budget,
+                )
+                if current.get("object", {}).get("sha") != commit_sha:
+                    raise
+            return commit_sha
+        finally:
+            if created_staging_ref:
+                try:
+                    self._request(
+                        "DELETE",
+                        f"{self._repo_api}/git/refs/heads/{quote(staging_branch, safe='')}",
+                    )
+                except GitDataError:
+                    # A leftover random staging ref is non-authoritative; never make
+                    # the production write fail after the verified main ref moved.
+                    pass
+
     def commit_files(
         self,
         updates: Mapping[str, bytes],
@@ -923,13 +1365,24 @@ class GitHubGitDataPort:
         expected_head: str,
         message: str,
         branch: str = MEMORY_BRANCH,
+        require_trusted_memory_commit: bool = False,
+        request_budget: GitHubGetRequestBudget | None = None,
+        tree_get_budget: GitTreeRequestBudget | None = None,
     ) -> str:
+        if type(require_trusted_memory_commit) is not bool:
+            raise ValueError("require_trusted_memory_commit must be boolean")
+        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+            raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
+        if require_trusted_memory_commit and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise ValueError("trusted memory commits require an invocation GET budget")
+        if tree_get_budget is not None and request_budget is None:
+            raise ValueError("Tree GET budgets require their shared GitHub GET parent")
         if branch != MEMORY_BRANCH:
             raise ValueError("only the sfra-memory branch is supported")
         if not updates:
             raise ValueError("at least one memory file update is required")
-        if self.branch_head(branch) != expected_head:
-            raise BranchConflict("memory branch changed before commit construction")
         for path, content in updates.items():
             self._validate_memory_path(path)
             if not isinstance(content, bytes) or not content:
@@ -937,44 +1390,115 @@ class GitHubGitDataPort:
             if len(content) > MAX_BLOB_BYTES:
                 raise ValueError("memory blob exceeds the configured size limit")
 
-        base_tree = self._commit_tree_sha(expected_head)
-        tree_items = []
-        for path, content in sorted(updates.items()):
-            blob = self._request(
-                "POST",
-                f"{self._repo_api}/git/blobs",
-                {"content": base64.b64encode(content).decode("ascii"), "encoding": "base64"},
+        # Check the writer identity only after local argument validation but
+        # before GET-budget admission, ref reads, staging refs or mutations.
+        if require_trusted_memory_commit:
+            self._require_trusted_memory_writer_identity()
+
+        if request_budget is not None:
+            tree_prefixes = {
+                "/".join(path.split("/")[:depth])
+                for path in updates
+                for depth in range(len(path.split("/")))
+            }
+            maximum_tree_attempts = len(tree_prefixes) * _MAX_GET_ATTEMPTS
+            if tree_get_budget is None:
+                tree_get_budget = GitTreeRequestBudget(
+                    limit=max(1, maximum_tree_attempts),
+                    purpose="memory commit verified read-back",
+                    parent=request_budget,
+                )
+            # The read-back walks a trie of updated paths, so every distinct
+            # directory prefix is fetched at most once. Blob verification is
+            # still one bounded GET per updated file. Reserve the complete
+            # retry envelope before any ref can be published.
+            # Legacy REST commits use the branch precondition, base-tree lookup
+            # and new-commit tree lookup; trusted GraphQL commits additionally
+            # verify the temporary ref and signed commit, with one ambiguous
+            # fast-forward resolution read reserved.
+            fixed_gets = 5 if require_trusted_memory_commit else 3
+            required_api_attempts = (
+                fixed_gets + len(tree_prefixes) + len(updates)
+            ) * _MAX_GET_ATTEMPTS
+            budget_cursor: GitHubGetRequestBudget | None = request_budget
+            while budget_cursor is not None:
+                if budget_cursor.limit - budget_cursor.used < required_api_attempts:
+                    raise GitDataError(
+                        "memory commit cannot reserve the shared GET budget for verified read-back"
+                    )
+                budget_cursor = budget_cursor.parent
+
+            tree_cursor: GitTreeRequestBudget | GitHubGetRequestBudget | None = tree_get_budget
+            while tree_cursor is not None and tree_cursor is not request_budget:
+                if isinstance(tree_cursor, GitTreeRequestBudget):
+                    if tree_cursor.limit - tree_cursor.used < maximum_tree_attempts:
+                        raise GitDataError(
+                            "memory commit cannot reserve the shared Tree GET budget for verified read-back"
+                        )
+                tree_cursor = tree_cursor.parent
+            if tree_cursor is not request_budget:
+                raise ValueError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
+        if self.branch_head(branch, request_budget=request_budget) != expected_head:
+            raise BranchConflict("memory branch changed before commit construction")
+
+        if require_trusted_memory_commit:
+            assert request_budget is not None
+            assert tree_get_budget is not None
+            commit_sha = self._commit_trusted_files_with_graphql(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                request_budget=request_budget,
+                tree_get_budget=tree_get_budget,
             )
-            blob_sha = blob.get("sha")
-            if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
-                raise GitDataError("GitHub did not acknowledge the new blob")
-            tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": blob_sha})
+            return commit_sha
+        else:
+            base_tree = self._commit_tree_sha(
+                expected_head,
+                request_budget=request_budget,
+            )
+            tree_items = []
+            for path, content in sorted(updates.items()):
+                blob = self._request(
+                    "POST",
+                    f"{self._repo_api}/git/blobs",
+                    {"content": base64.b64encode(content).decode("ascii"), "encoding": "base64"},
+                )
+                blob_sha = blob.get("sha")
+                if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
+                    raise GitDataError("GitHub did not acknowledge the new blob")
+                tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": blob_sha})
 
-        tree = self._request(
-            "POST",
-            f"{self._repo_api}/git/trees",
-            {"base_tree": base_tree, "tree": tree_items},
-        )
-        tree_sha = tree.get("sha")
-        if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
-            raise GitDataError("GitHub did not acknowledge the new memory tree")
-        commit = self._request(
-            "POST",
-            f"{self._repo_api}/git/commits",
-            {"message": message, "tree": tree_sha, "parents": [expected_head]},
-        )
-        commit_sha = commit.get("sha")
-        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
-            raise GitDataError("GitHub did not acknowledge the new memory commit")
+            tree = self._request(
+                "POST",
+                f"{self._repo_api}/git/trees",
+                {"base_tree": base_tree, "tree": tree_items},
+            )
+            tree_sha = tree.get("sha")
+            if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+                raise GitDataError("GitHub did not acknowledge the new memory tree")
+            commit = self._request(
+                "POST",
+                f"{self._repo_api}/git/commits",
+                {"message": message, "tree": tree_sha, "parents": [expected_head]},
+            )
+            commit_sha = commit.get("sha")
+            if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+                raise GitDataError("GitHub did not acknowledge the new memory commit")
 
+        self._verify_files_at_commit(
+            commit_sha,
+            updates,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        # Publish only after every updated blob has been read back and matched
+        # at the exact immutable commit SHA.
         self._request(
             "PATCH",
             f"{self._repo_api}/git/refs/heads/{quote(branch, safe='')}",
             {"sha": commit_sha, "force": False},
         )
-
-        for path, expected in updates.items():
-            observed = self.read_file_streaming(commit_sha, path)
-            if observed != expected:
-                raise GitDataError("memory commit read-back verification failed")
         return commit_sha
