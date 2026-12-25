@@ -1165,10 +1165,15 @@ def validate_cardinality_one_assignment(
             if prior_id in visited:
                 raise FacetAssignmentLineageError("cardinality review chain contains a cycle")
             visited.add(prior_id)
-            if cardinality_group_key_for_assignment(
-                prior,
-                cardinality_one=True,
-            ) != group_key:
+            prior_target = prior.get("target")
+            if (
+                not isinstance(prior_target, Mapping)
+                or facet_assignment_cardinality_group_key(
+                    prior_target.get("target_type"),
+                    prior_target.get("target_id"),
+                    prior.get("facet_id"),
+                ) != group_key
+            ):
                 raise FacetAssignmentLineageError(
                     "cardinality review chain changes its target or facet group"
                 )
