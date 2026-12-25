@@ -2190,7 +2190,7 @@ def test_require_expected_search_content_rejects_terms_hidden_from_visible_markd
 
     with pytest.raises(
         PilotFailure,
-        match="SearchVault result omitted expected visible content term hidden-evidence-token",
+        match="SearchVault result omitted expected visible body content term hidden-evidence-token",
     ):
         require(
             "hidden-semantic-evidence",
@@ -2255,7 +2255,7 @@ def test_require_expected_search_content_rejects_terms_hidden_in_raw_html_blocks
 
     with pytest.raises(
         PilotFailure,
-        match="SearchVault result omitted expected visible content term hidden-evidence-token",
+        match="SearchVault result omitted expected visible body content term hidden-evidence-token",
     ):
         require(
             "hidden-raw-html-evidence",
