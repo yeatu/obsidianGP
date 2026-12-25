@@ -3970,7 +3970,7 @@ def test_every_substantive_pilot_case_requires_visible_body_evidence() -> None:
 
     by_label = {spec["label"]: spec for spec in specs}
     expected = {
-        "crown-role-1944": ("полномочия", "помилования"),
+        "crown-role-1944": ("формально", "демонстративной"),
         "dumbledore-protector-role-1944": ("контроль внешней политики",),
         "hogwarts-profile-and-faculties": ("профиль", "факультет"),
         "harry-potter-character-profile": ("импульсив", "неудач"),
@@ -3981,6 +3981,9 @@ def test_every_substantive_pilot_case_requires_visible_body_evidence() -> None:
 
     assert by_label["crown-role-1944"]["expected_heading"] == (
         "Роль Короны в двойной системе (с 1944 года)"
+    )
+    assert by_label["crown-role-1944"]["query"] == " ".join(
+        by_label["crown-role-1944"]["expected_content_terms"]
     )
     assert by_label["dumbledore-protector-role-1944"]["expected_heading"] == (
         "Роль Дамблдора (Защитник Государства) в двойной системе (с 1944 года)"
