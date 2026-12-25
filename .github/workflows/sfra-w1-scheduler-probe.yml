@@ -8,6 +8,7 @@ on:
   workflow_dispatch:
 
 # This probe has no checkout, secrets, token, source reads, artifacts, or GitHub writes.
+# Updating this file on main intentionally runs the synthetic hosted concurrency acceptance.
 permissions: {}
 
 jobs:
@@ -49,10 +50,18 @@ jobs:
           CASE_NAME: ${{ matrix.case_name }}
           ISSUE_NUMBER: ${{ matrix.issue_number }}
           SLOT: ${{ matrix.slot }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
+          [[ "$ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          [[ "$SLOT" =~ ^[01]$ ]]
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          expected_slot=$((ISSUE_NUMBER % 2))
+          test "$SLOT" = "$expected_slot"
           start="$(date -u +%s.%N)"
-          echo "SFRA_W1_SCHEDULER_PROBE|START|${CASE_NAME}|${ISSUE_NUMBER}|${SLOT}|${start}"
+          echo "SFRA_W1_SCHEDULER_PROBE|START|${CASE_NAME}|${ISSUE_NUMBER}|${SLOT}|${RUN_ID}|${RUN_ATTEMPT}|${start}"
           sleep 40
           finish="$(date -u +%s.%N)"
-          echo "SFRA_W1_SCHEDULER_PROBE|END|${CASE_NAME}|${ISSUE_NUMBER}|${SLOT}|${finish}"
+          echo "SFRA_W1_SCHEDULER_PROBE|END|${CASE_NAME}|${ISSUE_NUMBER}|${SLOT}|${RUN_ID}|${RUN_ATTEMPT}|${finish}"

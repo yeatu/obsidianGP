@@ -29,6 +29,10 @@ def test_hosted_scheduler_probe_is_synthetic_and_tests_two_slot_admission():
     assert "sleep 40" in text
     assert "SFRA_W1_SCHEDULER_PROBE|START|" in text
     assert "SFRA_W1_SCHEDULER_PROBE|END|" in text
+    assert "RUN_ID: ${{ github.run_id }}" in text
+    assert "RUN_ATTEMPT: ${{ github.run_attempt }}" in text
+    assert "expected_slot=$((ISSUE_NUMBER % 2))" in text
+    assert '${RUN_ID}|${RUN_ATTEMPT}|' in text
 
     # The workflow must remain a local timing probe, not a hidden worker.
     assert "issues:" not in text
