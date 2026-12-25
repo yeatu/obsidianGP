@@ -8,49 +8,58 @@
 
 # SFRA — оперативная панель проекта
 
-## Current release override — 2026-12-25 (P0 code merged; real-source acceptance pending)
+## Current release override — 2026-12-25 (P0 runtime integrated; real-source acceptance pending)
 
 This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow remains the controlling **P0**. V3 Memory Store/Reader/Auditor remains **P1**, V1 remains authoritative, and Gateway implementation is explicitly excluded. GitHub-native work is independent of the owner's personal computer under the mandatory [GitHub-first rule in regulation 2.1 §0.3](GPT/Нейросеть/Рабочая%20методология/Регламент%20совместной%20работы%20нейросетей%20над%20SFRA.md), merged in [PR #2050](https://github.com/yeatu/obsidianGP/pull/2050). Desktop Commander is optional, not a P0 dependency.
 
-
 **Mandatory for every AI participant:** no GitHub-native task may require connecting the owner's personal computer. Missing API actions are connector limitations; use GitHub UI/API and correct any legacy task wording that incorrectly asks for Desktop Commander, a local agent, shell or CLI. Local access is an exception only for a proven machine-specific acceptance criterion.
+
 ### Canonical P0 implementation — MERGED
 
-- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) is **MERGED**. Exact reviewed candidate HEAD: `6640daf866db0f2824d476a10c9940e455e348b2`. Expected-head P0 code integration merge commit (baseline for this release): `d873128e82a3b33f5103f3e690331d4314d49d75`.
-- The effective integration diff was exactly 21 intended E2/SearchVault, B1, W1, pilot-harness, workflow and test paths. No `ГП/` source, Gateway, persistent memory/state, production setting, or documentation path was changed by the code PR.
-- Included behavior: E2 canonical relative POSIX source paths; B1 dependency/context and literal task-marker filtering; W1 Search → Read response/provenance checks; production/synthetic Issue isolation; final Issue identity/body checks; bounded REST/output handling; read-only pilot report allowlisting; semantic path/heading/content acceptance and hidden-HTML/Markdown false-positive regressions.
-- The semantic acceptance work tracked by [Issue #1610](https://github.com/yeatu/obsidianGP/issues/1610) is implemented and merged. #1610 remains OPEN only for the manual real-source acceptance run and matching independent source identity inventories. The later live-Issue title-binding correction [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) is also merged; no post-merge exact-SHA validation is claimed yet for its squash merge.
-- Exact candidate-head CI on `6640daf...`: **9/9 product suites SUCCESS**. PR-only `synthetic-issue` and `real-materials-pilot` jobs were SKIPPED by design; the pilot wrapper's `harness-tests` passed. These skips are not real-source acceptance.
-- Post-merge push check [#51294557707](https://github.com/yeatu/obsidianGP/actions/runs/51294557707) (`SFRA search kernel synthetic tests`) completed SUCCESS. This is one post-merge check, not a repeat of the full 9-suite PR matrix.
-- The PR records `C1_EMERGENCY_EXECUTION_REPORT / OWNER_EMERGENCY_ACCEPTANCE` under #436. This is a transparent owner-authorized maintainer self-audit for integration, **not an independent review or APPROVED verdict**.
+- [PR #2041](https://github.com/yeatu/obsidianGP/pull/2041) integrated the canonical SearchVault → B1 → W1 implementation at `d873128e82a3b33f5103f3e690331d4314d49d75`; exact candidate HEAD `6640daf866db0f2824d476a10c9940e455e348b2`, exactly 21 intended product/workflow/test paths. Its exact candidate-head product matrix passed 9/9. The post-merge check [#51294557707](https://github.com/yeatu/obsidianGP/actions/runs/51294557707) passed on that earlier merge commit.
+- [PR #2049](https://github.com/yeatu/obsidianGP/pull/2049) is also **MERGED**, with runtime merge commit `4791f777079398977cb3de5b0fa7d730148d5536`; exact PR HEAD `45e0459c641ba79e948b260fa42f235ccc228f32`. It closes the live-Issue title substitution gap by comparing every guarded live title with the exact title captured by the authenticated `issues.opened` event, at preflight, pre-Core and Core-consumed reads.
+- Exact-head PR #2049 checks: W1 fixture [#51690515088](https://github.com/yeatu/obsidianGP/actions/runs/51690515088) **SUCCESS**; W1 synthetic round-trip [#51690515078](https://github.com/yeatu/obsidianGP/actions/runs/51690515078) `synthetic-tests` **SUCCESS** / `synthetic-issue` **SKIPPED**; pilot wrapper [#51690515114](https://github.com/yeatu/obsidianGP/actions/runs/51690515114) `harness-tests` **SUCCESS** / actual `real-materials-pilot` **SKIPPED**. These are PR-head results, not current-main source acceptance.
+- GitHub returned no push workflow runs for #2049 merge commit `4791f777...` or current documentation-only `main` `6247d4939c36c92cc857a096a75187bb2a3f72d8`. Do not describe the earlier #51294557707 check as validation of #2049 or current main.
+- The effective PR #2041 integration scope contains the E2 canonical paths, B1 context/task-marker rules, W1 Search → Read provenance checks, production/synthetic Issue isolation, recovery/idempotency and bounded output protections, plus semantic path/heading/content acceptance. No source Vault, Gateway, persistent memory/state or production setting was modified.
+- The #2041 maintainer self-audit was owner-authorized integration evidence, not an independent APPROVED review. Independent security review remains outstanding before canary.
+
+### Current source and read-only pilot
+
+- Parent `main` for documentation PR #2054: `6247d4939c36c92cc857a096a75187bb2a3f72d8`.
+- The selected immutable source commit `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is an ancestor of the PR's parent main: GitHub compare reports 8 commits between the source anchor and parent main (0 commits behind). Those commits modify four documentation files only; no runtime, test, workflow or `ГП/` source path changed.
+- Current `main:ГП/` tree SHA remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
+- The read-only workflow is active: [SFRA real-materials pilot](https://github.com/yeatu/obsidianGP/actions/workflows/sfra-w1-real-materials-pilot.yml). Its workflow blob on this main is `9b1532f0e9c1716266baa191471e78a75e7e47e3`. It captures the code SHA from `github.sha`, checks out the source in a separate non-cone sparse workspace whose path list must equal `/ГП/`, and grants the source job `contents: read` only.
+- No `workflow_dispatch` run is recorded for current main. The manual source pilot and its two independent full-corpus source-path / Node-ID / Content-Hash inventory comparison are **PENDING**.
+- Exact GitHub Actions UI inputs: branch `main`; `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9`; `confirm_read_only=true`. The workflow captures the exact code SHA from `github.sha` at dispatch time; record that returned run's `head_sha` separately from the supplied source SHA. Require the actual `real-materials-pilot` job to conclude SUCCESS; a PR-event harness pass with source job SKIPPED does not count.
 
 ### Release gate status
 
 | Gate | Status | Next action |
 |---|---|---|
-| Canonical P0 code integration | **MERGED** | Use `main` at `d873128e82a3b33f5103f3e690331d4314d49d75` as the current code baseline. |
-| Exact candidate-head product CI | **PASS** | 9/9 product suites passed on exact candidate HEAD `6640daf...`; retain the two intentional PR skips as skips. |
-| Post-merge check | **PASS** | `SFRA search kernel synthetic tests` #51294557707 succeeded on the merge commit. |
-| Semantic acceptance implementation | **MERGED** | Run the actual read-only acceptance on canonical main; do not create a duplicate implementation PR. |
-| Manual real-source pilot | **PENDING GITHUB UI DISPATCH** | Launch `.github/workflows/sfra-w1-real-materials-pilot.yml` from GitHub Actions UI on `main` with `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`; require actual `real-materials-pilot` SUCCESS. This ChatGPT GitHub connector lacks a workflow-dispatch action, so the exact UI invocation is pending. **No owner-computer or Desktop Commander connection is required** (SFRA regulation 2.1 §0.3 / PR #2050). |
-| Source identity parity | **TREE IDENTITY VERIFIED; FULL INVENTORY PENDING** | The `ГП/` subtree SHA at P0 code merge commit `d873128e82a3b33f5103f3e690331d4314d49d75` and current policy baseline `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`, unchanged. The manual pilot must still run two independent full-corpus builds and prove source-path/Node-ID/Content-Hash inventory equality. |
-| `SFRA_W1_PRODUCTION_ENABLED` and Actions retention | **UNVERIFIED** | Obtain authorized settings evidence; do not infer values from workflow YAML or historical comments. |
-| Independent security review for canary | **OUTSTANDING** | Obtain an actual independent review for the operational canary gate. The C1 emergency self-audit does not satisfy this. |
-| Dry-run, backup/restore or state-recovery, response readback, monitoring ownership | **NOT EVIDENCED** | Complete and record the scoped rehearsal before canary. |
-| Three-outcome monitored canary and verified rollback | **NOT STARTED** | Execute only after the applicable independent review, recovery, monitoring and rollback gates pass. |
+| Canonical SearchVault → B1 → W1 implementation | **MERGED** | Runtime integrated by #2041 and live-title binding corrected by #2049. |
+| Exact candidate-head product checks | **PASS** | #2041 9/9 product suites; #2049 W1 fixture and synthetic suite results are recorded above. |
+| Post-merge exact current-runtime validation | **NOT EVIDENCED** | No push workflow run was returned for #2049 merge SHA `4791f777...`; run applicable current-main checks through GitHub Actions when available. |
+| Manual real-source pilot | **PENDING GITHUB UI DISPATCH** | Dispatch the active read-only workflow with the exact inputs above; require actual `real-materials-pilot` SUCCESS. This connector lacks `workflow_dispatch`; no owner-computer or Desktop Commander connection is required. |
+| Source identity parity | **TREE IDENTITY VERIFIED; FULL INVENTORY PENDING** | The source tree SHA is unchanged; the pilot must still prove two independent full-corpus inventory digests match. |
+| `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention | **UNVERIFIED** | Obtain authorized settings readback; do not infer values from workflow YAML or historical comments. |
+| Independent security review for canary | **OUTSTANDING** | Obtain an actual independent review. Maintainer self-audit is not a substitute. |
+| Dry-run, fresh-workspace rebuild/recovery, response readback and monitoring owner | **NOT EVIDENCED** | Complete and record the scoped rehearsal before canary. |
+| Three-outcome monitored canary and verified rollback | **NOT STARTED** | Execute only after the applicable pilot, settings, review, recovery, monitoring and rollback gates pass. |
 | First usable release marker/tag | **NOT STARTED** | Publish only after all #2035 acceptance criteria have inspectable evidence. |
 
 ### P0 next sequence
 
-1. Revalidate current `main` and the immutable `ГП/` source tree; pin full code and source SHAs.
-2. Run the manual read-only pilot from the GitHub Actions UI on `main` using `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`; require the actual `real-materials-pilot` job to finish SUCCESS, semantic content to be visible in B1/W1, and both independent source-identity inventories to match. The current ChatGPT connector lacks `workflow_dispatch`; do not ask for Desktop Commander or owner-PC access.
+1. Dispatch the manual read-only pilot from the GitHub Actions UI on `main` with `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`; verify the actual source job and matching independent inventories.
+2. Run the required current-main exact-SHA checks for the integrated W1 path; do not transfer PR-head results across the merge SHA.
 3. Verify the production variable and effective Actions retention through authorized reads.
-4. Complete dry-run, fresh-workspace rebuild/recovery, response readback, independent security review, monitoring ownership, three bounded canary outcomes and verified rollback.
-5. Refresh the W1 README and `PRODUCTION_RUNBOOK.md` with the actual run IDs, operating instructions and remaining limitations; update this register with the final exact evidence; then publish the first usable P0 release marker/tag.
+4. Complete fresh-workspace recovery/response-readback, independent security review, monitoring ownership, three bounded canary outcomes and verified rollback.
+5. Refresh these documents with exact run IDs and evidence, then publish the first usable P0 release marker/tag.
 
-Historical Issues #558 and #645 remain incomplete `STARTED` requests from stale worker runs; do not replay their original events. After the applicable gates pass, use a fresh linked request with a new UUIDv4 for any new live acceptance attempt.
+Historical Issues #558 and #645 remain incomplete `STARTED` requests from stale worker runs; do not replay their original events. After all gates pass, use a fresh linked request with a new UUIDv4 for any new live acceptance attempt.
 
 P1 Memory/V3, migration, session registry and optional local MCP remain deferred until after P0. Gateway remains outside scope and is not a dependency or blocker.
+
+
 ## Historical live-state snapshot — 2026-12-23 03:47 UTC
 
 This is the newest operational checkpoint and supersedes the older live-state summaries below. Older entries remain historical evidence; their workflow statuses must not be carried forward to newer SHAs.
