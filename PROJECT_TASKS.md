@@ -25,8 +25,8 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 
 ### Current source and read-only pilot
 
-- Canonical `main` at this documentation update: `6247d4939c36c92cc857a096a75187bb2a3f72d8`.
-- The selected immutable source commit `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is an ancestor of current main: GitHub compare reports 8 commits ahead / 0 behind. Those commits modify four documentation files only; no runtime, test, workflow or `ГП/` source path changed.
+- Parent `main` for documentation PR #2054: `6247d4939c36c92cc857a096a75187bb2a3f72d8`.
+- The selected immutable source commit `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is an ancestor of the PR's parent main: GitHub compare reports 8 commits between the source anchor and parent main (0 commits behind). Those commits modify four documentation files only; no runtime, test, workflow or `ГП/` source path changed.
 - Current `main:ГП/` tree SHA remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
 - The read-only workflow is active: [SFRA real-materials pilot](https://github.com/yeatu/obsidianGP/actions/workflows/sfra-w1-real-materials-pilot.yml). Its workflow blob on this main is `9b1532f0e9c1716266baa191471e78a75e7e47e3`. It captures the code SHA from `github.sha`, checks out the source in a separate non-cone sparse workspace whose path list must equal `/ГП/`, and grants the source job `contents: read` only.
 - No `workflow_dispatch` run is recorded for current main. The manual source pilot and its two independent full-corpus source-path / Node-ID / Content-Hash inventory comparison are **PENDING**.
