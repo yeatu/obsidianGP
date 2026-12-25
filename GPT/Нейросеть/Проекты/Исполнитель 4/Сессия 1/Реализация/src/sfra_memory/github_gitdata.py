@@ -26,6 +26,8 @@ def _safe_isinstance(value: Any, expected_type: type) -> bool:
 
 MEMORY_BRANCH = "sfra-memory"
 MEMORY_ROOT = "memory/v1/"
+# Keep a single persisted memory path within the configured adapter and Auditor limit.
+MAX_MEMORY_PATH_LENGTH = 4_096
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -395,6 +397,8 @@ class GitHubGitDataPort:
     def _validate_memory_path(path: str) -> str:
         if not isinstance(path, str) or not path.startswith(MEMORY_ROOT):
             raise ValueError("writes are restricted to memory/v1/**")
+        if len(path) > MAX_MEMORY_PATH_LENGTH:
+            raise ValueError("memory path exceeds the configured path length limit")
         if path.startswith("/") or "\\" in path or "\x00" in path:
             raise ValueError("memory path is not a safe relative POSIX path")
         if any(part in {"", ".", ".."} for part in path.split("/")):
@@ -709,6 +713,8 @@ class GitHubGitDataPort:
             raise ValueError("commit_sha must be a full Git SHA")
 
         normalized_prefix = prefix.rstrip("/")
+        if len(normalized_prefix) > MAX_MEMORY_PATH_LENGTH:
+            raise ValueError("memory path prefix exceeds the configured path length limit")
         prefix_parts = normalized_prefix.split("/")
         is_payload_chunk_namespace = (
             len(prefix_parts) >= 4
@@ -802,6 +808,10 @@ class GitHubGitDataPort:
             for item in entries:
                 name = item["path"]
                 full_path = f"{base_path}/{name}"
+                if len(full_path) > MAX_MEMORY_PATH_LENGTH:
+                    raise GitDataError(
+                        "memory tree path exceeds the configured path length limit"
+                    )
                 entry_type = item.get("type")
                 mode = item.get("mode")
                 if entry_type == "tree" and mode == "040000":

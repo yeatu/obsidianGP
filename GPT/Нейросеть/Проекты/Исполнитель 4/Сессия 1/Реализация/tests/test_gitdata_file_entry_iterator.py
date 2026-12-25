@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import pytest
 
 from sfra_memory.github_gitdata import (
+    MAX_MEMORY_PATH_LENGTH,
     GitBlobEntry,
     GitDataError,
     GitHubGitDataPort,
@@ -240,6 +241,37 @@ def test_file_entry_rejects_tree_entry_size_mismatch(monkeypatch):
 
     with pytest.raises(GitDataError, match="size differs from its exact-commit tree entry"):
         port.read_blob_entry(entry)
+
+
+def test_gitdata_path_validator_enforces_the_shared_4096_character_limit():
+    prefix = "memory/v1/"
+    accepted = prefix + "x" * (MAX_MEMORY_PATH_LENGTH - len(prefix))
+    assert GitHubGitDataPort._validate_memory_path(accepted) == accepted
+
+    with pytest.raises(ValueError, match="path length limit"):
+        GitHubGitDataPort._validate_memory_path(accepted + "x")
+
+
+def test_file_entry_iterator_rejects_overlong_path_before_blob_hydration(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    shard_prefix = PREFIX + "aa/"
+    long_name = "x" * (MAX_MEMORY_PATH_LENGTH - len(shard_prefix) + 1)
+    fake.trees[SHARD_A_TREE_SHA] = [{
+        "path": long_name,
+        "mode": "100644",
+        "type": "blob",
+        "sha": fake.first_sha,
+        "size": len(fake.first_bytes),
+    }]
+
+    with pytest.raises(GitDataError, match="path length limit"):
+        list(port.iter_file_entries(COMMIT_SHA, PREFIX))
+
+    assert not any(
+        call[0] == "GET" and "/git/blobs/" in call[1]
+        for call in fake.calls
+    )
 
 
 def test_file_entry_iterator_rejects_symlink_modes(monkeypatch):
