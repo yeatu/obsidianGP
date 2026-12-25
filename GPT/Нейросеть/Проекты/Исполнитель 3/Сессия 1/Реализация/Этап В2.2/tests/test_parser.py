@@ -300,7 +300,26 @@ def test_published_search_vault_schema_exposes_structured_path_and_task_filters(
     }
     assert search_schema["$defs"]["excludedSourcePath"] == issue_schema["$defs"]["excludedSourcePath"]
     assert search_schema["$defs"]["taskMarker"] == issue_schema["$defs"]["taskMarker"]
-    assert search_schema["$defs"]["taskMarker"]["enum"] == list(SUPPORTED_LITERAL_TASK_MARKERS)
+
+    issue_v1_schema = json.loads(
+        (
+            Path(__file__).resolve().parent.parent
+            / "Контракты"
+            / "sfra-issue-request-v1.schema.json"
+        ).read_text(encoding="utf-8")
+    )
+    marker_count = len(SUPPORTED_LITERAL_TASK_MARKERS)
+    assert marker_count == 9
+    for version_schema in (issue_v1_schema, issue_schema):
+        marker_array = version_schema["$defs"]["taskMarkerArray"]
+        assert marker_array["type"] == "array"
+        assert marker_array["maxItems"] == marker_count
+        assert marker_array["uniqueItems"] is True
+        assert marker_array["items"] == {"$ref": "#/$defs/taskMarker"}
+
+    assert properties["literal_line_markers"]["maxItems"] == marker_count
+    assert properties["literal_line_markers"]["uniqueItems"] is True
+    assert properties["literal_line_markers"]["items"] == {"$ref": "#/$defs/taskMarker"}
     assert "query text alone does not exclude" in properties["excluded_paths"]["description"]
 
     example_path = (
