@@ -124,7 +124,7 @@ This is the current P0 status for [Issue #2035](https://github.com/yeatu/obsidia
 | SearchVault → B1 → W1 → Read semantic acceptance | Nine scenarios: seven substantive pairs COMPLETED with identity continuity; two filter-only scenarios correctly returned `NOT_RUN_FILTER_ONLY`. Both filter-only cases remained no-read. Task-marker filter checked 54 candidates and rejected all 54 without a literal marker. | **PASS.** `network_requests=0`; `github_issue_comments_written=0`. |
 | Read-only and cleanup | `source_head_unchanged=true`; source checkout clean; no source text emitted; no source/index artifact uploaded; temporary builds removed on exit. | **PASS.** No production variable, permission, secret, source file, persistent index, live Issue or canary was changed by the pilot. |
 | Execution channel | GitHub UI/native workflow_dispatch was unavailable to the active operator; the owner-authorized narrow RDC/PowerShell break-glass in Issue #2035 was used after native routes were checked. One POST only; exact-SHA readback found one matching run; no token/credential was exposed. | **RECORDED UNDER OWNER AUTHORIZATION.** This exception does not waive any release gate. |
-| Production variable and Actions retention | Authorized GET of `SFRA_W1_PRODUCTION_ENABLED` and GET of artifact/log retention both returned HTTP 403 under the available credential. No other settings/secrets endpoints were queried. | **UNVERIFIED.** Obtain authorized administrator readback; do not infer or change either setting. |
+| Production variable and Actions retention | Exact GET of `SFRA_W1_PRODUCTION_ENABLED` and `/actions/permissions/artifact-and-log-retention` both returned HTTP 403. The caller has repository role `admin`, but the active fine-grained token is missing the endpoint-specific read scopes. | **UNVERIFIED.** For fine-grained tokens, authorize repository `Variables: read` for the named variable and `Administration: read` for retention; classic PAT/OAuth uses `repo` scope. Reauthorize or use an already-authorized admin principal. Do not change settings or query secrets. |
 | Independent security review | Reviews on integrated PRs are owner-authored COMMENTED/self-audit only; no independent APPROVED review is attached. | **OUTSTANDING.** A distinct authorized reviewer must assess the exact worker/code SHA. |
 | Fixture-only worker dry-run | Earlier exact PR/mainline synthetic and fixture evidence exists; no new fixture-only worker dry-run was attached to exact current main SHA `1140ef...` in this checkpoint. | **NOT RE-EVIDENCED ON CURRENT SHA.** Attach current exact-code evidence before canary. |
 | Fresh-workspace recovery and response readback | The read-only pilot used two separate disposable build workspaces and proved inventory parity/cleanup. It did not restart from a later fresh workspace with the first unavailable, nor read back a response from an originating Issue. | **PARTIAL / NOT EVIDENCED.** Complete a dedicated recovery and response-readback rehearsal. |
@@ -151,10 +151,12 @@ Do not start a production worker request until every applicable item is marked P
 
 ### B. Repository controls
 
-- [ ] Through an authorized repository-settings read, inspect the current value of SFRA_W1_PRODUCTION_ENABLED. Do not infer it from workflow code or historical comments.
+- [ ] Through an authorized repository-settings read, inspect only the exact variable `SFRA_W1_PRODUCTION_ENABLED`. The previous GET returned HTTP 403: a fine-grained token needs repository `Variables: read` (classic PAT/OAuth: `repo` scope). Do not list variables, query secrets, or infer the value from workflow code or historical comments.
 - [ ] If the variable is absent or not exactly 1, the worker is disabled. Do not bypass the guard or create/change the variable as part of this runbook.
-- [ ] Verify the effective Actions run/check/log retention, including organization policy. The historical 90-day acceptance is not a fresh settings read.
+- [ ] Verify effective Actions run/check/log retention through the exact GET `/repos/yeatu/obsidianGP/actions/permissions/artifact-and-log-retention`, including organization maximum policy. The previous GET returned HTTP 403: a fine-grained token needs repository `Administration: read` (classic PAT/OAuth: `repo` scope). The historical 90-day acceptance is not a fresh settings read.
 - [ ] Confirm no broader token, PAT, OIDC, deployment or write permission has been introduced.
+
+The active GitHub connection has already returned HTTP 403 for both exact settings reads. Reauthorize it with only the required read scopes above, or have an already-authorized administrator perform the two named GETs. No settings mutation is part of this procedure.
 
 ### C. Dry-run and safety tests
 
