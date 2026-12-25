@@ -19,8 +19,45 @@ class PilotFailure(RuntimeError):
     pass
 
 
+# These identifiers are deliberately coarse and fixed. Failure reports must
+# never serialize exception messages, paths, headings, queries or source text.
+_DIAGNOSTIC_STAGE_CODES = frozenset({
+    "startup",
+    "source_preflight",
+    "source_inventory",
+    "identity_scan",
+    "snapshot_build_a",
+    "snapshot_build_b",
+    "inventory_validation",
+    "source_identity_validation",
+    "runtime_initialization",
+    "w1_execution",
+    "w1_case",
+    "final_validation",
+    "report_projection",
+})
+_PILOT_DIAGNOSTIC_STAGE = "startup"
+_PILOT_DIAGNOSTIC_CASE_INDEX = None
+
+
+def set_pilot_diagnostic_context(stage_code: str, case_index=None) -> None:
+    """Set a privacy-safe diagnostic stage and optional neutral W1 case number."""
+    global _PILOT_DIAGNOSTIC_STAGE, _PILOT_DIAGNOSTIC_CASE_INDEX
+    if type(stage_code) is not str or stage_code not in _DIAGNOSTIC_STAGE_CODES:
+        raise ValueError("unknown pilot diagnostic stage")
+    if case_index is not None:
+        if (
+            stage_code != "w1_case"
+            or type(case_index) is not int
+            or not 1 <= case_index <= 99
+        ):
+            raise ValueError("invalid pilot diagnostic case index")
+    _PILOT_DIAGNOSTIC_STAGE = stage_code
+    _PILOT_DIAGNOSTIC_CASE_INDEX = case_index
+
+
 def format_failure_report(exc: Exception) -> str:
-    """Emit a fixed diagnostic code without serializing exception or cause details."""
+    """Emit only fixed error/stage codes; never serialize exception or cause details."""
     if isinstance(exc, PilotFailure):
         error_code = "PILOT_VALIDATION_FAILED"
     elif isinstance(exc, sqlite3.Error):
@@ -31,10 +68,17 @@ def format_failure_report(exc: Exception) -> str:
         error_code = "INVALID_RUNTIME_INPUT"
     else:
         error_code = "UNEXPECTED_RUNTIME_ERROR"
-    return json.dumps(
-        {"status": "failed", "error_code": error_code},
-        ensure_ascii=False,
-    )
+    report = {
+        "status": "failed",
+        "error_code": error_code,
+        "stage": _PILOT_DIAGNOSTIC_STAGE,
+    }
+    if (
+        _PILOT_DIAGNOSTIC_STAGE == "w1_case"
+        and _PILOT_DIAGNOSTIC_CASE_INDEX is not None
+    ):
+        report["case"] = "case-" + str(_PILOT_DIAGNOSTIC_CASE_INDEX).zfill(2)
+    return json.dumps(report, ensure_ascii=False)
 
 
 _HASH_READ_CHUNK_BYTES = 1024 * 1024
@@ -2097,6 +2141,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
     results = []
     unfiltered_observations = {}
     for index, spec in enumerate(specs):
+        set_pilot_diagnostic_context("w1_case", index + 1)
         search_issue_number = 990100 + index * 2
         read_issue_number = search_issue_number + 1
         search_projection, search_comment = invoke(
@@ -2929,6 +2974,7 @@ def main():
     parser.add_argument("--source-git-root", type=Path, required=True)
     parser.add_argument("--source-root", type=Path, required=True)
     args = parser.parse_args()
+    set_pilot_diagnostic_context("source_preflight")
 
     # Preserve the user-supplied path until every ancestor is checked.
     # Resolving first would erase evidence that an input traversed a symlink.
@@ -3078,6 +3124,7 @@ def main():
 
     # Inspect every Markdown file before E1 persistence, then confirm that
     # collision-aware source-address IDs uniquely represent the full tree.
+    set_pilot_diagnostic_context("source_inventory")
     markdown_files = list_markdown_files(source_root)
     tracked_markdown = _tracked_markdown_inventory(source_git)
     validate_pinned_markdown_inventory(
@@ -3087,6 +3134,7 @@ def main():
         tracked_markdown,
         source_sha,
     )
+    set_pilot_diagnostic_context("identity_scan")
     collision_scan = scan_node_id_collisions(source_root, markdown_files)
     if collision_scan["documents"] != len(markdown_files):
         raise PilotFailure("full ГП Markdown source count changed during preflight")
@@ -3096,12 +3144,14 @@ def main():
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="sfra-real-materials-pilot-") as temp:
         root = Path(temp)
+        set_pilot_diagnostic_context("snapshot_build_a")
         first = build_ephemeral_pinned_snapshot(
             vault_git_root=source_git, vault_root=source_root,
             workspace_root=root / "build-a", source_commit_sha=source_sha,
             workflow_run_id=run_id + "-a",
             markdown_files=markdown_files,
         )
+        set_pilot_diagnostic_context("snapshot_build_b")
         second = build_ephemeral_pinned_snapshot(
             vault_git_root=source_git, vault_root=source_root,
             workspace_root=root / "build-b", source_commit_sha=source_sha,
@@ -3112,6 +3162,7 @@ def main():
         snapshot.verify_current()
         snapshot2.verify_current()
 
+        set_pilot_diagnostic_context("inventory_validation")
         first_inventory = load_node_identity_inventory(first.index_result.database_path)
         second_inventory = load_node_identity_inventory(second.index_result.database_path)
         if first_inventory != second_inventory:
@@ -3126,6 +3177,7 @@ def main():
             raise PilotFailure(
                 "persisted E1 Node ID index does not prove unique coverage of the full source scan"
             )
+        set_pilot_diagnostic_context("source_identity_validation")
         source_verified_node_count = verify_source_node_identity_inventory(
             first.index_result.database_path,
             source_root,
@@ -3145,13 +3197,16 @@ def main():
             "source_nodes_verified_against_persisted_e1": source_verified_node_count,
         }
 
+        set_pilot_diagnostic_context("runtime_initialization")
         runtime, runtime2 = make_runtime(snapshot), make_runtime(snapshot2)
         counts = get_database_summary(first.index_result.database_path)
+        set_pilot_diagnostic_context("w1_execution")
         w1_results = run_w1_offline_cases(
             specs, snapshot, runtime, runtime2, worker_commit_sha=code_sha
         )
         results = w1_results
 
+        set_pilot_diagnostic_context("final_validation")
         snapshot.verify_current()
         snapshot2.verify_current()
         if git(source_git, "rev-parse", "HEAD") != source_sha:
@@ -3159,6 +3214,7 @@ def main():
         if git(source_git, "status", "--porcelain", "--untracked-files=all"):
             raise PilotFailure("source checkout changed during the pilot")
 
+        set_pilot_diagnostic_context("report_projection")
         report = {
             "status": "success",
             "full_corpus_preflight": summarize_full_corpus_preflight(
