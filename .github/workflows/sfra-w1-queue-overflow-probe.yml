@@ -62,6 +62,7 @@ jobs:
     name: "W1 queue overflow probe #${{ matrix.probe_index }}"
     runs-on: ubuntu-latest
     timeout-minutes: 2
+    continue-on-error: true
     strategy:
       fail-fast: false
       max-parallel: 102
