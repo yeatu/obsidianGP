@@ -19,8 +19,43 @@ class PilotFailure(RuntimeError):
     pass
 
 
+_ALLOWED_FAILURE_STAGES = frozenset({
+    "startup",
+    "checkout_validation",
+    "source_inventory",
+    "collision_scan",
+    "snapshot_build",
+    "inventory_validation",
+    "runtime_setup",
+    "w1_setup",
+    "w1_case_search",
+    "w1_case_search_validation",
+    "w1_case_read",
+    "w1_case_read_validation",
+    "w1_final_validation",
+    "source_integrity",
+    "report_generation",
+})
+_FAILURE_CONTEXT = {"stage": "startup", "case_index": None, "operation": None}
+
+
+def set_failure_context(stage, case_index=None, operation=None):
+    """Record only fixed stage names and bounded numeric case metadata."""
+    if stage not in _ALLOWED_FAILURE_STAGES:
+        raise ValueError("unknown pilot failure stage")
+    if case_index is not None and (
+        type(case_index) is not int or not 1 <= case_index <= 100
+    ):
+        raise ValueError("pilot failure case index is outside the safe bound")
+    if operation is not None and operation not in {"search", "read"}:
+        raise ValueError("unknown pilot failure operation")
+    _FAILURE_CONTEXT["stage"] = stage
+    _FAILURE_CONTEXT["case_index"] = case_index
+    _FAILURE_CONTEXT["operation"] = operation
+
+
 def format_failure_report(exc: Exception) -> str:
-    """Emit a fixed diagnostic code without serializing exception or cause details."""
+    """Emit safe stage metadata without serializing exception or cause details."""
     if isinstance(exc, PilotFailure):
         error_code = "PILOT_VALIDATION_FAILED"
     elif isinstance(exc, sqlite3.Error):
@@ -31,10 +66,16 @@ def format_failure_report(exc: Exception) -> str:
         error_code = "INVALID_RUNTIME_INPUT"
     else:
         error_code = "UNEXPECTED_RUNTIME_ERROR"
-    return json.dumps(
-        {"status": "failed", "error_code": error_code},
-        ensure_ascii=False,
-    )
+    report = {
+        "status": "failed",
+        "error_code": error_code,
+        "stage": _FAILURE_CONTEXT["stage"],
+    }
+    if _FAILURE_CONTEXT["case_index"] is not None:
+        report["case_index"] = _FAILURE_CONTEXT["case_index"]
+    if _FAILURE_CONTEXT["operation"] is not None:
+        report["operation"] = _FAILURE_CONTEXT["operation"]
+    return json.dumps(report, ensure_ascii=False)
 
 
 _HASH_READ_CHUNK_BYTES = 1024 * 1024
@@ -1964,6 +2005,7 @@ def verify_structured_search_filter_projection(
 
 def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit_sha):
     """Exercise real W1 Issue parsing, worker, handler and content projection offline."""
+    set_failure_context("w1_setup")
     from sfra_context_integrations import ReadSourceService
     from sfra_issue_core import IssueWorkerCore
     from sfra_web_adapter.content_response import (
@@ -2097,12 +2139,19 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
     results = []
     unfiltered_observations = {}
     for index, spec in enumerate(specs):
+        case_index = index + 1
+        set_failure_context(
+            "w1_case_search", case_index=case_index, operation="search"
+        )
         search_issue_number = 990100 + index * 2
         read_issue_number = search_issue_number + 1
         search_projection, search_comment = invoke(
             search_issue_number,
             "search_vault",
             build_search_vault_payload(spec),
+        )
+        set_failure_context(
+            "w1_case_search_validation", case_index=case_index, operation="search"
         )
         search_result = search_capture.last_result
         if search_result is None:
@@ -2358,6 +2407,9 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             if sha256_text(item["raw_text"]) != item["content_hash"]:
                 raise PilotFailure(spec["label"] + ": W1 search projection failed its content hash")
 
+        set_failure_context(
+            "w1_case_read", case_index=case_index, operation="read"
+        )
         read_projection, read_comment = invoke(
             read_issue_number,
             "read_source",
@@ -2367,6 +2419,9 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 "scope": "node",
                 "budget_tokens": spec.get("read_budget_tokens", 6000),
             },
+        )
+        set_failure_context(
+            "w1_case_read_validation", case_index=case_index, operation="read"
         )
         read_result = read_capture.last_result
         if read_result is None or read_result.status != "ok" or not read_result.fragments:
@@ -2492,6 +2547,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             "comments_written_to_github": False,
         })
 
+    set_failure_context("w1_final_validation")
     if any(
         item["comments_written_to_github"] is not False
         for item in results
@@ -2929,6 +2985,7 @@ def main():
     parser.add_argument("--source-git-root", type=Path, required=True)
     parser.add_argument("--source-root", type=Path, required=True)
     args = parser.parse_args()
+    set_failure_context("checkout_validation")
 
     # Preserve the user-supplied path until every ancestor is checked.
     # Resolving first would erase evidence that an input traversed a symlink.
@@ -3078,6 +3135,7 @@ def main():
 
     # Inspect every Markdown file before E1 persistence, then confirm that
     # collision-aware source-address IDs uniquely represent the full tree.
+    set_failure_context("source_inventory")
     markdown_files = list_markdown_files(source_root)
     tracked_markdown = _tracked_markdown_inventory(source_git)
     validate_pinned_markdown_inventory(
@@ -3087,12 +3145,14 @@ def main():
         tracked_markdown,
         source_sha,
     )
+    set_failure_context("collision_scan")
     collision_scan = scan_node_id_collisions(source_root, markdown_files)
     if collision_scan["documents"] != len(markdown_files):
         raise PilotFailure("full ГП Markdown source count changed during preflight")
     if git(source_git, "status", "--porcelain", "--untracked-files=all"):
         raise PilotFailure("source checkout changed during full-corpus preflight")
 
+    set_failure_context("snapshot_build")
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="sfra-real-materials-pilot-") as temp:
         root = Path(temp)
@@ -3112,6 +3172,7 @@ def main():
         snapshot.verify_current()
         snapshot2.verify_current()
 
+        set_failure_context("inventory_validation")
         first_inventory = load_node_identity_inventory(first.index_result.database_path)
         second_inventory = load_node_identity_inventory(second.index_result.database_path)
         if first_inventory != second_inventory:
@@ -3145,6 +3206,7 @@ def main():
             "source_nodes_verified_against_persisted_e1": source_verified_node_count,
         }
 
+        set_failure_context("runtime_setup")
         runtime, runtime2 = make_runtime(snapshot), make_runtime(snapshot2)
         counts = get_database_summary(first.index_result.database_path)
         w1_results = run_w1_offline_cases(
@@ -3152,6 +3214,7 @@ def main():
         )
         results = w1_results
 
+        set_failure_context("source_integrity")
         snapshot.verify_current()
         snapshot2.verify_current()
         if git(source_git, "rev-parse", "HEAD") != source_sha:
@@ -3159,6 +3222,7 @@ def main():
         if git(source_git, "status", "--porcelain", "--untracked-files=all"):
             raise PilotFailure("source checkout changed during the pilot")
 
+        set_failure_context("report_generation")
         report = {
             "status": "success",
             "full_corpus_preflight": summarize_full_corpus_preflight(
