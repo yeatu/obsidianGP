@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -16,7 +17,16 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import (
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+    MAX_MEMORY_PATH_LENGTH,
+    GitBlobEntry,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+)
 from .entity_registry_stream import EntityRegistryStreamAudit, EntityRegistryStreamAuditError
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -54,10 +64,35 @@ _EVENT_TYPES_BY_KIND = {
     "computation_artifact": {"computation_artifact_added"},
     "facet_assignment": {"facet_assignment_proposed", "facet_assignment_reviewed"},
 }
+_MEMORY_SCHEMA_NAMES = frozenset(
+    {
+        "catalogue.schema.json",
+        "event.schema.json",
+        "facet-taxonomy.schema.json",
+    }
+    | {spec[1] for spec in _RECORD_SPECS.values()}
+)
 _MAX_EVENTS = 20_000
 _MAX_OBJECTS = 50_000
 _MAX_CHUNKS = 50_000
+# Match MemoryStore._MAX_WRITE_JSON_ITEMS for the full interaction JSON graph.
+_MAX_INTERACTION_ENTRIES = 50_000
+_MAX_INTERACTION_JSON_ITEMS = 50_000
+_MAX_INTERACTION_JSON_DEPTH = 64
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
+# A valid V1 snapshot has at most one taxonomy snapshot per event, plus core-v1,
+# two root files, and the complete fixed schema bundle.
+_MAX_MEMORY_AUDIT_PATH_BYTES = 32 * 1024 * 1024
+_MAX_MEMORY_AUDIT_PATHS = (
+    _MAX_EVENTS
+    + _MAX_OBJECTS
+    + (2 * _MAX_CHUNKS)
+    + (_MAX_EVENTS + 1)
+    + 2
+    + len(_MEMORY_SCHEMA_NAMES)
+)
+DEFAULT_MEMORY_AUDIT_API_GETS = 800
+MAX_MEMORY_AUDIT_API_GETS = 4_096
 
 
 class MemoryAuditPort(Protocol):
@@ -70,11 +105,309 @@ class MemoryAuditError(RuntimeError):
     """A memory snapshot failed one or more integrity invariants."""
 
 
+_AUDIT_CAPABILITY_LOOKUP_FAILED = object()
+
+
+def _capture_memory_audit_capability(port: object, name: str) -> Any:
+    try:
+        return getattr(port, name, None)
+    except Exception:
+        return _AUDIT_CAPABILITY_LOOKUP_FAILED
+
+
+def _snapshot_memory_audit_capabilities(port: object) -> tuple[bool, dict[str, Any]]:
+    """Capture network markers and every capability used by one audit exactly once."""
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
+    known_network_backed = (
+        issubclass(type(port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or marker_values_invalid
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in marker_values)
+    )
+    names = (
+        "branch_head_with_budget",
+        "read_file_streaming_with_budget",
+        "iter_file_entries",
+        "read_blob_entry",
+    )
+    capabilities: dict[str, Any] = {}
+    lookup_failed = False
+    if explicitly_local:
+        # Trusted local adapters do not need any REST/Tree-only descriptors.
+        capabilities.update({name: None for name in names})
+        return False, capabilities
+
+    for name in names:
+        value = _capture_memory_audit_capability(port, name)
+        capabilities[name] = value
+        if value is _AUDIT_CAPABILITY_LOOKUP_FAILED:
+            lookup_failed = True
+
+    network_backed = known_network_backed or lookup_failed or any(
+        callable(value) for value in capabilities.values()
+    )
+    return network_backed, capabilities
+
+
+class _SnapshotLocalMemoryAuditPort:
+    """Pin the exact local readers to one immutable Memory audit invocation."""
+
+    network_backed = False
+
+    def __init__(self, source: object, *, capture_branch_head: bool) -> None:
+        self._source = source
+        self._branch_head_reader = None
+        if capture_branch_head:
+            self._branch_head_reader = self._required_reader("branch_head")
+        self._list_paths_reader = self._required_reader("list_paths")
+        self._read_file_reader = self._required_reader("read_file")
+
+    def _required_reader(self, name: str) -> Any:
+        try:
+            reader = getattr(self._source, name, None)
+        except Exception:
+            raise MemoryAuditError(
+                f"local memory audit adapter capability lookup failed: {name}"
+            ) from None
+        if not callable(reader):
+            raise MemoryAuditError(
+                f"local memory audit adapter does not expose a callable {name}()"
+            )
+        return reader
+
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        if not callable(self._branch_head_reader):
+            raise MemoryAuditError("local memory audit branch-head reader was not captured")
+        try:
+            head = self._branch_head_reader(branch)
+        except Exception:
+            raise MemoryAuditError("local memory audit branch-head read failed") from None
+        if type(head) is not str or not _GIT_SHA_RE.fullmatch(head):
+            raise MemoryAuditError("memory commit SHA is invalid")
+        return head
+
+    def list_paths(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+    ) -> Any:
+        try:
+            return self._list_paths_reader(commit_sha, prefix)
+        except Exception:
+            raise MemoryAuditError(
+                "Git-data port cannot enumerate the exact memory snapshot"
+            ) from None
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        try:
+            raw = self._read_file_reader(commit_sha, path)
+        except Exception:
+            raise MemoryAuditError("local memory audit exact-path read failed") from None
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryAuditError("GitData adapter read did not return exact built-in bytes")
+        return raw
+
+
+class _BudgetedMemoryAuditPort:
+    """Expose one network snapshot through exact, shared-budget Git blob entries.
+
+    The legacy MemoryAuditor expects list_paths()/read_file(). This adapter
+    preserves that contract while replacing recursive tree indexing and
+    unmetered per-path reads with one bounded exact-commit inventory and signed
+    GitBlobEntry reads under a single invocation-wide API/Tree budget pair.
+    """
+
+    network_backed = False
+
+    def __init__(
+        self,
+        source: Any,
+        *,
+        max_api_gets: int,
+        capabilities: dict[str, Any],
+        require_branch_head: bool,
+    ) -> None:
+        self._source = source
+        self.request_budget = GitHubGetRequestBudget(
+            max_api_gets,
+            purpose="Memory snapshot audit",
+        )
+        self.tree_get_budget = GitTreeRequestBudget(
+            max_api_gets,
+            purpose="Memory snapshot audit Tree traversal",
+            parent=self.request_budget,
+        )
+        self._branch_head_reader = capabilities.get("branch_head_with_budget")
+        self._entry_iterator = capabilities.get("iter_file_entries")
+        self._blob_reader = capabilities.get("read_blob_entry")
+        if require_branch_head and not callable(self._branch_head_reader):
+            raise MemoryAuditError(
+                "network-backed memory audit requires budgeted branch-head resolution"
+            )
+        if not callable(self._entry_iterator) or not callable(self._blob_reader):
+            raise MemoryAuditError(
+                "network-backed memory audit requires exact Git blob-entry streaming"
+            )
+        self._commit_sha: str | None = None
+        self._entries: dict[str, GitBlobEntry] | None = None
+
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        if not callable(self._branch_head_reader):
+            raise MemoryAuditError(
+                "network-backed memory audit has no captured branch-head resolver"
+            )
+        try:
+            head = self._branch_head_reader(
+                branch,
+                request_budget=self.request_budget,
+            )
+        except Exception:
+            raise MemoryAuditError(
+                "memory audit branch-head lookup exceeded its shared API GET budget or failed"
+            ) from None
+        if type(head) is not str or not _GIT_SHA_RE.fullmatch(head):
+            raise MemoryAuditError("memory commit SHA is invalid")
+        return head
+
+    def list_paths(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+    ) -> tuple[str, ...]:
+        if type(commit_sha) is not str or not _GIT_SHA_RE.fullmatch(commit_sha):
+            raise MemoryAuditError("memory audit commit SHA is invalid")
+        if prefix != MEMORY_ROOT:
+            raise MemoryAuditError("network-backed memory audit is restricted to memory/v1")
+        if self._entries is not None:
+            if commit_sha != self._commit_sha:
+                raise MemoryAuditError("memory audit attempted to change its pinned commit")
+            return tuple(sorted(self._entries))
+
+        entries: dict[str, GitBlobEntry] = {}
+        total_path_bytes = 0
+        try:
+            for entry in self._entry_iterator(
+                commit_sha,
+                prefix,
+                tree_get_budget=self.tree_get_budget,
+                request_budget=self.request_budget,
+            ):
+                if type(entry) is not GitBlobEntry:
+                    raise MemoryAuditError(
+                        "memory audit inventory returned a non-canonical Git blob entry"
+                    )
+                path = entry.path
+                if (
+                    type(entry.commit_sha) is not str
+                    or entry.commit_sha != commit_sha
+                    or type(path) is not str
+                    or not path.startswith(MEMORY_ROOT)
+                    or "\\" in path
+                    or "\x00" in path
+                    or any(part in {"", ".", ".."} for part in path.split("/"))
+                    or path in entries
+                    or type(entry.blob_sha) is not str
+                    or not re.fullmatch(r"[0-9a-f]{40}", entry.blob_sha)
+                    or (
+                        entry.size is not None
+                        and (
+                            type(entry.size) is not int
+                            or not 0 <= entry.size <= MAX_BLOB_BYTES
+                        )
+                    )
+                ):
+                    raise MemoryAuditError(
+                        "memory audit inventory contains an invalid or duplicate exact-commit entry"
+                    )
+                try:
+                    path_size = len(path.encode("utf-8", errors="strict"))
+                except UnicodeEncodeError:
+                    raise MemoryAuditError(
+                        "memory audit inventory contains a non-UTF-8 path"
+                    ) from None
+                if path_size > _MAX_MEMORY_AUDIT_PATH_BYTES - total_path_bytes:
+                    raise MemoryAuditError(
+                        "network-backed memory audit exceeded the configured path-byte inventory limit"
+                    )
+                if len(entries) >= _MAX_MEMORY_AUDIT_PATHS:
+                    raise MemoryAuditError(
+                        "network-backed memory audit exceeded the configured path inventory limit"
+                    )
+                total_path_bytes += path_size
+                entries[path] = entry
+        except MemoryAuditError:
+            raise
+        except Exception:
+            raise MemoryAuditError(
+                "bounded memory audit inventory exceeded the shared API/Tree GET budget or failed"
+            ) from None
+
+        self._commit_sha = commit_sha
+        self._entries = entries
+        return tuple(sorted(entries))
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if (
+            type(commit_sha) is not str
+            or commit_sha != self._commit_sha
+            or type(path) is not str
+            or "\\" in path
+            or "\x00" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            raise MemoryAuditError("memory audit read is outside its pinned inventory")
+        if self._entries is None:
+            raise MemoryAuditError("memory audit read is outside its pinned inventory")
+        entry = self._entries.get(path)
+        if entry is None:
+            return None
+        try:
+            raw = self._blob_reader(
+                entry,
+                request_budget=self.request_budget,
+            )
+        except Exception:
+            raise MemoryAuditError(
+                "memory audit blob read exceeded the shared API GET budget or failed"
+            ) from None
+        if type(raw) is not bytes or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryAuditError("memory audit blob read returned invalid or oversized bytes")
+        return raw
+
+
+
+
 class MemoryAuditor:
     """Verify catalogue, ledger, events, immutable objects, taxonomy and payload chunks."""
 
-    def __init__(self, port: MemoryAuditPort) -> None:
+    def __init__(
+        self,
+        port: MemoryAuditPort,
+        *,
+        max_api_gets: int = DEFAULT_MEMORY_AUDIT_API_GETS,
+    ) -> None:
+        if type(max_api_gets) is not int or not 1 <= max_api_gets <= MAX_MEMORY_AUDIT_API_GETS:
+            raise ValueError(
+                f"max_api_gets must be between 1 and {MAX_MEMORY_AUDIT_API_GETS}"
+            )
         self.port = port
+        self.max_api_gets = max_api_gets
 
     @staticmethod
     def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -93,6 +426,8 @@ class MemoryAuditor:
         *,
         require_canonical: bool = False,
     ) -> dict[str, Any]:
+        if type(raw) is not bytes:
+            raise MemoryAuditError(f"{label} is not exact built-in bytes")
         try:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
@@ -100,15 +435,17 @@ class MemoryAuditor:
             )
         except MemoryAuditError:
             raise
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise MemoryAuditError(f"{label} is not valid UTF-8 JSON") from None
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise MemoryAuditError(
+                f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+            ) from None
         if not isinstance(value, dict):
             raise MemoryAuditError(f"{label} must be a JSON object")
         if require_canonical:
             try:
                 if canonical_json_bytes(value) != raw:
                     raise MemoryAuditError(f"{label} is not stored in canonical JSON form")
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 raise MemoryAuditError(f"{label} cannot be represented as canonical JSON") from None
         return value
 
@@ -116,7 +453,7 @@ class MemoryAuditor:
         raw = self.port.read_file(head, path)
         if raw is None:
             raise MemoryAuditError(f"required {label} is missing")
-        if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+        if type(raw) is not bytes or len(raw) == 0 or len(raw) > MAX_BLOB_BYTES:
             raise MemoryAuditError(f"{label} is empty or exceeds the configured size limit")
         return raw
 
@@ -131,18 +468,18 @@ class MemoryAuditor:
 
     def _load_schema(self, head: str, schema_name: str) -> Draft202012Validator:
         raw = self._read(head, f"{MEMORY_ROOT}schemas/{schema_name}", "memory schema")
-        schema = self._json_object(raw, f"{schema_name} schema")
+        schema = self._json_object(raw, f"{schema_name} schema", require_canonical=True)
         try:
             Draft202012Validator.check_schema(schema)
             return Draft202012Validator(schema, format_checker=FormatChecker())
-        except (SchemaError, TypeError, ValueError):
+        except (SchemaError, TypeError, ValueError, RecursionError):
             raise MemoryAuditError(f"{schema_name} is not a valid JSON Schema") from None
 
     @staticmethod
     def _validate(validator: Draft202012Validator, value: Mapping[str, Any], label: str) -> None:
         try:
             validator.validate(value)
-        except (ValidationError, TypeError, ValueError):
+        except (ValidationError, TypeError, ValueError, RecursionError):
             raise MemoryAuditError(f"{label} failed its versioned schema") from None
 
     @staticmethod
@@ -170,7 +507,7 @@ class MemoryAuditor:
         digest = content_digest(raw)
         if expected_digest is not None and digest != expected_digest:
             raise MemoryAuditError("taxonomy snapshot digest differs from its reference")
-        taxonomy = self._json_object(raw, "taxonomy snapshot")
+        taxonomy = self._json_object(raw, "taxonomy snapshot", require_canonical=True)
         self._validate(taxonomy_validator, taxonomy, "taxonomy snapshot")
         try:
             validate_taxonomy(taxonomy)
@@ -185,6 +522,300 @@ class MemoryAuditor:
         return taxonomy, digest
 
     @staticmethod
+    def _preflight_chunked_interaction_json(
+        text: str,
+        *,
+        initial_item_count: int,
+    ) -> None:
+        """Count JSON value edges and bound nesting before object materialization."""
+        if type(text) is not str or not text.startswith("["):
+            raise MemoryAuditError(
+                "chunked interaction transcript is not a canonical array of entry objects"
+            )
+        if (
+            type(initial_item_count) is not int
+            or not 0 <= initial_item_count <= _MAX_INTERACTION_JSON_ITEMS
+        ):
+            raise MemoryAuditError(
+                "interaction transcript exceeds the configured JSON item-count limit"
+            )
+
+        text_length = len(text)
+        position = 1
+        item_count = initial_item_count
+        # The outer entries array is already counted as the record's `entries` value.
+        frames: list[tuple[str, str, int]] = [("array", "value_or_end", 1)]
+
+        def skip_whitespace(index: int) -> int:
+            while index < text_length and text[index] in " \t\r\n":
+                index += 1
+            return index
+
+        def skip_string(index: int) -> int:
+            if index >= text_length or text[index] != chr(34):
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                )
+            index += 1
+            while index < text_length:
+                character = text[index]
+                if character == chr(92):
+                    index += 2
+                elif character == chr(34):
+                    return index + 1
+                else:
+                    index += 1
+            raise MemoryAuditError(
+                "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+            )
+
+        def consume_value(index: int, value_depth: int) -> int:
+            if index >= text_length:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                )
+            character = text[index]
+            if character in ("{", "["):
+                if value_depth > _MAX_INTERACTION_JSON_DEPTH:
+                    raise MemoryAuditError(
+                        "chunked interaction transcript exceeds the configured JSON nesting limit"
+                    )
+                if character == "{":
+                    frames.append(("object", "key_or_end", value_depth))
+                else:
+                    frames.append(("array", "value_or_end", value_depth))
+                return index + 1
+            if character == chr(34):
+                return skip_string(index)
+            start = index
+            while index < text_length and text[index] not in ",]} \t\r\n":
+                index += 1
+            if index == start:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                )
+            return index
+
+        while frames:
+            position = skip_whitespace(position)
+            if position >= text_length:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                )
+            kind, state, depth = frames[-1]
+            character = text[position]
+
+            if kind == "array":
+                if state == "value_or_end":
+                    if character == "]":
+                        frames.pop()
+                        position += 1
+                        continue
+                    if item_count >= _MAX_INTERACTION_JSON_ITEMS:
+                        raise MemoryAuditError(
+                            "chunked interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    item_count += 1
+                    frames[-1] = ("array", "comma_or_end", depth)
+                    position = consume_value(position, depth + 1)
+                    continue
+                if state == "comma_or_end":
+                    if character == ",":
+                        frames[-1] = ("array", "value_or_end", depth)
+                        position += 1
+                        continue
+                    if character == "]":
+                        frames.pop()
+                        position += 1
+                        continue
+                    raise MemoryAuditError(
+                        "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                    )
+
+            if kind == "object":
+                if state == "key_or_end":
+                    if character == "}":
+                        frames.pop()
+                        position += 1
+                        continue
+                    if character != chr(34):
+                        raise MemoryAuditError(
+                            "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                        )
+                    position = skip_string(position)
+                    frames[-1] = ("object", "colon", depth)
+                    continue
+                if state == "colon":
+                    if character != ":":
+                        raise MemoryAuditError(
+                            "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                        )
+                    frames[-1] = ("object", "value", depth)
+                    position += 1
+                    continue
+                if state == "value":
+                    if item_count >= _MAX_INTERACTION_JSON_ITEMS:
+                        raise MemoryAuditError(
+                            "chunked interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    item_count += 1
+                    frames[-1] = ("object", "comma_or_end", depth)
+                    position = consume_value(position, depth + 1)
+                    continue
+                if state == "comma_or_end":
+                    if character == ",":
+                        frames[-1] = ("object", "key_or_end", depth)
+                        position += 1
+                        continue
+                    if character == "}":
+                        frames.pop()
+                        position += 1
+                        continue
+                    raise MemoryAuditError(
+                        "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                    )
+
+        if skip_whitespace(position) != text_length:
+            raise MemoryAuditError(
+                "chunked interaction transcript is not a canonical array of entry objects"
+            )
+
+    @staticmethod
+    def _validate_chunked_interaction_entries(
+        raw: bytes,
+        entry_validator: Any,
+        *,
+        initial_item_count: int = 0,
+    ) -> None:
+        """Validate a canonical transcript array one bounded entry at a time."""
+        if type(raw) is not bytes:
+            raise MemoryAuditError("chunked interaction transcript is not exact built-in bytes")
+        if not callable(getattr(entry_validator, "validate", None)):
+            raise MemoryAuditError(
+                "chunked interaction transcript has no exact-commit entry validator"
+            )
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            raise MemoryAuditError(
+                "chunked interaction transcript is not valid UTF-8 JSON"
+            ) from None
+        if not text.startswith("["):
+            raise MemoryAuditError(
+                "chunked interaction transcript is not a canonical array of entry objects"
+            )
+        MemoryAuditor._preflight_chunked_interaction_json(
+            text,
+            initial_item_count=initial_item_count,
+        )
+
+        if (
+            type(initial_item_count) is not int
+            or not 0 <= initial_item_count <= _MAX_INTERACTION_JSON_ITEMS
+        ):
+            raise MemoryAuditError(
+                "interaction transcript exceeds the configured JSON item-count limit"
+            )
+        decoder = json.JSONDecoder(
+            object_pairs_hook=MemoryAuditor._reject_duplicate_pairs,
+        )
+        position = 1
+        text_length = len(text)
+        entry_count = 0
+        item_count = initial_item_count
+        if position < text_length and text[position] == "]":
+            if position + 1 != text_length:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                )
+            return
+
+        while True:
+            if entry_count >= _MAX_INTERACTION_ENTRIES:
+                raise MemoryAuditError(
+                    "chunked interaction transcript exceeds the configured entry-count limit"
+                )
+            entry_start = position
+            try:
+                entry, entry_end = decoder.raw_decode(text, position)
+            except MemoryAuditError:
+                raise
+            except (json.JSONDecodeError, RecursionError, ValueError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                ) from None
+            if type(entry) is not dict:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                )
+            try:
+                canonical_entry = canonical_json_bytes(entry)
+                original_entry = text[entry_start:entry_end].encode(
+                    "utf-8",
+                    errors="strict",
+                )
+            except (TypeError, ValueError, RecursionError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript entry cannot be represented as canonical JSON"
+                ) from None
+            if canonical_entry != original_entry:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                )
+            entry_count += 1
+            if item_count >= _MAX_INTERACTION_JSON_ITEMS:
+                raise MemoryAuditError(
+                    "chunked interaction transcript exceeds the configured JSON item-count limit"
+                )
+            item_count += 1  # The entry itself is an item in the outer entries array.
+            pending_items = [entry]
+            while pending_items:
+                current = pending_items.pop()
+                if type(current) is dict:
+                    child_count = dict.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - item_count:
+                        raise MemoryAuditError(
+                            "chunked interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    item_count += child_count
+                    pending_items.extend(value for _key, value in dict.items(current))
+                elif type(current) is list:
+                    child_count = list.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - item_count:
+                        raise MemoryAuditError(
+                            "chunked interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    item_count += child_count
+                    pending_items.extend(
+                        list.__getitem__(current, index) for index in range(child_count)
+                    )
+            try:
+                entry_validator.validate(entry)
+            except (ValidationError, TypeError, ValueError, RecursionError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript entry failed its exact-commit schema"
+                ) from None
+            position = entry_end
+            if position >= text_length:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                )
+            separator = text[position]
+            if separator == "]":
+                position += 1
+                break
+            if separator != ",":
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                )
+            position += 1
+
+        if position != text_length:
+            raise MemoryAuditError(
+                "chunked interaction transcript is not a canonical array of entry objects"
+            )
+
+    @staticmethod
     def _check_payload_manifest(
         record: Mapping[str, Any],
         *,
@@ -192,6 +823,7 @@ class MemoryAuditor:
         port: MemoryAuditPort,
         namespace: str,
         expected_media_type: str | None = None,
+        interaction_entry_validator: Any | None = None,
     ) -> set[str]:
         manifest_key = "transcript_payload" if namespace == "interactions" else "payload"
         manifest = record.get(manifest_key)
@@ -202,6 +834,50 @@ class MemoryAuditor:
                     raise MemoryAuditError("inline interaction entries are invalid")
                 return set()
             raise MemoryAuditError("computation artifact payload manifest is missing")
+
+        interaction_item_count = 0
+        if namespace == "interactions":
+            inline_entries = record.get("entries")
+            if type(inline_entries) is not list or inline_entries:
+                raise MemoryAuditError(
+                    "chunked interaction record must have an empty inline entries list"
+                )
+            if type(record) is not dict:
+                raise MemoryAuditError("chunked interaction record is not an exact JSON object")
+            # The writer counts every child edge in the full interaction record.
+            # The persisted chunk manifest is added only after the writer's
+            # preflight, so exclude it and count the remaining record metadata
+            # (including the empty entries array) as the initial budget.
+            pending_metadata: list[Any] = []
+            for key, value in dict.items(record):
+                if key == "transcript_payload":
+                    continue
+                if interaction_item_count >= _MAX_INTERACTION_JSON_ITEMS:
+                    raise MemoryAuditError(
+                        "interaction transcript exceeds the configured JSON item-count limit"
+                    )
+                interaction_item_count += 1
+                pending_metadata.append(value)
+            while pending_metadata:
+                current = pending_metadata.pop()
+                if type(current) is dict:
+                    child_count = dict.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - interaction_item_count:
+                        raise MemoryAuditError(
+                            "interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    interaction_item_count += child_count
+                    pending_metadata.extend(value for _key, value in dict.items(current))
+                elif type(current) is list:
+                    child_count = list.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - interaction_item_count:
+                        raise MemoryAuditError(
+                            "interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    interaction_item_count += child_count
+                    pending_metadata.extend(
+                        list.__getitem__(current, index) for index in range(child_count)
+                    )
 
         media_type = manifest.get("media_type")
         if not isinstance(media_type, str) or not media_type:
@@ -222,8 +898,15 @@ class MemoryAuditor:
             raise MemoryAuditError("payload manifest is invalid or outside configured bounds")
 
         expected_prefix = f"{MEMORY_ROOT}{namespace}/chunks/"
-        chunks: list[bytes] = []
-        paths: set[str] = set()
+        descriptors: list[tuple[str, str, int]] = []
+        declared_size = 0
+
+        # Validate the complete manifest before hydrating any physical blob.
+        # The object itself is blob-bounded, but a small manifest can still
+        # describe many large chunks whose combined size exceeds its declared
+        # payload ceiling. Reject that mismatch before the first chunk GET.
+        if len(parts) > _MAX_CHUNKS:
+            raise MemoryAuditError("payload manifest exceeds the configured chunk reference limit")
         for part in parts:
             if not isinstance(part, Mapping):
                 raise MemoryAuditError("payload chunk descriptor is invalid")
@@ -235,64 +918,184 @@ class MemoryAuditor:
             expected_path = f"{expected_prefix}{digest.split(':', 1)[1]}.bin"
             if path != expected_path or type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
                 raise MemoryAuditError("payload chunk path or size is invalid")
+            if byte_size > total_size - declared_size:
+                raise MemoryAuditError("payload manifest chunk sizes exceed its declared total size")
+            declared_size += byte_size
+            descriptors.append((expected_path, digest, byte_size))
+        if declared_size != total_size:
+            raise MemoryAuditError("payload manifest chunk sizes do not equal its declared total size")
+
+        retain_chunks = namespace == "interactions"
+        chunks: list[bytes] | None = [] if retain_chunks else None
+        payload_hasher = hashlib.sha256()
+        paths: set[str] = set()
+        combined_size = 0
+        for expected_path, digest, byte_size in descriptors:
             chunk = port.read_file(head, expected_path)
-            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
+            if type(chunk) is not bytes or len(chunk) != byte_size or content_digest(chunk) != digest:
                 raise MemoryAuditError("payload chunk integrity verification failed")
-            chunks.append(chunk)
+            payload_hasher.update(chunk)
+            if chunks is not None:
+                chunks.append(chunk)
             paths.add(expected_path)
-        combined_size = sum(len(chunk) for chunk in chunks)
-        combined = b"".join(chunks)
-        if (
-            combined_size != total_size
-            or len(combined) != total_size
-            or content_digest(combined) != expected_total_digest
-        ):
+            combined_size += len(chunk)
+        observed_total_digest = "sha256:" + payload_hasher.hexdigest()
+        if combined_size != total_size or observed_total_digest != expected_total_digest:
             raise MemoryAuditError("complete payload digest or size verification failed")
         if namespace == "interactions":
-            try:
-                entries = json.loads(
-                    combined.decode("utf-8", errors="strict"),
-                    object_pairs_hook=MemoryAuditor._reject_duplicate_pairs,
+            assert chunks is not None
+            combined = b"".join(chunks)
+            if len(combined) != total_size:
+                raise MemoryAuditError("complete payload digest or size verification failed")
+            if interaction_entry_validator is None:
+                raise MemoryAuditError(
+                    "chunked interaction transcript has no exact-commit entry validator"
                 )
-            except MemoryAuditError:
-                raise
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                raise MemoryAuditError("chunked interaction transcript is not valid UTF-8 JSON") from None
-            if (
-                not isinstance(entries, list)
-                or any(not isinstance(item, dict) for item in entries)
-                or canonical_json_bytes(entries) != combined
-            ):
-                raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
+            MemoryAuditor._validate_chunked_interaction_entries(
+                combined,
+                interaction_entry_validator,
+                initial_item_count=interaction_item_count,
+            )
         return paths
+
+    @staticmethod
+    def _validate_snapshot_path_inventory(paths: tuple[str, ...]) -> None:
+        """Reject files outside the complete, supported v1 memory namespace."""
+        fixed_paths = {
+            f"{MEMORY_ROOT}catalogue/current.json",
+            f"{MEMORY_ROOT}ledger/HEAD.json",
+        } | {
+            f"{MEMORY_ROOT}schemas/{name}"
+            for name in _MEMORY_SCHEMA_NAMES
+        }
+        dynamic_prefixes = (
+            f"{MEMORY_ROOT}events/",
+            f"{MEMORY_ROOT}objects/sha256/",
+            f"{MEMORY_ROOT}taxonomy/",
+            f"{MEMORY_ROOT}interactions/chunks/",
+            f"{MEMORY_ROOT}artifacts/chunks/",
+        )
+        for path in paths:
+            if path in fixed_paths or path.startswith(dynamic_prefixes):
+                continue
+            raise MemoryAuditError(
+                "memory tree contains an unexpected path outside supported v1 namespaces"
+            )
 
     def audit(self, commit_sha: str | None = None) -> dict[str, Any]:
         """Audit one immutable memory commit and return a deterministic summary."""
+
+        # Validate a caller-supplied commit before resolving any dynamic
+        # adapter descriptor. Invalid identities must not trigger callbacks.
+        if commit_sha is not None and (
+            type(commit_sha) is not str or not _GIT_SHA_RE.fullmatch(commit_sha)
+        ):
+            raise MemoryAuditError("memory commit SHA is invalid")
+
+        # Pin every adapter callable once for this immutable audit. The
+        # wrapper types are module-owned and intentionally bypass re-snapshotting
+        # when the call re-enters MemoryAuditor below.
+        snapshot_port_types = (_BudgetedMemoryAuditPort, _SnapshotLocalMemoryAuditPort)
+        if type(self.port) not in snapshot_port_types:
+            network_backed, capabilities = _snapshot_memory_audit_capabilities(self.port)
+            if network_backed:
+                budgeted_port = _BudgetedMemoryAuditPort(
+                    self.port,
+                    max_api_gets=self.max_api_gets,
+                    capabilities=capabilities,
+                    require_branch_head=commit_sha is None,
+                )
+                report = MemoryAuditor(
+                    budgeted_port,
+                    max_api_gets=self.max_api_gets,
+                ).audit(commit_sha)
+                report["api_gets_used"] = budgeted_port.request_budget.used
+                report["api_gets_limit"] = self.max_api_gets
+                return report
+            local_port = _SnapshotLocalMemoryAuditPort(
+                self.port,
+                capture_branch_head=commit_sha is None,
+            )
+            return MemoryAuditor(
+                local_port,
+                max_api_gets=self.max_api_gets,
+            ).audit(commit_sha)
+
         if commit_sha is None:
             head = self.port.branch_head(MEMORY_BRANCH)
         else:
-            if not isinstance(commit_sha, str) or not _GIT_SHA_RE.fullmatch(commit_sha):
+            if type(commit_sha) is not str or not _GIT_SHA_RE.fullmatch(commit_sha):
                 raise MemoryAuditError("memory commit SHA is invalid")
             head = commit_sha
-        if not isinstance(head, str) or not _GIT_SHA_RE.fullmatch(head):
+        if type(head) is not str or not _GIT_SHA_RE.fullmatch(head):
             raise MemoryAuditError("memory commit SHA is invalid")
 
         try:
-            paths = tuple(self.port.list_paths(head, MEMORY_ROOT))
-        except (AttributeError, TypeError, ValueError):
-            raise MemoryAuditError("Git-data port cannot enumerate the exact memory snapshot") from None
-        if len(paths) != len(set(paths)):
-            raise MemoryAuditError("memory tree contains duplicate paths")
-        if any(not isinstance(path, str) or not path.startswith(MEMORY_ROOT) for path in paths):
-            raise MemoryAuditError("memory tree returned a path outside memory/v1")
+            path_iterator = iter(self.port.list_paths(head, MEMORY_ROOT))
+        except Exception:
+            raise MemoryAuditError(
+                "Git-data port cannot enumerate the exact memory snapshot"
+            ) from None
+        observed_paths: list[str] = []
+        observed_path_set: set[str] = set()
+        total_path_bytes = 0
+        while True:
+            try:
+                path = next(path_iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise MemoryAuditError(
+                    "Git-data port cannot enumerate the exact memory snapshot"
+                ) from None
+            if len(observed_paths) >= _MAX_MEMORY_AUDIT_PATHS:
+                raise MemoryAuditError(
+                    "memory snapshot exceeded the configured path inventory limit"
+                )
+            if type(path) is not str:
+                raise MemoryAuditError("memory tree returned an invalid non-string path")
+            # Bound exact built-in strings before split/encoding can allocate
+            # memory proportional to an attacker-controlled local path.
+            if len(path) > MAX_MEMORY_PATH_LENGTH:
+                raise MemoryAuditError(
+                    "memory tree path exceeds the configured path length limit"
+                )
+            if not path.startswith(MEMORY_ROOT):
+                raise MemoryAuditError("memory tree returned a path outside memory/v1")
+            if (
+                "\\" in path
+                or "\x00" in path
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+            ):
+                raise MemoryAuditError("memory tree returned an invalid path")
+            # Keep local adapters under the same per-path and aggregate inventory
+            # budgets as network adapters. The character ceiling above is checked
+            # before path splitting or UTF-8 encoding.
+            try:
+                path_size = len(path.encode("utf-8", errors="strict"))
+            except UnicodeEncodeError:
+                raise MemoryAuditError(
+                    "memory tree contains a non-UTF-8 path"
+                ) from None
+            if path_size > _MAX_MEMORY_AUDIT_PATH_BYTES - total_path_bytes:
+                raise MemoryAuditError(
+                    "memory snapshot exceeded the configured path-byte inventory limit"
+                )
+            if path in observed_path_set:
+                raise MemoryAuditError("memory tree contains duplicate paths")
+            observed_paths.append(path)
+            observed_path_set.add(path)
+            total_path_bytes += path_size
+        paths = tuple(observed_paths)
+        self._validate_snapshot_path_inventory(paths)
         path_set = set(paths)
 
         catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
         ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
         catalogue_raw = self._read(head, catalogue_path, "memory catalogue")
         ledger_raw = self._read(head, ledger_path, "event ledger head")
-        catalogue = self._json_object(catalogue_raw, "memory catalogue")
-        ledger = self._json_object(ledger_raw, "event ledger head")
+        catalogue = self._json_object(catalogue_raw, "memory catalogue", require_canonical=True)
+        ledger = self._json_object(ledger_raw, "event ledger head", require_canonical=True)
 
         catalogue_validator = self._load_schema(head, "catalogue.schema.json")
         event_validator = self._load_schema(head, "event.schema.json")
@@ -301,6 +1104,24 @@ class MemoryAuditor:
             kind: self._load_schema(head, spec[1])
             for kind, spec in _RECORD_SPECS.items()
         }
+        try:
+            interaction_schema = record_validators["interaction_record"].schema
+            interaction_entry_schema = (
+                interaction_schema.get("properties", {})
+                .get("entries", {})
+                .get("items")
+                if isinstance(interaction_schema, Mapping)
+                else None
+            )
+            if not isinstance(interaction_entry_schema, Mapping):
+                raise ValueError("exact entries.items schema is missing")
+            interaction_entry_validator = record_validators["interaction_record"].evolve(
+                schema=interaction_entry_schema
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            raise MemoryAuditError(
+                "interaction record schema has no exact entries.items contract"
+            ) from None
         self._validate(catalogue_validator, catalogue, "memory catalogue")
 
         if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
@@ -598,6 +1419,7 @@ class MemoryAuditor:
                     port=self.port,
                     namespace="interactions",
                     expected_media_type="application/vnd.sfra.interaction-entries+json",
+                    interaction_entry_validator=interaction_entry_validator,
                 )
                 expected_chunk_paths["interactions"].update(chunk_paths)
             elif record_kind == "computation_artifact":
