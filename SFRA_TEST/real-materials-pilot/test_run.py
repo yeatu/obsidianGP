@@ -17,6 +17,7 @@ validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
 format_failure_report = _RUNNER_NAMESPACE["format_failure_report"]
 set_pilot_diagnostic_context = _RUNNER_NAMESPACE["set_pilot_diagnostic_context"]
+set_pilot_diagnostic_phase = _RUNNER_NAMESPACE["set_pilot_diagnostic_phase"]
 format_query_summary_row = _RUNNER_NAMESPACE["format_query_summary_row"]
 format_w1_offline_summary_row = _RUNNER_NAMESPACE["format_w1_offline_summary_row"]
 count_completed_search_read_pairs = _RUNNER_NAMESPACE["count_completed_search_read_pairs"]
@@ -3777,9 +3778,10 @@ def test_source_identity_sha256_binds_path_heading_node_id_and_content_hash():
 
 
 
-def test_failure_report_exposes_only_fixed_stage_and_neutral_case_code() -> None:
+def test_failure_report_exposes_only_fixed_stage_case_and_phase_codes() -> None:
     set_pilot_diagnostic_context("w1_case", 7)
     try:
+        set_pilot_diagnostic_phase("semantic_body")
         report = format_failure_report(
             PilotFailure(
                 "private source path, heading, query, node identifier and source text"
@@ -3790,6 +3792,7 @@ def test_failure_report_exposes_only_fixed_stage_and_neutral_case_code() -> None
             "error_code": "PILOT_VALIDATION_FAILED",
             "stage": "w1_case",
             "case": "case-07",
+            "phase": "semantic_body",
         }
         for private_value in (
             "private source path",
@@ -3806,6 +3809,15 @@ def test_failure_report_exposes_only_fixed_stage_and_neutral_case_code() -> None
 def test_failure_report_rejects_unregistered_diagnostic_stage() -> None:
     with pytest.raises(ValueError, match="unknown pilot diagnostic stage"):
         set_pilot_diagnostic_context("private-source-path")
+
+
+def test_failure_report_rejects_unregistered_diagnostic_phase() -> None:
+    set_pilot_diagnostic_context("w1_case", 1)
+    try:
+        with pytest.raises(ValueError, match="unknown pilot diagnostic phase"):
+            set_pilot_diagnostic_phase("private-source-path")
+    finally:
+        set_pilot_diagnostic_context("startup")
 
 
 
