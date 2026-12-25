@@ -26,6 +26,8 @@ def _safe_isinstance(value: Any, expected_type: type) -> bool:
 
 MEMORY_BRANCH = "sfra-memory"
 MEMORY_ROOT = "memory/v1/"
+# Keep a single persisted memory path within the configured adapter and Auditor limit.
+MAX_MEMORY_PATH_LENGTH = 4_096
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -393,8 +395,12 @@ class GitHubGitDataPort:
 
     @staticmethod
     def _validate_memory_path(path: str) -> str:
-        if not isinstance(path, str) or not path.startswith(MEMORY_ROOT):
+        if type(path) is not str:
             raise ValueError("writes are restricted to memory/v1/**")
+        if not path.startswith(MEMORY_ROOT):
+            raise ValueError("writes are restricted to memory/v1/**")
+        if len(path) > MAX_MEMORY_PATH_LENGTH:
+            raise ValueError("memory path exceeds the configured path length limit")
         if path.startswith("/") or "\\" in path or "\x00" in path:
             raise ValueError("memory path is not a safe relative POSIX path")
         if any(part in {"", ".", ".."} for part in path.split("/")):
@@ -695,9 +701,13 @@ class GitHubGitDataPort:
         was read while walking this pinned commit. Call read_blob_entry(entry)
         to fetch and verify the blob without resolving the path again.
         """
+        if type(prefix) is not str:
+            raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
+        # A single trailing slash is normalized away below.
+        if len(prefix) > MAX_MEMORY_PATH_LENGTH + 1:
+            raise ValueError("memory path prefix exceeds the configured path length limit")
         if (
-            not isinstance(prefix, str)
-            or not prefix.startswith(MEMORY_ROOT)
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or prefix.endswith("//")
             or "\\" in prefix
@@ -705,10 +715,12 @@ class GitHubGitDataPort:
             or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
         ):
             raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
-        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+        if type(commit_sha) is not str or not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
 
         normalized_prefix = prefix.rstrip("/")
+        if len(normalized_prefix) > MAX_MEMORY_PATH_LENGTH:
+            raise ValueError("memory path prefix exceeds the configured path length limit")
         prefix_parts = normalized_prefix.split("/")
         is_payload_chunk_namespace = (
             len(prefix_parts) >= 4
@@ -802,6 +814,10 @@ class GitHubGitDataPort:
             for item in entries:
                 name = item["path"]
                 full_path = f"{base_path}/{name}"
+                if len(full_path) > MAX_MEMORY_PATH_LENGTH:
+                    raise GitDataError(
+                        "memory tree path exceeds the configured path length limit"
+                    )
                 entry_type = item.get("type")
                 mode = item.get("mode")
                 if entry_type == "tree" and mode == "040000":
@@ -909,9 +925,12 @@ class GitHubGitDataPort:
 
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]:
         """List regular files below a fixed memory/v1 prefix at an exact commit."""
+        if type(prefix) is not str:
+            raise ValueError("path listing is restricted to a safe memory/v1 prefix")
+        if len(prefix) > MAX_MEMORY_PATH_LENGTH + 1:
+            raise ValueError("memory path listing prefix exceeds the configured path length limit")
         if (
-            not isinstance(prefix, str)
-            or not prefix.startswith(MEMORY_ROOT)
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or "\\" in prefix
             or "\x00" in prefix
@@ -919,9 +938,15 @@ class GitHubGitDataPort:
         ):
             raise ValueError("path listing is restricted to a safe memory/v1 prefix")
         normalized_prefix = prefix if prefix.endswith("/") else prefix + "/"
+        if len(normalized_prefix) > MAX_MEMORY_PATH_LENGTH:
+            raise ValueError("memory path listing prefix exceeds the configured path length limit")
         index = self._tree_index(commit_sha)
         paths: list[str] = []
         for path, entry in index.items():
+            if type(path) is not str:
+                raise GitDataError("memory tree contains an invalid path entry")
+            if len(path) > MAX_MEMORY_PATH_LENGTH:
+                raise GitDataError("memory tree path exceeds the configured path length limit")
             if not path.startswith(normalized_prefix):
                 continue
             # Recursive Git tree responses include directory entries as well as

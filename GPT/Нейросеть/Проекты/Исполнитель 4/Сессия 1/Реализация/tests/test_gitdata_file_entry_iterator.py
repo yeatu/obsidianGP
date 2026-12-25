@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import pytest
 
 from sfra_memory.github_gitdata import (
+    MAX_MEMORY_PATH_LENGTH,
     GitBlobEntry,
     GitDataError,
     GitHubGitDataPort,
@@ -240,6 +241,95 @@ def test_file_entry_rejects_tree_entry_size_mismatch(monkeypatch):
 
     with pytest.raises(GitDataError, match="size differs from its exact-commit tree entry"):
         port.read_blob_entry(entry)
+
+
+def test_gitdata_paths_reject_str_subclasses_before_caller_hooks():
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled startswith must not run")
+
+        def endswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled endswith must not run")
+
+        def split(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled split must not run")
+
+    with pytest.raises(ValueError, match="writes are restricted"):
+        GitHubGitDataPort._validate_memory_path(HostileString("memory/v1/objects/test.json"))
+
+    port = object.__new__(GitHubGitDataPort)
+    with pytest.raises(ValueError, match="safe memory/v1 prefix"):
+        list(port.iter_file_entries(
+            COMMIT_SHA,
+            HostileString("memory/v1/objects/"),
+        ))
+    with pytest.raises(ValueError, match="safe memory/v1 prefix"):
+        port.list_paths(COMMIT_SHA, HostileString("memory/v1/objects/"))
+
+
+def test_gitdata_path_validator_enforces_the_shared_4096_character_limit():
+    prefix = "memory/v1/"
+    accepted = prefix + "x" * (MAX_MEMORY_PATH_LENGTH - len(prefix))
+    assert GitHubGitDataPort._validate_memory_path(accepted) == accepted
+
+    with pytest.raises(ValueError, match="path length limit"):
+        GitHubGitDataPort._validate_memory_path(accepted + "x")
+
+
+def test_list_paths_rejects_overlong_prefix_before_tree_api_calls():
+    port = object.__new__(GitHubGitDataPort)
+    prefix = "memory/v1/" + ("x" * (MAX_MEMORY_PATH_LENGTH + 1))
+
+    with pytest.raises(ValueError, match="path listing prefix exceeds the configured path length limit"):
+        port.list_paths(COMMIT_SHA, prefix)
+
+
+def test_list_paths_rejects_overlong_tree_path_before_prefix_match(monkeypatch):
+    port = object.__new__(GitHubGitDataPort)
+    path = "memory/v1/objects/" + ("x" * MAX_MEMORY_PATH_LENGTH)
+    monkeypatch.setattr(
+        port,
+        "_tree_index",
+        lambda _commit_sha: {
+            path: {"type": "blob", "mode": "100644"}
+        },
+    )
+
+    with pytest.raises(GitDataError, match="tree path exceeds the configured path length limit"):
+        port.list_paths(COMMIT_SHA)
+
+
+def test_file_entry_iterator_rejects_overlong_prefix_before_api_calls():
+    port = object.__new__(GitHubGitDataPort)
+    prefix = "memory/v1/" + ("x" * (MAX_MEMORY_PATH_LENGTH + 1))
+
+    with pytest.raises(ValueError, match="path prefix exceeds the configured path length limit"):
+        list(port.iter_file_entries(COMMIT_SHA, prefix))
+
+
+def test_file_entry_iterator_rejects_overlong_path_before_blob_hydration(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    shard_prefix = PREFIX + "aa/"
+    long_name = "x" * (MAX_MEMORY_PATH_LENGTH - len(shard_prefix) + 1)
+    fake.trees[SHARD_A_TREE_SHA] = [{
+        "path": long_name,
+        "mode": "100644",
+        "type": "blob",
+        "sha": fake.first_sha,
+        "size": len(fake.first_bytes),
+    }]
+
+    with pytest.raises(GitDataError, match="path length limit"):
+        list(port.iter_file_entries(COMMIT_SHA, PREFIX))
+
+    assert not any(
+        call[0] == "GET" and "/git/blobs/" in call[1]
+        for call in fake.calls
+    )
 
 
 def test_file_entry_iterator_rejects_symlink_modes(monkeypatch):
