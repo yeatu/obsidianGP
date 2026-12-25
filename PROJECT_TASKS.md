@@ -30,7 +30,7 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 - Current `main:ГП/` tree SHA remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
 - The read-only workflow is active: [SFRA real-materials pilot](https://github.com/yeatu/obsidianGP/actions/workflows/sfra-w1-real-materials-pilot.yml). Its workflow blob on this main is `9b1532f0e9c1716266baa191471e78a75e7e47e3`. It captures the code SHA from `github.sha`, checks out the source in a separate non-cone sparse workspace whose path list must equal `/ГП/`, and grants the source job `contents: read` only.
 - No `workflow_dispatch` run is recorded for current main. The manual source pilot and its two independent full-corpus source-path / Node-ID / Content-Hash inventory comparison are **PENDING**.
-- Exact GitHub Actions UI inputs: branch `main`; `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9`; `confirm_read_only=true`. The workflow captures current code SHA `6247d4939c36c92cc857a096a75187bb2a3f72d8` automatically. Require the actual `real-materials-pilot` job to conclude SUCCESS; a PR-event harness pass with source job SKIPPED does not count.
+- Exact GitHub Actions UI inputs: branch `main`; `source_sha=0905644488c4a8b92e2273e4479ec5a0c183f4c9`; `confirm_read_only=true`. The workflow captures the exact code SHA from `github.sha` at dispatch time; record that returned run's `head_sha` separately from the supplied source SHA. Require the actual `real-materials-pilot` job to conclude SUCCESS; a PR-event harness pass with source job SKIPPED does not count.
 
 ### Release gate status
 
