@@ -126,6 +126,13 @@ jobs:
                   )
           print("W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED")
           PY
+      - name: Audit the installed W1 dependency environment for known vulnerabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check "pip-audit==2.10.1"
+          python -m pip_audit --local --strict --aliases --progress-spinner off
+
       - name: Run E1 isolated structural-indexer fixture suite
         working-directory: "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
         run: python -m pytest -q
