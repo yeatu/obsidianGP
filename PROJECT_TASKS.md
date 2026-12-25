@@ -52,7 +52,7 @@ This section supersedes earlier P0/active-lane snapshots below. The first usable
 
 1. Obtain authorized readback of `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention. Both remain unknown because the allowed GETs returned HTTP 403.
 2. Obtain an independent security APPROVED review of the exact integrated runtime and worker SHA. Owner-authored comments/self-audits do not satisfy this gate.
-3. Assign a named monitoring owner, complete the independent settings readback and security approval, and verify rollback preparation. The semantic/source pilot, strict recovery and function-level fixture entrypoint dry-run are already PASS; do not rerun or transfer them to a changed runtime SHA.
+3. Reauthorize GitHub read access for the exact `Variables: read` and `Administration: read` scopes (or obtain the two authorized GET readbacks), and obtain an independent security APPROVED review. Do not query secrets or change production settings.
 4. Assign a named monitoring owner and verify the rollback procedure using authorized settings access; do not change the production gate as part of this engineering session.
 5. Only after all gates pass may the release owner authorize the three bounded canary outcomes and release marker.
 
