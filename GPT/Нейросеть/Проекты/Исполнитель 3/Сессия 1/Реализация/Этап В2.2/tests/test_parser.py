@@ -262,3 +262,54 @@ def test_published_v1_and_v2_task_marker_schemas_match_exact_allowlist():
         )
         assert schema["$defs"]["taskMarker"]["enum"] == expected
 
+
+def test_published_search_vault_schema_exposes_structured_path_and_task_filters() -> None:
+    from pathlib import Path
+
+    from jsonschema import Draft202012Validator
+    from sfra_issue_core.parser import SUPPORTED_LITERAL_TASK_MARKERS
+
+    implementation_root = Path(__file__).resolve().parents[2]
+    schema_path = (
+        implementation_root
+        / "Этап А"
+        / "Контракты"
+        / "search_vault.request.schema.json"
+    )
+    search_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    issue_schema = json.loads(
+        (
+            Path(__file__).resolve().parent.parent
+            / "Контракты"
+            / "sfra-issue-request-v2.schema.json"
+        ).read_text(encoding="utf-8")
+    )
+
+    properties = search_schema["properties"]
+    assert properties["excluded_paths"]["type"] == "array"
+    assert properties["excluded_paths"]["maxItems"] == 100
+    assert properties["excluded_paths"]["uniqueItems"] is True
+    assert properties["excluded_paths"]["items"] == {
+        "$ref": "#/$defs/excludedSourcePath"
+    }
+    assert properties["literal_line_markers"]["type"] == "array"
+    assert properties["literal_line_markers"]["maxItems"] == 9
+    assert properties["literal_line_markers"]["uniqueItems"] is True
+    assert properties["literal_line_markers"]["items"] == {
+        "$ref": "#/$defs/taskMarker"
+    }
+    assert search_schema["$defs"]["excludedSourcePath"] == issue_schema["$defs"]["excludedSourcePath"]
+    assert search_schema["$defs"]["taskMarker"] == issue_schema["$defs"]["taskMarker"]
+    assert search_schema["$defs"]["taskMarker"]["enum"] == list(SUPPORTED_LITERAL_TASK_MARKERS)
+    assert "query text alone does not exclude" in properties["excluded_paths"]["description"]
+
+    example_path = (
+        implementation_root
+        / "Этап А"
+        / "Примеры"
+        / "issue.search_vault.request.json"
+    )
+    example = json.loads(example_path.read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(search_schema)
+    assert example.get("operation") == "search_vault"
+    Draft202012Validator(search_schema).validate(example["payload"])
