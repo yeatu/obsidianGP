@@ -682,6 +682,28 @@ def test_auditor_verifies_large_interaction_payload_chunks():
 
 
 
+def test_auditor_taxonomy_path_rejects_overlong_input_before_splitting():
+    import tracemalloc
+
+    from sfra_memory.github_gitdata import MAX_MEMORY_PATH_LENGTH
+
+    path = "memory/v1/taxonomy/" + ("xy/" * 300_000) + "xy"
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        assert not MemoryAuditor._taxonomy_path_is_safe(path)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    assert len(path) > MAX_MEMORY_PATH_LENGTH
+
+
 def test_auditor_checks_taxonomy_proposal_activation_and_assignment_lineage():
     port = AuditPort()
     store = MemoryStore(port)
