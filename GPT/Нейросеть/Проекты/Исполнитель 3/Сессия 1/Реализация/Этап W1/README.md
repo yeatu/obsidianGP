@@ -398,7 +398,7 @@ The E2 canonical relative POSIX source-path validator is included in the canonic
 
 
 
-## P0 release status — 23 December 2026 (after canonical code merge)
+## P0 release status — canonical implementation and current acceptance state
 
 The governing first-release plan is [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). The runtime integration is merged; real-source and operational acceptance are still open.
 
@@ -431,6 +431,8 @@ All nine product suites passed on exact candidate HEAD `6640daf866db0f2824d476a1
 Pilot wrapper [#51290898129](https://github.com/yeatu/obsidianGP/actions/runs/51290898129): `harness-tests` SUCCESS; actual `real-materials-pilot` SKIPPED because this was a pull-request event. This is not real-source acceptance.
 
 Post-merge push check [#51294557707](https://github.com/yeatu/obsidianGP/actions/runs/51294557707), `SFRA search kernel synthetic tests`, completed SUCCESS on merge commit `d873128e82a3b33f5103f3e690331d4314d49d75`. This is one post-merge check, not a post-merge full 9-suite matrix.
+
+Post-merge W1 mainline validation [#51695727063](https://github.com/yeatu/obsidianGP/actions/runs/51695727063) completed SUCCESS on `9fab08f307a8a0d2d8943cab0e0f0510301ff976`, covering E1 fixtures, W1 adapter fixtures and V1/V2.2 cross-layer checks. Current main `55dc9ddaa36ece9755a386f97a060901a881fbf8` is 8 commits ahead / 0 behind. The intervening paths are governance/runbook/task documents plus the isolated pilot runner and tests; no production W1 worker, issue-worker workflow, manual pilot workflow or `ГП/` source path changed. PR #2070 added privacy-safe fixed-stage/neutral-case diagnostics, PR #2071 corrected the case-06 fixture path, and PR #2072 added a pre-index guard validating every expected semantic target against the pinned source inventory. PR #2072 exact HEAD `c3b03c538b4edf8590213f32f2f8a3843cafed83` passed `harness-tests` in [#51715945616](https://github.com/yeatu/obsidianGP/actions/runs/51715945616); the actual `real-materials-pilot` was SKIPPED because this was a pull-request event. This validates the harness correction and preflight guard, not real-source acceptance.
 
 ### Source and release gates still open
 
@@ -465,3 +467,11 @@ Delivery is at-least-once. A completed/terminal marker prevents another response
 4. Perform the bounded three-outcome canary only after all gates pass; verify rollback and record final evidence in #2035 before publishing the first P0 release marker/tag.
 
 No P1 Memory expansion, migration, taxonomy activation or Gateway work should displace this P0 sequence.
+
+### Current-main checkpoint — 25 December 2026
+
+- Current main baseline after documentation, diagnostic and pilot path-correction merges: `55dc9ddaa36ece9755a386f97a060901a881fbf8`. PR #2070 added privacy-safe fixed stages and neutral W1 case numbers; PR #2071 corrected the sixth pilot case to match the canonical tracked path; PR #2072 added a fail-fast check that every expected pilot path is canonical and present in the pinned Markdown inventory. Exact PR #2072 HEAD `c3b03c538b4edf8590213f32f2f8a3843cafed83` passed `harness-tests` in [#51715945616](https://github.com/yeatu/obsidianGP/actions/runs/51715945616); the actual source job was skipped on the PR event. No real-source acceptance is established.
+- Compare from W1 mainline validation commit `9fab08f307a8a0d2d8943cab0e0f0510301ff976` to current main is 8 commits ahead / 0 behind; the delta includes governance/runbook/task documents and only the isolated `SFRA_TEST/real-materials-pilot/run.py` and `test_run.py` harness files. Production W1 worker runtime, production workflows and `ГП/` source are unchanged.
+- The immutable source anchor `0905644488c4a8b92e2273e4479ec5a0c183f4c9` is an ancestor of current main (21 commits behind / 0 ahead); the `ГП/` subtree SHA remains `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`. Recursive tree comparison confirmed that every non-filter pilot expected source path matches the pinned Git tree; the case-06 mismatch was a fixture literal only.
+- **Three real-source pilot attempts FAILED; fixture correction is merged, but a post-fix manual acceptance run is still required.** [#51711815674](https://github.com/yeatu/obsidianGP/actions/runs/51711815674) failed after source checkout/preflight with `PILOT_VALIDATION_FAILED`; [#51714772618](https://github.com/yeatu/obsidianGP/actions/runs/51714772618) reported the expected-candidate guard; [#51714960638](https://github.com/yeatu/obsidianGP/actions/runs/51714960638) reported `stage=w1_case, case=case-06`. Case-06 was the postwar portal semantic scenario. A recursive tree check against the immutable source SHA found that the fixture expected one-letter-different directory spelling; all other expected paths were present. PR #2071 corrected the fixture path and PR #2072 added canonical/inventory preflight validation; both are merged, with #51715945616 passing harness tests. No search ranking, expected content threshold, production worker or `ГП/` source was changed. The required next acceptance run must be manually dispatched from current `main` `55dc9ddaa36ece9755a386f97a060901a881fbf8`, using source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9` and `confirm_read_only=true`; require actual `real-materials-pilot` SUCCESS, equal two-build inventories and semantic SearchVault → B1 → W1 provenance. The connected GitHub tool lacks `workflow_dispatch`; the P0-specific rule permits GitHub Actions UI or an authorized GitHub API integration only, never RDC/Desktop Commander.
+- `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain unverified. Independent security approval, dry-run/fresh-workspace recovery, response readback, monitoring ownership, three canary outcomes, rollback evidence and the first release marker remain outstanding.
