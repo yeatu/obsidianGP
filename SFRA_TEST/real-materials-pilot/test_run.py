@@ -21,6 +21,7 @@ format_query_summary_row = _RUNNER_NAMESPACE["format_query_summary_row"]
 format_w1_offline_summary_row = _RUNNER_NAMESPACE["format_w1_offline_summary_row"]
 count_completed_search_read_pairs = _RUNNER_NAMESPACE["count_completed_search_read_pairs"]
 list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
+validate_expected_pilot_source_paths = _RUNNER_NAMESPACE["validate_expected_pilot_source_paths"]
 resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
 
 
@@ -3796,3 +3797,33 @@ def test_failure_report_exposes_only_fixed_stage_and_neutral_case_code() -> None
 def test_failure_report_rejects_unregistered_diagnostic_stage() -> None:
     with pytest.raises(ValueError, match="unknown pilot diagnostic stage"):
         set_pilot_diagnostic_context("private-source-path")
+
+
+
+def test_expected_pilot_source_paths_must_exist_in_pinned_markdown_inventory() -> None:
+    specs = (
+        {"label": "case-01", "expected_path": "History/actual-document.md"},
+        {"label": "case-02", "expected_path": "History/actual-document.md"},
+        {"label": "case-03", "filter_only": True},
+    )
+    assert validate_expected_pilot_source_paths(
+        specs,
+        {"History/actual-document.md"},
+    ) == 2
+
+    with pytest.raises(
+        PilotFailure,
+        match="expected source path is absent from the pinned Markdown inventory",
+    ):
+        validate_expected_pilot_source_paths(
+            ({"label": "case-04", "expected_path": "History/typo-document.md"},),
+            {"History/actual-document.md"},
+        )
+
+
+def test_expected_pilot_source_path_preflight_rejects_noncanonical_paths() -> None:
+    with pytest.raises(PilotFailure, match="expected source path is not canonical"):
+        validate_expected_pilot_source_paths(
+            ({"label": "case-05", "expected_path": "../outside.md"},),
+            {"outside.md"},
+        )
