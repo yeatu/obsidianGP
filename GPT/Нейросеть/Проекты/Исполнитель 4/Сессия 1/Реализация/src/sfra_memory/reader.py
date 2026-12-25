@@ -2213,20 +2213,25 @@ class MemoryReader:
                 self._load_v2_catalogue_object(head, digest, label="v2 interaction object")
                 if candidate_v2 else self._load_object(head, digest)
             )
-            if candidate_v2:
-                self._validate_interaction_record_schema(head, record)
-                if (
-                    type(record.get("schema_version")) is not int
-                    or record.get("schema_version") != 1
-                ):
-                    raise MemoryReadError("v2 interaction object has an unsupported schema version")
+            if candidate_v2 and (
+                type(record.get("schema_version")) is not int
+                or record.get("schema_version") != 1
+            ):
+                raise MemoryReadError("v2 interaction object has an unsupported schema version")
             if record.get("format") != "sfra.interaction-record.v1":
                 raise MemoryReadError("interaction catalogue points to a different record type")
             interaction_id = record.get("interaction_id")
-            if not isinstance(interaction_id, str) or not _SHA256_RE.fullmatch(interaction_id):
-                raise MemoryReadError("interaction record logical identity is invalid")
-            if logical_record_id(record, "interaction_id") != interaction_id:
-                raise MemoryReadError("interaction record logical identity does not match its content")
+            if (
+                not isinstance(interaction_id, str)
+                or not _SHA256_RE.fullmatch(interaction_id)
+                or logical_record_id(record, "interaction_id") != interaction_id
+            ):
+                raise MemoryReadError("interaction record identity is invalid (logical identity mismatch)")
+            if candidate_v2:
+                # Check the immutable full-record contract after version and
+                # logical identity so callers receive the specific fail-closed
+                # reason before any transcript hydration is attempted.
+                self._validate_interaction_record_schema(head, record)
             if interaction_id in records_by_id:
                 raise MemoryReadError("multiple interaction records share one logical identity")
             item = {
@@ -2561,13 +2566,11 @@ class MemoryReader:
             )
             if candidate_v2 else self._load_object(head, interaction_sha256)
         )
-        if candidate_v2:
-            self._validate_interaction_record_schema(head, record)
-            if (
-                type(record.get("schema_version")) is not int
-                or record.get("schema_version") != 1
-            ):
-                raise MemoryReadError("v2 interaction object has an unsupported schema version")
+        if candidate_v2 and (
+            type(record.get("schema_version")) is not int
+            or record.get("schema_version") != 1
+        ):
+            raise MemoryReadError("v2 interaction object has an unsupported schema version")
         if record.get("format") != "sfra.interaction-record.v1":
             raise MemoryReadError("interaction transcript reference points to another record type")
         interaction_id = record.get("interaction_id")
@@ -2577,6 +2580,8 @@ class MemoryReader:
             or logical_record_id(record, "interaction_id") != interaction_id
         ):
             raise MemoryReadError("interaction transcript record identity is invalid")
+        if candidate_v2:
+            self._validate_interaction_record_schema(head, record)
         return self._load_interaction_entries(head, record)
 
     def restore_session(
