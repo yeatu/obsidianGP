@@ -3817,13 +3817,17 @@ def test_every_substantive_pilot_case_requires_visible_body_evidence() -> None:
 
     by_label = {spec["label"]: spec for spec in specs}
     expected = {
-        "government-reform-1944": ("Дамблдор", "корон"),
+        "government-reform-1944": ("корон", "полномоч"),
         "hogwarts-profile-and-faculties": ("профиль", "факультет"),
         "harry-potter-character-profile": ("импульсив", "неудач"),
         "postwar-portal-network": ("портальн", "священн"),
     }
     for label, terms in expected.items():
         assert tuple(by_label[label]["expected_content_terms"]) == terms
+
+    government_case = by_label["government-reform-1944"]
+    assert government_case["expected_heading"] == "Роль Короны в двойной системе (с 1944 года)"
+    assert "Дамблдор" not in government_case["query"]
 
     for spec in specs:
         if spec.get("filter_only") is True:

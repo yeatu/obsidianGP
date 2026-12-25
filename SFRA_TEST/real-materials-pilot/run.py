@@ -3043,9 +3043,10 @@ def build_pilot_case_specs():
     return (
         {
             "label": "government-reform-1944",
-            "query": "роль короны Дамблдор двойная система полномочия 1944",
+            "query": "роль Короны в двойной системе полномочия королевства магическая реформа 1944",
             "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
-            "expected_content_terms": ["Дамблдор", "корон"],
+            "expected_heading": "Роль Короны в двойной системе (с 1944 года)",
+            "expected_content_terms": ["корон", "полномоч"],
         },
         {
             "label": "hogwarts-profile-and-faculties",
