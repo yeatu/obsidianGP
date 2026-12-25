@@ -8,7 +8,7 @@
 
 # SFRA — оперативная панель проекта
 
-## Current release override — 2026-12-25 (W1 security review, dependency audit and hosted queue-cap probe PASS; exact-main source re-run and live production gates remain open)
+## Current release override — 2026-12-25 (W1 full-corpus source acceptance, security review and dependency audit PASS; production gate OPEN; queue summary pending)
 
 This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow remains the controlling **P0**. V1 remains authoritative; V3 Memory Store/Reader/Auditor remains **P1**; Gateway is outside release scope.
 
