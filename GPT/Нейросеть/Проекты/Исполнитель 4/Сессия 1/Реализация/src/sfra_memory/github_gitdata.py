@@ -2074,7 +2074,7 @@ class GitHubGitDataPort:
                 raise ValueError(str(exc)) from None
 
         network_backed = (
-            isinstance(self, GitHubGitDataPort)
+            issubclass(type(self), GitHubGitDataPort)
             or any(
                 getattr(self, marker, False) is True
                 for marker in ("network_backed", "is_network_backed")

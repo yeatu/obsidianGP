@@ -4160,3 +4160,36 @@ def test_gitdata_constructor_normalizes_builtin_integer_timeout():
 
     assert type(port.timeout) is float
     assert port.timeout == 1.0
+
+
+def test_gitdata_tree_diff_budget_preflight_does_not_read_adapter_instance_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class HostileGitHubPort(GitHubGitDataPort):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+    port = HostileGitHubPort(
+        "yeatu/obsidianGP",
+        "synthetic-placeholder-token",
+    )
+    requests: list[str] = []
+
+    def forbidden_request(method: str, route: str, **kwargs):
+        requests.append(route)
+        raise AssertionError("tree-diff budget preflight must precede GitHub requests")
+
+    monkeypatch.setattr(port, "_request", forbidden_request)
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed tree diff requires the exact linked Tree/API GET budget pair",
+    ):
+        port.compare_commit_tree_paths(
+            "a" * 40,
+            "b" * 40,
+            INDEX_NODE_PATH_PREFIX,
+        )
+
+    assert requests == []
