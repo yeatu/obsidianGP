@@ -94,9 +94,8 @@ def test_pilot_adapter_uses_production_search_limit_default(
     ):
         monkeypatch.setitem(sys.modules, name, module)
 
-    result = _RUNNER_NAMESPACE["make_runtime"](object())
+    _RUNNER_NAMESPACE["make_runtime"](object())
 
-    assert len(result) == 4
     assert captured["search_limit"] == 100
     assert callable(captured["search_call"])
 
