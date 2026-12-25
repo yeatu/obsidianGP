@@ -1841,7 +1841,9 @@ def test_streaming_event_audit_rejects_duplicate_keys_in_initial_taxonomy_snapsh
         audit_event_ledger_stream(port, port.head, page_size=1)
 
 
-def test_streaming_event_audit_rejects_duplicate_keys_in_historical_taxonomy_snapshot() -> None:
+def test_streaming_event_audit_rejects_duplicate_keys_in_historical_taxonomy_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     port, _root = make_empty_atomic_ledger_port()
     initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
     created_at = "2026-12-10T10:00:00Z"
@@ -1860,14 +1862,23 @@ def test_streaming_event_audit_rejects_duplicate_keys_in_historical_taxonomy_sna
     raw = canonical_json_bytes(proposed)
     assert b'"version":2' in raw
     raw = raw.replace(b'"version":2', b'"version":3,"version":2', 1)
-    append_candidate_taxonomy_event(
-        port,
-        proposed,
-        event_id="taxonomy-proposal-duplicate-key",
-        event_type="facet_taxonomy_proposed",
-        created_at=created_at,
-        snapshot_raw=raw,
-    )
+    # Reproduce an immutable historical payload created before the strict
+    # canonical-JSON writer boundary existed. Current writer validation must
+    # remain strict; only this fixture's historical commit bypasses it.
+    with monkeypatch.context() as legacy_writer:
+        legacy_writer.setattr(
+            event_ledger_module,
+            "_strict_json_object",
+            lambda raw_bytes, _label: json.loads(raw_bytes.decode("utf-8")),
+        )
+        append_candidate_taxonomy_event(
+            port,
+            proposed,
+            event_id="taxonomy-proposal-duplicate-key",
+            event_type="facet_taxonomy_proposed",
+            created_at=created_at,
+            snapshot_raw=raw,
+        )
 
     with pytest.raises(
         EventLedgerStreamAuditError,
