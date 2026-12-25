@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 from dataclasses import dataclass
@@ -46,8 +47,10 @@ from .audit_resume_cursor import (
 )
 from .facet_engine import (
     FacetValidationError,
+    assignment_validity_intervals_overlap,
     validate_assignment_review_transition,
     validate_facet_assignment,
+    validate_facet_taxonomy_continuity,
     validate_taxonomy,
 )
 from .entity_registry_stream import (
@@ -70,6 +73,7 @@ from .facet_assignment_lineage import (
     facet_assignment_sequence_key,
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
+    _MAX_CARDINALITY_ASSIGNMENT_SCAN,
 )
 from .github_gitdata import MEMORY_ROOT
 from .payload_chunk_manifest import (
@@ -165,6 +169,59 @@ class DuplicateEventDigest(EventLedgerIndexError):
     """An immutable event digest is already assigned to another sequence."""
 
 
+_MAX_EVENT_LEDGER_JSON_DEPTH = 64
+_MAX_EVENT_LEDGER_INTEGER_TOKEN_DIGITS = 4_300
+
+
+def _preflight_event_ledger_json_depth(text: str) -> None:
+    """Reject excessive nesting before the recursive stdlib decoder runs."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{" or character == "[":
+            depth += 1
+            if depth > _MAX_EVENT_LEDGER_JSON_DEPTH:
+                raise ValueError("event-ledger JSON exceeds the nesting limit")
+        elif character == "}" or character == "]":
+            if depth:
+                depth -= 1
+
+
+def _parse_event_ledger_integer(token: str) -> int:
+    """Parse a bounded integer independently of CPython's process-wide digit limit."""
+    negative = token.startswith("-")
+    digits = token[1:] if negative else token
+    if len(digits) > _MAX_EVENT_LEDGER_INTEGER_TOKEN_DIGITS:
+        raise ValueError("event-ledger JSON integer token exceeds the digit limit")
+    value = 0
+    for offset in range(0, len(digits), 9):
+        chunk = digits[offset:offset + 9]
+        value = value * (10 ** len(chunk)) + int(chunk)
+    return -value if negative else value
+
+
+def _parse_event_ledger_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("event-ledger JSON float is not finite")
+    return value
+
+
+def _reject_event_ledger_json_constant(token: str) -> None:
+    raise ValueError(f"{token} is not a JSON number")
+
+
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -174,11 +231,36 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             result[key] = value
         return result
 
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise EventLedgerIndexError(
+            f"{label} is not exact, non-empty, bounded built-in bytes"
+        )
+
     try:
-        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON") from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+        text = raw.decode("utf-8", errors="strict")
+        _preflight_event_ledger_json_depth(text)
+        value = json.loads(
+            text,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_int=_parse_event_ledger_integer,
+            parse_float=_parse_event_ledger_float,
+            parse_constant=_reject_event_ledger_json_constant,
+        )
+        if type(value) is not dict:
+            raise ValueError("root JSON value must be an object")
+        canonical = canonical_json_bytes(value)
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        raise EventLedgerIndexError(
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
+        ) from None
+    if canonical != raw:
         raise EventLedgerIndexError(f"{label} is not a canonical JSON object")
     return value
 
@@ -188,7 +270,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
 
 def _validated_event_record(raw: bytes) -> dict[str, Any]:
     """Validate the strict canonical v1 event envelope shared by planner and auditor."""
-    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
         raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
     event = _strict_json_object(raw, "event record")
     required_fields = {
@@ -251,6 +333,47 @@ def _validated_event_record(raw: bytes) -> dict[str, Any]:
     ):
         raise EventLedgerIndexError("event previous-event digest is invalid")
     return event
+
+
+def _validate_facet_assignment_registry_target(
+    target: Any,
+    entity_registry: EntityRegistryStreamAudit,
+) -> None:
+    """Require typed Entity/Relation references to resolve to earlier exact Registry revisions."""
+    if type(target) is not dict:
+        raise EventLedgerStreamAuditError("facet assignment target is malformed")
+    target_type = target.get("target_type")
+    target_id = target.get("target_id")
+    if type(target_type) is not str or not target_type:
+        raise EventLedgerStreamAuditError("facet assignment target type is malformed")
+    if type(target_id) is not str or not target_id:
+        raise EventLedgerStreamAuditError("facet assignment target identity is malformed")
+
+    if target_type == "entity":
+        if not entity_registry.contains_entity(target_id):
+            raise EventLedgerStreamAuditError(
+                "facet assignment entity target is missing from prior Entity Registry events"
+            )
+    elif target_type == "relation":
+        if not entity_registry.contains_relation(target_id):
+            raise EventLedgerStreamAuditError(
+                "facet assignment relation target is missing from prior Entity Registry events"
+            )
+    else:
+        return
+
+    # Legacy V3-compatible history may omit/null the optional content hash.
+    # Whenever supplied, it must resolve to the exact earlier immutable
+    # Knowledge object digest recorded at the same EventLedger position.
+    target_content_hash = target.get("content_hash")
+    if target_content_hash is not None and not entity_registry.contains_target_revision(
+        target_type,
+        target_id,
+        target_content_hash,
+    ):
+        raise EventLedgerStreamAuditError(
+            f"facet assignment {target_type} target content hash does not match a prior Entity Registry revision"
+        )
 
 
 def event_id_key(event_id: str) -> str:
@@ -403,7 +526,7 @@ class EventLedgerIndexPair:
         """Open all four roots at one immutable commit without scanning the trees."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
-        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
         required = {
@@ -1028,7 +1151,7 @@ def prepare_event_ledger_commit(
     id_key = event_id_key(event_id)
     event_sha = content_digest(event_bytes)
     payload_sha = event["payload_sha256"]
-    if not isinstance(payload_object_bytes, bytes) or not payload_object_bytes:
+    if type(payload_object_bytes) is not bytes or not payload_object_bytes:
         raise EventLedgerIndexError("event payload object must be non-empty canonical JSON")
     payload_record = _strict_json_object(payload_object_bytes, "event payload object")
     if content_digest(payload_object_bytes) != payload_sha:
@@ -1086,7 +1209,7 @@ def prepare_event_ledger_commit(
     for extra_path, extra_bytes in extras.items():
         if not isinstance(extra_path, str) or not _EVENT_CHUNK_PATH_RE.fullmatch(extra_path):
             raise EventLedgerIndexError("additional event blobs are restricted to content-addressed memory chunks")
-        if not isinstance(extra_bytes, bytes) or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
+        if type(extra_bytes) is not bytes or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("additional event chunks must be non-empty bounded byte strings")
         expected = content_digest(extra_bytes).split(":", 1)[1]
         if not extra_path.endswith("/" + expected + ".bin"):
@@ -1188,7 +1311,7 @@ def prepare_event_ledger_commit(
             ) from exc
 
     for update_path, update_bytes in updates.items():
-        if not isinstance(update_path, str) or not isinstance(update_bytes, bytes) or not update_bytes:
+        if not isinstance(update_path, str) or type(update_bytes) is not bytes or not update_bytes:
             raise EventLedgerIndexError("event-ledger commit plan contains an invalid path or blob")
         if len(update_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger commit plan contains an oversized blob")
@@ -1357,7 +1480,7 @@ class _CanonicalJsonObjectArrayStream:
         )
 
     def feed(self, chunk: bytes) -> None:
-        if self._finished or not isinstance(chunk, bytes):
+        if self._finished or type(chunk) is not bytes:
             raise self._invalid()
         try:
             self._consume(chunk)
@@ -1567,7 +1690,7 @@ def _verify_event_payload_chunks(
             )
         chunk = read_file(commit_sha, location.path)
         if (
-            not isinstance(chunk, bytes)
+            type(chunk) is not bytes
             or len(chunk) != part.byte_size
             or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
         ):
@@ -2062,6 +2185,7 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
+    candidate_v3 = payload_root_contract.schema_version == 3
     if (
         payload_root_contract.schema_version == 3
         and not callable(budgeted_exact_read)
@@ -2356,6 +2480,10 @@ def audit_event_ledger_stream(
                 request_budget=api_request_budget,
                 network_backed=network_backed,
             )
+            if lineage.assignment_id_count > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
+                raise FacetAssignmentLineageError(
+                    "facet-assignment history exceeds the bounded audit replay limit"
+                )
             if (
                 lineage.assignment_event_count != lineage_head["assignment_event_count"]
                 or lineage.assignment_event_count > event_count
@@ -2598,6 +2726,8 @@ def audit_event_ledger_stream(
     facet_assignment_reviews_verified = 0
     facet_assignment_id_entries_verified = 0
     facet_assignment_cardinality_groups_verified = 0
+    # Compact replay state is bounded by the lineage assignment-ID limit.
+    cardinality_active_assignments_by_group: dict[str, dict[str, dict[str, Any]]] = {}
     last_facet_assignment_sequence: int | None = None
     facet_assignment_schema_validator: Any | None = None
     taxonomy_schema_validator: Any | None = None
@@ -2724,25 +2854,23 @@ def audit_event_ledger_stream(
         if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
         try:
-            schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+            schema = _strict_json_object(schema_bytes, "facet taxonomy schema")
             Draft202012Validator.check_schema(schema)
             taxonomy_schema_validator = Draft202012Validator(
                 schema,
                 format_checker=FormatChecker(),
             )
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+        except (EventLedgerIndexError, UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
             raise EventLedgerStreamAuditError("facet taxonomy schema is invalid") from None
 
         initial_bytes = read_exact_file(commit_sha, TAXONOMY_INITIAL_PATH)
         if initial_bytes is None or len(initial_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("initial facet taxonomy snapshot is missing or oversized")
         try:
-            initial = json.loads(initial_bytes.decode("utf-8", errors="strict"))
-            if not isinstance(initial, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            initial = _strict_json_object(initial_bytes, "initial facet taxonomy snapshot")
             taxonomy_schema_validator.validate(initial)
             validate_taxonomy(initial)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
+        except (EventLedgerIndexError, UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
             raise EventLedgerStreamAuditError(
                 "initial facet taxonomy snapshot failed schema or hierarchy validation"
             ) from None
@@ -2788,13 +2916,11 @@ def audit_event_ledger_stream(
                 "taxonomy event payload snapshot is missing, oversized or corrupt"
             )
         try:
-            snapshot = json.loads(raw.decode("utf-8", errors="strict"))
-            if not isinstance(snapshot, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            snapshot = _strict_json_object(raw, "taxonomy event snapshot")
             assert taxonomy_schema_validator is not None
             taxonomy_schema_validator.validate(snapshot)
             validate_taxonomy(snapshot)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError):
+        except (EventLedgerIndexError, UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError):
             raise EventLedgerStreamAuditError(
                 "taxonomy event snapshot failed schema or hierarchy validation"
             ) from None
@@ -2816,6 +2942,117 @@ def audit_event_ledger_stream(
                 "taxonomy snapshot history exceeds its bounded audit limit"
             )
         return snapshot, raw
+
+    def bootstrap_active_taxonomy_for_first_assignment(
+        assignment: Mapping[str, Any],
+    ) -> None:
+        """Adopt a reviewed direct V1->V2 snapshot only for empty-history bootstrap."""
+        nonlocal timeline_taxonomy, timeline_taxonomy_digest, timeline_taxonomy_path
+        nonlocal taxonomy_snapshots_verified
+
+        if timeline_taxonomy is None or timeline_taxonomy_digest is None:
+            raise EventLedgerStreamAuditError(
+                "initial taxonomy timeline is unavailable for candidate bootstrap"
+            )
+        if (
+            taxonomy_snapshots_verified != 1
+            or taxonomy_snapshot_paths != {TAXONOMY_INITIAL_PATH}
+            or facet_assignment_events_verified != 0
+            or catalogue is None
+        ):
+            raise FacetValidationError(
+                "assignment taxonomy differs from the event-time taxonomy without a preceding transition"
+            )
+
+        current_ref = catalogue.get("taxonomy")
+        if (
+            not isinstance(current_ref, Mapping)
+            or set(current_ref) != {"taxonomy_id", "version", "path", "sha256", "status"}
+            or type(current_ref.get("taxonomy_id")) is not str
+            or current_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+            or type(current_ref.get("version")) is not int
+            or current_ref.get("version") != 2
+            or type(current_ref.get("path")) is not str
+            or type(current_ref.get("sha256")) is not str
+            or not SHA256_REF_RE.fullmatch(current_ref.get("sha256", ""))
+            or current_ref.get("status") != "active"
+            or assignment.get("taxonomy") != {
+                "taxonomy_id": current_ref.get("taxonomy_id"),
+                "version": current_ref.get("version"),
+                "taxonomy_sha256": current_ref.get("sha256"),
+            }
+        ):
+            raise FacetValidationError(
+                "assignment taxonomy does not match the permitted active V2 bootstrap pointer"
+            )
+
+        snapshot, snapshot_bytes = read_taxonomy_snapshot(
+            current_ref.get("path"),
+            current_ref.get("sha256"),
+            current_ref.get("taxonomy_id"),
+            current_ref.get("version"),
+            "active",
+        )
+        parent = snapshot.get("parent_taxonomy")
+        review = snapshot.get("review")
+        if (
+            not isinstance(parent, Mapping)
+            or set(parent) != {"taxonomy_id", "version", "sha256"}
+            or parent.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+            or type(parent.get("version")) is not int
+            or parent.get("version") != 1
+            or parent.get("sha256") != timeline_taxonomy_digest
+            or not isinstance(review, Mapping)
+            or set(review) != {"reviewer", "reviewed_at", "outcome"}
+            or not isinstance(review.get("reviewer"), str)
+            or not review.get("reviewer").strip()
+            or not isinstance(review.get("reviewed_at"), str)
+            or not review.get("reviewed_at")
+            or review.get("outcome") != "approved"
+        ):
+            raise FacetValidationError(
+                "active V2 bootstrap taxonomy lacks its exact parent or approved review metadata"
+            )
+
+        previous_facets = timeline_taxonomy.get("facets")
+        if not isinstance(previous_facets, list):
+            raise FacetValidationError("initial taxonomy facets are malformed")
+        current_digest = content_digest(snapshot_bytes)
+        for previous_facet in previous_facets:
+            if not isinstance(previous_facet, Mapping):
+                raise FacetValidationError("initial taxonomy contains a malformed facet")
+            facet_id = previous_facet.get("facet_id")
+            assignment_value: Any = None
+            if previous_facet.get("value_type") == "controlled":
+                values = previous_facet.get("values")
+                if not isinstance(values, list) or not values:
+                    raise FacetValidationError(
+                        "controlled bootstrap facet has no preserved values"
+                    )
+                first_value = values[0]
+                if (
+                    not isinstance(first_value, Mapping)
+                    or not isinstance(first_value.get("value_id"), str)
+                    or not first_value.get("value_id")
+                ):
+                    raise FacetValidationError(
+                        "controlled bootstrap facet has an invalid first value"
+                    )
+                assignment_value = first_value.get("value_id")
+            validate_facet_taxonomy_continuity(
+                timeline_taxonomy,
+                snapshot,
+                previous_sha256=timeline_taxonomy_digest,
+                current_sha256=current_digest,
+                facet_id=facet_id,
+                assignment_value=assignment_value,
+            )
+
+        timeline_taxonomy = snapshot
+        timeline_taxonomy_digest = current_digest
+        timeline_taxonomy_path = current_ref.get("path")
+        taxonomy_snapshot_paths.add(timeline_taxonomy_path)
+        taxonomy_snapshots_verified += 1
 
     while next_cursor is not None:
         try:
@@ -3038,7 +3275,10 @@ def audit_event_ledger_stream(
 
                 if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
                     try:
-                        entity_registry_audit.add_knowledge_record(payload_record)
+                        entity_registry_audit.add_knowledge_record(
+                            payload_record,
+                            object_sha256=payload_sha,
+                        )
                     except EntityRegistryStreamAuditError as exc:
                         raise EventLedgerStreamAuditError(
                             f"Entity Registry record failed identity/bounds validation: {exc}"
@@ -3095,10 +3335,22 @@ def audit_event_ledger_stream(
                                 format_checker=FormatChecker(),
                             )
                         facet_assignment_schema_validator.validate(payload_record)
+                        assignment_taxonomy_ref = payload_record.get("taxonomy")
+                        if (
+                            not isinstance(assignment_taxonomy_ref, Mapping)
+                            or assignment_taxonomy_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+                            or assignment_taxonomy_ref.get("version") != timeline_taxonomy.get("version")
+                            or assignment_taxonomy_ref.get("taxonomy_sha256") != timeline_taxonomy_digest
+                        ):
+                            bootstrap_active_taxonomy_for_first_assignment(payload_record)
                         validate_facet_assignment(
                             payload_record,
                             timeline_taxonomy,
                             existing_assignments=(),
+                        )
+                        _validate_facet_assignment_registry_target(
+                            payload_record.get("target"),
+                            entity_registry_audit,
                         )
                     except EventLedgerStreamAuditError:
                         raise
@@ -3160,34 +3412,42 @@ def audit_event_ledger_stream(
                             "facet-assignment event references a facet absent from its event-time taxonomy"
                         )
                     cardinality_one = facet.get("cardinality") == "one"
-                    try:
-                        group_key = cardinality_group_key_for_assignment(
-                            payload_record,
-                            cardinality_one=cardinality_one,
-                        )
-                        if group_key is not None:
-                            representative = lineage.get_cardinality_representative(group_key)
-                            if representative is None or representative.sequence > sequence:
-                                raise FacetAssignmentLineageError(
-                                    "cardinality-one assignment has no prior indexed representative"
+                    group_key = cardinality_group_key_for_assignment(
+                        payload_record,
+                        cardinality_one=cardinality_one,
+                    )
+                    if group_key is not None:
+                        representative = lineage.get_cardinality_representative(group_key)
+                        if representative is None:
+                            raise EventLedgerStreamAuditError(
+                                "cardinality-one assignment has no indexed representative"
+                            )
+                        if not candidate_v3:
+                            # V2 preserves its original first-representative value
+                            # equality contract. V3 uses event-order state and
+                            # half-open temporal intervals below.
+                            if representative.sequence > sequence:
+                                raise EventLedgerStreamAuditError(
+                                    "V2 cardinality representative is not prior to its assignment event"
                                 )
-                            if representative.sequence == sequence:
-                                if representative.assignment_sha256 != payload_sha:
-                                    raise FacetAssignmentLineageError(
-                                        "first cardinality representative does not match its event"
+                            if representative.sequence != sequence:
+                                try:
+                                    validate_cardinality_one_assignment(
+                                        lineage,
+                                        payload_record,
+                                        cardinality_one=True,
+                                        load_assignment=lambda digest: read_assignment_object(digest),
                                     )
-                                facet_assignment_cardinality_groups_verified += 1
-                            else:
-                                validate_cardinality_one_assignment(
-                                    lineage,
-                                    payload_record,
-                                    cardinality_one=True,
-                                    load_assignment=lambda digest: read_assignment_object(digest),
+                                except FacetAssignmentLineageError as exc:
+                                    raise EventLedgerStreamAuditError(
+                                        f"facet-assignment event {sequence} V2 cardinality lineage failed: {exc}"
+                                    ) from exc
+                        if representative.sequence == sequence:
+                            if representative.assignment_sha256 != payload_sha:
+                                raise EventLedgerStreamAuditError(
+                                    "cardinality representative does not match its indexed event"
                                 )
-                    except FacetAssignmentLineageError as exc:
-                        raise EventLedgerStreamAuditError(
-                            f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
-                        ) from exc
+                            facet_assignment_cardinality_groups_verified += 1
 
                     assignment_state = payload_record.get("state")
                     if assignment_state in {"confirmed", "rejected", "disputed"}:
@@ -3226,6 +3486,45 @@ def audit_event_ledger_stream(
                                 "reviewed assignment is not the exact unique successor indexed for its predecessor"
                             )
                         facet_assignment_reviews_verified += 1
+
+                        predecessor_group_key = cardinality_group_key_for_assignment(
+                            predecessor,
+                            cardinality_one=cardinality_one,
+                        )
+                        if candidate_v3 and predecessor_group_key is not None:
+                            active_group = cardinality_active_assignments_by_group.get(
+                                predecessor_group_key
+                            )
+                            if active_group is None or predecessor_id not in active_group:
+                                raise EventLedgerStreamAuditError(
+                                    "facet review predecessor is missing from active cardinality replay"
+                                )
+                            del active_group[predecessor_id]
+
+                    if candidate_v3 and group_key is not None:
+                        active_group = cardinality_active_assignments_by_group.setdefault(
+                            group_key,
+                            {},
+                        )
+                        value_digest = content_digest(
+                            canonical_json_bytes(payload_record.get("value"))
+                        )
+                        for previous in active_group.values():
+                            if (
+                                previous["value_sha256"] != value_digest
+                                and assignment_validity_intervals_overlap(
+                                    previous,
+                                    payload_record,
+                                )
+                            ):
+                                raise EventLedgerStreamAuditError(
+                                    "single-cardinality facet has overlapping active values"
+                                )
+                        active_group[assignment_id] = {
+                            "value_sha256": value_digest,
+                            "valid_from": payload_record.get("valid_from"),
+                            "valid_until": payload_record.get("valid_until"),
+                        }
 
                     facet_assignment_events_verified += 1
                     last_facet_assignment_sequence = sequence
@@ -3366,10 +3665,13 @@ def audit_event_ledger_stream(
                 maximum_assignment_sequence = max(maximum_assignment_sequence, reference.sequence)
                 if sequence_entries % page_size == 0:
                     clear_lineage_caches()
+            expected_last_assignment_sequence = (
+                maximum_assignment_sequence if sequence_entries else None
+            )
             if (
                 sequence_entries != lineage.assignment_event_count
                 or sequence_entries != facet_assignment_events_verified
-                or maximum_assignment_sequence != lineage.last_assignment_event_sequence
+                or expected_last_assignment_sequence != lineage.last_assignment_event_sequence
             ):
                 raise EventLedgerStreamAuditError(
                     "assignment sequence root count or numeric tail does not reconcile with the event stream"
@@ -3804,7 +4106,7 @@ def audit_event_ledger_stream(
                             "facet-assignment reference blob entry could not be read"
                         ) from exc
                     if (
-                        not isinstance(raw_reference, bytes)
+                        type(raw_reference) is not bytes
                         or not raw_reference
                         or len(raw_reference) > MAX_BLOB_BYTES
                         or (
@@ -4407,7 +4709,7 @@ def audit_event_ledger_stream(
                         )
                     )
                     if (
-                        not isinstance(chunk, bytes)
+                        type(chunk) is not bytes
                         or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
                         or (
                             use_blob_entries

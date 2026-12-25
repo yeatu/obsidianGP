@@ -31,6 +31,7 @@ from sfra_memory.github_gitdata import (
     BranchConflict,
     GitDataError,
     GitHubGitDataPort,
+    GitHubGetRequestBudget,
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
@@ -256,6 +257,24 @@ def test_gitdata_adapter_rejects_branch_and_path_escape(monkeypatch):
             expected_head=fake.branch_head,
             message="invalid path",
         )
+
+
+def test_gitdata_branch_head_consumes_shared_get_budget(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1, purpose="candidate V3 append")
+
+    assert port.branch_head(request_budget=budget) == fake.branch_head
+    assert budget.used == 1
+
+    # An exhausted invocation budget must stop before another HTTP request.
+    with pytest.raises(GitDataError, match="exceeded its 1-request"):
+        port.branch_head(request_budget=budget)
+
+    assert budget.used == 1
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == "GET"
+    assert fake.calls[0][1].endswith("/git/ref/heads/sfra-memory")
 
 
 def test_gitdata_adapter_turns_non_fast_forward_into_branch_conflict(monkeypatch):

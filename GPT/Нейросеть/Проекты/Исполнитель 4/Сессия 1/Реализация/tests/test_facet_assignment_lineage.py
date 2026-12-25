@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -12,10 +13,12 @@ from sfra_memory.facet_assignment_lineage import (
     FacetAssignmentLineageConflict,
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
+    _strict_json_object,
     FacetAssignmentLineageReference,
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
     facet_assignment_cardinality_group_key,
+    facet_assignment_id_key,
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_reference_path,
     facet_assignment_lineage_root_path,
@@ -78,6 +81,34 @@ def assignment(
     }
 
 
+def append_assignment_event(
+    index: FacetAssignmentLineageIndex,
+    record: dict,
+    records: dict[str, dict],
+    sequence: int,
+) -> None:
+    """Append one deterministic synthetic event and retain its assignment object."""
+    raw = canonical_json_bytes(record)
+    digest = content_digest(raw)
+    predecessor = (
+        record.get("supersedes")
+        if record.get("state") in {"confirmed", "rejected", "disputed"}
+        else None
+    )
+    index.append_assignment_event(
+        sequence=sequence,
+        event_sha256=sha(f"synthetic-lineage-event-{sequence}".encode("ascii")),
+        assignment_sha256=digest,
+        assignment_id=record["assignment_id"],
+        predecessor_assignment_id=predecessor,
+        cardinality_group_key=cardinality_group_key_for_assignment(
+            record,
+            cardinality_one=True,
+        ),
+    )
+    records[digest] = record
+
+
 def test_domain_separated_keys_and_target_facet_grouping() -> None:
     assert facet_assignment_sequence_key(17) == facet_assignment_sequence_key(17)
     assert facet_assignment_sequence_key(17) != facet_assignment_sequence_key(18)
@@ -91,6 +122,60 @@ def test_domain_separated_keys_and_target_facet_grouping() -> None:
         facet_assignment_sequence_key(True)
     with pytest.raises(FacetAssignmentLineageError):
         facet_assignment_cardinality_group_key("", "one", "role")
+
+
+def test_lineage_strict_json_parser_enforces_stable_integer_and_depth_bounds() -> None:
+    previous_digit_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+        accepted_positive = b'{"value":' + b"9" * 4300 + b"}"
+        accepted_negative = b'{"value":-' + b"9" * 4300 + b"}"
+        assert _strict_json_object(accepted_positive, "synthetic lineage")["value"] > 0
+        assert _strict_json_object(accepted_negative, "synthetic lineage")["value"] < 0
+
+        for token in (
+            b"9" * 4301,
+            b"-" + b"9" * 4301,
+            b"9" * 5000,
+        ):
+            with pytest.raises(
+                FacetAssignmentLineageError,
+                match="exceeds parser bounds",
+            ):
+                _strict_json_object(b'{"value":' + token + b"}", "synthetic lineage")
+    finally:
+        sys.set_int_max_str_digits(previous_digit_limit)
+
+    depth_64 = b'{"value":' + b"[" * 63 + b"0" + b"]" * 63 + b"}"
+    depth_65 = b'{"value":' + b"[" * 64 + b"0" + b"]" * 64 + b"}"
+    assert isinstance(_strict_json_object(depth_64, "synthetic lineage"), dict)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="exceeds parser bounds",
+    ):
+        _strict_json_object(depth_65, "synthetic lineage")
+
+    string_with_delimiters = canonical_json_bytes({
+        "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
+    })
+    assert _strict_json_object(string_with_delimiters, "synthetic lineage") == {
+        "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+        pytest.param(b'{"value":1,"value":2}', id="duplicate-key"),
+    ],
+)
+def test_lineage_strict_json_parser_rejects_non_json_values(raw: bytes) -> None:
+    with pytest.raises(FacetAssignmentLineageError):
+        _strict_json_object(raw, "synthetic lineage")
 
 
 def test_reference_descriptor_is_canonical_and_strict() -> None:
@@ -541,7 +626,7 @@ def test_network_backed_reference_read_rejects_unbudgeted_fallback(marker: str) 
     root_bytes, _root_sha = persist(index, port)
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="network-backed facet-assignment lineage requires an invocation",
+        match="network-backed facet-assignment lineage requires an invocation Tree GET budget",
     ):
         # Do not opt in manually: the reader must recognize network-backed
         # adapters and fail before opening any of the four B+ roots.
@@ -579,3 +664,424 @@ def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatc
         )
 
     assert requests == []
+
+
+def test_candidate_v3_cardinality_history_scan_fails_closed_above_limit() -> None:
+    class OverLimitIndex:
+        assignment_id_count = 5_001
+
+        def get_cardinality_representative(self, _group_key):
+            return object()
+
+        def iter_assignment_id_items(self):
+            raise AssertionError("an over-limit history must fail before iteration")
+
+    with pytest.raises(FacetAssignmentLineageError, match="configured scan limit"):
+        validate_cardinality_one_assignment(
+            OverLimitIndex(),  # type: ignore[arg-type]
+            assignment(assignment_id=sha(b"new-cardinality-assignment")),
+            cardinality_one=True,
+            load_assignment=lambda _digest: pytest.fail("no payload should be loaded"),
+            candidate_v3=True,
+        )
+
+
+def test_candidate_v3_cardinality_scan_rejects_missing_group_representative() -> None:
+    existing = assignment(assignment_id=sha(b"existing-cardinality-assignment"))
+
+    class InconsistentIndex:
+        assignment_id_count = 1
+
+        def get_cardinality_representative(self, _group_key):
+            return None
+
+        def iter_assignment_id_items(self):
+            yield (facet_assignment_id_key(existing["assignment_id"]), "reference-digest")
+
+        def read_reference(self, _reference_digest):
+            return type("Reference", (), {
+                "assignment_sha256": sha(b"existing-cardinality-object"),
+            })()
+
+        def get_reviewed_successor_reference(self, _assignment_id):
+            return None
+
+    with pytest.raises(FacetAssignmentLineageError, match="missing its representative"):
+        validate_cardinality_one_assignment(
+            InconsistentIndex(),  # type: ignore[arg-type]
+            assignment(assignment_id=sha(b"new-cardinality-assignment")),
+            cardinality_one=True,
+            load_assignment=lambda _digest: existing,
+            candidate_v3=True,
+        )
+
+
+def test_lineage_strict_json_rejects_hostile_bytes_before_any_subclass_hook() -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    callbacks: list[str] = []
+
+    class HostileBytes(bytes):
+        def __bool__(self):
+            callbacks.append("__bool__")
+            raise AssertionError("bytes truthiness hook must not run")
+
+        def __len__(self):
+            callbacks.append("__len__")
+            raise AssertionError("bytes length hook must not run")
+
+        def decode(self, *args, **kwargs):
+            callbacks.append("decode")
+            raise AssertionError("bytes decode hook must not run")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not exact, non-empty, bounded built-in bytes",
+    ):
+        lineage_module._strict_json_object(
+            HostileBytes(b'{"value":1}'),
+            "synthetic lineage object",
+        )
+
+    assert callbacks == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1_500 + b"0" + b"]" * 1_500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5_000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_lineage_strict_json_normalizes_parser_bounds_and_non_finite_numbers(
+    raw: bytes,
+) -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        lineage_module._strict_json_object(raw, "synthetic lineage object")
+
+
+def test_lineage_strict_json_normalizes_canonical_serializer_recursion(
+    monkeypatch,
+) -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic lineage canonical serialization overflow")
+
+    monkeypatch.setattr(lineage_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="cannot be represented as bounded canonical JSON",
+    ):
+        lineage_module._strict_json_object(
+            b'{"value":1}',
+            "synthetic lineage object",
+        )
+
+
+def test_lineage_strict_json_rejects_empty_and_oversized_raw_bytes_before_decode(
+    monkeypatch,
+) -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not exact, non-empty, bounded built-in bytes",
+    ):
+        lineage_module._strict_json_object(b"", "empty lineage object")
+
+    monkeypatch.setattr(lineage_module, "MAX_BLOB_BYTES", 4)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not exact, non-empty, bounded built-in bytes",
+    ):
+        lineage_module._strict_json_object(b'{"value":1}', "oversized lineage object")
+
+
+def test_lineage_root_rejects_malformed_network_markers_before_root_node_reads() -> None:
+    root_port = MemoryPort()
+    root_bytes, _root_sha = persist(make_index(), root_port)
+
+    class MalformedMarkerPort(MemoryPort):
+        network_backed = False
+        is_network_backed = 1
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.read_attempts: list[str] = []
+            self.budget_reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budget_reader_lookups += 1
+            return None
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_attempts.append(path)
+            return self.files.get(path)
+
+    port = MalformedMarkerPort()
+    port.files = dict(root_port.files)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="network-backed lineage reader marker is invalid",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+        )
+
+    assert port.budget_reader_lookups == 1
+    assert port.read_attempts == []
+
+
+def test_lineage_persisted_reference_rejects_hostile_bytes_before_length_or_hash() -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    callbacks: list[str] = []
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            callbacks.append("__len__")
+            raise AssertionError("persisted reference length hook must not run")
+
+        def __bool__(self):
+            callbacks.append("__bool__")
+            raise AssertionError("persisted reference truthiness hook must not run")
+
+    port = MemoryPort()
+    draft = make_index()
+    assignment_id = sha(b"hostile-reference-assignment-id")
+    assignment_sha = sha(b"hostile-reference-assignment-object")
+    event_sha = sha(b"hostile-reference-event")
+    assert draft.append_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(draft, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    reference_digest = reopened.assignment_ids.get(
+        lineage_module.facet_assignment_id_key(assignment_id)
+    )
+    assert reference_digest is not None
+    reference_path = lineage_module.facet_assignment_lineage_reference_path(
+        reference_digest
+    )
+    original = port.files[reference_path]
+    port.files[reference_path] = HostileBytes(original)
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="lineage reference object is missing or corrupt",
+    ):
+        reopened.get_assignment_reference(assignment_id)
+
+    assert callbacks == []
+
+
+def test_candidate_v3_cardinality_scan_rejects_mismatched_assignment_id_key() -> None:
+    existing = assignment(assignment_id=sha(b"actual-cardinality-assignment"))
+
+    class InconsistentIndex:
+        assignment_id_count = 1
+
+        def get_cardinality_representative(self, _group_key):
+            return None
+
+        def iter_assignment_id_items(self):
+            yield (
+                facet_assignment_id_key(sha(b"different-indexed-assignment")),
+                "reference-digest",
+            )
+
+        def read_reference(self, _reference_digest):
+            return type("Reference", (), {
+                "assignment_sha256": sha(b"actual-cardinality-object"),
+            })()
+
+        def get_reviewed_successor_reference(self, _assignment_id):
+            return None
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="assignment-ID index key does not match",
+    ):
+        validate_cardinality_one_assignment(
+            InconsistentIndex(),  # type: ignore[arg-type]
+            assignment(assignment_id=sha(b"new-cardinality-assignment")),
+            cardinality_one=True,
+            load_assignment=lambda _digest: existing,
+            candidate_v3=True,
+        )
+
+
+def test_rejected_cardinality_one_review_releases_group_when_no_other_proposal_remains():
+    index = make_index()
+    records = {}
+    proposal = assignment(
+        assignment_id=sha(b"rejected-proposal-id"),
+        value="author",
+    )
+    append_assignment_event(index, proposal, records, 1)
+
+    rejected = assignment(
+        assignment_id=sha(b"rejected-review-id"),
+        state="rejected",
+        value="author",
+    )
+    rejected["supersedes"] = proposal["assignment_id"]
+    append_assignment_event(index, rejected, records, 2)
+
+    replacement = assignment(
+        assignment_id=sha(b"replacement-proposal-id"),
+        value="editor",
+    )
+    validate_cardinality_one_assignment(
+        index,
+        replacement,
+        cardinality_one=True,
+        load_assignment=records.__getitem__,
+    )
+
+
+def test_rejected_cardinality_one_review_keeps_slot_reserved_by_parallel_same_value_proposal():
+    index = make_index()
+    records = {}
+    first = assignment(
+        assignment_id=sha(b"parallel-proposal-first"),
+        value="author",
+    )
+    second = assignment(
+        assignment_id=sha(b"parallel-proposal-second"),
+        value="author",
+    )
+    append_assignment_event(index, first, records, 1)
+    append_assignment_event(index, second, records, 2)
+
+    rejected_first = assignment(
+        assignment_id=sha(b"parallel-review-first"),
+        state="rejected",
+        value="author",
+    )
+    rejected_first["supersedes"] = first["assignment_id"]
+    append_assignment_event(index, rejected_first, records, 3)
+
+    different_value = assignment(
+        assignment_id=sha(b"parallel-proposal-different"),
+        value="editor",
+    )
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="different active value",
+    ):
+        validate_cardinality_one_assignment(
+            index,
+            different_value,
+            cardinality_one=True,
+            load_assignment=records.__getitem__,
+        )
+
+    rejected_second = assignment(
+        assignment_id=sha(b"parallel-review-second"),
+        state="rejected",
+        value="author",
+    )
+    rejected_second["supersedes"] = second["assignment_id"]
+    append_assignment_event(index, rejected_second, records, 4)
+
+    validate_cardinality_one_assignment(
+        index,
+        different_value,
+        cardinality_one=True,
+        load_assignment=records.__getitem__,
+    )
+
+
+def test_confirmed_cardinality_one_review_continues_to_reserve_its_value():
+    index = make_index()
+    records = {}
+    proposal = assignment(
+        assignment_id=sha(b"confirmed-proposal-id"),
+        value="author",
+    )
+    append_assignment_event(index, proposal, records, 1)
+
+    confirmed = assignment(
+        assignment_id=sha(b"confirmed-review-id"),
+        state="confirmed",
+        value="author",
+    )
+    confirmed["supersedes"] = proposal["assignment_id"]
+    append_assignment_event(index, confirmed, records, 2)
+
+    different_value = assignment(
+        assignment_id=sha(b"confirmed-different-value"),
+        value="editor",
+    )
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="different active value",
+    ):
+        validate_cardinality_one_assignment(
+            index,
+            different_value,
+            cardinality_one=True,
+            load_assignment=records.__getitem__,
+        )
+
+
+def test_cardinality_review_history_scan_fails_closed_above_bound():
+    class OversizedLineage:
+        assignment_event_count = 5001
+
+        def get_cardinality_representative(self, _group_key):
+            return FacetAssignmentLineageReference(
+                sequence=1,
+                event_sha256=sha(b"oversized-history-event"),
+                assignment_sha256=sha(b"oversized-history-assignment"),
+            )
+
+    current = assignment(
+        assignment_id=sha(b"oversized-history-current"),
+        value="editor",
+    )
+    reads = []
+
+    def unexpected_read(digest):
+        reads.append(digest)
+        raise AssertionError("bounded history rejection must happen before object reads")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="history exceeds the bounded review scan limit",
+    ):
+        validate_cardinality_one_assignment(
+            OversizedLineage(),
+            current,
+            cardinality_one=True,
+            load_assignment=unexpected_read,
+        )
+
+    assert reads == []
