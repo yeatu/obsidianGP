@@ -3113,12 +3113,11 @@ def build_pilot_case_specs():
         },
         {
             "label": "dumbledore-protector-role-1944",
-            # The parent list item states Dumbledore's core powers; the
-            # detailed foreign-policy bullet remains a separate child node.
-            "query": "полномочия сфокусированы",
+            # This exact foreign-policy bullet is one complete structural list item.
+            "query": "контроль внешней политики кризисной ситуации",
             "expected_path": "государство/Государственное и политическое устройство/Магическая реформа (1944).md",
             "expected_heading": "Роль Дамблдора (Защитник Государства) в двойной системе (с 1944 года)",
-            "expected_content_terms": ["полномочия", "сфокусированы"],
+            "expected_content_terms": ["контроль внешней политики", "кризисной ситуации"],
             "search_budget_tokens": 3000,
         },
         {
