@@ -32,6 +32,8 @@ jobs:
           import re
 
           enabled = os.environ.get("SFRA_W1_PRODUCTION_ENABLED_VALUE", "")
+          if enabled not in {"0", "1"}:
+              raise SystemExit("SFRA_W1_PRODUCTION_ENABLED_MISSING_OR_INVALID")
           retention = os.environ.get("GITHUB_RETENTION_DAYS", "")
           if re.fullmatch(r"[0-9]+", retention) is None or int(retention) < 1:
               raise SystemExit("GITHUB_RETENTION_DAYS_MISSING_OR_INVALID")

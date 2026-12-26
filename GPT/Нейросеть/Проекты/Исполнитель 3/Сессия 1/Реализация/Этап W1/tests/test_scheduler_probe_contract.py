@@ -54,6 +54,8 @@ def test_effective_w1_gate_and_retention_readback_is_narrow_and_read_only():
     assert "vars.SFRA_W1_PRODUCTION_ENABLED" in text
     assert "GITHUB_RETENTION_DAYS" in text
     assert "SFRA_W1_PRODUCTION_ENABLED_VALUE" in text
+    assert 'enabled not in {"0", "1"}' in text
+    assert "SFRA_W1_PRODUCTION_ENABLED_MISSING_OR_INVALID" in text
 
     # Only the single non-secret gate and effective runner retention are observed.
     assert text.count("vars.") == 1
