@@ -2494,10 +2494,10 @@ class MemoryReader:
             expected_media_type="application/vnd.sfra.interaction-entries+json",
         )
         try:
-            decoded = json.loads(combined.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
-            # json.loads() also exposes CPython's integer-string conversion
-            # limit as ValueError, not only malformed JSONDecodeError.
+            decoded = _loads_reader_json(combined.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, RecursionError, ValueError):
+            # Use the same preflight depth, duplicate-key, finite-number and
+            # independent integer-digit bounds as every other Reader JSON path.
             raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
         if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
             raise MemoryReadError("interaction transcript payload must be an array of entry objects")
