@@ -1364,7 +1364,9 @@ def test_gitdata_catalogue_attestation_budget_exhaustion_fails_before_verifier()
         port.verify_catalogue_root_attestation(subject, request_budget=budget)
 
     assert verifier.calls == 0
-    assert budget.used == MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS - 1
+    # Reserve the complete online lookup cost atomically. An insufficient
+    # budget fails before any GET reservation or verifier invocation.
+    assert budget.used == 0
 
 
 @pytest.mark.parametrize(
