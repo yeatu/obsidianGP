@@ -1041,6 +1041,13 @@ class MemoryReader:
         if raw is None:
             raise MemoryReadError("memory catalogue is missing at the requested commit")
         catalogue = self._json_object(raw, "memory catalogue")
+        try:
+            if canonical_json_bytes(catalogue) != raw:
+                raise MemoryReadError("memory catalogue is not canonical JSON")
+        except MemoryReadError:
+            raise
+        except Exception:
+            raise MemoryReadError("memory catalogue is not canonical JSON") from None
         if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
             raise MemoryReadError("memory catalogue branch/root identity mismatch")
         catalogue_format = catalogue.get("format")
