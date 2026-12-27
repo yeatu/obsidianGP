@@ -1666,6 +1666,68 @@ _MAX_CATALOGUE_JSON_DEPTH = 64
 _MAX_CATALOGUE_INTEGER_TOKEN_DIGITS = 4_300
 
 
+def _catalogue_integer_decimal(value: int) -> str:
+    """Format a bounded integer without CPython's process-wide digit limit."""
+    negative = value < 0
+    remaining = -value if negative else value
+    if remaining == 0:
+        return "0"
+    chunks: list[int] = []
+    while remaining:
+        remaining, chunk = divmod(remaining, 1_000_000_000)
+        chunks.append(chunk)
+    prefix = "-" if negative else ""
+    return prefix + str(chunks[-1]) + "".join(
+        f"{chunk:09d}" for chunk in reversed(chunks[:-1])
+    )
+
+
+def _strict_canonical_json_bytes(value: Any) -> bytes:
+    """Canonicalize parsed JSON while keeping large-integer formatting local."""
+    def encode(item: Any, depth: int = 0) -> bytes:
+        if depth > _MAX_CATALOGUE_JSON_DEPTH:
+            raise ValueError("JSON nesting exceeds the configured depth limit")
+        if item is None:
+            return b"null"
+        if item is True:
+            return b"true"
+        if item is False:
+            return b"false"
+        if type(item) is int:
+            return _catalogue_integer_decimal(item).encode("ascii")
+        if type(item) is float:
+            if not math.isfinite(item):
+                raise ValueError("non-finite JSON number")
+            return json.dumps(
+                item,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        if type(item) is str:
+            return canonical_json_bytes(item)
+        if type(item) is list:
+            result = b"[" + b",".join(encode(child, depth + 1) for child in item) + b"]"
+            if len(result) > MAX_BLOB_BYTES:
+                raise ValueError("canonical JSON exceeds the Git blob size limit")
+            return result
+        if type(item) is dict:
+            members: list[bytes] = []
+            for key in sorted(item):
+                if type(key) is not str:
+                    raise ValueError("JSON object key is not a built-in string")
+                members.append(
+                    canonical_json_bytes(key) + b":" + encode(item[key], depth + 1)
+                )
+            result = b"{" + b",".join(members) + b"}"
+            if len(result) > MAX_BLOB_BYTES:
+                raise ValueError("canonical JSON exceeds the Git blob size limit")
+            return result
+        raise ValueError("unsupported parsed JSON value")
+
+    return encode(value)
+
+
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     if not _safe_isinstance(raw, bytes) or bytes.__len__(raw) > MAX_BLOB_BYTES:
         raise CatalogueIndexError(f"{label} is not valid unambiguous UTF-8 JSON")
@@ -1734,7 +1796,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
         )
         if not _safe_isinstance(value, dict):
             raise ValueError("root JSON value must be an object")
-        canonical = canonical_json_bytes(value)
+        canonical = _strict_canonical_json_bytes(value)
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,
