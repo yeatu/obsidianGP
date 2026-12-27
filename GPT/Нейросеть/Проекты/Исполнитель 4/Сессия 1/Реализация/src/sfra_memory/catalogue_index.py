@@ -30,6 +30,7 @@ from .github_gitdata import (
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     capture_gitdata_capabilities,
+    capture_gitdata_local_readers,
     is_network_backed_gitdata_port,
 )
 
@@ -348,6 +349,8 @@ class PersistentBPlusTree:
         self._read_budgeted_reader: Any | None = None
         self._read_network_backed = False
         self._read_budget_snapshot: tuple[Any, Any | None, Any] | None = None
+        self._read_streaming_reader: Any | None = None
+        self._read_exact_reader: Any | None = None
         # Height metadata is opt-in because EventLedger and Lineage have
         # separate versioned root contracts. Catalogue v3 enables it explicitly;
         # generic B+ trees remain byte-compatible with their existing consumers.
@@ -667,15 +670,19 @@ class PersistentBPlusTree:
                     )
             else:
                 streaming_reader = (
-                    getattr(self._read_port, "read_file_streaming", None)
+                    getattr(self, "_read_streaming_reader", None)
                     if self._read_path_streaming
                     else None
                 )
-                read_exact = (
-                    (lambda path: streaming_reader(self._read_commit_sha, path))
-                    if callable(streaming_reader)
-                    else (lambda path: self._read_port.read_file(self._read_commit_sha, path))
-                )
+                exact_reader = getattr(self, "_read_exact_reader", None)
+                if callable(streaming_reader):
+                    read_exact = lambda path: streaming_reader(self._read_commit_sha, path)
+                elif callable(exact_reader):
+                    read_exact = lambda path: exact_reader(self._read_commit_sha, path)
+                else:
+                    raise CatalogueIndexError(
+                        "persisted index has no captured local exact-path reader"
+                    )
             try:
                 raw = read_exact(requested_path)
                 if (
@@ -881,6 +888,7 @@ class PersistentBPlusTree:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
         budgeted_reader: Any | None = None,
+        local_reader_snapshot: tuple[Any | None, Any | None] | None = None,
     ) -> "PersistentBPlusTree":
         """Create a lazy mutation view over one immutable exact-commit root."""
         commit_sha = _normalize_commit_sha(commit_sha)
@@ -963,6 +971,26 @@ class PersistentBPlusTree:
             )
         if tree_get_budget is None and budgeted_reader is not None and request_budget is not None:
             raise CatalogueIndexError("API request budget requires a Tree GET budget")
+        if local_reader_snapshot is None and tree_get_budget is None:
+            try:
+                local_reader_snapshot = capture_gitdata_local_readers(
+                    port,
+                    network_backed=network_backed,
+                    read_path_streaming=read_path_streaming,
+                )
+            except GitDataError:
+                raise CatalogueIndexError(
+                    "persisted index local reader capabilities could not be captured"
+                ) from None
+        if local_reader_snapshot is None:
+            local_reader_snapshot = (None, None)
+        if (
+            type(local_reader_snapshot) is not tuple
+            or len(local_reader_snapshot) != 2
+            or any(item is not None and not callable(item) for item in local_reader_snapshot)
+        ):
+            raise CatalogueIndexError("persisted index local reader snapshot is invalid")
+        tree._read_streaming_reader, tree._read_exact_reader = local_reader_snapshot
         tree._read_tree_get_budget = tree_get_budget
         tree._read_api_request_budget = request_budget
         tree._read_budgeted_reader = budgeted_reader
