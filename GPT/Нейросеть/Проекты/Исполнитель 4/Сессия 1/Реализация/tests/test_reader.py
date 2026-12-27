@@ -1437,3 +1437,72 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
     assert len(port.reads) == 1
     assert api_budget.used == 1
     assert tree_budget.used == 1
+
+@pytest.mark.parametrize(
+    ("network_marker", "alternate_marker"),
+    [
+        (1, None),
+        ("true", False),
+        (False, 1),
+    ],
+)
+def test_catalogue_page_rejects_malformed_network_markers_before_io(
+    network_marker,
+    alternate_marker,
+) -> None:
+    class InvalidMarkerPort(ReaderPort):
+        network_backed = network_marker
+        is_network_backed = alternate_marker
+
+        def __init__(self, record):
+            super().__init__(record)
+            self.branch_head_calls = 0
+            self.read_calls = 0
+
+        def branch_head(self, branch=BRANCH):
+            self.branch_head_calls += 1
+            return super().branch_head(branch)
+
+        def read_file(self, commit_sha, path):
+            self.read_calls += 1
+            return super().read_file(commit_sha, path)
+
+    port = InvalidMarkerPort(sample_record())
+    with pytest.raises(
+        MemoryReadError,
+        match="Catalogue page adapter network marker is invalid",
+    ):
+        MemoryReader(port).read_catalogue_page("knowledge_records", limit=10)
+
+    assert port.branch_head_calls == 0
+    assert port.read_calls == 0
+
+def test_catalogue_page_normalizes_network_marker_descriptor_failure_before_io() -> None:
+    class HostileMarkerPort(ReaderPort):
+        @property
+        def network_backed(self):
+            raise RuntimeError("CALLER_CONTROLLED_MARKER_DETAIL")
+
+        def __init__(self, record):
+            super().__init__(record)
+            self.branch_head_calls = 0
+            self.read_calls = 0
+
+        def branch_head(self, branch=BRANCH):
+            self.branch_head_calls += 1
+            return super().branch_head(branch)
+
+        def read_file(self, commit_sha, path):
+            self.read_calls += 1
+            return super().read_file(commit_sha, path)
+
+    port = HostileMarkerPort(sample_record())
+    with pytest.raises(
+        MemoryReadError,
+        match="Catalogue page adapter capabilities could not be captured",
+    ) as caught:
+        MemoryReader(port).read_catalogue_page("knowledge_records", limit=10)
+
+    assert "CALLER_CONTROLLED_MARKER_DETAIL" not in str(caught.value)
+    assert port.branch_head_calls == 0
+    assert port.read_calls == 0

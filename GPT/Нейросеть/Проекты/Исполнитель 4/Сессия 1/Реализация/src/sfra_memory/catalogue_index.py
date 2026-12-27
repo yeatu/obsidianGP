@@ -1843,6 +1843,7 @@ class PersistentCatalogueIndexReader:
         *,
         tree_get_budget: GitTreeRequestBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
+        budgeted_reader: Any | None = None,
     ) -> None:
         commit_sha = _normalize_commit_sha(commit_sha)
         if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
@@ -1860,22 +1861,25 @@ class PersistentCatalogueIndexReader:
                 "catalogue page adapter network classification failed"
             ) from None
         if tree_get_budget is not None:
-            try:
-                budgeted_reader = getattr(
-                    port,
-                    "read_file_streaming_with_budget",
-                    None,
-                )
-            except Exception:
-                raise CatalogueIndexError(
-                    "bounded Catalogue page read capability could not be captured"
-                ) from None
+            if budgeted_reader is None:
+                try:
+                    budgeted_reader = getattr(
+                        port,
+                        "read_file_streaming_with_budget",
+                        None,
+                    )
+                except Exception:
+                    raise CatalogueIndexError(
+                        "bounded Catalogue page read capability could not be captured"
+                    ) from None
             if not callable(budgeted_reader):
                 raise CatalogueIndexError(
                     "bounded Catalogue page reads require read_file_streaming_with_budget()"
                 )
-        else:
-            budgeted_reader = None
+        elif budgeted_reader is not None:
+            raise CatalogueIndexError(
+                "budgeted Catalogue page reader requires an invocation Tree GET budget"
+            )
         if network_backed and (tree_get_budget is None or not callable(budgeted_reader)):
             raise CatalogueIndexError(
                 "network-backed Catalogue pages require linked API/Tree GET budgets and budgeted exact reads"
