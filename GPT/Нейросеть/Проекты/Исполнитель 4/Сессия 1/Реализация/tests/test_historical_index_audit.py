@@ -918,6 +918,31 @@ def test_historical_audit_rejects_tree_get_limit_above_contract_before_reads() -
     assert port.reads == []
 
 
+def test_historical_audit_does_not_inspect_caller_controlled_port_class() -> None:
+    wrapped = populated_fixture()
+
+    class HostileClassProxy:
+        network_backed = True
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled port __class__ must not be inspected")
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(HostileClassProxy(wrapped), PINNED_COMMIT)
+
+    assert wrapped.reads == []
+
+
 @pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
 def test_historical_audit_rejects_network_path_only_adapter_before_reads(marker: str) -> None:
     port = populated_fixture()
