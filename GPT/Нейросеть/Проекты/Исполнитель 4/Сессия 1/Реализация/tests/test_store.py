@@ -4819,6 +4819,57 @@ def test_v3_store_rejects_attestation_with_incorrect_event_ledger_bindings(
     assert port.index_node_reads == []
 
 
+@pytest.mark.parametrize("attestation_mode", ["wrong_lineage_head", "wrong_lineage_roots"])
+def test_v3_store_rejects_mismatched_lineage_attestation_before_index_node_reads_and_commit(
+    attestation_mode: str,
+) -> None:
+    from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["version"] = 2
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="v3-lineage-bootstrap-" + attestation_mode,
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+    assert first.sequence == 1
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in port.snapshots[first.commit_sha]
+
+    port.catalogue_root_attestation_mode = attestation_mode
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+    before_node_reads = len(port.index_node_reads)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="sidecar bytes do not match the exact-root audit attestation",
+    ):
+        store.append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v3-lineage-binding-" + attestation_mode,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T12:06:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+    assert port.index_node_reads_before_attestation[-1] == before_node_reads
+    assert len(port.index_node_reads) == before_node_reads
+
 def test_v3_store_rejects_mixed_legacy_and_height_aware_catalogue_family_roots() -> None:
     port = make_v2_fake_port()
     snapshot = port.snapshots[port.head]
