@@ -439,8 +439,6 @@ class FacetAssignmentLineageIndex:
         if capabilities_captured:
             if budgeted_reader is not None and not callable(budgeted_reader):
                 raise FacetAssignmentLineageError("captured lineage reader capability is invalid")
-            if issubclass(type(port), GitHubGitDataPort):
-                network_backed = True
         else:
             try:
                 inferred_network_backed, budgeted_reader, _budgeted_branch_head = (
