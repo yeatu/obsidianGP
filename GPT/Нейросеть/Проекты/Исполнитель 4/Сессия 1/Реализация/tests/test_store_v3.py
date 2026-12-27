@@ -5710,6 +5710,64 @@ def test_v3_append_shares_one_real_get_budget_across_branch_schema_indexes_and_a
     assert port.api_get_attempts == port.tree_get_attempts + port.blob_get_attempts + 1
     assert port.api_get_attempts <= 256
 
+    # Reopen the just-written lineage sidecar in a second invocation using a
+    # valid reviewed successor. Each append must capture a fresh capability
+    # snapshot and a fresh linked API/Tree budget pair exactly once.
+    port.assignment_object_paths.add(result.object_path)
+    port.reset_capability_lookups()
+    port.request_budgets.clear()
+    port.branch_head_budgets.clear()
+    port.read_budgets.clear()
+    port.tree_budgets.clear()
+    port.assignment_object_reads = 0
+    port.api_get_attempts = 0
+    port.tree_get_attempts = 0
+    port.blob_get_attempts = 0
+
+    review_time = "2026-12-22T12:15:00Z"
+    successor_assignment = dict(assignment)
+    successor_assignment.update({
+        "state": "confirmed",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": assignment["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    })
+    successor_assignment["assignment_id"] = logical_record_id(
+        successor_assignment,
+        "assignment_id",
+    )
+    successor = store.append_record_v3(
+        **_v3_assignment_args(
+            successor_assignment,
+            "v3-one-shared-get-budget-lineage-reopen",
+            actor_type="user",
+            actor_id="owner",
+        )
+    )
+
+    assert successor.sequence == 2
+    assert successor.commit_sha != result.commit_sha
+    assert len(port.request_budgets) == 1
+    reopened_budget = port.request_budgets[0]
+    assert port.branch_head_budgets == [reopened_budget]
+    assert port.network_marker_lookups == 1
+    assert port.branch_head_capability_lookups == 1
+    assert port.budgeted_reader_lookups == 1
+    assert port.read_budgets
+    assert all(item is reopened_budget for item in port.read_budgets)
+    assert port.tree_budgets
+    assert len({id(item) for item in port.tree_budgets}) == 1
+    assert port.tree_budgets[0].parent is reopened_budget
+    assert port.assignment_object_reads > 0
+    assert port.tree_get_attempts > 0
+    assert port.api_get_attempts == port.tree_get_attempts + port.blob_get_attempts + 1
+    assert port.api_get_attempts <= 256
+
 
 def test_v3_assignment_validation_stops_at_shared_get_budget_without_committing(monkeypatch) -> None:
     import sfra_memory.store as store_module
