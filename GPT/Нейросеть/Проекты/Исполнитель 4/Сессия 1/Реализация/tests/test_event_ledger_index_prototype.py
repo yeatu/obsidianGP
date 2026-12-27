@@ -7391,3 +7391,53 @@ def test_streaming_event_audit_rejects_typed_assignment_without_prior_registry_e
             page_size=1,
             scan_orphan_facet_assignment_references=True,
         )
+
+def test_streaming_event_audit_rejects_noncanonical_record_schema_bytes() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    exact_head = port.head
+    schema_path = "memory/v1/schemas/interaction-record.schema.json"
+    port.snapshots[exact_head][schema_path] = (
+        b" " + port.snapshots[exact_head][schema_path]
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="interaction_record schema is invalid",
+    ):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
+def test_streaming_event_audit_rejects_noncanonical_facet_assignment_schema_bytes() -> None:
+    port = make_candidate_assignment_history()
+    catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    assignment = make_candidate_assignment_record(
+        catalogue["taxonomy"]["sha256"],
+        state="proposed",
+        created_at="2026-12-10T11:00:00Z",
+    )
+    append_candidate_assignment(
+        port,
+        assignment,
+        event_id="facet-schema-noncanonical",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at="2026-12-10T11:00:00Z",
+    )
+    schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    port.snapshots[port.head][schema_path] = (
+        b" " + port.snapshots[port.head][schema_path]
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="facet-assignment schema is invalid",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_facet_assignment_references=True,
+        )
