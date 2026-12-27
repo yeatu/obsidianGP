@@ -81,6 +81,7 @@ from .github_gitdata import (
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
     capture_gitdata_capabilities,
+    capture_gitdata_local_readers,
     gitdata_capability_context,
     is_network_backed_gitdata_port,
 )
@@ -596,6 +597,13 @@ class EventLedgerIndexPair:
                 "Tree GET budgets require streaming persisted reads"
             )
         streaming_reads = read_path_streaming is True or tree_get_budget is not None
+        local_reader_snapshot = None
+        if tree_get_budget is None:
+            local_reader_snapshot = capture_gitdata_local_readers(
+                port,
+                network_backed=network_backed,
+                read_path_streaming=streaming_reads,
+            )
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise EventLedgerIndexError(
                 "event-ledger reader requires an exact GitHubGetRequestBudget"
@@ -706,6 +714,7 @@ class EventLedgerIndexPair:
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
                     budgeted_reader=budgeted_reader,
+                    local_reader_snapshot=local_reader_snapshot,
                 )
                 event_ids = PersistentBPlusTree.from_persisted_root(
                     "mapping",
@@ -720,6 +729,7 @@ class EventLedgerIndexPair:
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
                     budgeted_reader=budgeted_reader,
+                    local_reader_snapshot=local_reader_snapshot,
                 )
                 event_digests = PersistentBPlusTree.from_persisted_root(
                     "mapping",
@@ -734,6 +744,7 @@ class EventLedgerIndexPair:
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
                     budgeted_reader=budgeted_reader,
+                    local_reader_snapshot=local_reader_snapshot,
                 )
                 payload_chunks = PersistentBPlusTree.from_persisted_root(
                     "mapping",
@@ -748,6 +759,7 @@ class EventLedgerIndexPair:
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
                     budgeted_reader=budgeted_reader,
+                    local_reader_snapshot=local_reader_snapshot,
                 )
                 return cls(
                     ordered,
