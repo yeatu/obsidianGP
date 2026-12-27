@@ -186,7 +186,7 @@ def _project_chunked_json_array(raw: bytes, *, chunk_size: int = 11) -> list[dic
 
 
 def test_chunked_interaction_projector_enforces_depth_boundary_and_ignores_strings() -> None:
-    maximum_array_depth = 63  # plus the root object: 64 nested containers total
+    maximum_array_depth = 62  # outer array, root object and 62 nested arrays: 64 total
     accepted_entry = (
         b'{"value":'
         + b"[" * maximum_array_depth
