@@ -797,8 +797,11 @@ class PersistentBPlusTree:
         value: str,
         *,
         is_root: bool = False,
+        depth: int = 0,
     ) -> NodeRef:
         """Path-copy one existing mapping value without changing its key or tree bounds."""
+        if depth > MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree exceeds the configured height limit")
         node = self._load(ref, is_root=is_root)
         if node["leaf"]:
             entries = node["entries"]
@@ -830,6 +833,7 @@ class PersistentBPlusTree:
             key,
             value,
             is_root=False,
+            depth=depth + 1,
         )
         if replacement.sha256 == children[at].sha256:
             return ref
@@ -909,6 +913,29 @@ class PersistentBPlusTree:
         if owns_transaction:
             self._finish_transaction()
         return self.root.sha256 != before
+    def replace(self, key: str, value: str) -> bool:
+        """Replace one existing mapping value while preserving historical roots."""
+        if self.kind != "mapping":
+            raise CatalogueIndexError("replace is supported only by mapping indexes")
+        key = _validate_ref(key)
+        value = _validate_ref(value)
+        before = self.root.sha256
+        owns_transaction = self._transaction_created is None
+        if owns_transaction:
+            self._begin_transaction()
+        try:
+            updated_root = self._planned_replace_root(key, value)
+        except Exception:
+            if owns_transaction:
+                self._rollback_transaction()
+                self._finish_transaction()
+            raise
+        # Replacement leaves keys, counts and subtree heights unchanged.
+        self._publish_root(updated_root, None)
+        if owns_transaction:
+            self._finish_transaction()
+        return self.root.sha256 != before
+
     def get(self, key: int | str) -> str | None:
         if self.kind == "ordered":
             if type(key) is not int or key < 0:
