@@ -28,6 +28,8 @@ from .canonical import (
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    EventLedgerIndexError,
+    EventLedgerIndexPair,
     event_id_key,
     event_ledger_root_path,
     event_payload_object_path,
@@ -224,6 +226,78 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
             )
         except EventLedgerV3WriterError as exc:
             raise MemoryStoreError(f"empty candidate v3 EventLedger bootstrap failed: {exc}") from None
+    # A fresh candidate Store may already carry the canonical empty V2
+    # four-root EventLedger descriptor. V3 can start only after proving that
+    # both the V2 index and legacy V1 event head are empty at this exact commit.
+    # Populated V1/V2 history is never implicitly migrated.
+    if (
+        ledger_head.get("format") == "sfra.memory.event-ledger-head.v2"
+        and ledger_head.get("event_count") == 0
+    ):
+        empty_required = {
+            "event_count",
+            "event_id_key",
+            "event_sha256",
+            "format",
+            "previous_event_sha256",
+            "root_path",
+            "root_sha256",
+            "schema_version",
+            "sequence",
+        }
+        root_sha = ledger_head.get("root_sha256")
+        if (
+            set(ledger_head) != empty_required
+            or type(ledger_head.get("schema_version")) is not int
+            or ledger_head.get("schema_version") != 2
+            or type(ledger_head.get("sequence")) is not int
+            or ledger_head.get("sequence") != 0
+            or ledger_head.get("event_id_key") is not None
+            or ledger_head.get("event_sha256") is not None
+            or ledger_head.get("previous_event_sha256") is not None
+            or not isinstance(root_sha, str)
+            or not _SHA256_RE.fullmatch(root_sha)
+            or ledger_head.get("root_path") != event_ledger_root_path(root_sha)
+        ):
+            raise MemoryStoreError(
+                "candidate empty EventLedger V2 HEAD is malformed or inconsistent"
+            )
+        _empty_legacy_head(store, head, catalogue)
+        root_bytes = _read_exact(store, head, ledger_head["root_path"])
+        if type(root_bytes) is not bytes or content_digest(root_bytes) != root_sha:
+            raise MemoryStoreError(
+                "candidate empty EventLedger V2 root is missing or corrupt"
+            )
+        tree_get_budget, request_budget = store._candidate_v3_read_budgets()
+        try:
+            previous_pair = EventLedgerIndexPair.from_root_descriptor(
+                store.port,
+                head,
+                root_bytes,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            previous_pair.validate()
+        except (EventLedgerIndexError, CatalogueIndexError) as exc:
+            raise MemoryStoreError(
+                f"candidate empty EventLedger V2 roots failed exact-commit validation: {exc}"
+            ) from None
+        if previous_pair.event_count != 0 or previous_pair.payload_chunk_count != 0:
+            raise MemoryStoreError(
+                "candidate V2 EventLedger bootstrap refuses non-empty indexes"
+            )
+        try:
+            return EventLedgerV3IndexWriter.empty_for_commit(
+                store.port,
+                head,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(
+                f"empty candidate v3 EventLedger bootstrap failed: {exc}"
+            ) from None
+
     required = {
         "event_count",
         "event_id_key",
