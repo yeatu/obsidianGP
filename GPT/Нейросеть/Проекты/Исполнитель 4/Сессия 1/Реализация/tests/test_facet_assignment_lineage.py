@@ -1407,9 +1407,6 @@ def test_lineage_object_budgets_must_match_tree_bindings_and_stay_pinned(
 
 
 @pytest.mark.parametrize("budget_pair", ["missing_api", "missing_tree", "different_parent"])
-
-
-@pytest.mark.parametrize("budget_pair", ["missing_api", "missing_tree", "different_parent"])
 def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
     budget_pair: str,
     monkeypatch: pytest.MonkeyPatch,
