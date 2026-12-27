@@ -3603,3 +3603,319 @@ def test_trust_exact_commit_reader_rejects_network_unbudgeted_fallback() -> None
     assert port.read_order == []
     assert api_budget.used == 0
     assert tree_budget.used == 0
+
+
+def test_event_ledger_index_delta_rejects_a_changed_payload_chunk_root():
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(port, prior_event_count=8)
+    chunked_pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        fixture["parent_sha"],
+        fixture["parent_root_bytes"],
+    )
+    assert chunked_pair.append(
+        fixture["child_event"]["event_id"],
+        fixture["child_event_sha256"],
+        chunk_refs=[("interactions", digest_number(99001))],
+    )
+    changed_child_root = chunked_pair.root_descriptor()
+    changed_child_sha = content_digest(changed_child_root)
+    changed_child_path = event_ledger_root_path(changed_child_sha)
+    child_files = port.snapshots[fixture["child_sha"]]
+    # Keep the tampered child descriptor structurally readable so the proof
+    # reaches the intended payload-map mismatch rather than missing B+ nodes.
+    for digest, raw in chunked_pair.created_nodes.items():
+        child_files[event_ledger_node_path(digest)] = raw
+    child_files[changed_child_path] = changed_child_root
+    child_head = json.loads(child_files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    child_head["root_path"] = changed_child_path
+    child_head["root_sha256"] = changed_child_sha
+    child_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(child_head)
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="payload chunks",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            changed_child_root,
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
+def test_event_ledger_payload_delta_proves_exact_v2_manifest_insert() -> None:
+    port = FakeGitDataPort()
+    chunk_raw = canonical_json_bytes([{"role": "user", "content": "bounded v2 chunk"}])
+    chunk_sha = content_digest(chunk_raw)
+    chunk_path = (
+        "memory/v1/interactions/chunks/"
+        + chunk_sha.split(":", 1)[1]
+        + ".bin"
+    )
+    record = {
+        "entries": [],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": chunk_sha,
+            "byte_size": len(chunk_raw),
+            "parts": [{
+                "path": chunk_path,
+                "sha256": chunk_sha,
+                "byte_size": len(chunk_raw),
+            }],
+        },
+    }
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=8,
+        child_payload_object_bytes=canonical_json_bytes(record),
+        chunk_refs=[("interactions", chunk_sha)],
+        chunk_files={chunk_path: chunk_raw},
+    )
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 2
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 1
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 1
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
+
+
+def test_event_ledger_payload_delta_proves_v3_reused_immutable_chunks() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_reused_chunk_append_fixture(port)
+
+    parent_root = json.loads(fixture["parent_root_bytes"].decode("utf-8"))
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    assert parent_root["payload_chunk_root"] == child_root["payload_chunk_root"]
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 3
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 0
+    assert proof["payload_chunk_delta"]["new_location_descriptor_count"] == 0
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 0
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
+
+
+def test_event_ledger_payload_delta_proves_v3_multi_insert_and_root_split() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(port)
+
+    parent_head, _, parent_root = trust_module._load_exact_event_ledger_head(
+        port,
+        fixture["parent_sha"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+    child_head, _, child_root = trust_module._load_exact_event_ledger_head(
+        port,
+        fixture["child_sha"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+    assert parent_head["event_count"] + 1 == child_head["event_count"]
+    assert json.loads(parent_root.decode("utf-8"))["schema_version"] == 3
+    assert json.loads(child_root.decode("utf-8"))["schema_version"] == 3
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 3
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 3
+    assert proof["payload_chunk_delta"]["new_location_descriptor_count"] == 3
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 3
+    assert proof["payload_chunk_delta"]["node_reads"] < 100
+    child_root_value = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    payload_root_ref = child_root_value["payload_chunk_root"]
+    payload_root_raw = port.snapshots[fixture["child_sha"]][
+        event_ledger_node_path(payload_root_ref["sha256"])
+    ]
+    assert json.loads(payload_root_raw.decode("utf-8"))["leaf"] is False
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
+
+
+def test_event_ledger_payload_delta_proves_v3_artifact_multichunk_append() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(
+        port,
+        namespace="artifacts",
+    )
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 3
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 3
+    assert proof["payload_chunk_delta"]["new_location_descriptor_count"] == 3
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 3
+
+
+def test_event_ledger_payload_delta_rejects_a_mismatched_v3_manifest_aggregate_digest() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(
+        port,
+        corrupt_aggregate_digest=True,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="payload manifest parts or aggregate bytes are invalid",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
+
+
+@pytest.mark.parametrize("namespace", ["interactions", "artifacts"])
+def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_physical_chunk(
+    namespace: str,
+) -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(port)
+    orphan_raw = b"orphan physical payload chunk without a location descriptor"
+    orphan_sha = content_digest(orphan_raw)
+    orphan_path = (
+        f"memory/v1/{namespace}/chunks/"
+        + orphan_sha.split(":", 1)[1]
+        + ".bin"
+    )
+    port.snapshots[fixture["child_sha"]][orphan_path] = orphan_raw
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="namespace delta contains an unexpected addition",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
+def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_physical_chunk(
+    namespace: str,
+) -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(port)
+    orphan_raw = b"orphan physical payload chunk without a location descriptor"
+    orphan_sha = content_digest(orphan_raw)
+    orphan_path = (
+        f"memory/v1/{namespace}/chunks/"
+        + orphan_sha.split(":", 1)[1]
+        + ".bin"
+    )
+    port.snapshots[fixture["child_sha"]][orphan_path] = orphan_raw
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="namespace delta contains an unexpected addition",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
+def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_location_object() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(port)
+    orphan = build_payload_chunk_location_object(
+        "artifacts",
+        content_digest(b"orphan payload chunk"),
+        FLAT_SHA256_V1,
+    )
+    port.snapshots[fixture["child_sha"]][orphan.path] = orphan.raw
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="namespace delta contains an unexpected addition",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
