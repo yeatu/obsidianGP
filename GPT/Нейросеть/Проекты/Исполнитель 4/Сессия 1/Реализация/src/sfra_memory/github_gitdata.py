@@ -616,8 +616,10 @@ class GitHubGitDataPort:
         while pending:
             prefix, tree_sha = pending.pop()
             tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}")
-            if tree.get("truncated") is True:
-                raise GitDataError("memory subtree response was truncated")
+            if tree.get("truncated") is not False:
+                raise GitDataError(
+                    "GitHub returned an incomplete or invalid memory subtree"
+                )
             entries = tree.get("tree")
             if not isinstance(entries, list):
                 raise GitDataError("GitHub returned an invalid memory subtree")
@@ -672,11 +674,12 @@ class GitHubGitDataPort:
 
         tree_sha = self._commit_tree_sha(commit_sha)
         tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}?recursive=1")
-        if tree.get("truncated") is True:
+        truncated = tree.get("truncated")
+        if truncated is True:
             # GitHub caps recursive tree responses. Rebuild the complete index from
             # immutable child trees instead of using the partial recursive response.
             index = self._tree_index_from_subtrees(tree_sha)
-        else:
+        elif truncated is False:
             entries = tree.get("tree")
             if not isinstance(entries, list):
                 raise GitDataError("GitHub returned an invalid tree")
@@ -695,6 +698,10 @@ class GitHubGitDataPort:
                 if entry_path in index:
                     raise GitDataError("GitHub returned duplicate paths in a memory tree")
                 index[entry_path] = item
+        else:
+            raise GitDataError(
+                "GitHub returned an invalid recursive tree completeness marker"
+            )
 
         self._tree_cache[commit_sha] = index
         self._tree_cache.move_to_end(commit_sha)
@@ -728,8 +735,10 @@ class GitHubGitDataPort:
                 tree_route,
                 tree_get_budget=tree_get_budget,
             )
-        if tree.get("truncated") is True:
-            raise GitDataError("memory subtree response was truncated")
+        if tree.get("truncated") is not False:
+            raise GitDataError(
+                "GitHub returned an incomplete or invalid memory subtree"
+            )
         entries = tree.get("tree")
         if not isinstance(entries, list):
             raise GitDataError("GitHub returned an invalid memory subtree")
