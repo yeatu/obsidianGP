@@ -415,6 +415,7 @@ class FacetAssignmentLineageIndex:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
         network_backed: bool = False,
+        budgeted_reader: Any | None = None,
     ) -> "FacetAssignmentLineageIndex":
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
@@ -428,9 +429,17 @@ class FacetAssignmentLineageIndex:
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
         try:
-            inferred_network_backed, budgeted_reader, _budgeted_branch_head = (
-                capture_gitdata_capabilities(port)
-            )
+            if budgeted_reader is None:
+                inferred_network_backed, budgeted_reader, _budgeted_branch_head = (
+                    capture_gitdata_capabilities(port)
+                )
+            else:
+                inferred_network_backed, _captured_reader, _budgeted_branch_head = (
+                    capture_gitdata_capabilities(
+                        port,
+                        read_file_streaming_with_budget=budgeted_reader,
+                    )
+                )
         except GitDataError:
             raise FacetAssignmentLineageError(
                 "lineage reader capability markers could not be inspected safely"
