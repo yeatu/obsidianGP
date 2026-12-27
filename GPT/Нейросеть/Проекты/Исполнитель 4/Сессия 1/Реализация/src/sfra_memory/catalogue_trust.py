@@ -1925,7 +1925,7 @@ def _verify_event_ledger_index_append_delta(
         or content_digest(parent_root_bytes) == content_digest(child_root_bytes)
     ):
         raise CatalogueTrustError("EventLedger append delta root descriptors are invalid")
-    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    compare_trees = _current_catalogue_trust_capabilities(port)[6]
     if not callable(compare_trees):
         raise CatalogueTrustError(
             "EventLedger append delta requires exact Git tree-delta enumeration"

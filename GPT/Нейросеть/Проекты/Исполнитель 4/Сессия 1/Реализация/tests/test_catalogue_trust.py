@@ -3165,3 +3165,69 @@ def test_catalogue_path_copy_reuses_a_single_captured_budgeted_reader() -> None:
     assert port.budgeted_reader_lookups == 1
     assert request_budget.used > 0
     assert tree_get_budget.used > 0
+
+
+def test_event_ledger_index_delta_reuses_one_captured_budgeted_reader_across_both_roots():
+    base_port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(base_port, prior_event_count=32)
+
+    class OneShotNetworkPort:
+        network_backed = True
+
+        def __init__(self, wrapped: FakeGitDataPort) -> None:
+            self._wrapped = wrapped
+            self.budgeted_reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            if self.budgeted_reader_lookups > 1:
+                raise AssertionError(
+                    "EventLedger Trust delta must capture one exact reader for both roots"
+                )
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self._wrapped.read_file(commit_sha, exact_path)
+
+        def __getattr__(self, name: str):
+            return getattr(self._wrapped, name)
+
+    port = OneShotNetworkPort(base_port)
+    request_budget = GitHubGetRequestBudget(
+        limit=512,
+        purpose="synthetic one-shot EventLedger Trust proof",
+    )
+    tree_get_budget = GitTreeRequestBudget(
+        limit=384,
+        purpose="synthetic one-shot EventLedger Trust tree proof",
+        parent=request_budget,
+    )
+
+    with trust_module._catalogue_trust_read_context(port):
+        proof = trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["node_reads"] < 100
+    assert port.budgeted_reader_lookups == 1
+    assert request_budget.used > 0
+    assert tree_get_budget.used > 0
