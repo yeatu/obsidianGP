@@ -539,7 +539,7 @@ def make_synthetic_event(
         "facet_assignment": "facet_assignment_proposed",
     }[record_kind]
     event = {
-        "actor": {"actor_id": "synthetic-runner", "actor_type": "assistant"},
+        "actor": {"actor_id": actor_id, "actor_type": actor_type},
         "created_at": "2026-12-20T12:00:00Z",
         "event_id": event_id,
         "event_type": event_type,
