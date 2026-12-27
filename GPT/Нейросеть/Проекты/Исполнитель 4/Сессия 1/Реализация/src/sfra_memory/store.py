@@ -1394,8 +1394,14 @@ class MemoryStore:
         return validator
 
     @contextmanager
-    def _candidate_v3_read_budget(self) -> Iterator[_CandidateV3ReadBudgetContext | None]:
-        """Install one shared GET/Tree budget for one candidate V3 append call."""
+    def _candidate_v3_read_budget(
+        self,
+        *,
+        request_budget_limit: int = _MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS,
+        tree_budget_limit: int = _MAX_CANDIDATE_V3_APPEND_TREE_GET_ATTEMPTS,
+        purpose: str = "candidate V3 Store append",
+    ) -> Iterator[_CandidateV3ReadBudgetContext | None]:
+        """Install one captured capability set and shared GET/Tree budget for one append."""
         port = self.port
         try:
             network_backed, budgeted_reader, branch_head_with_budget = (
@@ -1411,16 +1417,22 @@ class MemoryStore:
                 "to enforce a shared GitHub GET request ceiling"
             )
 
+        if type(request_budget_limit) is not int or request_budget_limit < 1:
+            raise MemoryStoreError("candidate Store API GET budget limit is invalid")
+        if type(tree_budget_limit) is not int or tree_budget_limit < 1:
+            raise MemoryStoreError("candidate Store Tree GET budget limit is invalid")
+        if type(purpose) is not str or not purpose:
+            raise MemoryStoreError("candidate Store GET budget purpose is invalid")
         request_budget = None
         tree_get_budget = None
         if callable(budgeted_reader):
             request_budget = GitHubGetRequestBudget(
-                limit=_MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS,
-                purpose="candidate V3 Store append",
+                limit=request_budget_limit,
+                purpose=purpose,
             )
             tree_get_budget = GitTreeRequestBudget(
-                limit=_MAX_CANDIDATE_V3_APPEND_TREE_GET_ATTEMPTS,
-                purpose="candidate V3 Store append Git tree reads",
+                limit=tree_budget_limit,
+                purpose=f"{purpose} Git tree reads",
                 parent=request_budget,
             )
         context = _CandidateV3ReadBudgetContext(
@@ -1834,7 +1846,7 @@ class MemoryStore:
 
     def _validate_facet_assignment(self, head: str, record: dict[str, Any]) -> None:
         catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
-        catalogue_raw = self.port.read_file(head, catalogue_path)
+        catalogue_raw = self._read_exact_candidate_file(head, catalogue_path)
         if catalogue_raw is None:
             raise MemorySchemaError("facet assignment cannot resolve the memory catalogue")
         catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -1851,7 +1863,7 @@ class MemoryStore:
         taxonomy_path = taxonomy_ref.get("path")
         if not isinstance(taxonomy_path, str) or not taxonomy_path.startswith(f"{MEMORY_ROOT}taxonomy/"):
             raise MemorySchemaError("catalogue taxonomy path is outside the taxonomy root")
-        taxonomy_raw = self.port.read_file(head, taxonomy_path)
+        taxonomy_raw = self._read_exact_candidate_file(head, taxonomy_path)
         if taxonomy_raw is None:
             raise MemorySchemaError("current taxonomy object is missing")
         expected_hash = taxonomy_ref.get("sha256")
@@ -1877,7 +1889,7 @@ class MemoryStore:
             object_path = (
                 f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
             )
-            raw_assignment = self.port.read_file(head, object_path)
+            raw_assignment = self._read_exact_candidate_file(head, object_path)
             if raw_assignment is None:
                 raise MemorySchemaError("catalogue facet assignment object is missing")
             existing = self._json_object(raw_assignment, "existing facet assignment")
