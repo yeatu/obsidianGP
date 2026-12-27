@@ -405,7 +405,7 @@ def make_policy(profile_sha256: str) -> TrustedSignerPolicy:
         repository_id="1366399016",
         repository_owner_id="80479754",
         signer_workflow=(
-            "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+            "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml@refs/heads/main"
         ),
         signer_digest="a" * 40,
         predicate_type=PREDICATE_TYPE,
@@ -1079,7 +1079,7 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
                 "predicate": {"synthetic": True},
             },
             "signature": {"certificate": {
-                "subjectAlternativeName": "test",
+                "subjectAlternativeName": f"https://github.com/{policy.signer_workflow}",
                 "sourceRepositoryIdentifier": policy.repository_id,
                 "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
             }},
@@ -1134,7 +1134,7 @@ def test_gh_attestation_verifier_supports_bounded_online_lookup():
                 "predicate": {"synthetic": True},
             },
             "signature": {"certificate": {
-                "subjectAlternativeName": "test",
+                "subjectAlternativeName": f"https://github.com/{policy.signer_workflow}",
                 "sourceRepositoryIdentifier": policy.repository_id,
                 "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
             }},
@@ -1192,7 +1192,7 @@ def test_online_root_attestation_binds_current_bytes_signer_and_predicate():
                 "predicate": predicate,
             },
             "signature": {"certificate": {
-                "subjectAlternativeName": "test",
+                "subjectAlternativeName": f"https://github.com/{policy.signer_workflow}",
                 "sourceRepositoryIdentifier": policy.repository_id,
                 "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
             }},
@@ -1234,7 +1234,7 @@ def test_gitdata_catalogue_attestation_rejects_policy_for_another_repository():
         repository_id="1366399017",
         repository_owner_id="80479755",
         signer_workflow=(
-            "another-owner/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+            "another-owner/obsidianGP/.github/workflows/sfra-catalogue-audit.yml@refs/heads/main"
         ),
         signer_digest="a" * 40,
         predicate_type=PREDICATE_TYPE,
@@ -3229,3 +3229,114 @@ def test_event_ledger_index_delta_reuses_one_captured_budgeted_reader_across_bot
     assert port.budgeted_reader_lookups == 1
     assert request_budget.used > 0
     assert tree_get_budget.used > 0
+
+
+def test_gh_attestation_verifier_rejects_signer_workflow_path_prefix_collision():
+    subject = make_subject("7" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    attestation_bundle = {
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
+        "verificationMaterial": {"synthetic": True},
+        "dsseEnvelope": {"payload": "synthetic-envelope"},
+    }
+    output = [{
+        "attestation": attestation_bundle,
+        "verificationResult": {
+            "statement": {
+                "subject": [{
+                    "name": "current.json",
+                    "digest": {"sha256": subject.subject_sha256},
+                }],
+                "predicateType": policy.predicate_type,
+                "predicate": {"synthetic": True},
+            },
+            "signature": {"certificate": {
+                "subjectAlternativeName": (
+                    f"https://github.com/{policy.signer_workflow.split('@', 1)[0]}-attacker.yml@refs/heads/main"
+                ),
+                "sourceRepositoryIdentifier": policy.repository_id,
+                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+            }},
+            "verifiedTimestamps": [{"kind": "rekor"}],
+        },
+    }]
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
+
+    with pytest.raises(CatalogueTrustError, match="one unambiguous exact subject"):
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process, []),
+            token="synthetic-github-token",
+        ).verify(
+            None,
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+
+def test_gh_attestation_verifier_rejects_online_lookup_at_result_ceiling():
+    subject = make_subject("7" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    attestation_bundle = {
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
+        "verificationMaterial": {"synthetic": True},
+        "dsseEnvelope": {"payload": "synthetic-envelope"},
+    }
+    exact = {
+        "attestation": attestation_bundle,
+        "verificationResult": {
+            "statement": {
+                "subject": [{
+                    "name": "current.json",
+                    "digest": {"sha256": subject.subject_sha256},
+                }],
+                "predicateType": policy.predicate_type,
+                "predicate": {"synthetic": True},
+            },
+            "signature": {"certificate": {
+                "subjectAlternativeName": f"https://github.com/{policy.signer_workflow}",
+                "sourceRepositoryIdentifier": policy.repository_id,
+                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+            }},
+            "verifiedTimestamps": [{"kind": "rekor"}],
+        },
+    }
+    output = [exact] + [{} for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS - 1)]
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
+
+    with pytest.raises(CatalogueTrustError, match="reached its bounded result ceiling"):
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process, []),
+            token="synthetic-github-token",
+        ).verify(
+            None,
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+
+@pytest.mark.parametrize(
+    "workflow_path",
+    [
+        "yeatu/obsidianGP/scripts/sfra-catalogue-audit.yml@refs/heads/main",
+        "yeatu/obsidianGP/.github/workflows/../sfra-catalogue-audit.yml@refs/heads/main",
+        "yeatu/obsidianGP/.github/workflows//sfra-catalogue-audit.yml@refs/heads/main",
+        "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml@refs/heads/main-branch",
+    ],
+)
+def test_trusted_signer_policy_rejects_noncanonical_workflow_paths(workflow_path):
+    profile, _report, _historical = make_audit_evidence(make_subject("7" * 40))
+    with pytest.raises(
+        CatalogueTrustError,
+        match="must pin an exact repository workflow path and refs/heads/main",
+    ):
+        TrustedSignerPolicy(
+            repository="yeatu/obsidianGP",
+            repository_id="1366399016",
+            repository_owner_id="80479754",
+            signer_workflow=workflow_path,
+            signer_digest="a" * 40,
+            predicate_type=PREDICATE_TYPE,
+            audit_profile_sha256=profile.sha256,
+        )
