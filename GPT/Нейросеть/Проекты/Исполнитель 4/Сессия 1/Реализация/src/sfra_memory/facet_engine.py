@@ -394,6 +394,16 @@ def _require_taxonomy_snapshot_digest(
         )
 
 
+def _canonical_taxonomy_json_equal(left: Any, right: Any, *, label: str) -> bool:
+    """Compare detached JSON snapshots without Python bool/int equality coercion."""
+    try:
+        return canonical_json_bytes(left) == canonical_json_bytes(right)
+    except (TypeError, ValueError, RecursionError, UnicodeError):
+        raise FacetValidationError(
+            f"{label} cannot be encoded as canonical JSON"
+        ) from None
+
+
 def validate_facet_taxonomy_continuity(
     previous_taxonomy: Mapping[str, Any],
     current_taxonomy: Mapping[str, Any],
@@ -475,7 +485,11 @@ def validate_facet_taxonomy_continuity(
         raise FacetValidationError("assignment facet is absent from one taxonomy version")
     old_core = {key: value for key, value in old_facet.items() if key != "values"}
     new_core = {key: value for key, value in new_facet.items() if key != "values"}
-    if old_core != new_core:
+    if not _canonical_taxonomy_json_equal(
+        old_core,
+        new_core,
+        label="assignment facet definition",
+    ):
         raise FacetValidationError(
             "assignment facet definition changed; an owner-reviewed migration/reset is required"
         )
@@ -488,7 +502,17 @@ def validate_facet_taxonomy_continuity(
     }
     for old_value in old_values:
         value_id = old_value.get("value_id") if issubclass(type(old_value), Mapping) else None
-        if not issubclass(type(value_id), str) or dict(new_by_id.get(value_id, {})) != dict(old_value):
+        new_value = new_by_id.get(value_id) if issubclass(type(value_id), str) else None
+        if (
+            not issubclass(type(value_id), str)
+            or not issubclass(type(old_value), Mapping)
+            or not issubclass(type(new_value), Mapping)
+            or not _canonical_taxonomy_json_equal(
+                old_value,
+                new_value,
+                label="assignment facet value descriptor",
+            )
+        ):
             raise FacetValidationError(
                 "assignment facet removed or changed a value; an owner-reviewed migration/reset is required"
             )
@@ -502,7 +526,13 @@ def validate_facet_taxonomy_continuity(
             None,
         )
         new_value = new_by_id.get(assignment_value)
-        if not issubclass(type(old_value), Mapping) or not issubclass(type(new_value), Mapping) or dict(old_value) != dict(new_value):
+        if not issubclass(type(old_value), Mapping) or not issubclass(type(new_value), Mapping):
+            raise FacetValidationError("assignment controlled value is not preserved across taxonomy versions")
+        if not _canonical_taxonomy_json_equal(
+            old_value,
+            new_value,
+            label="assignment controlled value descriptor",
+        ):
             raise FacetValidationError("assignment controlled value is not preserved across taxonomy versions")
 
 
