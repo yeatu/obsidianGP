@@ -1785,21 +1785,21 @@ def _facet_review_preview(args: argparse.Namespace) -> int:
 
 
 def _audit_catalogue_bootstrap(args: argparse.Namespace, token: str) -> int:
-    """Write content-free evidence into a newly created, no-follow directory."""
-    output_path = Path(args.evidence_dir)
-    directory_fd = None
-    created_directory = False
-    created_files: list[str] = []
+    """Write content-free evidence via one inode-pinned no-follow directory writer."""
     try:
-        # Atomic mkdir rejects existing paths and symlink targets before any
-        # GitHub client is constructed or any remote read can occur.
-        os.mkdir(output_path, 0o700)
-        created_directory = True
-        directory_fd = os.open(
-            str(output_path),
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-        )
         from .catalogue_trust_audit import build_exact_catalogue_bootstrap_audit_evidence
+        from .capture import _check_no_symlink_components
+
+        output_path = Path(args.evidence_dir).expanduser().absolute()
+        _check_no_symlink_components(output_path)
+        if (
+            not output_path.parent.exists()
+            or not output_path.parent.is_dir()
+            or output_path.parent.is_symlink()
+            or output_path.exists()
+            or output_path.is_symlink()
+        ):
+            raise ValueError("evidence output directory or parent is unsafe or already exists")
 
         port = GitHubGitDataPort(args.repository, token)
         evidence = build_exact_catalogue_bootstrap_audit_evidence(
@@ -1814,64 +1814,25 @@ def _audit_catalogue_bootstrap(args: argparse.Namespace, token: str) -> int:
             "audit-report.json": evidence.audit_report_bytes,
             "predicate.json": evidence.predicate_bytes,
         }
-        for filename, payload in outputs.items():
-            if type(payload) is not bytes:
-                raise ValueError("bootstrap audit evidence payload is not exact bytes")
-            file_fd = os.open(
-                filename,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-                dir_fd=directory_fd,
-            )
-            created_files.append(filename)
-            try:
-                view = memoryview(payload)
-                while view:
-                    written = os.write(file_fd, view)
-                    if written <= 0:
-                        raise OSError("short evidence file write")
-                    view = view[written:]
-                os.fsync(file_fd)
-            finally:
-                os.close(file_fd)
-        os.fsync(directory_fd)
-        summary = {
-            "status": "VERIFIED",
-            "repository": args.repository,
-            "memory_commit_sha": evidence.subject.memory_commit_sha,
-            "catalogue_current_sha256": evidence.subject.catalogue_current_sha256,
-            "subject_sha256": evidence.subject.subject_sha256,
-            "audit_profile_sha256": evidence.audit_profile.sha256,
-            "audit_report_sha256": evidence.audit_report_sha256,
-            "historical_index_audit_sha256": evidence.historical_index_audit_sha256,
-            "files": sorted(outputs),
-            "signing_performed": False,
-        }
-        print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
-        return 0
+        _write_catalogue_audit_evidence_files(output_path, outputs)
     except Exception:
-        if directory_fd is not None:
-            for filename in created_files:
-                try:
-                    os.unlink(filename, dir_fd=directory_fd)
-                except OSError:
-                    pass
-        if directory_fd is not None:
-            try:
-                os.close(directory_fd)
-            except OSError:
-                pass
-            directory_fd = None
-        if created_directory:
-            try:
-                os.rmdir(output_path)
-            except OSError:
-                pass
         print("SFRA_MEMORY_CATALOGUE_BOOTSTRAP_AUDIT_FAILED", file=sys.stderr)
         return 1
-    finally:
-        if directory_fd is not None:
-            os.close(directory_fd)
+    print(json.dumps({
+        "status": "VERIFIED",
+        "repository": args.repository,
+        "memory_commit_sha": evidence.subject.memory_commit_sha,
+        "catalogue_current_sha256": evidence.subject.catalogue_current_sha256,
+        "subject_sha256": evidence.subject.subject_sha256,
+        "audit_profile_sha256": evidence.audit_profile.sha256,
+        "audit_report_sha256": evidence.audit_report_sha256,
+        "historical_index_audit_sha256": evidence.historical_index_audit_sha256,
+        "predicate_sha256": content_digest(evidence.predicate_bytes),
+        "evidence_directory": str(output_path),
+        "files": sorted(outputs),
+        "signing_performed": False,
+    }, ensure_ascii=False, sort_keys=True))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
