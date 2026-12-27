@@ -95,6 +95,89 @@ def persist_all_nodes(pair: EventLedgerIndexPair) -> dict[str, bytes]:
     return result
 
 
+
+def test_event_ledger_constructor_rejects_mixed_persisted_commit_bindings() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    parent = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    other = EventLedgerIndexPair.from_root_descriptor(port, "b" * 40, descriptor)
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        EventLedgerIndexPair(
+            parent.ordered,
+            other.event_ids,
+            parent.event_digests,
+            parent.payload_chunks,
+            commit_sha="a" * 40,
+            root_sha=parent.root_sha,
+        )
+
+
+def test_event_ledger_constructor_rejects_split_invocation_budgets() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    loaded = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    loaded.event_ids._read_api_request_budget = object()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        EventLedgerIndexPair(
+            loaded.ordered,
+            loaded.event_ids,
+            loaded.event_digests,
+            loaded.payload_chunks,
+            commit_sha="a" * 40,
+            root_sha=loaded.root_sha,
+        )
+
+
+def test_event_ledger_public_read_rejects_replaced_tree_object() -> None:
+    pair, _descriptor = build_event_ledger_indexes([])
+    pair.event_ids = object()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match=r"exact built-in B\+ tree instances",
+    ):
+        pair.page(0, 1)
+
+
+def test_event_ledger_public_read_rejects_cleared_persisted_ports() -> None:
+    source_pair, descriptor = build_event_ledger_indexes(
+        [(synthetic_id(1), event_sha(1))],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    pair = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        tree._read_port = None
+    port.calls.clear()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        pair.page(0, 1)
+
+    assert port.calls == []
+
+
 def test_event_ledger_empty_and_single_event_root_contract() -> None:
     pair, descriptor = build_event_ledger_indexes([])
     value = json.loads(descriptor)
