@@ -280,7 +280,7 @@ Release implementation/source pair: tag target `8a39f41796a030ef6ecf74f38b40d88a
 
 - Direct non-browser GET immediately before and after tag creation confirmed `SFRA_W1_PRODUCTION_ENABLED="0"` on release target `8a39f41796a030ef6ecf74f38b40d88abb7c6301`; the isolated scheduler/readback run [#51950645885 attempt 5](https://github.com/yeatu/obsidianGP/actions/runs/51950645885), job #160939998494, logged gate `0` and retention 90 days.
 - No active production worker runs remain. No source/runtime/workflow/permissions or Vault changes were made by the canary. P1 Memory/V3 and Gateway remain outside this P0 release.
-- Functional W1 P0 acceptance is PASS with the unsupported-operation job-conclusion qualification and process deviation above. The first release marker is pending final docs-sync PR checks and post-merge verification.
+- Functional W1 P0 acceptance is PASS with the unsupported-operation job-conclusion qualification and the replay coordination deviation disclosed above. The first release marker is PUBLISHED as [`sfra-w1-first-release-2026-12-27`](https://github.com/yeatu/obsidianGP/tree/sfra-w1-first-release-2026-12-27), annotated tag object `f7de973d71926544296102303f4681836b17b37b`, target `8a39f41796a030ef6ecf74f38b40d88abb7c6301`. The tag is unsigned; no GitHub Release object was published. The process deviation remains in the audit record and does not alter the observed functional outcome.
 ## 5. Stop conditions
 
 Stop the specific production worker operation and preserve the original Issue/history if any of the following occurs:
