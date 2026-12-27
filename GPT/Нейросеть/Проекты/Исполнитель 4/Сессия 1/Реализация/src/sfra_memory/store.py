@@ -2991,6 +2991,8 @@ class MemoryStore:
             if catalogue_raw is None:
                 raise MemoryStoreError("memory catalogue is missing")
             catalogue = self._json_object(catalogue_raw, "catalogue")
+            if canonical_json_bytes(catalogue) != catalogue_raw:
+                raise MemoryStoreError("candidate v2 catalogue is not canonical JSON")
             if (
                 catalogue.get("format") != "sfra.memory.catalogue.v2"
                 or type(catalogue.get("schema_version")) is not int
@@ -3024,6 +3026,8 @@ class MemoryStore:
                     if legacy_head_raw is not None
                     else None
                 )
+                if legacy_head is not None and canonical_json_bytes(legacy_head) != legacy_head_raw:
+                    raise MemoryStoreError("legacy event head is not canonical JSON")
                 if (
                     sequence_now != 0
                     or catalogue_event_head is not None
@@ -3051,6 +3055,8 @@ class MemoryStore:
                 event_pair = empty_event_ledger_pair_for_commit(self.port, head)
             else:
                 event_ledger_head = self._json_object(event_ledger_head_raw, "v2 event-ledger HEAD")
+                if canonical_json_bytes(event_ledger_head) != event_ledger_head_raw:
+                    raise MemoryStoreError("candidate EventLedger HEAD is not canonical JSON")
                 required_head_fields = {
                     "event_count",
                     "event_id_key",
