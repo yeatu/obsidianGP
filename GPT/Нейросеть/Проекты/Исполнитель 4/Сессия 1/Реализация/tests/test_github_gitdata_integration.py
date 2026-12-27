@@ -318,6 +318,24 @@ def make_port(monkeypatch, fake):
     )
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(b'{"value":1,"value":1}', id="duplicate-json-key"),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
 @pytest.mark.parametrize("transport", ["rest", "graphql"])
 def test_gitdata_response_parser_rejects_ambiguous_and_over_limit_json(
     monkeypatch,
