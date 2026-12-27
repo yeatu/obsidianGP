@@ -15,7 +15,13 @@ from .capture_pipeline import (
     submit_capture_bundle,
 )
 from .github_gitdata import GitDataError, GitHubGitDataPort
-from .catalogue_trust import PREDICATE_TYPE, TrustedSignerPolicy
+from .catalogue_trust import (
+    CATALOGUE_FAMILIES,
+    MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
+    GhAttestationVerifier,
+    PREDICATE_TYPE,
+    TrustedSignerPolicy,
+)
 from .store import MemoryStore, MemoryStoreError
 from .auditor import MemoryAuditError, MemoryAuditor
 from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
@@ -88,6 +94,262 @@ def _catalogue_trust_policy_from_environment(
         predicate_type=PREDICATE_TYPE,
         audit_profile_sha256=values["audit_profile_sha256"],
     )
+
+
+def _open_pinned_directory_path(path: Path) -> int:
+    """Open every directory component without following a substituted symlink."""
+    required_dir_fd = (os.open, os.stat, os.mkdir, os.unlink, os.rmdir)
+    supported = getattr(os, "supports_dir_fd", set())
+    if any(operation not in supported for operation in required_dir_fd):
+        raise OSError("descriptor-relative directory operations are unavailable")
+
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    if not absolute.is_absolute() or not absolute.anchor:
+        raise OSError("evidence directory path is not absolute")
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    descriptor = os.open(absolute.anchor, flags)
+    try:
+        for component in absolute.parts[1:]:
+            if component in {"", ".", ".."}:
+                raise OSError("evidence directory path contains an unsafe component")
+            child_descriptor = os.open(
+                component,
+                flags,
+                dir_fd=descriptor,
+            )
+            try:
+                opened = os.fstat(child_descriptor)
+                named = os.stat(
+                    component,
+                    dir_fd=descriptor,
+                    follow_symlinks=False,
+                )
+                if (
+                    not stat.S_ISDIR(opened.st_mode)
+                    or not stat.S_ISDIR(named.st_mode)
+                    or stat.S_ISLNK(named.st_mode)
+                    or (opened.st_dev, opened.st_ino)
+                    != (named.st_dev, named.st_ino)
+                ):
+                    raise OSError("evidence directory component changed while opening")
+            except BaseException:
+                os.close(child_descriptor)
+                raise
+            os.close(descriptor)
+            descriptor = child_descriptor
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _verify_pinned_directory_path(path: Path, descriptor: int) -> None:
+    """Require the public parent pathname to still identify its pinned inode."""
+    observed_descriptor = _open_pinned_directory_path(path)
+    try:
+        expected = os.fstat(descriptor)
+        observed = os.fstat(observed_descriptor)
+        if (expected.st_dev, expected.st_ino) != (observed.st_dev, observed.st_ino):
+            raise OSError("evidence parent directory path no longer matches its pinned descriptor")
+    finally:
+        os.close(observed_descriptor)
+
+
+def _verify_pinned_child_directory(
+    parent_descriptor: int,
+    name: str,
+    child_descriptor: int,
+) -> None:
+    """Require one child name to retain the identity of its opened directory."""
+    opened = os.fstat(child_descriptor)
+    named = os.stat(
+        name,
+        dir_fd=parent_descriptor,
+        follow_symlinks=False,
+    )
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or not stat.S_ISDIR(named.st_mode)
+        or stat.S_ISLNK(named.st_mode)
+        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+    ):
+        raise OSError("evidence output directory changed after it was opened")
+
+
+def _write_catalogue_audit_evidence_files(
+    output_dir: Path,
+    files: dict[str, bytes],
+) -> None:
+    """Create one private evidence directory and write only through pinned FDs."""
+    bootstrap_names = {
+        "current.json",
+        "audit-report.json",
+        "predicate.json",
+    }
+    successor_names = bootstrap_names | {"parent-current.json"}
+    if (
+        type(files) is not dict
+        or set(files) not in (bootstrap_names, successor_names)
+        or any(type(payload) is not bytes for payload in files.values())
+        or not output_dir.name
+        or output_dir.name in {".", ".."}
+    ):
+        raise ValueError("Catalogue bootstrap evidence file set is invalid")
+
+    from .capture import _check_no_symlink_components
+
+    _check_no_symlink_components(output_dir)
+    parent_path = output_dir.parent
+    if (
+        not parent_path.exists()
+        or not parent_path.is_dir()
+        or parent_path.is_symlink()
+        or output_dir.exists()
+        or output_dir.is_symlink()
+    ):
+        raise ValueError("evidence output directory or parent is unsafe or already exists")
+
+    parent_descriptor = _open_pinned_directory_path(parent_path)
+    output_descriptor = -1
+    created_directory = False
+    created_files: list[str] = []
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    file_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        _verify_pinned_directory_path(parent_path, parent_descriptor)
+        os.mkdir(output_dir.name, 0o700, dir_fd=parent_descriptor)
+        created_directory = True
+        output_descriptor = os.open(
+            output_dir.name,
+            directory_flags,
+            dir_fd=parent_descriptor,
+        )
+        _verify_pinned_child_directory(
+            parent_descriptor,
+            output_dir.name,
+            output_descriptor,
+        )
+        _verify_pinned_directory_path(parent_path, parent_descriptor)
+
+        for name, payload in files.items():
+            _verify_pinned_child_directory(
+                parent_descriptor,
+                output_dir.name,
+                output_descriptor,
+            )
+            _verify_pinned_directory_path(parent_path, parent_descriptor)
+            descriptor = os.open(
+                name,
+                file_flags,
+                0o600,
+                dir_fd=output_descriptor,
+            )
+            created_files.append(name)
+            try:
+                with os.fdopen(descriptor, "wb") as handle:
+                    descriptor = -1
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
+
+        _verify_pinned_child_directory(
+            parent_descriptor,
+            output_dir.name,
+            output_descriptor,
+        )
+        _verify_pinned_directory_path(parent_path, parent_descriptor)
+        os.fsync(output_descriptor)
+        os.fsync(parent_descriptor)
+        _verify_pinned_child_directory(
+            parent_descriptor,
+            output_dir.name,
+            output_descriptor,
+        )
+        _verify_pinned_directory_path(parent_path, parent_descriptor)
+    except BaseException:
+        if output_descriptor >= 0:
+            for name in reversed(created_files):
+                try:
+                    os.unlink(name, dir_fd=output_descriptor)
+                except OSError:
+                    pass
+            try:
+                os.fsync(output_descriptor)
+            except OSError:
+                pass
+            if created_directory:
+                try:
+                    _verify_pinned_child_directory(
+                        parent_descriptor,
+                        output_dir.name,
+                        output_descriptor,
+                    )
+                    os.rmdir(output_dir.name, dir_fd=parent_descriptor)
+                    os.fsync(parent_descriptor)
+                except OSError:
+                    pass
+        raise
+    finally:
+        if output_descriptor >= 0:
+            os.close(output_descriptor)
+        os.close(parent_descriptor)
+
+_CATALOGUE_TRUST_ENV_FIELDS = {
+    "repository_id": "SFRA_CATALOGUE_TRUST_REPOSITORY_ID",
+    "repository_owner_id": "SFRA_CATALOGUE_TRUST_REPOSITORY_OWNER_ID",
+    "signer_workflow": "SFRA_CATALOGUE_TRUST_SIGNER_WORKFLOW",
+    "signer_digest": "SFRA_CATALOGUE_TRUST_SIGNER_DIGEST",
+    "audit_profile_sha256": "SFRA_CATALOGUE_TRUST_AUDIT_PROFILE_SHA256",
+}
+
+
+def _catalogue_trust_policy_from_environment(
+    repository: str,
+) -> TrustedSignerPolicy | None:
+    """Load one complete, explicitly pinned trust policy or remain fail-closed."""
+    values = {
+        field: os.environ.get(variable)
+        for field, variable in _CATALOGUE_TRUST_ENV_FIELDS.items()
+    }
+    configured = [value is not None for value in values.values()]
+    if not any(configured):
+        return None
+    if not all(configured) or any(
+        type(value) is not str or not value.strip()
+        for value in values.values()
+    ):
+        raise ValueError("Catalogue trust environment must define every pinned signer field")
+    return TrustedSignerPolicy(
+        repository=repository,
+        repository_id=values["repository_id"],
+        repository_owner_id=values["repository_owner_id"],
+        signer_workflow=values["signer_workflow"],
+        signer_digest=values["signer_digest"],
+        predicate_type=PREDICATE_TYPE,
+        audit_profile_sha256=values["audit_profile_sha256"],
+    )
+
+
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -194,6 +456,42 @@ def _parser() -> argparse.ArgumentParser:
         "--max-historical-api-gets",
         type=int,
         default=DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
+    )
+
+    successor_audit = commands.add_parser(
+        "audit-catalogue-successor",
+        help="build complete read-only successor evidence for one exact Store append commit",
+    )
+    successor_audit.add_argument("--repository", required=True)
+    successor_audit.add_argument("--parent-commit-sha", required=True)
+    successor_audit.add_argument("--commit-sha", required=True)
+    successor_audit.add_argument("--family", required=True, choices=CATALOGUE_FAMILIES)
+    successor_audit.add_argument("--inserted-digest", required=True)
+    successor_audit.add_argument("--evidence-dir", required=True)
+    successor_audit.add_argument(
+        "--max-event-api-gets",
+        type=int,
+        default=DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
+    )
+    successor_audit.add_argument(
+        "--max-historical-api-gets",
+        type=int,
+        default=DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
+    )
+    successor_audit.add_argument(
+        "--max-proof-api-gets",
+        type=int,
+        default=1200,
+    )
+    successor_audit.add_argument(
+        "--max-proof-tree-gets",
+        type=int,
+        default=512,
+    )
+    successor_audit.add_argument(
+        "--max-path-node-reads",
+        type=int,
+        default=MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
     )
 
     preview = commands.add_parser(
@@ -1609,6 +1907,74 @@ def main(argv: list[str] | None = None) -> int:
     if args.repository != "yeatu/obsidianGP":
         print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
         return 2
+
+    if args.command == "audit-catalogue-successor":
+        try:
+            # Missing/partial signer policy is rejected before creating a port,
+            # opening the evidence directory or issuing any GitHub reads.
+            policy = _catalogue_trust_policy_from_environment(args.repository)
+            if policy is None:
+                raise ValueError(
+                    "successor evidence requires a complete pinned Catalogue signer policy"
+                )
+            from .catalogue_trust_audit import (
+                build_exact_catalogue_successor_audit_evidence,
+            )
+
+            port = GitHubGitDataPort(args.repository, token)
+            verifier = GhAttestationVerifier(token=token)
+            evidence = build_exact_catalogue_successor_audit_evidence(
+                port,
+                args.parent_commit_sha,
+                args.commit_sha,
+                family=args.family,
+                inserted_digest=args.inserted_digest,
+                policy=policy,
+                verifier=verifier,
+                parent_bundle=None,
+                repository=args.repository,
+                max_event_api_gets=args.max_event_api_gets,
+                max_historical_api_gets=args.max_historical_api_gets,
+                max_proof_api_gets=args.max_proof_api_gets,
+                max_proof_tree_gets=args.max_proof_tree_gets,
+                max_path_node_reads=args.max_path_node_reads,
+            )
+            outputs = {
+                "parent-current.json": evidence.parent_subject.current_bytes,
+                "current.json": evidence.subject.current_bytes,
+                "audit-report.json": evidence.audit_report_bytes,
+                "predicate.json": evidence.predicate_bytes,
+            }
+            _write_catalogue_audit_evidence_files(
+                Path(args.evidence_dir).expanduser().absolute(),
+                outputs,
+            )
+        except Exception:
+            print("SFRA_MEMORY_CATALOGUE_SUCCESSOR_AUDIT_FAILED", file=sys.stderr)
+            return 1
+        print(json.dumps({
+            "status": "VERIFIED",
+            "repository": args.repository,
+            "parent_memory_commit_sha": evidence.parent_subject.memory_commit_sha,
+            "memory_commit_sha": evidence.subject.memory_commit_sha,
+            "catalogue_current_sha256": evidence.subject.catalogue_current_sha256,
+            "parent_catalogue_current_sha256": evidence.parent_subject.catalogue_current_sha256,
+            "family": evidence.family,
+            "inserted_digest": evidence.inserted_digest,
+            "audit_profile_sha256": evidence.audit_profile.sha256,
+            "audit_report_sha256": evidence.audit_report_sha256,
+            "parent_attestation_bundle_sha256": evidence.parent_attestation_bundle_sha256,
+            "bootstrap_attestation_bundle_sha256": evidence.bootstrap_attestation_bundle_sha256,
+            "path_copy_proof_sha256": evidence.path_copy_proof_sha256,
+            "event_ledger_transition_sha256": evidence.event_ledger_transition_sha256,
+            "proof_api_get_attempts": evidence.proof_api_get_attempts,
+            "proof_tree_get_attempts": evidence.proof_tree_get_attempts,
+            "predicate_sha256": content_digest(evidence.predicate_bytes),
+            "evidence_directory": str(Path(args.evidence_dir).expanduser().absolute()),
+            "files": sorted(outputs),
+            "signing_performed": False,
+        }, ensure_ascii=False, sort_keys=True))
+        return 0
 
     if args.command == "audit-catalogue-bootstrap":
         return _audit_catalogue_bootstrap(args, token)
