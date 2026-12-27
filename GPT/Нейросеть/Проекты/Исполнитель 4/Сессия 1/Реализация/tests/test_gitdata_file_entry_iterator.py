@@ -818,4 +818,71 @@ def test_gitdata_capability_context_reuses_one_snapshot_for_nested_auditors() ->
     assert port.reader_lookups == 1
     assert port.branch_lookups == 1
 
+def test_commit_tree_path_comparison_rejects_overlong_composed_paths(monkeypatch):
+    parent_commit = "a" * 40
+    child_commit = "b" * 40
+    parent_root, child_root = "1" * 40, "2" * 40
+    parent_memory, child_memory = "3" * 40, "4" * 40
+    parent_v1, child_v1 = "5" * 40, "6" * 40
+    parent_prefix, child_prefix = "7" * 40, "8" * 40
+
+    prefix = "memory/v1/tree-diff"
+    long_name = "n" * 220
+    tree_entries = {
+        parent_root: [{"path": "memory", "mode": "040000", "type": "tree", "sha": parent_memory}],
+        parent_memory: [{"path": "v1", "mode": "040000", "type": "tree", "sha": parent_v1}],
+        parent_v1: [{"path": "tree-diff", "mode": "040000", "type": "tree", "sha": parent_prefix}],
+        parent_prefix: [],
+        child_root: [{"path": "memory", "mode": "040000", "type": "tree", "sha": child_memory}],
+        child_memory: [{"path": "v1", "mode": "040000", "type": "tree", "sha": child_v1}],
+        child_v1: [{"path": "tree-diff", "mode": "040000", "type": "tree", "sha": child_prefix}],
+    }
+
+    child_tree_sha = child_prefix
+    for index in range(20):
+        next_sha = f"{index + 20:040x}"
+        tree_entries[child_tree_sha] = [
+            {"path": long_name, "mode": "040000", "type": "tree", "sha": next_sha}
+        ]
+        child_tree_sha = next_sha
+    tree_entries[child_tree_sha] = [
+        {"path": "payload.json", "mode": "100644", "type": "blob", "sha": "f" * 40, "size": 1}
+    ]
+
+    class TreeDiffApi:
+        def urlopen(self, request, timeout):
+            assert timeout > 0
+            parsed = urlparse(request.full_url)
+            route = parsed.path
+            method = request.get_method()
+            if method == "GET" and route.endswith(f"/git/commits/{parent_commit}"):
+                return FakeResponse({"tree": {"sha": parent_root}})
+            if method == "GET" and route.endswith(f"/git/commits/{child_commit}"):
+                return FakeResponse({"tree": {"sha": child_root}})
+            if method == "GET" and "/git/trees/" in route:
+                tree_sha = route.rsplit("/", 1)[1]
+                entries = tree_entries.get(tree_sha)
+                if entries is None:
+                    raise AssertionError(f"unexpected tree SHA {tree_sha}")
+                return FakeResponse({"truncated": False, "tree": entries})
+            raise AssertionError(f"unexpected GitHub request: {method} {route}")
+
+    import sfra_memory.github_gitdata as module
+
+    monkeypatch.setattr(module, "urlopen", TreeDiffApi().urlopen)
+    port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-token")
+    api_budget = GitHubGetRequestBudget(limit=100)
+    tree_budget = GitTreeRequestBudget(limit=100, parent=api_budget)
+
+    with pytest.raises(
+        GitDataError,
+        match="tree-diff path exceeds the configured path length limit",
+    ):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            prefix,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
