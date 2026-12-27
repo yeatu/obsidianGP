@@ -26,7 +26,6 @@ from sfra_memory.github_gitdata import (
     GitTreeRequestBudget,
     MEMORY_BRANCH,
     MEMORY_ROOT,
-    is_network_backed_gitdata_port,
 )
 
 
