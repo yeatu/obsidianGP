@@ -59,6 +59,7 @@ from sfra_memory.event_ledger import (
     event_id_key,
     event_ledger_node_path,
     event_ledger_root_path,
+    empty_event_ledger_pair_for_commit,
     event_payload_object_path,
     event_record_path,
     event_sequence_key,
@@ -638,6 +639,8 @@ def event_record(
 class AtomicEventLedgerPort:
     """In-memory GitDataPort fake; each commit applies the complete update map once."""
 
+    network_backed = False
+
     def __init__(self, initial_head: str, initial_files: dict[str, bytes]) -> None:
         self.head = initial_head
         self.snapshots = {initial_head: dict(initial_files)}
@@ -661,12 +664,15 @@ class AtomicEventLedgerPort:
         path: str,
         *,
         tree_get_budget,
+        request_budget=None,
     ) -> bytes | None:
         if commit_sha not in self.snapshots:
             raise ValueError("unknown immutable commit")
-        # This test adapter performs no network calls. Consume one synthetic
-        # exact-path allowance, then read only from the pinned snapshot.
+        # This test adapter performs no network calls. Consume synthetic
+        # exact-path allowance and, when supplied, the aggregate API allowance.
         tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
         return self.read_file(commit_sha, path)
 
     def iter_paths(self, commit_sha: str, prefix: str):

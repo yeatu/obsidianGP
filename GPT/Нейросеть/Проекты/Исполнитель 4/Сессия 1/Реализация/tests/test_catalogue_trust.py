@@ -530,6 +530,7 @@ def make_synthetic_event(
     record_kind: str = "interaction_record",
     sequence: int = 1,
     previous_event_sha256: str | None = None,
+    payload_bytes: bytes | None = None,
 ):
     event_type = {
         "knowledge_record": "knowledge_record_added",
@@ -544,7 +545,11 @@ def make_synthetic_event(
         "event_type": event_type,
         "format": "sfra.memory.event.v1",
         "metadata": {"record_kind": record_kind},
-        "payload_sha256": content_digest(b"synthetic event payload " + str(sequence).encode("ascii")),
+        "payload_sha256": content_digest(
+            payload_bytes
+            if payload_bytes is not None
+            else b"synthetic event payload " + str(sequence).encode("ascii")
+        ),
         "previous_event_sha256": previous_event_sha256,
         "schema_version": 1,
         "sequence": sequence,

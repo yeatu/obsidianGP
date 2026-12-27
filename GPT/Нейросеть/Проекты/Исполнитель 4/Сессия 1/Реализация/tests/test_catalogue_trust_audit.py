@@ -26,6 +26,8 @@ import sfra_memory.catalogue_trust_audit as trust_audit
 
 
 COMMIT_SHA = "a" * 40
+PARENT_COMMIT_SHA = "b" * 40
+CHILD_COMMIT_SHA = "c" * 40
 
 
 def _current_bytes() -> bytes:
