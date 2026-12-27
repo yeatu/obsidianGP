@@ -1831,6 +1831,7 @@ def audit_event_ledger_stream(
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
     scan_catalogue_objects: bool = False,
+    include_historical_index_reachability: bool = False,
     resume_cursor: str | None = None,
     phase_resume_cursor: str | None = None,
     max_pages: int | None = None,
@@ -1900,6 +1901,10 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "catalogue object scan flag must be a boolean"
         )
+    if type(include_historical_index_reachability) is not bool:
+        raise EventLedgerStreamAuditError(
+            "historical index reachability scan flag must be a boolean"
+        )
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
     if (
@@ -1947,6 +1952,7 @@ def audit_event_ledger_stream(
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
             scan_orphan_facet_assignment_references=scan_orphan_facet_assignment_references,
             scan_catalogue_objects=scan_catalogue_objects,
+            include_historical_index_reachability=include_historical_index_reachability,
         )
     except AuditContractError as exc:
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
@@ -4960,7 +4966,24 @@ def audit_event_ledger_stream(
                 for family, count in catalogue_object_summary.family_counts
             },
         }
-    audit_report = build_report(audit_profile.required_phases, phase_counts)
+    # The bootstrap Trust protocol deliberately splits the ninth, retained-node
+    # reachability phase into a second bounded pass. Mark the EventLedger portion
+    # complete while keeping that one report phase explicitly incomplete; the
+    # Catalogue bootstrap auditor joins both exact-commit results before building
+    # the final complete report and predicate.
+    completed_report_phases = (
+        audit_profile.required_phases[:-1]
+        if include_historical_index_reachability
+        else audit_profile.required_phases
+    )
+    if include_historical_index_reachability and (
+        not audit_profile.required_phases
+        or audit_profile.required_phases[-1] != "historical_node_reachability"
+    ):
+        raise EventLedgerStreamAuditError(
+            "historical reachability split requires the final audit phase"
+        )
+    audit_report = build_report(completed_report_phases, phase_counts)
 
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
