@@ -4539,3 +4539,164 @@ def test_v2_writer_rejects_noncanonical_candidate_event_ledger_head_before_commi
     assert port.head == original_head == first.commit_sha
     assert len(port.snapshots) == before_snapshots
     assert port.commits == before_commits
+
+
+class _BudgetedNetworkFakeGitDataPort(FakeGitDataPort):
+    network_backed = True
+
+    def __init__(self):
+        super().__init__()
+        self.api_budgets = []
+        self.tree_budgets = []
+        self.commit_budgets = []
+        self.conflict_once = False
+
+    def branch_head(self, branch=BRANCH, *, request_budget=None):
+        self.api_budgets.append(request_budget)
+        return super().branch_head(branch, request_budget=request_budget)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        self.api_budgets.append(request_budget)
+        self.tree_budgets.append(tree_get_budget)
+        tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
+        return super().read_file_streaming(commit_sha, path)
+
+    def commit_files(
+        self,
+        updates,
+        *,
+        expected_head,
+        message,
+        branch=BRANCH,
+        require_trusted_memory_commit=False,
+        request_budget=None,
+        tree_get_budget=None,
+        remove_paths=(),
+    ):
+        self.commit_budgets.append(request_budget)
+        if self.conflict_once:
+            self.conflict_once = False
+            raise BranchConflict("synthetic first-attempt conflict")
+        assert request_budget is not None
+        assert tree_get_budget is not None
+        request_budget.consume()
+        tree_get_budget.consume()
+        return super().commit_files(
+            updates,
+            expected_head=expected_head,
+            message=message,
+            branch=branch,
+            require_trusted_memory_commit=require_trusted_memory_commit,
+            request_budget=request_budget,
+            tree_get_budget=tree_get_budget,
+            remove_paths=remove_paths,
+        )
+
+
+def test_authoritative_v1_writer_uses_one_shared_get_budget_per_outer_write() -> None:
+    port = _BudgetedNetworkFakeGitDataPort()
+    store = MemoryStore(port, max_api_gets=128)
+
+    first = store.append_interaction_record(
+        sample_interaction(),
+        event_id="v1-budgeted-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-27T13:00:00Z",
+    )
+    first_budget = port.commit_budgets[-1]
+    first_api_observations = tuple(port.api_budgets)
+    first_tree_observations = tuple(port.tree_budgets)
+
+    second = store.append_interaction_record(
+        sample_interaction("A second synthetic interaction."),
+        event_id="v1-budgeted-turn-2",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-27T13:01:00Z",
+    )
+    second_budget = port.commit_budgets[-1]
+    second_api_observations = tuple(port.api_budgets[len(first_api_observations):])
+    second_tree_observations = tuple(port.tree_budgets[len(first_tree_observations):])
+
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert port.commits == 2
+    assert first_budget is not second_budget
+    assert first_api_observations and all(x is first_budget for x in first_api_observations)
+    assert second_api_observations and all(x is second_budget for x in second_api_observations)
+    assert first_tree_observations and all(x.parent is first_budget for x in first_tree_observations)
+    assert second_tree_observations and all(x.parent is second_budget for x in second_tree_observations)
+    assert first_budget.used > 1 and first_budget.used <= first_budget.limit
+    assert second_budget.used > 1 and second_budget.used <= second_budget.limit
+    assert store.port is port
+
+
+def test_authoritative_v1_writer_keeps_same_budget_across_branch_conflict_retry() -> None:
+    port = _BudgetedNetworkFakeGitDataPort()
+    port.conflict_once = True
+    store = MemoryStore(port, max_api_gets=128)
+
+    result = store.append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="v1-budgeted-retry",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-27T13:02:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.conflict_once is False
+    assert port.commits == 1
+    assert len(port.commit_budgets) == 2
+    budget = port.commit_budgets[0]
+    assert budget is not None
+    assert all(x is budget for x in port.commit_budgets)
+    assert port.api_budgets and all(x is budget for x in port.api_budgets)
+    assert port.tree_budgets and all(x.parent is budget for x in port.tree_budgets)
+    assert budget.used <= budget.limit
+    assert store.port is port
+
+
+def test_authoritative_v1_writer_stops_before_commit_when_shared_get_budget_exhausts() -> None:
+    port = _BudgetedNetworkFakeGitDataPort()
+    store = MemoryStore(port, max_api_gets=4)
+
+    with pytest.raises(MemoryStoreError, match="exact-path read failed or exceeded its shared GET budget"):
+        store.append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v1-budget-exhausted",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T13:03:00Z",
+            target_type="interaction",
+        )
+
+    assert port.commits == 0
+    assert port.commit_budgets == []
+    assert port.api_budgets and all(x is port.api_budgets[0] for x in port.api_budgets)
+    assert port.api_budgets[0].used == 4
+    assert port.tree_budgets and all(x.parent is port.api_budgets[0] for x in port.tree_budgets)
+    assert store.port is port
+
+
+@pytest.mark.parametrize("invalid_limit", [True, 0, -1, 4097, 1.5, "10"])
+def test_memory_store_rejects_invalid_shared_get_budget_before_any_write(invalid_limit) -> None:
+    port = _BudgetedNetworkFakeGitDataPort()
+    with pytest.raises(ValueError, match="maximum MemoryStore API GETs"):
+        MemoryStore(port, max_api_gets=invalid_limit)
+
+    assert port.api_budgets == []
+    assert port.tree_budgets == []

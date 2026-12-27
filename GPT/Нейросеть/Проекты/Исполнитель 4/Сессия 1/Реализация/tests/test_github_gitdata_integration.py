@@ -2683,3 +2683,44 @@ def test_gitdata_tree_retry_stops_before_request_when_aggregate_budget_is_exhaus
     assert fake.calls == []
     assert api_budget.used == 1
     assert tree_budget.used == 1
+
+
+def test_gitdata_capability_snapshot_classifies_unmarked_tree_and_blob_readers_fail_closed() -> None:
+    from sfra_memory.github_gitdata import capture_gitdata_capabilities
+
+    class UnmarkedTreeInventoryPort:
+        def iter_file_entries(self, *_args, **_kwargs):
+            raise AssertionError("classification must not call the iterator")
+
+    class UnmarkedBlobHydrationPort:
+        def read_blob_entry(self, *_args, **_kwargs):
+            raise AssertionError("classification must not call blob hydration")
+
+    class DescriptorOnlyTreePort:
+        @property
+        def iter_file_entries(self):
+            raise AssertionError("classification must not invoke descriptors")
+
+    class ExplicitLocalTreePort:
+        network_backed = False
+
+        def iter_file_entries(self, *_args, **_kwargs):
+            raise AssertionError("explicit-local classification must not call the iterator")
+
+    for port in (
+        UnmarkedTreeInventoryPort(),
+        UnmarkedBlobHydrationPort(),
+        DescriptorOnlyTreePort(),
+    ):
+        network_backed, reader, branch_reader = capture_gitdata_capabilities(port)
+        assert network_backed is True
+        assert reader is None
+        assert branch_reader is None
+
+    local_network, local_reader, local_branch = capture_gitdata_capabilities(
+        ExplicitLocalTreePort()
+    )
+    assert local_network is False
+    assert local_reader is None
+    assert local_branch is None
+

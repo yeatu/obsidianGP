@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
 from datetime import datetime
 from importlib.resources import files as resource_files
 import hashlib
@@ -83,6 +84,8 @@ from .entity_registry import (
 )
 
 _MAX_RETRIES = 4
+DEFAULT_MEMORY_STORE_API_GETS = 800
+MAX_MEMORY_STORE_API_GETS = 4_096
 # A one-time pre-sidecar scan must never grow into an unbounded legacy ledger replay.
 _MAX_CANDIDATE_FACET_LINEAGE_BOOTSTRAP_EVENTS = 100_000
 # One budget spans all exact-commit object and B+ tree reads in a candidate V3 append.
@@ -1320,14 +1323,168 @@ class AppendResult:
     idempotent_replay: bool
 
 
+
+class _BudgetedMemoryStorePort:
+    """Route one authoritative V1 operation through one captured shared GET budget."""
+
+    network_backed = False
+
+    def __init__(
+        self,
+        *,
+        branch_head_reader: Any,
+        exact_reader: Any,
+        commit_writer: Any,
+        request_budget: GitHubGetRequestBudget,
+        tree_get_budget: GitTreeRequestBudget,
+    ) -> None:
+        self._branch_head_reader = branch_head_reader
+        self._exact_reader = exact_reader
+        self._commit_writer = commit_writer
+        self.request_budget = request_budget
+        self.tree_get_budget = tree_get_budget
+
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        try:
+            return self._branch_head_reader(branch, request_budget=self.request_budget)
+        except BranchConflict:
+            raise
+        except Exception:
+            raise MemoryStoreError(
+                "V1 memory branch-head read failed or exceeded its shared GET budget"
+            ) from None
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        try:
+            return self._exact_reader(
+                commit_sha,
+                path,
+                tree_get_budget=self.tree_get_budget,
+                request_budget=self.request_budget,
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "V1 memory exact-path read failed or exceeded its shared GET budget"
+            ) from None
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file(commit_sha, path)
+
+    def commit_files(self, updates: Mapping[str, bytes], **kwargs: Any) -> str:
+        supplied_api_budget = kwargs.pop("request_budget", None)
+        supplied_tree_budget = kwargs.pop("tree_get_budget", None)
+        if supplied_api_budget is not None and supplied_api_budget is not self.request_budget:
+            raise MemoryStoreError(
+                "V1 MemoryStore commit cannot substitute a different invocation GET budget"
+            )
+        if supplied_tree_budget is not None and supplied_tree_budget is not self.tree_get_budget:
+            raise MemoryStoreError(
+                "V1 MemoryStore commit cannot substitute a different Tree GET budget"
+            )
+        try:
+            return self._commit_writer(
+                updates,
+                request_budget=self.request_budget,
+                tree_get_budget=self.tree_get_budget,
+                **kwargs,
+            )
+        except BranchConflict:
+            raise
+        except Exception:
+            raise MemoryStoreError(
+                "V1 memory commit failed or exceeded its shared GitHub GET budget"
+            ) from None
+
+
+def _budget_v1_memory_store_operation(method: Any) -> Any:
+    """Give each outer V1 write one budget; nested helpers and retries share it."""
+
+    @wraps(method)
+    def wrapped(self: MemoryStore, *args: Any, **kwargs: Any) -> Any:
+        if self._operation_port.get() is not None:
+            return method(self, *args, **kwargs)
+        try:
+            network_backed, exact_reader, _branch_head_budget_reader = (
+                capture_gitdata_capabilities(self._base_port)
+            )
+        except GitDataError:
+            raise MemoryStoreError(
+                "V1 MemoryStore GitData capability snapshot is invalid"
+            ) from None
+        if not network_backed:
+            return method(self, *args, **kwargs)
+        if not callable(exact_reader):
+            raise MemoryStoreError(
+                "network-backed V1 writes require a budget-aware exact-path reader"
+            )
+        try:
+            branch_head_reader = getattr(self._base_port, "branch_head", None)
+            commit_writer = getattr(self._base_port, "commit_files", None)
+        except Exception:
+            raise MemoryStoreError(
+                "network-backed V1 writes require stable branch-head and commit capabilities"
+            ) from None
+        if not callable(branch_head_reader) or not callable(commit_writer):
+            raise MemoryStoreError(
+                "network-backed V1 writes require budget-aware branch-head, exact-path and commit capabilities"
+            )
+        request_budget = GitHubGetRequestBudget(
+            limit=self.max_api_gets,
+            purpose="authoritative V1 MemoryStore write",
+        )
+        tree_get_budget = GitTreeRequestBudget(
+            limit=self.max_api_gets,
+            purpose="authoritative V1 MemoryStore Tree GETs",
+            parent=request_budget,
+        )
+        bounded_port = _BudgetedMemoryStorePort(
+            branch_head_reader=branch_head_reader,
+            exact_reader=exact_reader,
+            commit_writer=commit_writer,
+            request_budget=request_budget,
+            tree_get_budget=tree_get_budget,
+        )
+        token = self._operation_port.set(bounded_port)
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._operation_port.reset(token)
+
+    return wrapped
+
+
 class MemoryStore:
     """Validated, content-addressed memory writer with an append-only event chain."""
 
-    def __init__(self, port: GitDataPort, *, max_retries: int = _MAX_RETRIES) -> None:
+    def __init__(
+        self,
+        port: GitDataPort,
+        *,
+        max_retries: int = _MAX_RETRIES,
+        max_api_gets: int = DEFAULT_MEMORY_STORE_API_GETS,
+    ) -> None:
         if not 1 <= max_retries <= 10:
             raise ValueError("max_retries must be between 1 and 10")
-        self.port = port
+        if type(max_api_gets) is not int or not 1 <= max_api_gets <= MAX_MEMORY_STORE_API_GETS:
+            raise ValueError(
+                f"maximum MemoryStore API GETs must be between 1 and {MAX_MEMORY_STORE_API_GETS}"
+            )
+        self._base_port = port
+        self._operation_port: ContextVar[Any | None] = ContextVar(
+            f"sfra_memory_store_port_{id(self)}",
+            default=None,
+        )
         self.max_retries = max_retries
+        self.max_api_gets = max_api_gets
+
+    @property
+    def port(self) -> GitDataPort:
+        active_port = self._operation_port.get()
+        return active_port if active_port is not None else self._base_port
+
+    @port.setter
+    def port(self, value: GitDataPort) -> None:
+        self._base_port = value
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -2212,6 +2369,7 @@ class MemoryStore:
             idempotent_replay=False,
         )
 
+    @_budget_v1_memory_store_operation
     def propose_taxonomy(
         self,
         taxonomy: Mapping[str, Any],
@@ -2304,6 +2462,7 @@ class MemoryStore:
                 continue
         raise BranchConflict("taxonomy proposal lost each bounded concurrent update attempt")
 
+    @_budget_v1_memory_store_operation
     def activate_taxonomy(
         self,
         *,
@@ -2391,6 +2550,7 @@ class MemoryStore:
                 continue
         raise BranchConflict("taxonomy activation lost each bounded concurrent update attempt")
 
+    @_budget_v1_memory_store_operation
     def append_interaction_record(
         self,
         record: Mapping[str, Any],
@@ -2457,6 +2617,7 @@ class MemoryStore:
             additional_objects=extra_objects,
         )
 
+    @_budget_v1_memory_store_operation
     def append_artifact_payload(
         self,
         record: Mapping[str, Any],
@@ -2845,6 +3006,7 @@ class MemoryStore:
                 "candidate entity identity or relation link failed validation"
             ) from None
 
+    @_budget_v1_memory_store_operation
     def append_record(
         self,
         record: Mapping[str, Any],
