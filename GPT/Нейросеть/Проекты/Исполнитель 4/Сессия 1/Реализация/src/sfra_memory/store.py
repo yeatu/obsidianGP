@@ -3562,6 +3562,7 @@ class MemoryStore:
                         catalogue_attestation.predicate,
                         tree_get_budget=index_tree_get_budget,
                         request_budget=index_api_get_budget,
+                        budgeted_reader=budgeted_reader,
                     )
                 except Exception:
                     raise MemoryStoreError(
