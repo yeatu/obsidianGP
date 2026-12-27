@@ -23,7 +23,13 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Sequence
 
 from .canonical import canonical_json_bytes, content_digest
-from .github_gitdata import GitDataError, MAX_BLOB_BYTES
+from .github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    MAX_BLOB_BYTES,
+    is_network_backed_gitdata_port,
+)
 
 SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -1829,8 +1835,34 @@ class PersistentCatalogueIndexReader:
     materialize the complete index.
     """
 
-    def __init__(self, port: CatalogueIndexReadPort, commit_sha: str, root_bytes: bytes) -> None:
+    def __init__(
+        self,
+        port: CatalogueIndexReadPort,
+        commit_sha: str,
+        root_bytes: bytes,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> None:
         commit_sha = _normalize_commit_sha(commit_sha)
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
+            raise CatalogueIndexError("catalogue page Tree GET budget is invalid")
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise CatalogueIndexError("catalogue page API GET budget is invalid")
+        if (tree_get_budget is None) != (request_budget is None):
+            raise CatalogueIndexError("catalogue page requires a linked API/Tree GET budget pair")
+        if tree_get_budget is not None and tree_get_budget.parent is not request_budget:
+            raise CatalogueIndexError("catalogue page Tree GET budget is not linked to its API budget")
+        network_backed = is_network_backed_gitdata_port(port)
+        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        if network_backed and (tree_get_budget is None or not callable(budgeted_reader)):
+            raise CatalogueIndexError(
+                "network-backed Catalogue pages require linked API/Tree GET budgets and budgeted exact reads"
+            )
+        if tree_get_budget is not None and not callable(budgeted_reader):
+            raise CatalogueIndexError(
+                "bounded Catalogue page reads require read_file_streaming_with_budget()"
+            )
         if not _safe_isinstance(root_bytes, bytes):
             raise CatalogueIndexError("catalogue index root is empty or exceeds the Git blob size limit")
         root_size = bytes.__len__(root_bytes)
@@ -1871,6 +1903,8 @@ class PersistentCatalogueIndexReader:
             raise CatalogueIndexError("catalogue index root descriptor is malformed")
         self.port = port
         self.commit_sha = commit_sha
+        self._tree_get_budget = tree_get_budget
+        self._request_budget = request_budget
         self.root_bytes = root_bytes
         self.root_sha = _digest(root_bytes)
         self.fanout = root["fanout"]
@@ -1969,8 +2003,20 @@ class PersistentCatalogueIndexReader:
         if not path.startswith(INDEX_NODE_PATH_PREFIX) or ".." in path.split("/"):
             raise CatalogueIndexError("index node path escaped the fixed index prefix")
         streaming_reader = getattr(self.port, "read_file_streaming", None)
+        budgeted_reader = getattr(self.port, "read_file_streaming_with_budget", None)
 
         def read_exact(node_path: str) -> bytes | None:
+            if self._tree_get_budget is not None:
+                if not callable(budgeted_reader):
+                    raise CatalogueIndexError(
+                        "bounded Catalogue page reads require read_file_streaming_with_budget()"
+                    )
+                return budgeted_reader(
+                    self.commit_sha,
+                    node_path,
+                    tree_get_budget=self._tree_get_budget,
+                    request_budget=self._request_budget,
+                )
             if callable(streaming_reader):
                 return streaming_reader(self.commit_sha, node_path)
             return self.port.read_file(self.commit_sha, node_path)
