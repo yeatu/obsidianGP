@@ -2472,6 +2472,50 @@ def test_taxonomy_version_continuity_preserves_existing_facet_semantics():
 
 
 
+@pytest.mark.parametrize("descriptor_location", ["facet", "controlled-value"])
+def test_taxonomy_continuity_rejects_json_bool_int_changes_in_preserved_extensions(
+    descriptor_location: str,
+) -> None:
+    previous = taxonomy(status="active")
+    if descriptor_location == "facet":
+        previous["facets"][0]["extension"] = {"review_required": True}
+    else:
+        previous["facets"][0]["values"][0]["extension"] = {"review_required": True}
+    previous_sha = taxonomy_digest(previous)
+
+    current = {
+        **previous,
+        "version": 2,
+        "status": "review",
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": previous_sha,
+        },
+        "facets": [dict(item) for item in previous["facets"]],
+    }
+    if descriptor_location == "facet":
+        current["facets"][0]["extension"] = {"review_required": 1}
+    else:
+        current["facets"][0]["values"] = [
+            {**current["facets"][0]["values"][0], "extension": {"review_required": 1}}
+        ]
+    current_sha = taxonomy_digest(current)
+
+    with pytest.raises(
+        FacetValidationError,
+        match="definition changed|removed or changed a value",
+    ):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+
 def test_taxonomy_continuity_rejects_changed_value_descriptor_fields() -> None:
     from sfra_memory.facet_engine import (
         FacetValidationError,
