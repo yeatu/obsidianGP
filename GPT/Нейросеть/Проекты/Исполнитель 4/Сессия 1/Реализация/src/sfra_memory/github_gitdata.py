@@ -2046,14 +2046,46 @@ def capture_gitdata_capabilities(
 @contextmanager
 def gitdata_capability_context(
     port: Any,
+    *,
+    snapshot: tuple[bool, Any | None, Any | None] | None = None,
 ) -> Iterator[tuple[bool, Any | None, Any | None]]:
     """Reuse one captured adapter capability set across nested audit components."""
+    if snapshot is not None and (
+        type(snapshot) is not tuple
+        or len(snapshot) != 3
+        or type(snapshot[0]) is not bool
+        or (snapshot[1] is not None and not callable(snapshot[1]))
+        or (snapshot[2] is not None and not callable(snapshot[2]))
+    ):
+        raise GitDataError("GitData adapter capability snapshot is invalid")
+
     active = _GITDATA_CAPABILITY_CONTEXT.get()
     if active is not None and active[0] is port:
-        yield active[1]
-        return
+        active_snapshot = active[1]
+        if snapshot is None or all(
+            snapshot[index] is active_snapshot[index] for index in range(3)
+        ):
+            yield active_snapshot
+            return
+        if (
+            active_snapshot[0] is False
+            and snapshot[0] is False
+            and active_snapshot[1] is None
+            and snapshot[1] is not None
+            and snapshot[2] is active_snapshot[2]
+        ):
+            token = _GITDATA_CAPABILITY_CONTEXT.set((port, snapshot))
+            try:
+                yield snapshot
+            finally:
+                _GITDATA_CAPABILITY_CONTEXT.reset(token)
+            return
+        raise GitDataError(
+            "GitData adapter capability snapshot differs from the active invocation"
+        )
 
-    snapshot = capture_gitdata_capabilities(port)
+    if snapshot is None:
+        snapshot = capture_gitdata_capabilities(port)
     token = _GITDATA_CAPABILITY_CONTEXT.set((port, snapshot))
     try:
         yield snapshot
