@@ -185,6 +185,28 @@ def test_file_entry_iterator_rejects_budget_subclasses_before_requests(monkeypat
             tree_get_budget=HostileTreeBudget(limit=10),
         )
 
+    # Parent references are mutable; revalidate the whole ancestry at consume
+    # time rather than trusting only the constructor that originally admitted it.
+    api_parent = GitHubGetRequestBudget(limit=10)
+    tree_budget = GitTreeRequestBudget(limit=10, parent=api_parent)
+    api_parent.parent = hostile_api
+    with pytest.raises(GitDataError, match="invalid budget type"):
+        tree_budget.consume()
+    assert tree_budget.used == 0
+    assert api_parent.used == 0
+
+    cyclic_tree = GitTreeRequestBudget(limit=10)
+    cyclic_tree.parent = cyclic_tree
+    with pytest.raises(GitDataError, match="contains a cycle"):
+        cyclic_tree.consume()
+    assert cyclic_tree.used == 0
+
+    cyclic_api = GitHubGetRequestBudget(limit=10)
+    cyclic_api.parent = cyclic_api
+    with pytest.raises(GitDataError, match="contains a cycle"):
+        cyclic_api.consume()
+    assert cyclic_api.used == 0
+
     assert fake.calls == []
 
 
