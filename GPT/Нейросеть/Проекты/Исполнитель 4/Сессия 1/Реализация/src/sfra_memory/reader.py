@@ -1001,7 +1001,11 @@ class MemoryReader:
                     request_budget=request_budget,
                 )
             elif _safe_isinstance(self.port, GitHubGitDataPort):
-                head = self.port.branch_head(
+                # Use the trusted base implementation directly. An instance-level
+                # override could return an unchecked branch SHA without consuming
+                # this page invocation's API request budget.
+                head = GitHubGitDataPort.branch_head(
+                    self.port,
                     MEMORY_BRANCH,
                     request_budget=request_budget,
                 )
