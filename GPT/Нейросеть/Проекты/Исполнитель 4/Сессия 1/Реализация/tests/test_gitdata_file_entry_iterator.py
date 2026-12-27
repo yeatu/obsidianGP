@@ -12,6 +12,7 @@ from sfra_memory.github_gitdata import (
     GitBlobEntry,
     GitDataError,
     GitHubGitDataPort,
+    is_network_backed_gitdata_port,
 )
 
 
@@ -263,3 +264,28 @@ def test_file_entry_reader_rejects_an_unpinned_or_malformed_descriptor(monkeypat
 
     with pytest.raises(TypeError, match="GitBlobEntry"):
         port.read_blob_entry("memory/v1/interactions/chunks/sha256/aa/file.bin")
+
+
+def test_network_backed_gitdata_port_classifier_uses_explicit_capability() -> None:
+    class ClassSpoofedPort:
+        @property
+        def __class__(self):
+            return GitHubGitDataPort
+
+    class ExplicitNetworkPort:
+        network_backed = True
+
+    class SyntheticPort:
+        pass
+
+    class DerivedGitHubPort(GitHubGitDataPort):
+        pass
+
+    real_port = GitHubGitDataPort("owner/repository", "synthetic-token")
+    derived_port = DerivedGitHubPort("owner/repository", "synthetic-token")
+
+    assert is_network_backed_gitdata_port(real_port) is True
+    assert is_network_backed_gitdata_port(derived_port) is True
+    assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
+    assert is_network_backed_gitdata_port(SyntheticPort()) is False
+    assert is_network_backed_gitdata_port(ClassSpoofedPort()) is False

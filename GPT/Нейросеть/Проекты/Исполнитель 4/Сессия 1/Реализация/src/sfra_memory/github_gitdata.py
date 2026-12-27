@@ -1502,3 +1502,16 @@ class GitHubGitDataPort:
             {"sha": commit_sha, "force": False},
         )
         return commit_sha
+
+
+
+def is_network_backed_gitdata_port(port: Any) -> bool:
+    """Identify network-backed GitData adapters without trusting type spoofing.
+
+    The concrete GitHub adapter is always network-backed. Other adapters may
+    opt in with an explicit boolean capability marker.
+    """
+    return (
+        issubclass(type(port), GitHubGitDataPort)
+        or getattr(port, "network_backed", False) is True
+    )
