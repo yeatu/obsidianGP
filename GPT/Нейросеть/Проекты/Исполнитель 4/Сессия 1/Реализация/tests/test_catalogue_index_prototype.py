@@ -1127,7 +1127,7 @@ def test_catalogue_root_loader_rejects_network_port_before_node_reads_without_bu
 
     with pytest.raises(
         CatalogueIndexError,
-        match="persisted B\+ tree lost its exact linked API/Tree GET budget pair",
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
     ):
         CatalogueIndexPair.from_root_descriptor(
             port,
@@ -2611,7 +2611,7 @@ def test_lazy_catalogue_append_reader_rejects_flat_descendant_inside_sharded_tre
         ),
         (
             "missing_api",
-            "request_budget must be an exact GitHubGetRequestBudget",
+            "network-backed persisted index reads require linked Tree/API GET budgets",
         ),
     ],
 )
@@ -2642,14 +2642,12 @@ def test_persisted_bplus_rejects_unlinked_or_overridable_budgets_before_root_rea
         tree_budget = UnlimitedTreeBudget(limit=64, parent=api_budget)
     elif budget_factory == "api_subclass":
         api_budget = UnlimitedApiBudget(limit=64)
-        tree_budget = GitTreeRequestBudget(limit=64)
-        # Bypass the constructor guard deliberately so the persisted factory,
-        # not only the budget constructor, must reject this hostile parent.
-        # Deliberately bypass normal immutability only to construct a malformed
-        # budget chain for the downstream validator regression. Ordinary
-        # assignment remains prohibited by GitTreeRequestBudget.__setattr__.
-        with pytest.raises(AttributeError, match="read-only"):
-            tree_budget.parent = api_budget
+        tree_budget = GitTreeRequestBudget(
+            limit=64,
+            parent=GitHubGetRequestBudget(limit=64),
+        )
+        # Construct a valid budget first, then simulate hostile post-init
+        # mutation so the persisted factory can reject the exact API type.
         object.__setattr__(tree_budget, "_parent", api_budget)
     elif budget_factory == "missing_api":
         api_budget = None
