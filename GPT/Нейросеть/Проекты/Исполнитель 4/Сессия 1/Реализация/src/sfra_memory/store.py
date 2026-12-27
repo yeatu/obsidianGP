@@ -22,6 +22,12 @@ from .catalogue_index import (
     catalogue_index_node_path,
     MAX_PAGE_ENTRIES,
 )
+from .catalogue_trust import (
+    ExactCatalogueSubject,
+    VerifiedCatalogueRootAttestation,
+    read_exact_catalogue_sidecar_snapshot,
+    validate_verified_catalogue_root_attestation,
+)
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     _validated_event_record,
@@ -1288,6 +1294,12 @@ class GitDataPort(Protocol):
         expected_parent_sha: str | None = None,
         request_budget: Any | None = None,
     ) -> bool: ...
+    def verify_catalogue_root_attestation(
+        self,
+        subject: ExactCatalogueSubject,
+        *,
+        request_budget: Any | None = None,
+    ) -> VerifiedCatalogueRootAttestation | None: ...
     def commit_files(
         self,
         updates: Mapping[str, bytes],
@@ -1539,11 +1551,16 @@ class MemoryStore:
         event_pair: EventLedgerIndexPair,
         *,
         incoming_record_kind: str,
+        pinned_sidecar_snapshot: tuple[bytes, bytes, bytes | None, bytes | None] | None = None,
     ) -> FacetAssignmentLineageIndex | None:
         """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
-        raw_head = self._read_exact_candidate_file(
-            head,
-            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        raw_head = (
+            pinned_sidecar_snapshot[2]
+            if pinned_sidecar_snapshot is not None
+            else self._read_exact_candidate_file(
+                head,
+                FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            )
         )
         if raw_head is None:
             if incoming_record_kind != "facet_assignment":
@@ -1569,9 +1586,13 @@ class MemoryStore:
                 expected_event_count=event_pair.event_count,
                 expected_event_ledger_root_sha256=event_pair.root_sha,
             )
-            root_bytes = self._read_exact_candidate_file(
-                head,
-                sidecar_head["lineage_root_path"],
+            root_bytes = (
+                pinned_sidecar_snapshot[3]
+                if pinned_sidecar_snapshot is not None
+                else self._read_exact_candidate_file(
+                    head,
+                    sidecar_head["lineage_root_path"],
+                )
             )
             if (
                 type(root_bytes) is not bytes
