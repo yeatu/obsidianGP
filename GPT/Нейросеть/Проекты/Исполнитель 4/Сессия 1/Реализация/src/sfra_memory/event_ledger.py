@@ -2319,7 +2319,7 @@ def audit_event_ledger_stream(
     def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
         if payload_tree_get_budget is None:
             return read_exact_file(pinned_commit, path)
-        bounded_reader = getattr(port, "read_file_streaming_with_budget", None)
+        bounded_reader = budgeted_exact_read
         if not callable(bounded_reader):
             raise EventLedgerStreamAuditError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
