@@ -23,6 +23,11 @@ from .catalogue_index import (
     catalogue_index_node_path,
     MAX_PAGE_ENTRIES,
 )
+from .catalogue_trust import (
+    ExactCatalogueSubject,
+    read_exact_catalogue_sidecar_snapshot,
+    validate_verified_catalogue_root_attestation,
+)
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     _validated_event_record,
@@ -61,6 +66,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     MAX_MEMORY_PATH_LENGTH,
     capture_gitdata_capabilities,
+    gitdata_capability_context,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -1293,6 +1299,12 @@ class GitDataPort(Protocol):
         expected_parent_sha: str | None = None,
         request_budget: Any | None = None,
     ) -> bool: ...
+    def verify_catalogue_root_attestation(
+        self,
+        subject: ExactCatalogueSubject,
+        *,
+        request_budget: Any | None = None,
+    ) -> Any | None: ...
     def commit_files(
         self,
         updates: Mapping[str, bytes],
