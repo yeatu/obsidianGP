@@ -16,6 +16,7 @@ from sfra_memory.github_gitdata import (
     GitHubGitDataPort,
     GitTreeRequestBudget,
     capture_gitdata_capabilities,
+    gitdata_capability_context,
     is_network_backed_gitdata_port,
 )
 
@@ -763,3 +764,58 @@ def test_unmarked_gitdata_non_callable_budget_capability_fails_closed() -> None:
         match="budgeted exact-read capability is invalid",
     ):
         capture_gitdata_capabilities(MalformedBudgetCapability())
+
+def test_gitdata_capability_context_reuses_one_snapshot_for_nested_auditors() -> None:
+    class OneShotContextPort:
+        def __init__(self) -> None:
+            self.network_marker_lookups = 0
+            self.reader_lookups = 0
+            self.branch_lookups = 0
+
+        @property
+        def network_backed(self):
+            self.network_marker_lookups += 1
+            if self.network_marker_lookups > 1:
+                raise AssertionError("network marker must be captured once")
+            return True
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_lookups += 1
+            if self.reader_lookups > 1:
+                raise AssertionError("budgeted exact reader must be captured once")
+            return self._read
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_lookups += 1
+            if self.branch_lookups > 1:
+                raise AssertionError("budgeted branch-head method must be captured once")
+            return self._branch_head
+
+        def _read(self, *_args, **_kwargs):
+            return None
+
+        def _branch_head(self, *_args, **_kwargs):
+            return COMMIT_SHA
+
+    port = OneShotContextPort()
+    with gitdata_capability_context(port) as outer:
+        assert outer == (True, port._read, port._branch_head)
+        assert capture_gitdata_capabilities(port) == outer
+        assert is_network_backed_gitdata_port(port) is True
+        # A nested audit can explicitly reuse the captured exact reader while
+        # suppressing an irrelevant branch-head lookup.
+        assert capture_gitdata_capabilities(
+            port,
+            read_file_streaming_with_budget=outer[1],
+            branch_head_with_budget=None,
+        ) == (True, outer[1], None)
+        with gitdata_capability_context(port) as nested:
+            assert nested == outer
+
+    assert port.network_marker_lookups == 1
+    assert port.reader_lookups == 1
+    assert port.branch_lookups == 1
+
+
