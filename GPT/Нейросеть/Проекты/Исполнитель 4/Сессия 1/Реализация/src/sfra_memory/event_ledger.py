@@ -1992,20 +1992,23 @@ def audit_event_ledger_stream(
         read_exact_file_legacy = getattr(port, "read_file", None)
 
     from .github_gitdata import (
+        GitDataError,
         GitHubGetRequestBudget,
-        GitHubGitDataPort,
         GitTreeRequestBudget,
         MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
         MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+        capture_gitdata_capabilities,
     )
 
-    budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = (
-        issubclass(type(port), GitHubGitDataPort)
-        or getattr(port, "network_backed", False) is True
-        or getattr(port, "is_network_backed", False) is True
-    )
+    try:
+        network_backed, budgeted_exact_read, _budgeted_branch_head = (
+            capture_gitdata_capabilities(port)
+        )
+    except GitDataError:
+        raise EventLedgerStreamAuditError(
+            "EventLedger adapter network capability snapshot is invalid"
+        ) from None
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     api_request_budget = (
