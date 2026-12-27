@@ -141,7 +141,16 @@ class FakeGitDataPort:
                         "capture_mode": {"enum": ["full_transcript","structured","summary","decision_log","mixed"]},
                         "created_at": {"type": "string", "format":"date-time"},
                         "participants": {"type":"array", "minItems":1},
-                        "entries": {"type":"array"},
+                        "entries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["entry_id"],
+                                "properties": {
+                                    "entry_id": {"type": "string", "minLength": 1}
+                                },
+                            },
+                        },
                         "state": {"enum":["open","closed","superseded","archived"]},
                         "interaction_id": {"type":"string"}
                     }
@@ -251,6 +260,40 @@ def sample_interaction(content="We decided to persist this project decision."):
         }],
         "state": "open",
     }
+
+
+def test_store_taxonomy_ref_rejects_overlong_path_before_splitting():
+    import tracemalloc
+
+    from sfra_memory.github_gitdata import MAX_MEMORY_PATH_LENGTH
+
+    path = "memory/v1/taxonomy/" + ("xy/" * 300_000) + "xy"
+    catalogue = {
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "path": path,
+            "sha256": None,
+            "status": "active",
+        }
+    }
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(MemoryStoreError, match="taxonomy pointer is malformed"):
+            MemoryStore._taxonomy_ref(catalogue)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+    assert len(path) > MAX_MEMORY_PATH_LENGTH
 
 
 def test_append_record_writes_object_event_head_and_catalogue_atomically():
