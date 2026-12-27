@@ -1607,26 +1607,80 @@ class GitHubGitDataPort:
 
 
 
-def is_network_backed_gitdata_port(port: Any) -> bool:
-    """Classify a GitData adapter without trusting its class or marker hooks.
+def capture_gitdata_capabilities(
+    port: Any,
+) -> tuple[bool, Any | None, Any | None]:
+    """Capture network classification and budgeted readers once per invocation.
 
-    The concrete GitHub adapter is detected from type(port), which cannot be
-    spoofed by an instance-level __class__ property. Other adapters may opt in
-    with exact boolean markers. Invalid or raising markers fail closed rather
-    than selecting an unbudgeted local-read path.
+    Real GitHub adapters and exact-True network markers are always network-backed.
+    For an unmarked adapter, exposing either budget-aware capability is sufficient
+    evidence that it may perform network I/O; it must not fall through to an
+    unmetered local path merely because a marker was omitted. Exact-False markers
+    are reserved for trusted local adapters and skip optional network-only
+    capability getters.
     """
-    if issubclass(type(port), GitHubGitDataPort):
-        return True
+    concrete_github_adapter = issubclass(type(port), GitHubGitDataPort)
+    marker_values: list[object] = []
+    if not concrete_github_adapter:
+        for name in ("network_backed", "is_network_backed"):
+            try:
+                value = getattr(port, name, None)
+            except Exception:
+                raise GitDataError(
+                    "GitData adapter network marker lookup failed"
+                ) from None
+            if value is not None and type(value) is not bool:
+                raise GitDataError("GitData adapter network marker is invalid")
+            marker_values.append(value)
 
-    values: list[object] = []
-    for name in ("network_backed", "is_network_backed"):
-        try:
-            value = getattr(port, name, None)
-        except Exception:
-            raise GitDataError(
-                "GitData adapter network marker lookup failed"
-            ) from None
-        if value is not None and type(value) is not bool:
-            raise GitDataError("GitData adapter network marker is invalid")
-        values.append(value)
-    return any(value is True for value in values)
+        if any(value is True for value in marker_values):
+            known_network_backed = True
+        else:
+            known_network_backed = False
+        explicitly_local = not known_network_backed and any(
+            value is False for value in marker_values
+        )
+        if explicitly_local:
+            return False, None, None
+    else:
+        known_network_backed = True
+
+    try:
+        budgeted_reader = getattr(
+            port,
+            "read_file_streaming_with_budget",
+            None,
+        )
+        budgeted_branch_head = getattr(
+            port,
+            "branch_head_with_budget",
+            None,
+        )
+    except Exception:
+        raise GitDataError(
+            "GitData adapter budget capability lookup failed"
+        ) from None
+
+    if budgeted_reader is not None and not callable(budgeted_reader):
+        raise GitDataError(
+            "GitData adapter budgeted exact-read capability is invalid"
+        )
+    if budgeted_branch_head is not None and not callable(budgeted_branch_head):
+        raise GitDataError(
+            "GitData adapter budgeted branch-head capability is invalid"
+        )
+
+    network_backed = (
+        known_network_backed
+        or callable(budgeted_reader)
+        or callable(budgeted_branch_head)
+    )
+    return network_backed, budgeted_reader, budgeted_branch_head
+
+
+def is_network_backed_gitdata_port(port: Any) -> bool:
+    """Return whether a GitData adapter must use the network budgeted path."""
+    network_backed, _budgeted_reader, _budgeted_branch_head = (
+        capture_gitdata_capabilities(port)
+    )
+    return network_backed
