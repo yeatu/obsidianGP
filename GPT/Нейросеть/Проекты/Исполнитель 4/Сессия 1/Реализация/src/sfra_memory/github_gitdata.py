@@ -476,6 +476,52 @@ class GitHubGitDataPort:
             raise GitDataError("GitHub returned an invalid memory branch head")
         return sha
 
+    def verify_catalogue_root_attestation(
+        self,
+        subject: Any,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> Any | None:
+        """Verify an exact-root attestation using a pinned repository signer.
+
+        No trust policy means no attestation result, leaving admission fail-closed.
+        Online lookup reserves the complete bounded result allowance before
+        verifier execution so partial budget exhaustion cannot yield an
+        ambiguous trust decision.
+        """
+        policy = self._catalogue_trust_policy
+        if policy is None:
+            return None
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise GitDataError(
+                "online Catalogue attestation verification requires a shared GET request budget"
+            )
+        try:
+            from .catalogue_trust import (
+                GhAttestationVerifier,
+                MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
+                verify_catalogue_root_attestation as verify_attestation,
+            )
+
+            for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+                request_budget.consume()
+            verifier = self._catalogue_attestation_verifier
+            if verifier is None:
+                verifier = GhAttestationVerifier(token=self._token)
+            return verify_attestation(
+                None,
+                subject,
+                policy=policy,
+                verifier=verifier,
+            )
+        except GitDataError:
+            raise
+        except Exception:
+            # Never surface verifier stdout, local paths, command arguments or tokens.
+            raise GitDataError(
+                "GitHub Catalogue root attestation verification failed"
+            ) from None
+
     def verify_trusted_memory_commit(
         self,
         commit_sha: str,
