@@ -79,6 +79,7 @@ from .github_gitdata import (
     MEMORY_ROOT,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
+    capture_gitdata_capabilities,
     is_network_backed_gitdata_port,
 )
 from .payload_chunk_manifest import (
@@ -591,7 +592,12 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger streaming-read compatibility flag must be boolean"
             )
-        network_backed = is_network_backed_gitdata_port(port)
+        try:
+            network_backed, budgeted_reader, _ = capture_gitdata_capabilities(port)
+        except GitDataError:
+            raise EventLedgerIndexError(
+                "event-ledger adapter capabilities could not be captured"
+            ) from None
         if network_backed and tree_get_budget is None:
             raise EventLedgerIndexError(
                 "network-backed event-ledger reads require linked Tree/API GET budgets"
@@ -634,7 +640,7 @@ class EventLedgerIndexPair:
                     "event-ledger reader requires an exact linked Tree/API GET budget pair"
                 )
         if tree_get_budget is not None:
-            if budgeted_reader is None:
+            if budgeted_reader is None and not network_backed:
                 try:
                     budgeted_reader = getattr(
                         port,
