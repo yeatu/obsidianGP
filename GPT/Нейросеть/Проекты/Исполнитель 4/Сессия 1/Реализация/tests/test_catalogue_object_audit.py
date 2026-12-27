@@ -818,6 +818,31 @@ def test_catalogue_object_audit_infers_network_from_unmarked_budgeted_reader_onc
     assert all(item is api_budget for item in port.api_read_budgets)
 
 
+def test_catalogue_object_audit_rejects_unmarked_budgeted_reader_without_budget_before_io() -> None:
+    class UnmarkedBudgetedPort(BudgetedBlobEntryFixturePort):
+        network_backed = None
+        is_network_backed = None
+
+    port = UnmarkedBudgetedPort(populated_fixture().files)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="network-backed catalogue object audit requires a shared Tree GET budget",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            page_size=2,
+        )
+
+    # The presence of budget-aware GET capabilities alone makes the adapter
+    # network-backed; rejecting a missing invocation budget must precede I/O.
+    assert port.reads == []
+    assert port.walk_budgets == []
+    assert port.read_budgets == []
+    assert port.api_blob_budgets == []
+
+
 def test_audit_catalogue_objects_rejects_missing_api_budget_for_nested_tree_scope_before_reads() -> None:
     port = BudgetedBlobEntryFixturePort(populated_fixture().files)
     api_budget = GitHubGetRequestBudget(128, purpose="synthetic catalogue API audit")
