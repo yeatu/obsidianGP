@@ -45,7 +45,7 @@ from .github_gitdata import (
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
     MAX_MEMORY_PATH_LENGTH,
-    is_network_backed_gitdata_port,
+    capture_gitdata_capabilities,
 )
 from .store import GitDataPort
 from .entity_registry import (
@@ -1103,18 +1103,10 @@ class MemoryReader:
             raise MemoryReadError("catalogue page cursor is invalid")
 
         try:
-            # Capture adapter read capabilities once for this page invocation.
-            budgeted_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
+            # Capture network classification and both budget-aware readers once.
+            network_backed, budgeted_reader, branch_head_with_budget = (
+                capture_gitdata_capabilities(self.port)
             )
-            branch_head_with_budget = getattr(
-                self.port,
-                "branch_head_with_budget",
-                None,
-            )
-            network_backed = is_network_backed_gitdata_port(self.port)
         except GitDataError:
             raise MemoryReadError(
                 "Catalogue page adapter network classification failed"
