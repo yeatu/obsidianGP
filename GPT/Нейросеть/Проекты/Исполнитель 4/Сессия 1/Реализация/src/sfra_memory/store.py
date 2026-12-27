@@ -1621,11 +1621,16 @@ class MemoryStore:
         event_pair: EventLedgerIndexPair,
         *,
         incoming_record_kind: str,
+        pinned_sidecar_snapshot: tuple[bytes, bytes, bytes | None, bytes | None] | None = None,
     ) -> FacetAssignmentLineageIndex | None:
         """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
-        raw_head = self._read_exact_candidate_file(
-            head,
-            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        raw_head = (
+            pinned_sidecar_snapshot[2]
+            if pinned_sidecar_snapshot is not None
+            else self._read_exact_candidate_file(
+                head,
+                FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            )
         )
         if raw_head is None:
             if incoming_record_kind != "facet_assignment":
@@ -1651,9 +1656,13 @@ class MemoryStore:
                 expected_event_count=event_pair.event_count,
                 expected_event_ledger_root_sha256=event_pair.root_sha,
             )
-            root_bytes = self._read_exact_candidate_file(
-                head,
-                sidecar_head["lineage_root_path"],
+            root_bytes = (
+                pinned_sidecar_snapshot[3]
+                if pinned_sidecar_snapshot is not None
+                else self._read_exact_candidate_file(
+                    head,
+                    sidecar_head["lineage_root_path"],
+                )
             )
             if (
                 type(root_bytes) is not bytes
@@ -3080,6 +3089,36 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
+        """Append one candidate V2/V3 record under one shared exact-read budget."""
+        with gitdata_capability_context(self.port):
+            with self._candidate_v3_read_budget(
+                request_budget_limit=MAX_CATALOGUE_INDEX_API_GETS,
+                tree_budget_limit=MAX_CATALOGUE_INDEX_TREE_GETS,
+                purpose="candidate v2 catalogue index mutation",
+            ):
+                return self._append_record_v2_impl(
+                    record,
+                    record_kind=record_kind,
+                    event_id=event_id,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    created_at=created_at,
+                    target_type=target_type,
+                    additional_objects=additional_objects,
+                )
+
+    def _append_record_v2_impl(
+        self,
+        record: Mapping[str, Any],
+        *,
+        record_kind: str,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+        target_type: str,
+        additional_objects: Mapping[str, bytes] | None = None,
+    ) -> AppendResult:
         """Append one supported record to a candidate v2 catalogue atomically.
 
         Knowledge, Interaction, Computation Artifact and facet-assignment
@@ -3177,10 +3216,7 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         def read_exact(head: str, path: str) -> bytes | None:
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-            if callable(streaming_reader):
-                return streaming_reader(head, path)
-            return self.port.read_file(head, path)
+            return self._read_exact_candidate_file(head, path)
 
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
@@ -3301,29 +3337,30 @@ class MemoryStore:
         # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
         # reads. Reuse one pair across both index trees and all fast-forward
         # retries so one append cannot reset its read ceiling by retrying.
-        if callable(getattr(self.port, "read_file_streaming_with_budget", None)):
-            index_api_get_budget = GitHubGetRequestBudget(
-                limit=MAX_CATALOGUE_INDEX_API_GETS,
-                purpose="candidate v2 catalogue index mutation",
-            )
-            index_tree_get_budget = GitTreeRequestBudget(
-                limit=MAX_CATALOGUE_INDEX_TREE_GETS,
-                purpose="candidate v2 catalogue index mutation",
-                parent=index_api_get_budget,
-            )
-        else:
-            index_api_get_budget = None
-            index_tree_get_budget = None
+        active_read_context = self._candidate_v3_read_context()
+        index_api_get_budget = (
+            active_read_context.request_budget
+            if active_read_context is not None
+            else None
+        )
+        index_tree_get_budget = (
+            active_read_context.tree_get_budget
+            if active_read_context is not None
+            else None
+        )
+        budgeted_reader = (
+            active_read_context.budgeted_reader
+            if active_read_context is not None
+            else None
+        )
+        network_backed = (
+            active_read_context.network_backed
+            if active_read_context is not None
+            else False
+        )
 
         for _attempt in range(self.max_retries):
-            head = (
-                self.port.branch_head(
-                    MEMORY_BRANCH,
-                    request_budget=index_api_get_budget,
-                )
-                if index_api_get_budget is not None
-                else self.port.branch_head(MEMORY_BRANCH)
-            )
+            head = self._candidate_v3_branch_head()
             self._schema_validate(
                 head,
                 schema_name,
@@ -3478,7 +3515,14 @@ class MemoryStore:
                 if root_bytes is None or content_digest(root_bytes) != root_sha:
                     raise MemoryStoreError("v2 event-ledger root descriptor is missing or corrupt")
                 try:
-                    event_pair = EventLedgerIndexPair.from_root_descriptor(self.port, head, root_bytes)
+                    event_pair = EventLedgerIndexPair.from_root_descriptor(
+                        self.port,
+                        head,
+                        root_bytes,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                        budgeted_reader=budgeted_reader,
+                    )
                     if event_pair.event_count != event_count:
                         raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
                     if empty_event_ledger:
