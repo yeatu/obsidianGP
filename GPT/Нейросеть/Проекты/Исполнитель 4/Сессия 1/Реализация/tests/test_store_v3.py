@@ -2461,6 +2461,28 @@ def test_v3_direct_append_rejects_max_depth_container_before_graph_capture(
     assert port.commits == 0
     assert len(port.snapshots) == original_snapshots
 
+def test_v3_event_ledger_parse_object_rejects_noncanonical_json() -> None:
+    from sfra_memory.event_ledger_v3_store import _parse_object
+
+    class MinimalStore:
+        @staticmethod
+        def _json_object(raw: bytes, label: str) -> dict[str, object]:
+            return json.loads(raw.decode("utf-8"))
+
+    with pytest.raises(MemoryStoreError, match="candidate V3 object is not canonical JSON"):
+        _parse_object(
+            MinimalStore(),
+            b'{"value":1, "value":1}',
+            "candidate V3 object",
+        )
+
+    assert _parse_object(
+        MinimalStore(),
+        b'{"value":1}',
+        "candidate V3 object",
+    ) == {"value": 1}
+
+
 def test_v3_writer_rejects_duplicate_keys_in_candidate_catalogue_before_write() -> None:
     port = _candidate_port()
     store = MemoryStore(port)
