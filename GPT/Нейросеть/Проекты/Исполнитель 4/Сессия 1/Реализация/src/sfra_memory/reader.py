@@ -1072,12 +1072,25 @@ class MemoryReader:
         if cursor == "":
             raise MemoryReadError("catalogue page cursor is invalid")
 
-        budgeted_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
-        )
-        network_backed = is_network_backed_gitdata_port(self.port)
+        try:
+            # Capture adapter capabilities once for this complete page operation.
+            # Re-reading caller-controlled descriptors after validation or while
+            # descending the B+ tree could switch to an unbudgeted implementation.
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            branch_head_with_budget = getattr(
+                self.port,
+                "branch_head_with_budget",
+                None,
+            )
+            network_backed = is_network_backed_gitdata_port(self.port)
+        except Exception:
+            raise MemoryReadError(
+                "Catalogue page adapter capabilities could not be captured"
+            ) from None
         if network_backed and not callable(budgeted_reader):
             raise MemoryReadError(
                 "network-backed Catalogue pages require read_file_streaming_with_budget()"
