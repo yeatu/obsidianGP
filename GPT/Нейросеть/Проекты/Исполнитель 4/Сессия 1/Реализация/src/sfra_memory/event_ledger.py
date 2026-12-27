@@ -2369,12 +2369,23 @@ def audit_event_ledger_stream(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
     candidate_v3 = payload_root_contract.schema_version == 3
-    if (
-        payload_root_contract.schema_version == 3
-        and not callable(budgeted_exact_read)
-    ):
+    if candidate_v3 and not callable(budgeted_exact_read) and not network_backed:
+        # Only after the exact root proves V3 do local synthetic adapters opt
+        # into their Tree-only bounded reader. Explicit-local capability
+        # snapshots intentionally skip optional network getters.
+        try:
+            budgeted_exact_read = getattr(
+                port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+        except Exception:
+            raise EventLedgerStreamAuditError(
+                "local v3 EventLedger bounded exact reader could not be captured"
+            ) from None
+    if candidate_v3 and not callable(budgeted_exact_read):
         raise EventLedgerStreamAuditError(
-            "v3 EventLedger auditing requires read_file_streaming_with_budget()"
+            "v3 EventLedger auditing requires a bounded exact-commit reader"
         )
     # Every network-backed payload version reuses the invocation budget already
     # charged for HEAD/root bootstrap. V3 additionally applies the descriptor
@@ -2434,14 +2445,34 @@ def audit_event_ledger_stream(
             )
         return read_exact_file_legacy(pinned_commit, path)
 
-    pair, payload_index = _open_event_ledger_audit_indexes(
-        port,
-        commit_sha,
-        root_bytes,
-        tree_get_budget=payload_tree_get_budget,
-        request_budget=api_request_budget,
-        budgeted_reader=budgeted_exact_read,
-    )
+    if candidate_v3 and not network_backed:
+        # Keep the one captured local reader visible to the four EventLedger
+        # roots and the separate v3 payload map without re-reading a one-shot
+        # capability property inside either persisted-index factory.
+        capability_snapshot = (False, budgeted_exact_read, _budgeted_branch_head)
+        try:
+            with gitdata_capability_context(port, snapshot=capability_snapshot):
+                pair, payload_index = _open_event_ledger_audit_indexes(
+                    port,
+                    commit_sha,
+                    root_bytes,
+                    tree_get_budget=payload_tree_get_budget,
+                    request_budget=api_request_budget,
+                    budgeted_reader=budgeted_exact_read,
+                )
+        except GitDataError:
+            raise EventLedgerStreamAuditError(
+                "local v3 EventLedger capability snapshot changed during root opening"
+            ) from None
+    else:
+        pair, payload_index = _open_event_ledger_audit_indexes(
+            port,
+            commit_sha,
+            root_bytes,
+            tree_get_budget=payload_tree_get_budget,
+            request_budget=api_request_budget,
+            budgeted_reader=budgeted_exact_read,
+        )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
     _validate_payload_inventory_mode(
