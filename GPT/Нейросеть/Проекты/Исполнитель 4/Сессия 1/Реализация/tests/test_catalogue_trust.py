@@ -531,6 +531,8 @@ def make_synthetic_event(
     sequence: int = 1,
     previous_event_sha256: str | None = None,
     payload_bytes: bytes | None = None,
+    actor_type: str = "assistant",
+    actor_id: str = "synthetic-runner",
 ):
     event_type = {
         "knowledge_record": "knowledge_record_added",
@@ -539,7 +541,7 @@ def make_synthetic_event(
         "facet_assignment": "facet_assignment_proposed",
     }[record_kind]
     event = {
-        "actor": {"actor_id": "synthetic-runner", "actor_type": "assistant"},
+        "actor": {"actor_id": actor_id, "actor_type": actor_type},
         "created_at": "2026-12-20T12:00:00Z",
         "event_id": event_id,
         "event_type": event_type,
@@ -1103,7 +1105,6 @@ def test_root_attestation_rejects_spoofed_verifier_result_class() -> None:
             verifier=SpoofingVerifier(),
         )
 
-
 def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_type():
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
@@ -1398,7 +1399,9 @@ def test_gitdata_catalogue_attestation_budget_exhaustion_fails_before_verifier()
         port.verify_catalogue_root_attestation(subject, request_budget=budget)
 
     assert verifier.calls == 0
-    assert budget.used == MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS - 1
+    # Reserve the complete online lookup cost atomically. An insufficient
+    # budget fails before any GET reservation or verifier invocation.
+    assert budget.used == 0
 
 
 @pytest.mark.parametrize(
@@ -4870,3 +4873,42 @@ def test_catalogue_trust_malformed_network_markers_require_budgets_before_local_
 
     assert port.streaming_reads == []
     assert port.exact_reads == []
+
+@pytest.mark.parametrize("chain_kind", ["cycle", "over_depth"])
+def test_gitdata_tree_delta_rejects_invalid_budget_ancestry_before_network_io(
+    chain_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-test-token")
+    requests: list[tuple[str, str]] = []
+
+    def reject_request(method: str, route: str, *args: Any, **kwargs: Any):
+        requests.append((method, route))
+        raise AssertionError("invalid budget ancestry must fail before GitHub I/O")
+
+    monkeypatch.setattr(port, "_request", reject_request)
+    budget = GitTreeRequestBudget(limit=128, purpose="tree-diff ancestry regression")
+    tail = budget
+    if chain_kind == "cycle":
+        budget.parent = budget
+    else:
+        for _ in range(64):
+            parent = GitTreeRequestBudget(
+                limit=128,
+                purpose="tree-diff ancestry regression",
+            )
+            tail.parent = parent
+            tail = parent
+
+    with pytest.raises(
+        ValueError,
+        match="bounded acyclic parent chain",
+    ):
+        port.compare_commit_tree_paths(
+            "1" * 40,
+            "2" * 40,
+            "memory/v1/",
+            tree_get_budget=budget,
+        )
+
+    assert requests == []
