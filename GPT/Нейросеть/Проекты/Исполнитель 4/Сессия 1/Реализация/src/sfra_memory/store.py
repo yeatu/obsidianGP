@@ -3213,8 +3213,37 @@ class MemoryStore:
             if extra_path != expected_chunk_path:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
+        try:
+            network_backed, budgeted_reader, budgeted_branch_head = (
+                capture_gitdata_capabilities(self.port)
+            )
+        except GitDataError:
+            raise MemoryStoreError(
+                "candidate V2 GitData capability snapshot is invalid"
+            ) from None
+        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        if network_backed and not callable(budgeted_reader):
+            raise MemoryStoreError(
+                "network-backed candidate V2 append requires read_file_streaming_with_budget()"
+            )
+
         def read_exact(head: str, path: str) -> bytes | None:
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
+            if callable(budgeted_reader):
+                if index_tree_get_budget is None or index_api_get_budget is None:
+                    raise MemoryStoreError(
+                        "candidate V2 append lost its shared GitHub GET budget pair"
+                    )
+                try:
+                    return budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                    )
+                except GitDataError as exc:
+                    raise MemoryStoreError(
+                        f"candidate V2 exact-path read exhausted its shared GET budget: {exc}"
+                    ) from None
             if callable(streaming_reader):
                 return streaming_reader(head, path)
             return self.port.read_file(head, path)
@@ -3338,7 +3367,7 @@ class MemoryStore:
         # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
         # reads. Reuse one pair across both index trees and all fast-forward
         # retries so one append cannot reset its read ceiling by retrying.
-        if callable(getattr(self.port, "read_file_streaming_with_budget", None)):
+        if callable(budgeted_reader):
             index_api_get_budget = GitHubGetRequestBudget(
                 limit=MAX_CATALOGUE_INDEX_API_GETS,
                 purpose="candidate v2 catalogue index mutation",
@@ -3353,14 +3382,25 @@ class MemoryStore:
             index_tree_get_budget = None
 
         for _attempt in range(self.max_retries):
-            head = (
-                self.port.branch_head(
-                    MEMORY_BRANCH,
-                    request_budget=index_api_get_budget,
-                )
-                if index_api_get_budget is not None
-                else self.port.branch_head(MEMORY_BRANCH)
-            )
+            if index_api_get_budget is not None:
+                try:
+                    head = (
+                        budgeted_branch_head(
+                            MEMORY_BRANCH,
+                            request_budget=index_api_get_budget,
+                        )
+                        if callable(budgeted_branch_head)
+                        else self.port.branch_head(
+                            MEMORY_BRANCH,
+                            request_budget=index_api_get_budget,
+                        )
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate V2 append could not capture the exact budgeted branch head"
+                    ) from None
+            else:
+                head = self.port.branch_head(MEMORY_BRANCH)
             self._schema_validate(
                 head,
                 schema_name,
