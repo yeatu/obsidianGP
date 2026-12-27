@@ -315,7 +315,9 @@ class _JsonArrayObjectProjector:
                             self._in_string = True
                         elif character == "{":
                             self._object_depth += 1
-                            if self._object_depth + self._array_depth > _MAX_READER_JSON_DEPTH:
+                            # The outer transcript array is handled by the separator state machine,
+                            # but still counts toward the same whole-payload depth limit.
+                            if 1 + self._object_depth + self._array_depth > _MAX_READER_JSON_DEPTH:
                                 raise MemoryReadError(
                                     "interaction transcript payload exceeds the supported JSON nesting depth"
                                 )
@@ -327,7 +329,9 @@ class _JsonArrayObjectProjector:
                                 )
                         elif character == "[":
                             self._array_depth += 1
-                            if self._object_depth + self._array_depth > _MAX_READER_JSON_DEPTH:
+                            # The outer transcript array is handled by the separator state machine,
+                            # but still counts toward the same whole-payload depth limit.
+                            if 1 + self._object_depth + self._array_depth > _MAX_READER_JSON_DEPTH:
                                 raise MemoryReadError(
                                     "interaction transcript payload exceeds the supported JSON nesting depth"
                                 )
