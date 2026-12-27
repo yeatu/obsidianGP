@@ -1401,6 +1401,14 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
                 raise AssertionError("B+ reader must not re-read a caller-controlled capability")
             return self._read_with_budget
 
+        @property
+        def network_backed(self):
+            raise AssertionError("B+ reader must reuse the captured network classification")
+
+        @property
+        def is_network_backed(self):
+            raise AssertionError("B+ reader must reuse the captured network classification")
+
         def _read_with_budget(
             self,
             commit_sha,
@@ -1430,6 +1438,7 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
         root_bytes,
         tree_get_budget=tree_budget,
         request_budget=api_budget,
+        network_backed=True,
     )
 
     assert reader.page(0, 1) == [(0, digest)]
