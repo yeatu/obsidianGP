@@ -467,6 +467,7 @@ def audit_catalogue_object_files(
                 read_path_streaming=streaming_reads,
                 tree_get_budget=(tree_get_budget if network_backed else None),
                 request_budget=(request_budget if network_backed else None),
+                budgeted_reader=(budgeted_reader if network_backed else None),
             )
         except CatalogueIndexError as exc:
             raise CatalogueObjectAuditError(
