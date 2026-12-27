@@ -470,7 +470,7 @@ def test_catalogue_trust_policy_from_environment_builds_exact_repository_policy(
     values = {
         "repository_id": "1366399016",
         "repository_owner_id": "80479754",
-        "signer_workflow": "yeatu/obsidianGP/.github/workflows/catalogue-trust.yml",
+        "signer_workflow": "yeatu/obsidianGP/.github/workflows/catalogue-trust.yml@refs/heads/main",
         "signer_digest": "a" * 40,
         "audit_profile_sha256": "sha256:" + "b" * 64,
     }
