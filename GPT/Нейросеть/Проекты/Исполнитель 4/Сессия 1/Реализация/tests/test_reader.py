@@ -195,7 +195,7 @@ def _project_chunked_json_array(
 
 
 def test_chunked_interaction_projector_enforces_depth_boundary_and_ignores_strings() -> None:
-    maximum_array_depth = 62  # outer array, root object and 62 nested arrays: 64 total
+    maximum_array_depth = 61  # entries array depth 1, entry depth 2, nested arrays through depth 63
     accepted_entry = (
         b'{"value":'
         + b"[" * maximum_array_depth
