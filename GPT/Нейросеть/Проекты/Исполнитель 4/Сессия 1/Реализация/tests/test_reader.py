@@ -1170,6 +1170,7 @@ def test_catalogue_page_reuses_captured_budgeted_read_capability() -> None:
         def __init__(self):
             super().__init__(sample_record())
             self.read_capability_lookups = 0
+            self.branch_capability_lookups = 0
             self.budgeted_reads = []
             self.api_budget = None
 
@@ -1180,7 +1181,14 @@ def test_catalogue_page_reuses_captured_budgeted_read_capability() -> None:
                 raise AssertionError("Reader must not re-read a caller-controlled capability")
             return self._read_with_budget
 
-        def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+        @property
+        def branch_head_with_budget(self):
+            self.branch_capability_lookups += 1
+            if self.branch_capability_lookups > 1:
+                raise AssertionError("Reader must not re-read a caller-controlled branch-head capability")
+            return self._branch_head_with_budget
+
+        def _branch_head_with_budget(self, branch=BRANCH, *, request_budget):
             self.api_budget = request_budget
             request_budget.consume()
             return self.branch_head(branch)
@@ -1206,6 +1214,7 @@ def test_catalogue_page_reuses_captured_budgeted_read_capability() -> None:
 
     assert page["memory_commit_sha"] == HEAD
     assert port.read_capability_lookups == 1
+    assert port.branch_capability_lookups == 1
     assert port.budgeted_reads == [(HEAD, CATALOGUE)]
     assert port.api_budget is not None
     assert port.api_budget.used == 2
