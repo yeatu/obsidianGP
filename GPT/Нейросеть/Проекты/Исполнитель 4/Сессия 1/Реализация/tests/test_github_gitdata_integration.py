@@ -318,6 +318,30 @@ def make_port(monkeypatch, fake):
     )
 
 
+@pytest.mark.parametrize("transport", ["rest", "graphql"])
+def test_gitdata_response_parser_rejects_ambiguous_and_over_limit_json(
+    monkeypatch,
+    raw: bytes,
+    transport: str,
+) -> None:
+    fake = FakeGitHubApi()
+    response = FakeResponse({})
+    response.raw = raw
+    monkeypatch.setattr(fake, "urlopen", lambda _request, timeout: response)
+    port = make_port(monkeypatch, fake)
+
+    expected_message = (
+        "GitHub returned an invalid GraphQL response or exceeded parser bounds"
+        if transport == "graphql"
+        else "GitHub returned an invalid JSON response or exceeded parser bounds"
+    )
+    with pytest.raises(GitDataError, match=expected_message):
+        if transport == "graphql":
+            port._graphql_request("query Synthetic { viewer { login } }", {})
+        else:
+            port._request("GET", "/synthetic/parser-bound")
+
+
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
