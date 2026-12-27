@@ -1093,6 +1093,31 @@ def test_streaming_event_ledger_auditor_reads_exact_commit_in_bounded_pages() ->
     assert len(ordered_paths) >= result.page_count
 
 
+def test_event_ledger_audit_leaves_external_historical_phase_incomplete() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _root = make_empty_atomic_ledger_port()
+    result = audit_event_ledger_stream(
+        port,
+        port.head,
+        include_historical_index_reachability=True,
+    )
+
+    assert result.complete is True
+    assert result.next_cursor is None
+    report = result.audit_report
+    assert report["completion_status"] == "partial"
+    assert report["phase_coverage"]["completed"] == [
+        "events",
+        "index_reconciliation",
+        "catalogue_taxonomy_reconciliation",
+    ]
+    assert report["phase_coverage"]["incomplete"] == [
+        "historical_node_reachability",
+    ]
+    assert report["phase_coverage"]["unrequested"] == []
+
+
 def test_streaming_event_audit_enforces_exact_commit_interaction_schema() -> None:
     port, _root = make_empty_atomic_ledger_port()
     payload = json.loads(event_payload(1))
