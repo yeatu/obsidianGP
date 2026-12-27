@@ -61,6 +61,8 @@ from .github_gitdata import (
     GitDataError,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
+    capture_gitdata_capabilities,
+    is_network_backed_gitdata_port,
     MEMORY_BRANCH,
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
@@ -116,6 +118,9 @@ class _CandidateV3ReadBudgetContext:
     port: Any
     request_budget: GitHubGetRequestBudget
     tree_get_budget: GitTreeRequestBudget
+    budgeted_reader: Any
+    budgeted_branch_head: Any
+    network_backed: bool
 
 
 _CANDIDATE_V3_READ_BUDGET: ContextVar[_CandidateV3ReadBudgetContext | None] = ContextVar(
@@ -1377,8 +1382,14 @@ class MemoryStore:
     def _candidate_v3_read_budget(self) -> Iterator[_CandidateV3ReadBudgetContext | None]:
         """Install one shared GET/Tree budget for one candidate V3 append call."""
         port = self.port
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-        network_backed = getattr(port, "network_backed", False) is True
+        try:
+            network_backed, budgeted_reader, budgeted_branch_head = (
+                capture_gitdata_capabilities(port)
+            )
+        except GitDataError:
+            raise MemoryStoreError(
+                "candidate V3 append could not capture GitData capabilities"
+            ) from None
         if network_backed and not callable(budgeted_reader):
             raise MemoryStoreError(
                 "network-backed candidate V3 appends require read_file_streaming_with_budget() "
@@ -1400,6 +1411,9 @@ class MemoryStore:
                 port=port,
                 request_budget=request_budget,
                 tree_get_budget=tree_get_budget,
+                budgeted_reader=budgeted_reader,
+                budgeted_branch_head=budgeted_branch_head,
+                network_backed=network_backed,
             )
 
         token = _CANDIDATE_V3_READ_BUDGET.set(context)
@@ -1421,6 +1435,11 @@ class MemoryStore:
         if context is None or context.port is not self.port:
             return self.port.branch_head(MEMORY_BRANCH)
         try:
+            if callable(context.budgeted_branch_head):
+                return context.budgeted_branch_head(
+                    MEMORY_BRANCH,
+                    request_budget=context.request_budget,
+                )
             return self.port.branch_head(
                 MEMORY_BRANCH,
                 request_budget=context.request_budget,
@@ -1434,16 +1453,55 @@ class MemoryStore:
                 "budgeted candidate V3 ports must accept request_budget for branch_head()"
             ) from None
 
-    def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
+    def _read_exact_candidate_file(
+        self,
+        head: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+        budgeted_reader: Any | None = None,
+    ) -> bytes | None:
+        if (tree_get_budget is None) != (request_budget is None):
+            raise MemoryStoreError(
+                "exact candidate reads require a linked API/Tree GET budget pair"
+            )
+        if tree_get_budget is not None:
+            exact_reader = budgeted_reader
+            if exact_reader is None:
+                try:
+                    _network_backed, exact_reader, _branch_head = (
+                        capture_gitdata_capabilities(self.port)
+                    )
+                except GitDataError:
+                    raise MemoryStoreError(
+                        "candidate exact read could not capture GitData capabilities"
+                    ) from None
+            if not callable(exact_reader):
+                raise MemoryStoreError(
+                    "network-backed candidate reads require read_file_streaming_with_budget()"
+                )
+            try:
+                return exact_reader(
+                    head,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+            except GitDataError:
+                raise MemoryStoreError(
+                    "candidate exact-commit read exhausted its shared GitHub GET budget"
+                ) from None
+
         context = _CANDIDATE_V3_READ_BUDGET.get()
         if context is not None and context.port is self.port:
-            budgeted_reader = getattr(self.port, "read_file_streaming_with_budget", None)
-            if not callable(budgeted_reader):
+            exact_reader = context.budgeted_reader
+            if not callable(exact_reader):
                 raise MemoryStoreError(
                     "candidate V3 append lost its budgeted exact-commit reader"
                 )
             try:
-                return budgeted_reader(
+                return exact_reader(
                     head,
                     path,
                     tree_get_budget=context.tree_get_budget,
