@@ -816,3 +816,37 @@ def test_successor_audit_evidence_rejects_untrusted_child_commit_before_root_pro
     assert predicate_called == []
     assert port.reads == []
     assert port.provenance_calls == [(CHILD_COMMIT_SHA, PARENT_COMMIT_SHA)]
+
+
+def test_exact_catalogue_current_preserves_local_tree_only_reader_contract() -> None:
+    raw = _current_bytes()
+
+    class LocalTreeOnlyCataloguePort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.tree_budgets = []
+            self.calls = []
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget,
+        ) -> bytes:
+            self.calls.append((commit_sha, path))
+            self.tree_budgets.append(tree_get_budget)
+            tree_get_budget.consume()
+            return raw
+
+    port = LocalTreeOnlyCataloguePort()
+    observed = trust_audit._read_exact_catalogue_current(port, COMMIT_SHA)
+
+    assert observed == raw
+    assert port.calls == [(COMMIT_SHA, "memory/v1/catalogue/current.json")]
+    assert len(port.tree_budgets) == 1
+    assert port.tree_budgets[0].parent is None
+    assert port.tree_budgets[0].used == 1
+
+

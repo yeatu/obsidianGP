@@ -108,24 +108,53 @@ def _read_exact_catalogue_current(
     tree_get_budget: GitTreeRequestBudget | None = None,
     request_budget: GitHubGetRequestBudget | None = None,
 ) -> bytes:
-    """Read current.json from one exact commit through the captured invocation reader."""
+    """Read current.json from one exact commit through captured local/network capabilities."""
     capabilities = _current_catalogue_trust_capabilities(port)
     network_backed = capabilities[1]
     budgeted_reader = capabilities[2]
     supplied_budget = tree_get_budget is not None or request_budget is not None
+
     if supplied_budget:
-        if (
-            type(tree_get_budget) is not GitTreeRequestBudget
-            or type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
-            or not callable(budgeted_reader)
-        ):
+        if network_backed:
+            if (
+                type(tree_get_budget) is not GitTreeRequestBudget
+                or type(request_budget) is not GitHubGetRequestBudget
+                or tree_get_budget.parent is not request_budget
+                or not callable(budgeted_reader)
+            ):
+                raise CatalogueTrustError(
+                    "network-backed exact Catalogue current read requires the exact linked Tree/API GET budget pair and captured reader"
+                )
+            tree_budget = tree_get_budget
+            api_budget = request_budget
+        elif request_budget is None:
+            if (
+                type(tree_get_budget) is not GitTreeRequestBudget
+                or tree_get_budget.parent is not None
+                or not callable(budgeted_reader)
+            ):
+                raise CatalogueTrustError(
+                    "local exact Catalogue current read requires a standalone Tree GET budget and captured reader"
+                )
+            tree_budget = tree_get_budget
+            api_budget = None
+        else:
+            if (
+                type(tree_get_budget) is not GitTreeRequestBudget
+                or type(request_budget) is not GitHubGetRequestBudget
+                or tree_get_budget.parent is not request_budget
+                or not callable(budgeted_reader)
+            ):
+                raise CatalogueTrustError(
+                    "exact Catalogue current read requires an exact linked Tree/API GET budget pair and captured reader"
+                )
+            tree_budget = tree_get_budget
+            api_budget = request_budget
+    elif network_backed:
+        if not callable(budgeted_reader):
             raise CatalogueTrustError(
-                "exact Catalogue current read requires the exact linked Tree/API GET budget pair and captured reader"
+                "network-backed bootstrap audit requires a captured budgeted exact-path reader"
             )
-        tree_budget = tree_get_budget
-        api_budget = request_budget
-    elif callable(budgeted_reader):
         api_budget = GitHubGetRequestBudget(
             16,
             purpose="exact Catalogue bootstrap subject read",
@@ -135,11 +164,15 @@ def _read_exact_catalogue_current(
             purpose="exact Catalogue bootstrap subject Tree GETs",
             parent=api_budget,
         )
+    elif callable(budgeted_reader):
+        # Explicit local adapters may expose a Tree-only reader. Do not invent
+        # an API budget or pass an unsupported request_budget keyword.
+        tree_budget = GitTreeRequestBudget(
+            8,
+            purpose="local exact Catalogue bootstrap subject Tree GETs",
+        )
+        api_budget = None
     else:
-        if network_backed:
-            raise CatalogueTrustError(
-                "network-backed bootstrap audit requires a captured budgeted exact-path reader"
-            )
         streaming = capabilities[4]
         exact_reader = capabilities[5]
         reader = streaming if callable(streaming) else exact_reader
@@ -156,12 +189,19 @@ def _read_exact_catalogue_current(
         return raw
 
     try:
-        raw = budgeted_reader(
-            commit_sha,
-            MEMORY_CATALOGUE_PATH,
-            tree_get_budget=tree_budget,
-            request_budget=api_budget,
-        )
+        if api_budget is None:
+            raw = budgeted_reader(
+                commit_sha,
+                MEMORY_CATALOGUE_PATH,
+                tree_get_budget=tree_budget,
+            )
+        else:
+            raw = budgeted_reader(
+                commit_sha,
+                MEMORY_CATALOGUE_PATH,
+                tree_get_budget=tree_budget,
+                request_budget=api_budget,
+            )
     except Exception:
         raise CatalogueTrustError(
             "exact Catalogue bootstrap subject could not be read within its budget"
