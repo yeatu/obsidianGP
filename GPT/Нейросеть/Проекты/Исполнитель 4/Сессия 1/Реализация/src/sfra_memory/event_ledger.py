@@ -94,6 +94,7 @@ from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
     GIT_SHA_RE,
+    _api_budget_ancestor,
     _normalize_commit_sha,
     _validate_tree_group_snapshot_binding,
     MAX_BLOB_BYTES,
@@ -475,29 +476,54 @@ class EventLedgerIndexPair:
 
         if read_path_streaming is not None and type(read_path_streaming) is not bool:
             raise EventLedgerIndexError("event-ledger streaming-read compatibility flag must be boolean")
-        if read_path_streaming is True and is_network_backed_gitdata_port(port) and tree_get_budget is None:
+        network_backed = is_network_backed_gitdata_port(port)
+        if read_path_streaming is True and network_backed and tree_get_budget is None:
             raise EventLedgerIndexError(
                 "network-backed event-ledger reads require linked Tree/API GET budgets"
             )
         if tree_get_budget is not None and read_path_streaming is False:
             raise EventLedgerIndexError(
-                "linked Tree/API GET budgets require streaming persisted reads"
+                "Tree GET budgets require streaming persisted reads"
             )
         streaming_reads = read_path_streaming is True or tree_get_budget is not None
 
+        # A local immutable adapter may still use a bounded Tree-only budget
+        # for synthetic/offline traversal. It must not be forced to fabricate
+        # an API budget for requests that cannot reach GitHub. Network-backed
+        # adapters always require a real linked API ancestor.
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise EventLedgerIndexError(
+                "event-ledger reader requires an exact GitHubGetRequestBudget"
+            )
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
                     "event-ledger request budget requires its exact linked Tree GET budget"
                 )
-        elif (
-            type(tree_get_budget) is not GitTreeRequestBudget
-            or type(request_budget) is not GitHubGetRequestBudget
-            or tree_get_budget.parent is not request_budget
-        ):
-            raise EventLedgerIndexError(
-                "event-ledger reader requires an exact linked Tree/API GET budget pair"
-            )
+        else:
+            if type(tree_get_budget) is not GitTreeRequestBudget:
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires an exact GitTreeRequestBudget"
+                )
+            try:
+                api_ancestor = _api_budget_ancestor(tree_get_budget)
+            except CatalogueIndexError as exc:
+                raise EventLedgerIndexError(
+                    f"event-ledger Tree budget parent chain is invalid: {exc}"
+                ) from None
+            if request_budget is not None and api_ancestor is not request_budget:
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires the exact API budget ancestor of its Tree budget"
+                )
+            if request_budget is None and api_ancestor is not None:
+                raise EventLedgerIndexError(
+                    "event-ledger reader is missing the API budget at the root of its Tree budget chain"
+                )
+            if network_backed and (request_budget is None or api_ancestor is not request_budget):
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires an exact linked Tree/API GET budget pair"
+                )
+
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
