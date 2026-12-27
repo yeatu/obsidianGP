@@ -459,6 +459,7 @@ class FacetAssignmentLineageIndex:
             GitHubGitDataPort,
             GitTreeRequestBudget,
             capture_gitdata_capabilities,
+            capture_gitdata_local_readers,
         )
 
         if type(capabilities_captured) is not bool:
@@ -518,6 +519,13 @@ class FacetAssignmentLineageIndex:
             raise FacetAssignmentLineageError(
                 "network-backed facet-assignment lineage requires an invocation Tree GET budget "
                 "and aggregate GitHub API GET budget plus read_file_streaming_with_budget()"
+            )
+        local_reader_snapshot = None
+        if tree_get_budget is None:
+            local_reader_snapshot = capture_gitdata_local_readers(
+                port,
+                network_backed=network_backed,
+                read_path_streaming=True,
             )
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise FacetAssignmentLineageError("lineage root is empty or oversized")
@@ -601,6 +609,7 @@ class FacetAssignmentLineageIndex:
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
                 budgeted_reader=budgeted_reader,
+                local_reader_snapshot=local_reader_snapshot,
             )
             for node_ref in refs
         ]
