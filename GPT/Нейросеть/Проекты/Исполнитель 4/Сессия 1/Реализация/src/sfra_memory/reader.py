@@ -351,12 +351,23 @@ class MemoryReader:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        # Persisted blobs are a trust boundary. Reject byte subclasses before
+        # any overridable decode hook, then require one canonical JSON encoding.
+        if type(raw) is not bytes:
+            raise MemoryReadError(f"{label} is not exact built-in bytes")
         try:
             value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise MemoryReadError(f"{label} is not valid UTF-8 JSON") from None
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise MemoryReadError(
+                f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+            ) from None
         if not isinstance(value, dict):
             raise MemoryReadError(f"{label} must be a JSON object")
+        try:
+            if canonical_json_bytes(value) != raw:
+                raise MemoryReadError(f"{label} is not canonical JSON")
+        except (TypeError, ValueError, RecursionError):
+            raise MemoryReadError(f"{label} is not canonical JSON") from None
         return value
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
