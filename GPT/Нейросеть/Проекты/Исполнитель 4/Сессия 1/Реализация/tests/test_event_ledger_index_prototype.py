@@ -7391,3 +7391,20 @@ def test_streaming_event_audit_rejects_typed_assignment_without_prior_registry_e
             page_size=1,
             scan_orphan_facet_assignment_references=True,
         )
+
+
+def test_streaming_event_audit_rejects_noncanonical_record_schema_bytes() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    exact_head = port.head
+    schema_path = "memory/v1/schemas/interaction-record.schema.json"
+    raw = port.snapshots[exact_head][schema_path]
+    # The JSON remains valid and has unique keys, but a leading space is not
+    # part of the canonical serializer output accepted by Store.
+    port.snapshots[exact_head][schema_path] = b" " + raw
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="required interaction_record schema is invalid",
+    ):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
