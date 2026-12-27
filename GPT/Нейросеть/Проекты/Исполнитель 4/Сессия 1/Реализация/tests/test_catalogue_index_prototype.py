@@ -2757,7 +2757,7 @@ def test_persistent_catalogue_reader_forwards_one_shared_page_budget_pair(
     assert len(observed) > 1
     assert all(tree is tree_budget and api is api_budget for tree, api, _ in observed)
     assert tree_budget.used == len(observed)
-    assert api_budget.used == len(observed)
+    assert api_budget.used == 2 * len(observed)
 
 
 def test_persistent_catalogue_reader_stops_on_shared_page_budget_exhaustion(
@@ -2770,7 +2770,7 @@ def test_persistent_catalogue_reader_stops_on_shared_page_budget_exhaustion(
     )
 
     _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(513)
-    api_budget = GitHubGetRequestBudget(limit=1)
+    api_budget = GitHubGetRequestBudget(limit=16)
     tree_budget = GitTreeRequestBudget(limit=1, parent=api_budget)
     observed_paths: list[str] = []
 
@@ -2781,9 +2781,9 @@ def test_persistent_catalogue_reader_stops_on_shared_page_budget_exhaustion(
         tree_get_budget,
         request_budget=None,
     ):
-        observed_paths.append(exact_path)
         request_budget.consume()
         tree_get_budget.consume()
+        observed_paths.append(exact_path)
         return port.read_file(exact_commit, exact_path)
 
     monkeypatch.setattr(
@@ -2805,7 +2805,9 @@ def test_persistent_catalogue_reader_stops_on_shared_page_budget_exhaustion(
 
     assert len(observed_paths) == 1
     assert tree_budget.used == 1
-    assert api_budget.used == 1
+    # The second path's commit->tree GET is charged before its Tree GET
+    # exhausts the invocation Tree budget; the over-budget Tree request is not sent.
+    assert api_budget.used == 3
 
 
 def test_persistent_catalogue_reader_rejects_unbudgeted_network_port_before_node_reads() -> None:
