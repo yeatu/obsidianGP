@@ -128,13 +128,15 @@ class GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget parent must be another API budget")
 
     def consume(self) -> None:
-        if self.used >= self.limit:
-            raise GitDataError(
-                f"{self.purpose} exceeded its {self.limit}-request GitHub GET budget"
-            )
-        if self.parent is not None:
-            self.parent.consume()
-        self.used += 1
+        chain = _validated_budget_parent_chain(self, allow_tree_budgets=False)
+        for budget in chain:
+            if budget.used >= budget.limit:
+                raise GitDataError(
+                    f"{budget.purpose} exceeded its "
+                    f"{budget.limit}-request GitHub GET budget"
+                )
+        for budget in chain:
+            budget.used += 1
 
 
 @dataclass(slots=True)
@@ -170,16 +172,61 @@ class GitTreeRequestBudget:
         )
 
     def consume(self) -> None:
-        # Check this scope first so an exhausted local ceiling does not consume
-        # an invocation-level slot for a request that must not be sent.
-        if self.used >= self.limit:
-            raise GitDataError(
-                f"{self.purpose} exceeded its "
-                f"{self.limit}-request non-recursive Git tree GET budget"
-            )
-        if self.parent is not None:
-            self.parent.consume()
-        self.used += 1
+        # Validate and preflight the complete ancestry before incrementing any
+        # counter. Parent references are mutable, so construction-time checks
+        # alone are not sufficient to protect this request boundary.
+        chain = _validated_budget_parent_chain(self, allow_tree_budgets=True)
+        for budget in chain:
+            if type(budget) is GitTreeRequestBudget:
+                if budget.used >= budget.limit:
+                    raise GitDataError(
+                        f"{budget.purpose} exceeded its "
+                        f"{budget.limit}-request non-recursive Git tree GET budget"
+                    )
+            elif budget.used >= budget.limit:
+                raise GitDataError(
+                    f"{budget.purpose} exceeded its "
+                    f"{budget.limit}-request GitHub GET budget"
+                )
+        for budget in chain:
+            budget.used += 1
+
+
+_MAX_REQUEST_BUDGET_CHAIN_DEPTH = 64
+
+
+def _validated_budget_parent_chain(
+    start: GitHubGetRequestBudget | GitTreeRequestBudget,
+    *,
+    allow_tree_budgets: bool,
+) -> list[GitHubGetRequestBudget | GitTreeRequestBudget]:
+    """Validate a bounded, acyclic, exact-type parent chain without callbacks."""
+    chain: list[GitHubGetRequestBudget | GitTreeRequestBudget] = []
+    visited: set[int] = set()
+    current: GitHubGetRequestBudget | GitTreeRequestBudget | None = start
+    api_budget_seen = False
+
+    while current is not None:
+        current_type = type(current)
+        if current_type is GitTreeRequestBudget:
+            if not allow_tree_budgets or api_budget_seen:
+                raise GitDataError("request budget parent chain contains an invalid budget type")
+        elif current_type is GitHubGetRequestBudget:
+            api_budget_seen = True
+        else:
+            raise GitDataError("request budget parent chain contains an invalid budget type")
+
+        identity = id(current)
+        if identity in visited:
+            raise GitDataError("request budget parent chain contains a cycle")
+        if len(chain) >= _MAX_REQUEST_BUDGET_CHAIN_DEPTH:
+            raise GitDataError("request budget parent chain exceeds the configured depth limit")
+
+        visited.add(identity)
+        chain.append(current)
+        current = current.parent
+
+    return chain
 
 
 # Preserve the older private name for the existing v2 namespace scanner/tests.
@@ -255,14 +302,16 @@ class GitHubGitDataPort:
             raise GitDataError("request budget was not a GitHubGetRequestBudget")
         if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise GitDataError("tree request budget was not a GitTreeRequestBudget")
-        if tree_get_budget is not None and request_budget is not None:
-            # A Tree request consumes its parent chain. If the separately
-            # supplied invocation budget is not in that chain, silently
-            # accepting both arguments would leave the API ceiling unused.
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
+        if tree_get_budget is not None:
+            chain = _validated_budget_parent_chain(
+                tree_get_budget,
+                allow_tree_budgets=True,
+            )
+            if request_budget is not None and not any(
+                budget is request_budget
+                for budget in chain
+                if type(budget) is GitHubGetRequestBudget
+            ):
                 raise GitDataError(
                     "tree and GitHub GET budgets must share the same parent chain"
                 )
@@ -749,26 +798,30 @@ class GitHubGitDataPort:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if tree_get_budget is not None:
+            budget_chain = _validated_budget_parent_chain(
+                tree_get_budget,
+                allow_tree_budgets=True,
+            )
+            api_ancestors = [
+                budget for budget in budget_chain
+                if type(budget) is GitHubGetRequestBudget
+            ]
+        else:
+            api_ancestors = []
         if request_budget is not None:
             if tree_get_budget is None:
                 raise ValueError(
                     "request_budget requires tree_get_budget for exact prefix traversal"
                 )
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
+            if not any(budget is request_budget for budget in api_ancestors):
                 raise ValueError(
                     "tree and GitHub GET budgets must share the same parent chain"
                 )
-        elif tree_get_budget is not None:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
-                ancestor = ancestor.parent
-            if ancestor is not None:
-                raise ValueError(
-                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
-                )
+        elif api_ancestors:
+            raise ValueError(
+                "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+            )
         if is_payload_chunk_namespace:
             local_budget_limit = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
             local_budget_purpose = f"{prefix_parts[2]} payload chunk namespace inventory"
@@ -1023,22 +1076,23 @@ class GitHubGitDataPort:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        budget_chain = _validated_budget_parent_chain(
+            tree_get_budget,
+            allow_tree_budgets=True,
+        )
+        api_ancestors = [
+            budget for budget in budget_chain
+            if type(budget) is GitHubGetRequestBudget
+        ]
         if request_budget is not None:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
+            if not any(budget is request_budget for budget in api_ancestors):
                 raise ValueError(
                     "tree and GitHub GET budgets must share the same parent chain"
                 )
-        else:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
-                ancestor = ancestor.parent
-            if ancestor is not None:
-                raise ValueError(
-                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
-                )
+        elif api_ancestors:
+            raise ValueError(
+                "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+            )
         if request_budget is None:
             return self._read_file_streaming(
                 commit_sha,
@@ -1458,26 +1512,36 @@ class GitHubGitDataPort:
             required_api_attempts = (
                 fixed_gets + len(tree_prefixes) + len(updates)
             ) * _MAX_GET_ATTEMPTS
-            budget_cursor: GitHubGetRequestBudget | None = request_budget
-            while budget_cursor is not None:
-                if budget_cursor.limit - budget_cursor.used < required_api_attempts:
+            api_chain = _validated_budget_parent_chain(
+                request_budget,
+                allow_tree_budgets=False,
+            )
+            for budget in api_chain:
+                if budget.limit - budget.used < required_api_attempts:
                     raise GitDataError(
                         "memory commit cannot reserve the shared GET budget for verified read-back"
                     )
-                budget_cursor = budget_cursor.parent
 
-            tree_cursor: GitTreeRequestBudget | GitHubGetRequestBudget | None = tree_get_budget
-            while tree_cursor is not None and tree_cursor is not request_budget:
-                if type(tree_cursor) is GitTreeRequestBudget:
-                    if tree_cursor.limit - tree_cursor.used < maximum_tree_attempts:
-                        raise GitDataError(
-                            "memory commit cannot reserve the shared Tree GET budget for verified read-back"
-                        )
-                tree_cursor = tree_cursor.parent
-            if tree_cursor is not request_budget:
+            tree_chain = _validated_budget_parent_chain(
+                tree_get_budget,
+                allow_tree_budgets=True,
+            )
+            if not any(
+                budget is request_budget
+                for budget in tree_chain
+                if type(budget) is GitHubGetRequestBudget
+            ):
                 raise ValueError(
                     "tree and GitHub GET budgets must share the same parent chain"
                 )
+            for budget in tree_chain:
+                if (
+                    type(budget) is GitTreeRequestBudget
+                    and budget.limit - budget.used < maximum_tree_attempts
+                ):
+                    raise GitDataError(
+                        "memory commit cannot reserve the shared Tree GET budget for verified read-back"
+                    )
         if self.branch_head(branch, request_budget=request_budget) != expected_head:
             raise BranchConflict("memory branch changed before commit construction")
 
