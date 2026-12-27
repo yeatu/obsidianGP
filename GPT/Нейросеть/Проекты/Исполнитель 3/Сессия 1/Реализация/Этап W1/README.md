@@ -1,6 +1,22 @@
-# SFRA Web adapter W1 — full-corpus source acceptance PASS; production gate OPEN
+# SFRA Web adapter W1 — exact-current-main source acceptance PASS; production gate CLOSED (0), canary pending
 
 This isolated package implements the approved GitHub Issues → GitHub Actions → SFRA worker transport. The preserved Local MCP lane is not used by this adapter.
+
+## Current operational checkpoint — 27 December 2026
+
+**Canonical main:** `636aefb09a01969cf7ff1637461f79ea7af29e30`. Accepted W1 worker/runtime code remains `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4`; immutable `ГП/` source SHA is `0905644488c4a8b92e2273e4479ec5a0c183f4c9`; source subtree SHA is `94fd80ee95ab0514d1c1223c6fa0a763bd3bbb9f`.
+
+**Exact-current-main real-source acceptance: PASS.** Manual [pilot run #52048201517](https://github.com/yeatu/obsidianGP/actions/runs/52048201517) used `workflow_dispatch`, branch `main`, exact code SHA above, full source SHA above and `confirm_read_only=true`. The actual [`real-materials-pilot` job #160932723835](https://github.com/yeatu/obsidianGP/actions/runs/52048201517/job/160932723835) completed SUCCESS, including cleanup. Results: 66/66 Markdown documents, 9,080 structural nodes, 21 passages; 44 duplicate base addresses disambiguated, zero unresolved collisions; 9,080 unique Node IDs. Two independent builds matched inventory `sha256:45b9a88d5e18f6616bbf315edb435610cf35a0da22bbb5a91eb41cd68d1c9a4c`; all nodes were verified. Seven substantive Search→Read pairs passed and two filter-only cases correctly made no Read. Fresh-workspace recovery matched both inventories, reverified all nodes and removed its workspace. Elapsed time: 422.73 seconds.
+
+Read-only invariants passed: zero network requests, zero Issue comments, source HEAD unchanged, checkout clean, no source text emitted, no source/index artifact uploaded, and temporary builds removed. This is real-source acceptance, not live Issue transport or canary evidence.
+
+**Production gate: VERIFIED CLOSED.** Readback [#51950645885 attempt 3](https://github.com/yeatu/obsidianGP/actions/runs/51950645885), isolated job [#160932396851](https://github.com/yeatu/obsidianGP/actions/runs/51950645885/job/160932396851), logged `SFRA_W1_PRODUCTION_ENABLED="0"` and retention 90 days. Keep the gate at `0` until the bounded canary window is ready.
+
+**Gate-off rollback: PASS twice.** Owner-authored [Issue #2186](https://github.com/yeatu/obsidianGP/issues/2186) maps to [run #52047506394](https://github.com/yeatu/obsidianGP/actions/runs/52047506394); [Issue #2187](https://github.com/yeatu/obsidianGP/issues/2187) maps to [run #52047506394](https://github.com/yeatu/obsidianGP/actions/runs/52047506394). Both runs skipped both `admission` and `w1-worker`; each Issue remains open and unchanged with zero comments. No source checkout/read or worker write occurred.
+
+**Canary not yet started.** The next P0 operation is the bounded, actively AI-monitored sequence: meaningful result for the pilot-verified open-work register at `Хоггвартс/Устройство Хогвартса.md`, heading `7. Открытые вопросы и направления дальнейшей работы` (21 expected bullets); safe no-result; unsupported-operation rejection; and same-Issue duplicate/retry recovery. Enable the single gate variable only for that window, verify provenance/hash/UTF-8 bounds, latency and cleanup, and restore `0` immediately on any stop condition. The first release marker remains pending.
+
+---
 
 ## Owner-approved operating envelope — 2026-12-09
 
@@ -21,7 +37,7 @@ The owner has approved the following operating decisions (recorded in [Issue #14
 
 No manual 10-requests/day cap was set for the initial monitored pilot. Expected steady-state daily demand and peak arrival rate remain unquantified; this is not a guarantee of unlimited throughput. GitHub cancels/rejects runs added after the 100-pending limit of a concurrency group is full. The two deterministic worker-slot groups remain the active indexing cap. If a run is canceled before W1 admission/marker creation, preserve the original Issue and its history, then open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged request intent. Do not edit or delete the original Issue or markers. The behavior and limit are documented by [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits).
 
-## Current release override — 25 December 2026 (W1 source acceptance, AI security review and dependency audit PASS; production gate OPEN)
+## Historical release override — 25 December 2026 (superseded by the current operational checkpoint above)
 
 This snapshot supersedes older readiness claims below. The first usable SFRA Web workflow remains P0; V1 remains authoritative; V3 Memory/migration is P1; Gateway is outside release scope.
 
@@ -163,9 +179,9 @@ Workflow separation and current activation state:
 - The Python event parser remains authoritative: exact repository, author/sender `yeatu`, `[SFRA]` title prefix, non-PR Issue, and a maximum 32 KiB UTF-8 request body. In addition, at every guarded live read the worker requires the exact current Issue title to equal the authenticated opened-event title; a different but still valid `[SFRA]` title is rejected. The worker uses the event's exact `GITHUB_SHA` for both code and source and indexes only the `ГП/` subtree.
 - The REST client reads the triggering Issue and its bounded comment ledger, then creates comments on that same Issue only. Checkout uses `persist-credentials: false`; no PAT, OIDC, provider, source artifact, external persistence or source-bearing log is used.
 
-The workflow definition alone does not establish that a valid source operation completed. The last known permission-empty readback was `SFRA_W1_PRODUCTION_ENABLED=1` and effective Actions retention 90 days in [#51732883247](https://github.com/yeatu/obsidianGP/actions/runs/51732883247); that value is historical and must be re-read. Production worker run [#48912079802](https://github.com/yeatu/obsidianGP/actions/runs/48912079802) admitted Issue #914 but rejected its body as `invalid_json` before selecting an operation (`operation=null`, `result=null`). It is not a successful source read. Under regulation §0.5.4 AI participants must keep the gate at `0` until pre-canary checks pass; external human review and named monitoring ownership are not W1 P0 requirements.
+The workflow definition alone does not establish that a valid source operation completed. Current-main permission-empty readback [#51950645885 attempt 2](https://github.com/yeatu/obsidianGP/actions/runs/51950645885) reports `SFRA_W1_PRODUCTION_ENABLED="0"` and `GITHUB_RETENTION_DAYS=90`. Gate-off admission test [Issue #2187](https://github.com/yeatu/obsidianGP/issues/2187) completed as expected: production worker run [#52047506394](https://github.com/yeatu/obsidianGP/actions/runs/52047506394) skipped both `admission` and `w1-worker`; Issue comments remained empty. Historical production worker run [#48912079802](https://github.com/yeatu/obsidianGP/actions/runs/48912079802) admitted Issue #914 but rejected its body as `invalid_json` before selecting an operation, so it is not a successful source read. Keep the gate at `0` until all pre-canary checks pass; external human review and named monitoring ownership are not W1 P0 requirements.
 
-The worker must not be used for a new production operation solely because a historical variable readback was `1`. Follow [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) and Issue #2035: exact-head validation, current `0` read-back, synthetic dry-run, read-only source/rebuild rehearsal, completed automated AI security review, gate-off rollback verification and AI-monitored canary. Only the single variable is authorized for change under regulation §0.5.4; no gate is changed by this documentation update.
+The worker must not be used for a new production operation solely because a historical variable readback was `1`. Current gate `0` and gate-off admission/worker-skip are now verified; see [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) and [Issue #2035](https://github.com/yeatu/obsidianGP/issues/2035). Keep `0` through pre-canary preparation, then use `1` only for the bounded, actively AI-monitored canary under §0.5.4. This documentation update does not change the setting.
 
 The body must contain the exact sfra.issue.v1 request envelope accepted by V2.2. The handler binds the immutable event body digest, then the worker rereads the Issue through the GitHub API and compares its current body with the first-seen digest before invoking either application port. A response is written as a comment on that same synthetic request Issue.
 
@@ -533,7 +549,7 @@ This section closes the **synthetic transport and fixture Read Source** checks o
 - This is a resource-safety improvement for invalid requests, not a new successful live-source response or canary. Production release remains blocked by completion of the exact-SHA automated AI security review, current gate `0` read-back, verified gate-off rollback, live originating-Issue response, three-outcome AI-monitored canary and release marker. The historical no-settings-write/external-review/human-monitor statements in this checkpoint are superseded by regulation §0.5.
 
 
-## Current production worker — real-source read-only acceptance PASS (25 December 2026)
+## Historical production worker checkpoint — 25 December 2026 (superseded by exact-current-main pilot above)
 
 [Manual pilot #51736765563](https://github.com/yeatu/obsidianGP/actions/runs/51736765563) completed SUCCESS on current W1 worker code `25cc7de7ad7f551bdafcc51dba5276249f808414`, pinned source `0905644488c4a8b92e2273e4479ec5a0c183f4c9`, `workflow_dispatch/main`, `confirm_read_only=true`. The real-materials job passed all 15 steps, including cleanup.
 
@@ -543,27 +559,17 @@ This section closes the **synthetic transport and fixture Read Source** checks o
 - Fresh-workspace recovery passed: both prior workspaces unavailable before a third rebuild, 9,080 nodes and inventory parity verified, recovery workspace deleted.
 - Read-only controls passed: zero network requests, zero Issue comments, source unchanged/clean, no source text or artifact upload, all temporary builds removed. Elapsed 481.297 sec.
 
-This closes the gap between the current worker SHA and the older manual source-acceptance runs. It is still a read-only harness with in-memory Issue/comment ports, not a live production Issue response or canary. The exact-current-main configuration readback #51761207545 confirms gate value `1` and retention 90 days. The current connected GitHub token returns 403 due to missing `Variables: write`; no gate change has occurred. The current-main source pilot, gate-off rollback, live response, three-outcome AI-monitored canary and first release marker remain outstanding. External security approval and named human monitoring are not required under regulation §0.5.
+This 25 December checkpoint is historical and is superseded by the exact-current-main pilot #52048201517, which passed on main `636aefb09a01969cf7ff1637461f79ea7af29e30` / source `0905644488c4a8b92e2273e4479ec5a0c183f4c9`. The production gate is now verified at `0`; the bounded canary and first release marker remain outstanding.
 
 
-## Exact-current-main release checkpoint — 2026-12-27
+## Exact-current-main release checkpoint — 27 December 2026
 
-Canonical `main` is `fef93a90c5a2ff2cfacc3b55eb1c6a651a78fa66`. The accepted W1 worker/source pair is still `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4` / `0905644488c4a8b92e2273e4479ec5a0c183f4c9`. The current-main comparison is 8 ahead / 0 behind and contains only five documentation/readback workflow-and-test paths; the production Issue-worker workflow, real-materials pilot workflow, W1 runtime files and `ГП/` source subtree are unchanged.
+**Canonical main:** `636aefb09a01969cf7ff1637461f79ea7af29e30`. Accepted W1 worker/runtime SHA remains `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4`; immutable source SHA is `0905644488c4a8b92e2273e4479ec5a0c183f4c9`.
 
-- Current-main configuration readback [#51950645885](https://github.com/yeatu/obsidianGP/actions/runs/51950645885) is SUCCESS and reports `SFRA_W1_PRODUCTION_ENABLED="1"` and 90-day Actions retention. All six jobs passed.
-- W1 fixture [#51950645916](https://github.com/yeatu/obsidianGP/actions/runs/51950645916) is SUCCESS. Pilot harness [#51950645869](https://github.com/yeatu/obsidianGP/actions/runs/51950645869) is SUCCESS, but `real-materials-pilot` was SKIPPED on the push event. Do not treat it as a new manual source acceptance.
-- The full-corpus manual read-only pilot [#51764116186](https://github.com/yeatu/obsidianGP/actions/runs/51764116186) remains PASS for the unchanged accepted worker/pilot workflow and immutable source pair. It is not a live originating-Issue response or canary.
-- **Production use remains on hold:** the current gate value `"1"` is not the required safe-hold value. Do not send live production requests or start a canary until the owner sets only `SFRA_W1_PRODUCTION_ENABLED` to `"0"` in [Repository Actions Variables](https://github.com/yeatu/obsidianGP/settings/variables/actions), a fresh readback confirms `"0"`, and the documented gate-off admission/worker-skip test passes.
-- The connected ChatGPT GitHub integration has no workflow-dispatch or repository-variable write action; Desktop Commander is offline. No settings, permissions, secrets or source data were changed.
+- **Manual exact-current-main pilot PASS:** [#52048201517](https://github.com/yeatu/obsidianGP/actions/runs/52048201517), actual `real-materials-pilot` job [#160932723835](https://github.com/yeatu/obsidianGP/actions/runs/52048201517/job/160932723835) SUCCESS. Full source result: 66 documents, 9,080 nodes, 21 passages, all 44 duplicate base addresses resolved, dual inventory parity, all-node verification, seven Search→Read pairs, two filter-only no-read cases, fresh-workspace recovery and cleanup; read-only invariants passed; elapsed 422.73s.
+- **Safe-hold PASS:** [#51950645885 attempt 3](https://github.com/yeatu/obsidianGP/actions/runs/51950645885), readback job [#160932396851](https://github.com/yeatu/obsidianGP/actions/runs/51950645885/job/160932396851), exact gate `0`, retention90.
+- **Gate-off rollback PASS twice:** [Issue #2186 / run #52047483428](https://github.com/yeatu/obsidianGP/actions/runs/52047483428) and [Issue #2187 / run #52047506394](https://github.com/yeatu/obsidianGP/actions/runs/52047506394); both `admission` and `w1-worker` skipped, no source read or comments.
+- Current-main W1 fixture [#52047937111](https://github.com/yeatu/obsidianGP/actions/runs/52047937111) and pilot harness [#52047937179](https://github.com/yeatu/obsidianGP/actions/runs/52047937179) passed; source job in push harness was correctly skipped and is not counted as real-source acceptance.
+- AI security review [#8062037896](https://github.com/yeatu/obsidianGP/issues/2035#issuecomment-8062037896) and strict dependency audit [#51760874774](https://github.com/yeatu/obsidianGP/actions/runs/51760874774) remain PASS.
 
-The supported request format and response/retry instructions above describe the intended user path; they do not mean the production worker is released while this gate remains open.
-
-## Current operational checkpoint — 27 December 2026
-
-**Production gate: VERIFIED CLOSED (`SFRA_W1_PRODUCTION_ENABLED="0"`).** Fresh readback [#51950645885](https://github.com/yeatu/obsidianGP/actions/runs/51950645885), attempt 2, completed successfully; new isolated job [#160930235197](https://github.com/yeatu/obsidianGP/actions/runs/51950645885/job/160930235197) reported gate `"0"` and retention 90 days. The earlier attempt-1 log reporting `"1"` is historical.
-
-Gate-off test [Issue #2186](https://github.com/yeatu/obsidianGP/issues/2186) passed: production workflow [#52047483428](https://github.com/yeatu/obsidianGP/actions/runs/52047483428) completed **SKIPPED**; both `admission` and `w1-worker` were **SKIPPED** with zero steps. The Issue remains open with zero comments. No source checkout/read, worker run or comment write occurred.
-
-Accepted full-corpus real-source evidence [#51764116186](https://github.com/yeatu/obsidianGP/actions/runs/51764116186) remains read-only/in-memory acceptance on worker SHA `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4` and immutable source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`; it is not a live Issue response or canary. P0 still requires a fresh manual pilot dispatched from canonical `main` at dispatch time, with the full source SHA and `confirm_read_only=true`; accept only when the actual `real-materials-pilot` job succeeds. Keep the gate at `0` until that pilot and all remaining pre-canary checks pass.
-
----
+**Canary not started.** Keep gate `0` until the active monitoring window is ready. Then execute the bounded meaningful/no-result/unsupported/retry sequence, inspect the originating Issue and all provenance/hash/UTF-8/latency/cleanup evidence, return gate `0` on any stop condition, and publish the release marker only after all outcomes pass.
