@@ -1905,6 +1905,7 @@ class PersistentCatalogueIndexReader:
         self.commit_sha = commit_sha
         self._tree_get_budget = tree_get_budget
         self._request_budget = request_budget
+        self._budgeted_reader = budgeted_reader
         self.root_bytes = root_bytes
         self.root_sha = _digest(root_bytes)
         self.fanout = root["fanout"]
@@ -2002,24 +2003,27 @@ class PersistentCatalogueIndexReader:
         )
         if not path.startswith(INDEX_NODE_PATH_PREFIX) or ".." in path.split("/"):
             raise CatalogueIndexError("index node path escaped the fixed index prefix")
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
-        budgeted_reader = getattr(self.port, "read_file_streaming_with_budget", None)
+        if self._tree_get_budget is not None:
+            budgeted_reader = self._budgeted_reader
+            if not callable(budgeted_reader):
+                raise CatalogueIndexError(
+                    "bounded Catalogue page reads require read_file_streaming_with_budget()"
+                )
 
-        def read_exact(node_path: str) -> bytes | None:
-            if self._tree_get_budget is not None:
-                if not callable(budgeted_reader):
-                    raise CatalogueIndexError(
-                        "bounded Catalogue page reads require read_file_streaming_with_budget()"
-                    )
+            def read_exact(node_path: str) -> bytes | None:
                 return budgeted_reader(
                     self.commit_sha,
                     node_path,
                     tree_get_budget=self._tree_get_budget,
                     request_budget=self._request_budget,
                 )
-            if callable(streaming_reader):
-                return streaming_reader(self.commit_sha, node_path)
-            return self.port.read_file(self.commit_sha, node_path)
+        else:
+            streaming_reader = getattr(self.port, "read_file_streaming", None)
+
+            def read_exact(node_path: str) -> bytes | None:
+                if callable(streaming_reader):
+                    return streaming_reader(self.commit_sha, node_path)
+                return self.port.read_file(self.commit_sha, node_path)
 
         raw = read_exact(path)
         if raw is None and is_root and self._node_path_sharded_by_kind[kind]:
