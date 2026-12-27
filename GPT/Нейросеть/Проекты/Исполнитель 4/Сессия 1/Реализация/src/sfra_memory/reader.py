@@ -238,7 +238,12 @@ class _JsonArrayObjectProjector:
 
     def __init__(self, on_object: Any) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
-        self._json = json.JSONDecoder()
+        self._json = json.JSONDecoder(
+            object_pairs_hook=_reject_duplicate_reader_json_pairs,
+            parse_int=_parse_reader_integer_token,
+            parse_float=_parse_reader_float_token,
+            parse_constant=_reject_reader_json_constant,
+        )
         self._on_object = on_object
         self._entry_parts: list[str] = []
         self._object_depth = 0
@@ -310,6 +315,10 @@ class _JsonArrayObjectProjector:
                             self._in_string = True
                         elif character == "{":
                             self._object_depth += 1
+                            if self._object_depth + self._array_depth > _MAX_READER_JSON_DEPTH:
+                                raise MemoryReadError(
+                                    "interaction transcript payload exceeds the supported JSON nesting depth"
+                                )
                         elif character == "}":
                             self._object_depth -= 1
                             if self._object_depth < 0:
@@ -318,6 +327,10 @@ class _JsonArrayObjectProjector:
                                 )
                         elif character == "[":
                             self._array_depth += 1
+                            if self._object_depth + self._array_depth > _MAX_READER_JSON_DEPTH:
+                                raise MemoryReadError(
+                                    "interaction transcript payload exceeds the supported JSON nesting depth"
+                                )
                         elif character == "]":
                             self._array_depth -= 1
                             if self._array_depth < 0:
