@@ -2062,7 +2062,10 @@ def test_full_interaction_loader_enforces_json_depth_64_before_schema_validation
         COMMIT,
         {"entries": [], "transcript_payload": {}},
     )
-    assert restored == [{"entry_type": "message", "nested": [[0]] + []}] if False else len(restored) == 1
+    expected_nested: Any = 0
+    for _ in range(62):
+        expected_nested = [expected_nested]
+    assert restored == [{"entry_type": "message", "nested": expected_nested}]
 
     rejected = transcript_with_nested_arrays(63)
     monkeypatch.setattr(
