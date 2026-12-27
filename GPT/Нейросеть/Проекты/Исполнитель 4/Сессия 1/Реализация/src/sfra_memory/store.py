@@ -112,6 +112,7 @@ class _CandidateV3ReadBudgetContext:
     request_budget: GitHubGetRequestBudget
     tree_get_budget: GitTreeRequestBudget
     budgeted_reader: Any
+    budgeted_branch_head: Any | None
     network_backed: bool
 
 
@@ -1369,7 +1370,7 @@ class MemoryStore:
         """Install one shared GET/Tree budget for one candidate V3 append call."""
         port = self.port
         try:
-            network_backed, budgeted_reader, _budgeted_branch_head = (
+            network_backed, budgeted_reader, budgeted_branch_head = (
                 capture_gitdata_capabilities(port)
             )
         except GitDataError:
@@ -1398,6 +1399,7 @@ class MemoryStore:
                 request_budget=request_budget,
                 tree_get_budget=tree_get_budget,
                 budgeted_reader=budgeted_reader,
+                budgeted_branch_head=budgeted_branch_head,
                 network_backed=network_backed,
             )
 
@@ -1420,6 +1422,12 @@ class MemoryStore:
         if context is None or context.port is not self.port:
             return self.port.branch_head(MEMORY_BRANCH)
         try:
+            budgeted_branch_head = context.budgeted_branch_head
+            if callable(budgeted_branch_head):
+                return budgeted_branch_head(
+                    MEMORY_BRANCH,
+                    request_budget=context.request_budget,
+                )
             return self.port.branch_head(
                 MEMORY_BRANCH,
                 request_budget=context.request_budget,
