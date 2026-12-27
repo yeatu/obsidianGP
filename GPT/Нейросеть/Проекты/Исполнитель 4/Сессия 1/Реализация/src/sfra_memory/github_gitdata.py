@@ -124,7 +124,7 @@ class GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget usage is invalid")
         if not isinstance(self.purpose, str) or not self.purpose.strip():
             raise ValueError("GitHub GET request budget purpose must be non-empty")
-        if self.parent is not None and not isinstance(self.parent, GitHubGetRequestBudget):
+        if self.parent is not None and type(self.parent) is not GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget parent must be another API budget")
 
     def consume(self) -> None:
@@ -158,9 +158,7 @@ class GitTreeRequestBudget:
             raise ValueError("Git tree request budget usage is invalid")
         if not isinstance(self.purpose, str) or not self.purpose.strip():
             raise ValueError("Git tree request budget purpose must be non-empty")
-        if self.parent is not None and not isinstance(
-            self.parent, (GitTreeRequestBudget, GitHubGetRequestBudget)
-        ):
+        if self.parent is not None and type(self.parent) not in (GitTreeRequestBudget, GitHubGetRequestBudget):
             raise ValueError("Git tree request budget parent must be another request budget")
 
     def child(self, limit: int, *, purpose: str) -> "GitTreeRequestBudget":
@@ -253,8 +251,10 @@ class GitHubGitDataPort:
         tree_get_budget: _TreeGetBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> dict[str, Any]:
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise GitDataError("request budget was not a GitHubGetRequestBudget")
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
+            raise GitDataError("tree request budget was not a GitTreeRequestBudget")
         if tree_get_budget is not None and request_budget is not None:
             # A Tree request consumes its parent chain. If the separately
             # supplied invocation budget is not in that chain, silently
@@ -503,7 +503,7 @@ class GitHubGitDataPort:
         *,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> str:
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
         if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
@@ -745,9 +745,9 @@ class GitHubGitDataPort:
         is_payload_location_directory = (
             normalized_prefix == PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY
         )
-        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
         if request_budget is not None:
             if tree_get_budget is None:
@@ -763,9 +763,7 @@ class GitHubGitDataPort:
                 )
         elif tree_get_budget is not None:
             ancestor = tree_get_budget.parent
-            while ancestor is not None and not isinstance(
-                ancestor, GitHubGetRequestBudget
-            ):
+            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
                 ancestor = ancestor.parent
             if ancestor is not None:
                 raise ValueError(
@@ -889,14 +887,14 @@ class GitHubGitDataPort:
         the exact commit tree. The returned bytes are checked against that Git
         object SHA and, when present, the tree entry's declared size.
         """
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
-        if not isinstance(entry, GitBlobEntry):
+        if type(entry) is not GitBlobEntry:
             raise TypeError("entry must be a GitBlobEntry returned by iter_file_entries")
-        if not isinstance(entry.commit_sha, str) or not _SHA_RE.fullmatch(entry.commit_sha):
+        if type(entry.commit_sha) is not str or not _SHA_RE.fullmatch(entry.commit_sha):
             raise ValueError("entry commit SHA is invalid")
         self._validate_memory_path(entry.path)
-        if not isinstance(entry.blob_sha, str) or not _SHA_RE.fullmatch(entry.blob_sha):
+        if type(entry.blob_sha) is not str or not _SHA_RE.fullmatch(entry.blob_sha):
             raise ValueError("entry blob SHA is invalid")
         if entry.size is not None and (
             type(entry.size) is not int or entry.size < 0 or entry.size > MAX_BLOB_BYTES
@@ -908,7 +906,7 @@ class GitHubGitDataPort:
             entry.blob_sha,
             entry.size,
         )
-        if not isinstance(entry._signature, str) or not hmac.compare_digest(
+        if type(entry._signature) is not str or not hmac.compare_digest(
             entry._signature,
             expected_signature,
         ):
@@ -1021,9 +1019,9 @@ class GitHubGitDataPort:
         descriptor inventory reads. A caller reuses one budget across B+ node
         loads, descriptor paths and physical prefix walks.
         """
-        if not isinstance(tree_get_budget, GitTreeRequestBudget):
+        if type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
         if request_budget is not None:
             ancestor = tree_get_budget.parent
@@ -1035,9 +1033,7 @@ class GitHubGitDataPort:
                 )
         else:
             ancestor = tree_get_budget.parent
-            while ancestor is not None and not isinstance(
-                ancestor, GitHubGetRequestBudget
-            ):
+            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
                 ancestor = ancestor.parent
             if ancestor is not None:
                 raise ValueError(
@@ -1413,11 +1409,11 @@ class GitHubGitDataPort:
     ) -> str:
         if type(require_trusted_memory_commit) is not bool:
             raise ValueError("require_trusted_memory_commit must be boolean")
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
-        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
-        if require_trusted_memory_commit and not isinstance(request_budget, GitHubGetRequestBudget):
+        if require_trusted_memory_commit and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("trusted memory commits require an invocation GET budget")
         if tree_get_budget is not None and request_budget is None:
             raise ValueError("Tree GET budgets require their shared GitHub GET parent")
@@ -1472,7 +1468,7 @@ class GitHubGitDataPort:
 
             tree_cursor: GitTreeRequestBudget | GitHubGetRequestBudget | None = tree_get_budget
             while tree_cursor is not None and tree_cursor is not request_budget:
-                if isinstance(tree_cursor, GitTreeRequestBudget):
+                if type(tree_cursor) is GitTreeRequestBudget:
                     if tree_cursor.limit - tree_cursor.used < maximum_tree_attempts:
                         raise GitDataError(
                             "memory commit cannot reserve the shared Tree GET budget for verified read-back"
