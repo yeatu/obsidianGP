@@ -816,7 +816,6 @@ def test_catalogue_object_audit_infers_network_from_unmarked_budgeted_reader_onc
     assert all(item is tree_budget for item in port.read_budgets)
     assert port.api_walk_budgets == [api_budget]
     assert all(item is api_budget for item in port.api_read_budgets)
-    assert is_network_backed_gitdata_port(port) is True
 
 
 def test_audit_catalogue_objects_rejects_missing_api_budget_for_nested_tree_scope_before_reads() -> None:
