@@ -558,3 +558,12 @@ Canonical `main` is `fef93a90c5a2ff2cfacc3b55eb1c6a651a78fa66`. The accepted W1 
 
 The supported request format and response/retry instructions above describe the intended user path; they do not mean the production worker is released while this gate remains open.
 
+## Current operational checkpoint — 27 December 2026
+
+**Production gate: VERIFIED CLOSED (`SFRA_W1_PRODUCTION_ENABLED="0"`).** Fresh readback [#51950645885](https://github.com/yeatu/obsidianGP/actions/runs/51950645885), attempt 2, completed successfully; new isolated job [#160930235197](https://github.com/yeatu/obsidianGP/actions/runs/51950645885/job/160930235197) reported gate `"0"` and retention 90 days. The earlier attempt-1 log reporting `"1"` is historical.
+
+Gate-off test [Issue #2186](https://github.com/yeatu/obsidianGP/issues/2186) passed: production workflow [#52047483428](https://github.com/yeatu/obsidianGP/actions/runs/52047483428) completed **SKIPPED**; both `admission` and `w1-worker` were **SKIPPED** with zero steps. The Issue remains open with zero comments. No source checkout/read, worker run or comment write occurred.
+
+Accepted full-corpus real-source evidence [#51764116186](https://github.com/yeatu/obsidianGP/actions/runs/51764116186) remains read-only/in-memory acceptance on worker SHA `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4` and immutable source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`; it is not a live Issue response or canary. P0 still requires a fresh manual pilot dispatched from canonical `main` at dispatch time, with the full source SHA and `confirm_read_only=true`; accept only when the actual `real-materials-pilot` job succeeds. Keep the gate at `0` until that pilot and all remaining pre-canary checks pass.
+
+---
