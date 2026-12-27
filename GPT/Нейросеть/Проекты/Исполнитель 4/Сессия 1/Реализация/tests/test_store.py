@@ -3043,7 +3043,7 @@ def test_v2_writer_rejects_legacy_history_even_when_v2_ledger_already_exists():
 
     before_head = port.head
     before_snapshot_count = len(port.snapshots)
-    before_commit_count = port.commit_count
+    before_commit_count = port.commits
     with pytest.raises(
         MemoryStoreError,
         match="only a verified empty candidate catalogue",
@@ -3060,7 +3060,7 @@ def test_v2_writer_rejects_legacy_history_even_when_v2_ledger_already_exists():
 
     assert port.head == before_head
     assert len(port.snapshots) == before_snapshot_count
-    assert port.commit_count == before_commit_count
+    assert port.commits == before_commit_count
 
 
 def test_v2_idempotent_replay_requires_identical_event_metadata():
