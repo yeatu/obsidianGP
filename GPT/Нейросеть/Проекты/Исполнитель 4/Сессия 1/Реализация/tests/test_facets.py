@@ -1969,6 +1969,66 @@ def test_review_transition_snapshots_generated_history_before_advancing_iterator
     assert predecessor["target"]["target_id"] == "node-after"
 
 
+def test_review_transition_snapshots_custom_mapping_before_advancing_generator():
+    from collections.abc import Mapping
+
+    backing = assignment(state="proposed")
+    predecessor_id = "sha256:" + "a" * 64
+    backing["assignment_id"] = predecessor_id
+    backing["target"]["target_id"] = "node-before"
+
+    class LiveMapping(Mapping):
+        def __iter__(self):
+            return iter(backing)
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            return backing[key]
+
+    predecessor = LiveMapping()
+    reviewed_at = "2026-12-09T10:27:00Z"
+    reviewed = assignment(state="confirmed")
+    reviewed.update({
+        "assignment_id": "sha256:" + "b" * 64,
+        "origin": "reviewer",
+        "created_at": reviewed_at,
+        "target": {
+            **reviewed["target"],
+            "target_id": "node-after",
+        },
+        "supersedes": predecessor_id,
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": reviewed_at,
+            "outcome": "confirmed",
+        },
+    })
+    later = assignment(state="proposed")
+    later["assignment_id"] = "sha256:" + "c" * 64
+
+    def prior_history():
+        yield predecessor
+        # Mutate the backing object only when the caller advances the iterator.
+        backing["target"]["target_id"] = "node-after"
+        yield later
+
+    with pytest.raises(
+        FacetValidationError,
+        match="exact proposed target",
+    ):
+        validate_assignment_review_transition(
+            reviewed,
+            prior_history(),
+            actor_type="user",
+            actor_id="owner",
+            event_created_at=reviewed_at,
+        )
+
+    assert backing["target"]["target_id"] == "node-after"
+
+
 def test_review_transition_snapshots_list_subclass_history_before_next_item():
     predecessor = assignment(state="proposed")
     predecessor_id = "sha256:" + "a" * 64
