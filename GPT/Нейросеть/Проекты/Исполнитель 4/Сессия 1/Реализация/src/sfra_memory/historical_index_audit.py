@@ -749,8 +749,8 @@ def _read_exact(
     tree_get_budget: GitTreeRequestBudget,
     request_budget: GitHubGetRequestBudget,
     network_backed: bool,
+    budgeted_reader: Any | None = None,
 ) -> bytes | None:
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     try:
         if callable(budgeted_reader):
             if network_backed:
