@@ -1743,7 +1743,7 @@ def test_path_copy_proof_rejects_a_forged_untouched_sibling_height():
         parent_sha,
         child_sha,
         parent_root,
-        digest_number(999),
+        f"sha256:{999:064x}",
     )
 
     root = json.loads(child_root)
@@ -3093,7 +3093,7 @@ def test_catalogue_path_copy_reuses_a_single_captured_budgeted_reader() -> None:
     parent_root = seed_pair(
         base_port,
         parent_sha,
-        [digest_number(index) for index in range(1, 25)],
+        [f"sha256:{index:064x}" for index in range(1, 25)],
         leaf_capacity=2,
         fanout=3,
     )
