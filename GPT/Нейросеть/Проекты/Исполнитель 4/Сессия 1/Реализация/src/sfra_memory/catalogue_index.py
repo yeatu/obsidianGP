@@ -1738,6 +1738,13 @@ class CatalogueIndexPair:
                 raise CatalogueIndexError(
                     "bounded Catalogue page reads require read_file_streaming_with_budget()"
                 )
+        local_reader_snapshot = None
+        if tree_get_budget is None:
+            local_reader_snapshot = capture_gitdata_local_readers(
+                port,
+                network_backed=network_backed,
+                read_path_streaming=read_path_streaming,
+            )
         # This reader validates only the supplied immutable root descriptor.
         # All actual node reads happen through the two trees below, which reuse
         # the same captured network snapshot, budget pair and exact-read callable.
@@ -1763,6 +1770,7 @@ class CatalogueIndexPair:
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
             budgeted_reader=captured_reader,
+            local_reader_snapshot=local_reader_snapshot,
         )
         membership = PersistentBPlusTree.from_persisted_root(
             "membership",
@@ -1777,6 +1785,7 @@ class CatalogueIndexPair:
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
             budgeted_reader=captured_reader,
+            local_reader_snapshot=local_reader_snapshot,
         )
         return cls(ordered, membership)
 
