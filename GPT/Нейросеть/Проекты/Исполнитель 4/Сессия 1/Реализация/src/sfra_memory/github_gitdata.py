@@ -1607,8 +1607,14 @@ class GitHubGitDataPort:
 
 
 
+_GITDATA_CAPABILITY_UNSET = object()
+
+
 def capture_gitdata_capabilities(
     port: Any,
+    *,
+    read_file_streaming_with_budget: Any = _GITDATA_CAPABILITY_UNSET,
+    branch_head_with_budget: Any = _GITDATA_CAPABILITY_UNSET,
 ) -> tuple[bool, Any | None, Any | None]:
     """Capture network classification and budgeted readers once per invocation.
 
@@ -1646,15 +1652,15 @@ def capture_gitdata_capabilities(
         known_network_backed = True
 
     try:
-        budgeted_reader = getattr(
-            port,
-            "read_file_streaming_with_budget",
-            None,
+        budgeted_reader = (
+            getattr(port, "read_file_streaming_with_budget", None)
+            if read_file_streaming_with_budget is _GITDATA_CAPABILITY_UNSET
+            else read_file_streaming_with_budget
         )
-        budgeted_branch_head = getattr(
-            port,
-            "branch_head_with_budget",
-            None,
+        budgeted_branch_head = (
+            getattr(port, "branch_head_with_budget", None)
+            if branch_head_with_budget is _GITDATA_CAPABILITY_UNSET
+            else branch_head_with_budget
         )
     except Exception:
         raise GitDataError(
@@ -1678,9 +1684,18 @@ def capture_gitdata_capabilities(
     return network_backed, budgeted_reader, budgeted_branch_head
 
 
-def is_network_backed_gitdata_port(port: Any) -> bool:
+def is_network_backed_gitdata_port(
+    port: Any,
+    *,
+    read_file_streaming_with_budget: Any = _GITDATA_CAPABILITY_UNSET,
+    branch_head_with_budget: Any = _GITDATA_CAPABILITY_UNSET,
+) -> bool:
     """Return whether a GitData adapter must use the network budgeted path."""
     network_backed, _budgeted_reader, _budgeted_branch_head = (
-        capture_gitdata_capabilities(port)
+        capture_gitdata_capabilities(
+            port,
+            read_file_streaming_with_budget=read_file_streaming_with_budget,
+            branch_head_with_budget=branch_head_with_budget,
+        )
     )
     return network_backed
