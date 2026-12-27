@@ -4082,3 +4082,109 @@ def test_store_json_object_rejects_non_finite_json_numbers() -> None:
         store._json_object(b'{"value":NaN}', "synthetic object")
     with pytest.raises(MemoryStoreError, match="is not valid UTF-8 JSON"):
         store._json_object(b'{"value":1e10000}', "synthetic object")
+
+def test_v2_writer_rejects_noncanonical_candidate_catalogue_before_commit() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    raw = port.snapshots[original_head][CATALOGUE]
+    assert b'"generation":0' in raw
+    port.snapshots[original_head][CATALOGUE] = raw.replace(
+        b'"generation":0',
+        b'"generation":1,"generation":0',
+        1,
+    )
+    before_snapshots = len(port.snapshots)
+    before_commits = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v2 catalogue is not canonical JSON",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v2-noncanonical-catalogue",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T10:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshots
+    assert port.commits == before_commits
+
+
+def test_v2_writer_rejects_noncanonical_legacy_bootstrap_head_before_commit() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    raw = port.snapshots[original_head][LEDGER]
+    assert b'"sequence":0' in raw
+    port.snapshots[original_head][LEDGER] = raw.replace(
+        b'"sequence":0',
+        b'"sequence":1,"sequence":0',
+        1,
+    )
+    before_snapshots = len(port.snapshots)
+    before_commits = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="legacy event head is not canonical JSON",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v2-noncanonical-legacy-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T10:01:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshots
+    assert port.commits == before_commits
+
+
+def test_v2_writer_rejects_noncanonical_candidate_event_ledger_head_before_commit() -> None:
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="v2-canonical-head-first",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-27T10:02:00Z",
+        target_type="interaction",
+    )
+    original_head = port.head
+    raw = port.snapshots[original_head][EVENT_LEDGER_HEAD_PATH]
+    assert b'"sequence":1' in raw
+    port.snapshots[original_head][EVENT_LEDGER_HEAD_PATH] = raw.replace(
+        b'"sequence":1',
+        b'"sequence":2,"sequence":1',
+        1,
+    )
+    before_snapshots = len(port.snapshots)
+    before_commits = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate EventLedger HEAD is not canonical JSON",
+    ):
+        store.append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v2-noncanonical-event-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T10:03:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head == first.commit_sha
+    assert len(port.snapshots) == before_snapshots
+    assert port.commits == before_commits
+
