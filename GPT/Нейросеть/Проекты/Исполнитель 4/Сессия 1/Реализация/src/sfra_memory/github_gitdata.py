@@ -1754,9 +1754,28 @@ def gitdata_capability_context(
             current = active[1]
             if (
                 captured_snapshot[0] is not current[0]
-                or captured_snapshot[1] is not current[1]
                 or captured_snapshot[2] is not current[2]
             ):
+                raise GitDataError(
+                    "GitData captured capability snapshot differs from the active invocation"
+                )
+            if captured_snapshot[1] is not current[1]:
+                # An explicit local adapter deliberately skips optional network
+                # capabilities. A caller that supplies a Tree budget may then
+                # capture its local bounded reader once and scope that reader to
+                # the nested invocation without re-reading marker/branch-head
+                # properties.
+                if (
+                    current[0] is False
+                    and current[1] is None
+                    and callable(captured_snapshot[1])
+                ):
+                    token = _GITDATA_CAPABILITY_CONTEXT.set((port, captured_snapshot))
+                    try:
+                        yield captured_snapshot
+                    finally:
+                        _GITDATA_CAPABILITY_CONTEXT.reset(token)
+                    return
                 raise GitDataError(
                     "GitData captured capability snapshot differs from the active invocation"
                 )
