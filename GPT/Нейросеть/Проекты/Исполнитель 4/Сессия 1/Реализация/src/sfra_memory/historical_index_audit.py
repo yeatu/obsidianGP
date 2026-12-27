@@ -809,6 +809,7 @@ def _verify_current_root_anchors(
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
         network_backed=network_backed,
+        budgeted_reader=budgeted_reader,
     )
     catalogue: dict[str, Any] | None = None
     if catalogue_raw is not None:
@@ -881,6 +882,7 @@ def _verify_current_root_anchors(
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
         network_backed=network_backed,
+        budgeted_reader=budgeted_reader,
     )
     if event_head_raw is None:
         event_head = None
@@ -975,6 +977,7 @@ def _verify_current_root_anchors(
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
                 network_backed=network_backed,
+                budgeted_reader=budgeted_reader,
             )
             if (
                 event_root_raw is None
@@ -1062,6 +1065,7 @@ def _verify_current_root_anchors(
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
         network_backed=network_backed,
+        budgeted_reader=budgeted_reader,
     )
     if lineage_head_raw is not None:
         if event_head is None:
