@@ -29,7 +29,7 @@ from .github_gitdata import (
     GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
-    is_network_backed_gitdata_port,
+    capture_gitdata_capabilities,
 )
 
 SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -1859,33 +1859,32 @@ class PersistentCatalogueIndexReader:
             raise CatalogueIndexError("catalogue page requires a linked API/Tree GET budget pair")
         if tree_get_budget is not None and tree_get_budget.parent is not request_budget:
             raise CatalogueIndexError("catalogue page Tree GET budget is not linked to its API budget")
-        if network_backed is _NETWORK_CLASSIFICATION_UNSET:
+        if network_backed is _NETWORK_CLASSIFICATION_UNSET or budgeted_reader is None:
             try:
-                network_backed = is_network_backed_gitdata_port(port)
+                captured_network_backed, captured_budgeted_reader, _branch_head_reader = (
+                    capture_gitdata_capabilities(port)
+                )
             except GitDataError:
                 raise CatalogueIndexError(
-                    "catalogue page adapter network classification failed"
+                    "catalogue page adapter capabilities could not be captured"
                 ) from None
+            if network_backed is _NETWORK_CLASSIFICATION_UNSET:
+                network_backed = captured_network_backed
+            elif type(network_backed) is not bool:
+                raise CatalogueIndexError(
+                    "catalogue page adapter network classification is invalid"
+                )
+            if budgeted_reader is None:
+                budgeted_reader = captured_budgeted_reader
         elif type(network_backed) is not bool:
             raise CatalogueIndexError(
                 "catalogue page adapter network classification is invalid"
             )
-        elif issubclass(type(port), GitHubGitDataPort):
+        if issubclass(type(port), GitHubGitDataPort):
             # Never allow a caller-supplied snapshot to downgrade the concrete
             # GitHub adapter's known network-backed classification.
             network_backed = True
         if tree_get_budget is not None:
-            if budgeted_reader is None:
-                try:
-                    budgeted_reader = getattr(
-                        port,
-                        "read_file_streaming_with_budget",
-                        None,
-                    )
-                except Exception:
-                    raise CatalogueIndexError(
-                        "bounded Catalogue page read capability could not be captured"
-                    ) from None
             if not callable(budgeted_reader):
                 raise CatalogueIndexError(
                     "bounded Catalogue page reads require read_file_streaming_with_budget()"
