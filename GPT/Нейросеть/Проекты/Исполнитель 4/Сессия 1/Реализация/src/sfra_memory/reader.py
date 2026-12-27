@@ -718,17 +718,12 @@ class MemoryReader:
                 raise MemoryReadError(
                     "bounded exact-path reads require read_file_streaming_with_budget()"
                 )
-            try:
-                raw = budgeted_reader(
-                    commit_sha,
-                    path,
-                    tree_get_budget=tree_get_budget,
-                    request_budget=request_budget,
-                )
-            except GitDataError:
-                raise MemoryReadError(
-                    "bounded exact-path memory read failed"
-                ) from None
+            raw = budgeted_reader(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         else:
             streaming_reader = getattr(self.port, "read_file_streaming", None)
             raw = (
@@ -1155,12 +1150,17 @@ class MemoryReader:
                 )
             ):
                 raise MemoryReadError("v2 catalogue family root identity/path/count is invalid")
-            root_bytes = self._read_exact_file(
-                head,
-                root_path,
-                tree_get_budget=tree_get_budget,
-                request_budget=request_budget,
-            )
+            try:
+                root_bytes = self._read_exact_file(
+                    head,
+                    root_path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+            except GitDataError:
+                raise MemoryReadError(
+                    "catalogue page failed snapshot or bounded GET budget checks"
+                ) from None
             if root_bytes is None or content_digest(root_bytes) != root_digest:
                 raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
             try:
