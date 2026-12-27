@@ -2106,7 +2106,7 @@ def _snapshot_effective_facet_assignments(
     # the complete list only after every nested Mapping has been normalized.
     # The final check must happen after Mapping reads, not immediately after
     # list enumeration, because those reads execute caller-controlled code.
-    if issubclass(type(assignments), list):
+    if type(assignments) is list:
         try:
             size = list.__len__(assignments)
             if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
@@ -2138,7 +2138,7 @@ def _snapshot_effective_facet_assignments(
     # override iteration, length and indexing. Use the immutable tuple storage
     # directly so its contents, rather than user-defined hooks, define the
     # snapshot. As with lists, reject oversized input before reading elements.
-    if issubclass(type(assignments), tuple):
+    if type(assignments) is tuple:
         try:
             size = tuple.__len__(assignments)
             if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
@@ -2164,7 +2164,7 @@ def _snapshot_effective_facet_assignments(
     except Exception:
         raise ValueError("facet assignments could not be enumerated safely") from None
 
-    original_items: list[Any] = []
+    item_index = 0
     while True:
         try:
             item = next(iterator)
@@ -2173,15 +2173,14 @@ def _snapshot_effective_facet_assignments(
         except Exception:
             raise ValueError("facet assignments could not be enumerated safely") from None
 
-        if len(original_items) >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
+        if item_index >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
             raise ValueError("facet assignments exceed the configured item-count limit")
-        original_items.append(item)
-        # Capture immediately, before the next custom Sequence iterator step
-        # can mutate a previously yielded builtin assignment dictionary.
-        preserve_builtin_mapping_guard(item, len(original_items) - 1)
+        # Capture and detach each yielded entry before advancing a caller-owned
+        # iterator. Its next step may mutate a previously yielded Mapping.
+        preserve_builtin_mapping_guard(item, item_index)
+        snapshot_item(item, item_index)
+        item_index += 1
 
-    for index, item in enumerate(original_items):
-        snapshot_item(item, index)
     verify_mapping_guards()
     return snapshot
 
