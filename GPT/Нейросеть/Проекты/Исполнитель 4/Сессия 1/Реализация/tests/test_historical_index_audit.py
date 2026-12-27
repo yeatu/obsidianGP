@@ -752,6 +752,106 @@ def test_historical_audit_reuses_invocation_budgets_and_reports_only_its_delta(m
     assert result.tree_get_attempts < tree_budget.used
 
 
+def test_historical_audit_reuses_captured_capabilities_once() -> None:
+    import hashlib
+
+    wrapped = populated_fixture()
+
+    class OneShotNetworkPort:
+        def __init__(self, inner):
+            self.inner = inner
+            self.network_marker_lookups = 0
+            self.reader_lookups = 0
+            self.iterator_lookups = 0
+            self.blob_reader_lookups = 0
+
+        @property
+        def network_backed(self):
+            self.network_marker_lookups += 1
+            if self.network_marker_lookups > 1:
+                raise AssertionError("network marker must be captured once")
+            return True
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_lookups += 1
+            if self.reader_lookups > 1:
+                raise AssertionError("budgeted exact reader must be captured once")
+            return self._read_with_budget
+
+        @property
+        def iter_file_entries(self):
+            self.iterator_lookups += 1
+            if self.iterator_lookups > 1:
+                raise AssertionError("entry iterator must be captured once")
+            return self._iter_file_entries
+
+        @property
+        def read_blob_entry(self):
+            self.blob_reader_lookups += 1
+            if self.blob_reader_lookups > 1:
+                raise AssertionError("blob reader must be captured once")
+            return self._read_blob_entry
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def _read_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
+            return self.inner.read_file_streaming(commit_sha, path)
+
+        def _iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
+            for path in self.inner.iter_paths(commit_sha, prefix):
+                raw = self.inner.files[path]
+                blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha=hashlib.sha1(blob_header + raw).hexdigest(),
+                    size=len(raw),
+                )
+
+        def _read_blob_entry(self, entry, *, request_budget=None):
+            if request_budget is not None:
+                request_budget.consume()
+            if entry.commit_sha != PINNED_COMMIT:
+                raise AssertionError("blob hydration escaped the pinned commit")
+            raw = self.inner.read_file(entry.commit_sha, entry.path)
+            blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
+            if hashlib.sha1(blob_header + raw).hexdigest() != entry.blob_sha:
+                raise AssertionError("synthetic blob fixture does not match its descriptor")
+            return raw
+
+    port = OneShotNetworkPort(wrapped)
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.complete is True
+    assert report.node_file_count == report.reachable_node_count
+    assert port.network_marker_lookups == 1
+    assert port.reader_lookups == 1
+    assert port.iterator_lookups == 1
+    assert port.blob_reader_lookups == 1
+
+
 def test_historical_audit_rejects_incomplete_or_mismatched_shared_budget_pairs_before_reads() -> None:
     port = populated_fixture()
     api_budget = GitHubGetRequestBudget(limit=800)
