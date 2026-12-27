@@ -12,7 +12,9 @@ from sfra_memory.github_gitdata import (
     MAX_MEMORY_PATH_LENGTH,
     GitBlobEntry,
     GitDataError,
+    GitHubGetRequestBudget,
     GitHubGitDataPort,
+    GitTreeRequestBudget,
 )
 
 
@@ -134,6 +136,56 @@ def make_port(monkeypatch, fake: FakeGitHubApi) -> GitHubGitDataPort:
         api_url="https://api.github.com",
         timeout=1.0,
     )
+
+
+def test_file_entry_iterator_rejects_budget_subclasses_before_requests(monkeypatch):
+    class HostileApiBudget(GitHubGetRequestBudget):
+        def consume(self) -> None:
+            raise AssertionError("caller-controlled API budget consume() must not run")
+
+    class HostileTreeBudget(GitTreeRequestBudget):
+        def consume(self) -> None:
+            raise AssertionError("caller-controlled Tree budget consume() must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    hostile_api = HostileApiBudget(limit=10)
+    valid_api = GitHubGetRequestBudget(limit=10)
+    valid_tree = GitTreeRequestBudget(limit=10, parent=valid_api)
+    with pytest.raises(ValueError, match="request_budget must be a GitHubGetRequestBudget"):
+        list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                PREFIX,
+                request_budget=hostile_api,
+                tree_get_budget=valid_tree,
+            )
+        )
+
+    with pytest.raises(ValueError, match="tree_get_budget must be a GitTreeRequestBudget"):
+        list(
+            port.iter_file_entries(
+                COMMIT_SHA,
+                PREFIX,
+                tree_get_budget=HostileTreeBudget(limit=10),
+            )
+        )
+
+    with pytest.raises(ValueError, match="parent must be another request budget"):
+        GitTreeRequestBudget(limit=10, parent=hostile_api)
+
+    with pytest.raises(ValueError, match="parent must be another API budget"):
+        GitHubGetRequestBudget(limit=10, parent=hostile_api)
+
+    with pytest.raises(GitDataError, match="tree request budget was not a GitTreeRequestBudget"):
+        port._request(
+            "GET",
+            "/repos/yeatu/obsidianGP/git/trees/" + ROOT_TREE_SHA,
+            tree_get_budget=HostileTreeBudget(limit=10),
+        )
+
+    assert fake.calls == []
 
 
 def test_file_entry_iterator_yields_exact_commit_blob_identity_and_avoids_path_reresolution(monkeypatch):
@@ -420,6 +472,18 @@ def test_file_entry_reader_rejects_an_unpinned_or_malformed_descriptor(monkeypat
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     entry = next(port.iter_file_entries(COMMIT_SHA, PREFIX))
+
+    class ClassSpoofedEntry:
+        @property
+        def __class__(self):
+            return GitBlobEntry
+
+        @property
+        def commit_sha(self):
+            raise AssertionError("untrusted descriptor attributes must not be read")
+
+    with pytest.raises(TypeError, match="GitBlobEntry"):
+        port.read_blob_entry(ClassSpoofedEntry())
 
     with pytest.raises(ValueError, match="commit SHA is invalid"):
         port.read_blob_entry(replace(entry, commit_sha="not-a-sha"))
