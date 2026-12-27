@@ -6139,3 +6139,25 @@ def test_v3_append_captures_budgeted_branch_head_capability_once() -> None:
     assert all(item is port.request_budgets[0] for item in port.read_budgets)
     assert port.tree_budgets
     assert all(item.parent is port.request_budgets[0] for item in port.tree_budgets)
+
+
+def test_v3_event_ledger_parse_object_rejects_noncanonical_json() -> None:
+    from sfra_memory.event_ledger_v3_store import _parse_object
+
+    class MinimalStore:
+        @staticmethod
+        def _json_object(raw: bytes, label: str) -> dict[str, object]:
+            return json.loads(raw.decode("utf-8"))
+
+    with pytest.raises(MemoryStoreError, match="candidate V3 object is not canonical JSON"):
+        _parse_object(
+            MinimalStore(),
+            b'{"value":1, "value":1}',
+            "candidate V3 object",
+        )
+
+    assert _parse_object(
+        MinimalStore(),
+        b'{"value":1}',
+        "candidate V3 object",
+    ) == {"value": 1}
