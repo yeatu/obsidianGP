@@ -3036,16 +3036,17 @@ def test_v2_idempotent_replay_requires_identical_event_metadata():
     assert len(port.snapshots) == 2
 
 
-def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage() -> None:
+def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(monkeypatch) -> None:
     from sfra_memory.facet_assignment_lineage import (
         FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         FacetAssignmentLineageIndex,
     )
 
     port = make_v2_fake_port()
-    taxonomy_sha = seed_candidate_assignment_environment(port)
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
     store = MemoryStore(port)
     proposal = make_candidate_assignment()
+    proposal["taxonomy"]["version"] = 2
     proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
     proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
 
@@ -3065,6 +3066,7 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     first_lineage_head = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     first_v2_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
     assert first_lineage_head["event_count"] == 1
+    assert first_lineage_head["assignment_event_count"] == 1
     assert first_lineage_head["event_ledger_root_sha256"] == first_v2_head["root_sha256"]
 
     review_time = "2026-12-09T10:15:00Z"
@@ -3106,6 +3108,32 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     assert successor.assignment_sha256 == reviewed.object_sha256
     assert successor.sequence == 2
 
+    from sfra_memory import event_ledger
+    cardinality_calls = []
+    original_validator = event_ledger.validate_cardinality_one_assignment
+
+    def track_cardinality_mode(*args, **kwargs):
+        cardinality_calls.append(dict(kwargs))
+        return original_validator(*args, **kwargs)
+
+    monkeypatch.setattr(event_ledger, "validate_cardinality_one_assignment", track_cardinality_mode)
+    audited = event_ledger.audit_event_ledger_stream(
+        port,
+        reviewed.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.taxonomy_snapshots_verified == 2
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.facet_assignment_cardinality_groups_verified == 1
+    assert cardinality_calls
+    assert all(call.get("candidate_v3", False) is False for call in cardinality_calls)
+    assert all("current_sequence" not in call for call in cardinality_calls)
 
 def test_v2_writer_rejects_cardinality_conflict_and_second_review_successor() -> None:
     port = make_v2_fake_port()
