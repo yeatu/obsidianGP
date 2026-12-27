@@ -247,6 +247,50 @@ def test_assignment_review_transition_bounds_nested_transition_mappings(
     assert oversized.lookups == 0
 
 
+@pytest.mark.parametrize(
+    ("failure_point", "expected_message"),
+    [
+        ("initial_iter", "transition.target mapping could not be enumerated safely"),
+        ("getitem", "transition.target mapping could not be read safely"),
+        ("inventory_iter", "transition.target mapping changed during snapshot"),
+    ],
+)
+def test_transition_mapping_value_errors_are_normalized_without_caller_detail(
+    failure_point: str,
+    expected_message: str,
+) -> None:
+    from collections.abc import Mapping
+    from sfra_memory.facet_engine import _snapshot_transition_scalar_mapping
+
+    caller_detail = "CALLER_CONTROLLED_MAPPING_SECRET"
+
+    class BrokenMapping(Mapping):
+        def __init__(self) -> None:
+            self.iter_calls = 0
+
+        def __iter__(self):
+            self.iter_calls += 1
+            if failure_point == "initial_iter" and self.iter_calls == 1:
+                raise ValueError(caller_detail)
+            if failure_point == "inventory_iter" and self.iter_calls == 2:
+                raise ValueError(caller_detail)
+            return iter(("target_type", "target_id"))
+
+        def __getitem__(self, key):
+            if failure_point == "getitem":
+                raise ValueError(caller_detail)
+            return {"target_type": "node", "target_id": "node-1"}[key]
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+    with pytest.raises(FacetValidationError) as caught:
+        _snapshot_transition_scalar_mapping(BrokenMapping(), "transition.target")
+
+    assert str(caught.value) == expected_message
+    assert caller_detail not in str(caught.value)
+
+
 def test_assignment_review_transition_bounds_predecessor_target_mapping() -> None:
     from collections.abc import Mapping
 
