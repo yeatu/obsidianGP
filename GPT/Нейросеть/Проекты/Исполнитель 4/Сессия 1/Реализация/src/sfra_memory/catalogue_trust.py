@@ -278,6 +278,1207 @@ def _current_catalogue_trust_capabilities(port: Any) -> tuple[Any, ...]:
         return _current_catalogue_trust_capabilities(port)
 
 
+def _require_sha256(value: object, label: str) -> str:
+    if type(value) is not str or not _SHA256_REF_RE.fullmatch(value):
+        raise CatalogueTrustError(f"{label} must be a canonical sha256:<hex> digest")
+    return value
+
+
+def _require_git_sha(value: object, label: str) -> str:
+    if type(value) is not str or not _GIT_SHA_RE.fullmatch(value):
+        raise CatalogueTrustError(f"{label} must be a full lowercase Git SHA")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _strict_json_value(raw: str, label: str) -> Any:
+    if type(raw) is not str:
+        raise CatalogueTrustError(f"{label} is not textual JSON")
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        raise CatalogueTrustError(
+            f"{label} is malformed or contains duplicate keys/non-finite values"
+        ) from None
+
+
+def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_ATTESTATION_BYTES:
+        raise CatalogueTrustError(f"{label} is empty or outside its byte limit")
+    try:
+        decoded = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise CatalogueTrustError(
+            f"{label} is not canonical, unique-key UTF-8 JSON"
+        ) from None
+    value = _strict_json_value(decoded, label)
+    try:
+        if type(value) is not dict or canonical_json_bytes(value) != raw:
+            raise ValueError("non-canonical object")
+    except (TypeError, ValueError, RecursionError):
+        raise CatalogueTrustError(
+            f"{label} is not canonical, unique-key UTF-8 JSON"
+        ) from None
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class ExactCatalogueSubject:
+    """Identity of the exact current catalogue descriptor at one commit."""
+
+    memory_commit_sha: str
+    catalogue_current_sha256: str
+    family_root_sha256: Mapping[str, str]
+    current_bytes: bytes
+
+    @classmethod
+    def capture(cls, memory_commit_sha: str, current_bytes: bytes) -> "ExactCatalogueSubject":
+        commit_sha = _require_git_sha(memory_commit_sha, "memory_commit_sha")
+        current = _strict_json_object(current_bytes, "catalogue/current.json")
+        indexes = current.get("catalogue_indexes")
+        if type(indexes) is not dict or set(indexes) != set(CATALOGUE_FAMILIES):
+            raise CatalogueTrustError("catalogue/current.json has an incomplete family-root set")
+
+        roots: dict[str, str] = {}
+        for family in CATALOGUE_FAMILIES:
+            pointer = indexes.get(family)
+            if type(pointer) is not dict or set(pointer) != {"count", "path", "sha256"}:
+                raise CatalogueTrustError(f"catalogue pointer for {family} is malformed")
+            digest = _require_sha256(pointer.get("sha256"), f"{family} root")
+            count = pointer.get("count")
+            if type(count) is not int or count < 0:
+                raise CatalogueTrustError(f"catalogue pointer count for {family} is invalid")
+            expected_path = (
+                f"{CATALOGUE_ROOT_PATH_PREFIX}{family}/sha256/"
+                f"{digest.split(':', 1)[1]}.json"
+            )
+            if pointer.get("path") != expected_path:
+                raise CatalogueTrustError(f"catalogue pointer path for {family} is not canonical")
+            roots[family] = digest
+
+        return cls(
+            memory_commit_sha=commit_sha,
+            catalogue_current_sha256=content_digest(current_bytes),
+            family_root_sha256=MappingProxyType(roots),
+            current_bytes=bytes(current_bytes),
+        )
+
+    @property
+    def subject_name(self) -> str:
+        # The attestation workflow writes the exact bytes to this stable name.
+        return "current.json"
+
+    @property
+    def subject_sha256(self) -> str:
+        return self.catalogue_current_sha256.split(":", 1)[1]
+
+
+def _validated_catalogue_subject(value: object) -> ExactCatalogueSubject:
+    """Re-derive subject identity; frozen dataclasses are still caller-constructible."""
+    if type(value) is not ExactCatalogueSubject:
+        raise CatalogueTrustError("catalogue subject must be an exact captured subject")
+    if type(value.current_bytes) is not bytes:
+        raise CatalogueTrustError("catalogue subject bytes are not an immutable byte snapshot")
+    if type(value.family_root_sha256) is not _MAPPING_PROXY_TYPE:
+        raise CatalogueTrustError("catalogue subject roots are not an immutable captured mapping")
+    try:
+        supplied_roots: dict[str, str] = {}
+        for key, digest in value.family_root_sha256.items():
+            if type(key) is not str or type(digest) is not str:
+                raise TypeError("catalogue subject root mapping contains non-plain values")
+            supplied_roots[key] = digest
+        captured = ExactCatalogueSubject.capture(
+            value.memory_commit_sha,
+            value.current_bytes,
+        )
+    except Exception:
+        raise CatalogueTrustError("catalogue subject identity could not be re-derived") from None
+    if (
+        type(value.catalogue_current_sha256) is not str
+        or value.catalogue_current_sha256 != captured.catalogue_current_sha256
+        or supplied_roots != dict(captured.family_root_sha256)
+    ):
+        raise CatalogueTrustError("catalogue subject fields are not derived from its exact bytes")
+    return captured
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedSignerPolicy:
+    """Pinned identity of the reusable workflow allowed to sign trust receipts."""
+
+    repository: str
+    repository_id: str
+    repository_owner_id: str
+    signer_workflow: str
+    signer_digest: str
+    predicate_type: str
+    audit_profile_sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self.repository) is not str or not re.fullmatch(
+            r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository
+        ):
+            raise CatalogueTrustError("trusted signer repository is invalid")
+        if (
+            type(self.repository_id) is not str
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", self.repository_id)
+        ):
+            raise CatalogueTrustError("trusted signer repository ID must be a positive decimal identifier")
+        if (
+            type(self.repository_owner_id) is not str
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", self.repository_owner_id)
+        ):
+            raise CatalogueTrustError("trusted signer repository-owner ID must be a positive decimal identifier")
+        workflow_path, separator, workflow_ref = (
+            self.signer_workflow.partition("@")
+            if type(self.signer_workflow) is str
+            else ("", "", "")
+        )
+        workflow_parts = workflow_path.split("/")
+        if (
+            not separator
+            or workflow_ref != "refs/heads/main"
+            or not workflow_path.startswith(self.repository + "/.github/workflows/")
+            or any(part in {"", ".", ".."} for part in workflow_parts)
+            or "@" in workflow_path
+            or chr(92) in workflow_path
+            or any(character.isspace() for character in workflow_path)
+            or any(ord(character) < 33 or ord(character) == 127 for character in workflow_path)
+            or not workflow_path.endswith((".yml", ".yaml"))
+        ):
+            raise CatalogueTrustError(
+                "trusted signer workflow must pin an exact repository workflow path and refs/heads/main"
+            )
+        if type(self.signer_digest) is not str or not _GIT_SHA_RE.fullmatch(
+            self.signer_digest
+        ):
+            raise CatalogueTrustError("trusted signer workflow digest must be a full Git SHA")
+        if type(self.predicate_type) is not str or not self.predicate_type.startswith("https://"):
+            raise CatalogueTrustError("trusted predicate type must use HTTPS")
+        _require_sha256(self.audit_profile_sha256, "trusted audit profile digest")
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedArtifactAttestation:
+    """Normalized output from a cryptographic artifact-attestation verifier.
+
+    Instances must be produced by an AttestationVerifier implementation.
+    The Python fields are not themselves a signature; production verification
+    must use GitHub's attestation verifier and pin the reusable signer.
+    """
+
+    bundle_sha256: str
+    subject_name: str
+    subject_sha256: str
+    predicate_type: str
+    predicate: Mapping[str, Any]
+    signer_repository: str
+    signer_repository_id: str
+    signer_repository_owner_id: str
+    signer_workflow: str
+    signer_digest: str
+    signature_verified: bool
+    transparency_verified: bool
+
+
+class ArtifactAttestationVerifier(Protocol):
+    def verify(
+        self,
+        bundle: bytes | None,
+        *,
+        subject_bytes: bytes,
+        policy: TrustedSignerPolicy,
+    ) -> VerifiedArtifactAttestation:
+        """Verify signature, transparency, subject and signer identity."""
+        ...
+
+
+def _run_bounded_attestation_verifier(
+    command: list[str],
+    *,
+    popen_factory: Any,
+    environment: Mapping[str, str] | None = None,
+) -> tuple[int, str]:
+    """Run gh while retaining at most the configured stdout bytes in memory."""
+    try:
+        process_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "bufsize": 0,
+        }
+        if environment is not None:
+            process_kwargs["env"] = dict(environment)
+        process = popen_factory(command, **process_kwargs)
+    except OSError:
+        raise CatalogueTrustError("GitHub attestation verifier is unavailable") from None
+
+    stream = getattr(process, "stdout", None)
+    if stream is None:
+        try:
+            process.kill()
+            process.wait()
+        except Exception:
+            pass
+        raise CatalogueTrustError("GitHub attestation verifier stdout pipe is unavailable")
+
+    output = bytearray()
+    output_exceeded = threading.Event()
+    read_errors: list[BaseException] = []
+
+    def drain_stdout() -> None:
+        try:
+            while True:
+                remaining_with_probe = MAX_VERIFICATION_OUTPUT_BYTES + 1 - len(output)
+                if remaining_with_probe <= 0:
+                    output_exceeded.set()
+                    process.kill()
+                    return
+                chunk = stream.read(min(64 * 1024, remaining_with_probe))
+                if not chunk:
+                    return
+                if type(chunk) is not bytes:
+                    raise TypeError("verifier stdout pipe did not return bytes")
+                if len(chunk) > MAX_VERIFICATION_OUTPUT_BYTES - len(output):
+                    output_exceeded.set()
+                    process.kill()
+                    return
+                output.extend(chunk)
+        except Exception as exc:
+            read_errors.append(exc)
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    reader = threading.Thread(
+        target=drain_stdout,
+        name="sfra-attestation-stdout",
+        daemon=True,
+    )
+    reader.start()
+
+    def finish_reader() -> bool:
+        reader.join(timeout=5)
+        if reader.is_alive():
+            try:
+                stream.close()
+            except Exception:
+                pass
+            reader.join(timeout=1)
+        return reader.is_alive()
+
+    try:
+        returncode = process.wait(timeout=ATTESTATION_VERIFY_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finish_reader()
+        raise CatalogueTrustError("GitHub attestation verifier timed out") from None
+    except OSError:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finish_reader()
+        raise CatalogueTrustError("GitHub attestation verifier execution failed") from None
+
+    if finish_reader():
+        raise CatalogueTrustError(
+            "GitHub attestation verifier stdout pipe did not close after process exit"
+        )
+    try:
+        stream.close()
+    except Exception:
+        pass
+    if output_exceeded.is_set():
+        raise CatalogueTrustError(
+            "GitHub attestation verifier output exceeds its streaming byte limit"
+        )
+    if read_errors:
+        raise CatalogueTrustError("GitHub attestation verifier stdout could not be read safely")
+    try:
+        stdout = bytes(output).decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise CatalogueTrustError("GitHub attestation verifier output is not valid UTF-8") from None
+    return returncode, stdout
+
+
+class GhAttestationVerifier:
+    """Verify an exact subject using either an offline bundle or GitHub's API.
+
+    Online mode omits the bundle flag so GitHub CLI resolves the attestation
+    against the repository's current identity. Offline verification remains
+    available for reproducible review, but cannot detect repository renames.
+    Both paths pin repository, predicate type, signer workflow and digest;
+    this module additionally checks numeric repository IDs and the predicate.
+    """
+
+    def __init__(
+        self,
+        *,
+        popen_factory=subprocess.Popen,
+        token: str | None = None,
+    ) -> None:
+        if token is not None and (type(token) is not str or not token.strip()):
+            raise ValueError("attestation verifier token must be a non-empty string")
+        self._popen_factory = popen_factory
+        self._token = token
+
+    def verify(
+        self,
+        bundle: bytes | None,
+        *,
+        subject_bytes: bytes,
+        policy: TrustedSignerPolicy,
+    ) -> VerifiedArtifactAttestation:
+        if bundle is None and self._token is None:
+            raise CatalogueTrustError(
+                "online attestation verification requires an explicit GitHub token"
+            )
+        if bundle is not None and (
+            type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES
+        ):
+            raise CatalogueTrustError("attestation bundle is empty or exceeds its byte limit")
+        if (
+            type(subject_bytes) is not bytes
+            or not subject_bytes
+            or len(subject_bytes) > MAX_ATTESTATION_BYTES
+        ):
+            raise CatalogueTrustError(
+                "attestation subject is empty or exceeds its byte limit"
+            )
+        _strict_json_object(subject_bytes, "attestation subject")
+
+        with TemporaryDirectory(prefix="sfra-catalogue-attestation-") as directory:
+            subject_path = Path(directory) / "current.json"
+            subject_path.write_bytes(subject_bytes)
+            command = [
+                "gh",
+                "attestation",
+                "verify",
+                str(subject_path),
+                "--repo",
+                policy.repository,
+                "--predicate-type",
+                policy.predicate_type,
+                "--signer-workflow",
+                policy.signer_workflow,
+                "--signer-digest",
+                policy.signer_digest,
+                "--deny-self-hosted-runners",
+            ]
+            if bundle is None:
+                # Online lookup binds the attestation to the repository's
+                # current numeric identity, not only the name in an offline
+                # certificate. Keep API and bundle fetch work tightly bounded.
+                command.extend(["--limit", str(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS)])
+            else:
+                bundle_path = Path(directory) / "attestation.jsonl"
+                bundle_path.write_bytes(bundle)
+                command.extend(["--bundle", str(bundle_path)])
+            command.extend(["--format", "json"])
+            environment = None
+            if bundle is None:
+                environment = os.environ.copy()
+                environment["GH_TOKEN"] = self._token
+            returncode, stdout = _run_bounded_attestation_verifier(
+                command,
+                popen_factory=self._popen_factory,
+                environment=environment,
+            )
+            if returncode != 0:
+                raise CatalogueTrustError(
+                    "GitHub attestation signature or signer verification failed"
+                )
+            results = _strict_json_value(
+                stdout,
+                "GitHub attestation verifier output",
+            )
+            if type(results) is not list or len(results) > MAX_VERIFICATION_RESULTS:
+                raise CatalogueTrustError(
+                    "GitHub attestation verifier returned an unexpected or oversized result list"
+                )
+            if (
+                bundle is None
+                and len(results) >= MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+            ):
+                raise CatalogueTrustError(
+                    "GitHub attestation lookup reached its bounded result ceiling; exact uniqueness cannot be established"
+                )
+
+            matches: list[VerifiedArtifactAttestation] = []
+            for item in results:
+                if type(item) is not dict:
+                    continue
+                verification = item.get("verificationResult")
+                if type(verification) is not dict:
+                    continue
+                statement = verification.get("statement")
+                signature = verification.get("signature")
+                if type(statement) is not dict or type(signature) is not dict:
+                    continue
+                subjects = statement.get("subject")
+                if type(subjects) is not list or len(subjects) != 1:
+                    continue
+                subject = subjects[0]
+                if type(subject) is not dict:
+                    continue
+                digest = subject.get("digest")
+                if type(digest) is not dict or type(digest.get("sha256")) is not str:
+                    continue
+                certificate = signature.get("certificate")
+                timestamps = verification.get("verifiedTimestamps")
+                if type(certificate) is not dict or type(timestamps) is not list or not timestamps:
+                    continue
+                if any(type(timestamp) is not dict for timestamp in timestamps):
+                    continue
+                repository_id = certificate.get("sourceRepositoryIdentifier")
+                repository_owner_id = certificate.get("sourceRepositoryOwnerIdentifier")
+                signer_san = certificate.get("subjectAlternativeName")
+                expected_signer_san = f"https://github.com/{policy.signer_workflow}"
+                if type(signer_san) is not str or signer_san != expected_signer_san:
+                    continue
+                if (
+                    type(repository_id) is not str
+                    or repository_id != policy.repository_id
+                    or type(repository_owner_id) is not str
+                    or repository_owner_id != policy.repository_owner_id
+                ):
+                    continue
+                predicate = statement.get("predicate")
+                if type(predicate) is not dict:
+                    continue
+                if bundle is None:
+                    attestation_bundle = item.get("attestation")
+                    if type(attestation_bundle) is not dict:
+                        continue
+                    try:
+                        verified_bundle_sha256 = content_digest(
+                            canonical_json_bytes(attestation_bundle)
+                        )
+                    except (TypeError, ValueError, RecursionError):
+                        continue
+                else:
+                    verified_bundle_sha256 = content_digest(bundle)
+                matches.append(
+                    VerifiedArtifactAttestation(
+                        bundle_sha256=verified_bundle_sha256,
+                        subject_name=subject.get("name"),
+                        subject_sha256=digest["sha256"],
+                        predicate_type=statement.get("predicateType"),
+                        predicate=predicate,
+                        signer_repository=policy.repository,
+                        signer_repository_id=repository_id,
+                        signer_repository_owner_id=repository_owner_id,
+                        signer_workflow=policy.signer_workflow,
+                        signer_digest=policy.signer_digest,
+                        signature_verified=True,
+                        transparency_verified=True,
+                    )
+                )
+
+            if len(matches) != 1:
+                raise CatalogueTrustError(
+                    "GitHub attestation verifier did not return one unambiguous exact subject"
+                )
+            return matches[0]
+
+
+def _thaw_verified_json_value(value: Any) -> Any:
+    """Detach immutable verified JSON into fresh builtin dictionaries/lists."""
+    if type(value) in (dict, _MAPPING_PROXY_TYPE):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise CatalogueTrustError("verified predicate contains a non-string key")
+            result[key] = _thaw_verified_json_value(item)
+        return result
+    if type(value) in (list, tuple):
+        return [_thaw_verified_json_value(item) for item in value]
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise CatalogueTrustError("verified predicate contains a non-JSON value")
+
+
+def _freeze_verified_json_value(value: Any) -> Any:
+    """Recursively freeze one detached JSON tree before exposing it as trusted."""
+    if type(value) is dict:
+        return MappingProxyType({
+            key: _freeze_verified_json_value(item)
+            for key, item in value.items()
+        })
+    if type(value) is list:
+        return tuple(_freeze_verified_json_value(item) for item in value)
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise CatalogueTrustError("verified predicate snapshot contains a non-JSON value")
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedCatalogueRootAttestation:
+    subject: ExactCatalogueSubject
+    predicate: Mapping[str, Any]
+    bundle_sha256: str
+    bootstrap_bundle_sha256: str
+    _verification_seal: object | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        # A MappingProxyType only freezes its outer mapping. Detach first, then
+        # freeze every nested object so verifier-owned aliases cannot mutate a
+        # predicate after signature validation and before Store admission.
+        try:
+            detached = _thaw_verified_json_value(self.predicate)
+            if type(detached) is not dict:
+                raise CatalogueTrustError("verified predicate must be a JSON object")
+            encoded = canonical_json_bytes(detached)
+            normalized = _strict_json_value(
+                encoded.decode("utf-8", errors="strict"),
+                "verified Catalogue predicate snapshot",
+            )
+            if type(normalized) is not dict:
+                raise CatalogueTrustError("verified predicate snapshot must be a JSON object")
+            frozen = _freeze_verified_json_value(normalized)
+        except CatalogueTrustError:
+            raise
+        except Exception:
+            raise CatalogueTrustError(
+                "verified Catalogue predicate could not be detached and frozen"
+            ) from None
+        object.__setattr__(self, "predicate", frozen)
+
+
+def validate_verified_catalogue_root_attestation(
+    value: object,
+    expected_subject: ExactCatalogueSubject,
+) -> bool:
+    """Rebind a verifier result to the Store's exact commit/current-root bytes.
+
+    Cryptographic verification and signer-policy validation happen in
+    `verify_catalogue_root_attestation()`. This boundary check prevents a
+    caller from returning a well-typed result for a different commit/root or
+    constructing a mutable/custom predicate that changes after verification.
+    """
+    if (
+        type(value) is not VerifiedCatalogueRootAttestation
+        or value._verification_seal is not _VERIFIED_ROOT_ATTESTATION_SEAL
+    ):
+        return False
+    try:
+        expected = _validated_catalogue_subject(expected_subject)
+        observed = _validated_catalogue_subject(value.subject)
+    except CatalogueTrustError:
+        return False
+    if (
+        observed.memory_commit_sha != expected.memory_commit_sha
+        or observed.catalogue_current_sha256 != expected.catalogue_current_sha256
+        or observed.current_bytes != expected.current_bytes
+        or dict(observed.family_root_sha256) != dict(expected.family_root_sha256)
+    ):
+        return False
+    if type(value.predicate) is not _MAPPING_PROXY_TYPE:
+        return False
+    if (
+        type(value.bundle_sha256) is not str
+        or not _SHA256_REF_RE.fullmatch(value.bundle_sha256)
+        or type(value.bootstrap_bundle_sha256) is not str
+        or not _SHA256_REF_RE.fullmatch(value.bootstrap_bundle_sha256)
+    ):
+        return False
+    try:
+        predicate = _thaw_verified_json_value(value.predicate)
+    except CatalogueTrustError:
+        return False
+    if type(predicate) is not dict or any(type(key) is not str for key in predicate):
+        return False
+    family_roots = predicate.get("catalogue_family_root_sha256")
+    if type(family_roots) is not dict:
+        return False
+    if any(type(key) is not str or type(digest) is not str for key, digest in family_roots.items()):
+        return False
+    attestation_kind = predicate.get("attestation_kind")
+    memory_commit_sha = predicate.get("memory_commit_sha")
+    catalogue_current_sha256 = predicate.get("catalogue_current_sha256")
+    if (
+        type(predicate.get("format")) is not str
+        or predicate.get("format") != PREDICATE_FORMAT
+        or type(predicate.get("schema_version")) is not int
+        or predicate.get("schema_version") != 1
+        or type(predicate.get("auditor_protocol_version")) is not str
+        or predicate.get("auditor_protocol_version") != AUDITOR_PROTOCOL_VERSION
+        or type(attestation_kind) is not str
+        or attestation_kind not in {"bootstrap", "path_copy"}
+        or type(memory_commit_sha) is not str
+        or memory_commit_sha != expected.memory_commit_sha
+        or type(catalogue_current_sha256) is not str
+        or catalogue_current_sha256 != expected.catalogue_current_sha256
+        or family_roots != dict(expected.family_root_sha256)
+    ):
+        return False
+
+    # The outer MappingProxyType is not enough on its own: the signed
+    # predicate contains nested dictionaries. Require the exact key schema and
+    # rebind the bootstrap receipt field to the verifier result so a port
+    # cannot return two individually well-formed but mutually inconsistent
+    # bundle digests.
+    expected_keys = _BOOTSTRAP_KEYS if attestation_kind == "bootstrap" else _SUCCESSOR_KEYS
+    if set(predicate) != expected_keys:
+        return False
+    for field in (
+        "audit_profile_sha256",
+        "audit_report_sha256",
+        "audit_snapshot_sha256",
+        "historical_index_audit_sha256",
+    ):
+        if type(predicate.get(field)) is not str or not _SHA256_REF_RE.fullmatch(predicate[field]):
+            return False
+
+    if attestation_kind == "bootstrap":
+        if value.bootstrap_bundle_sha256 != value.bundle_sha256:
+            return False
+    else:
+        parent_commit = predicate.get("parent_memory_commit_sha")
+        parent_bundle = predicate.get("parent_attestation_bundle_sha256")
+        bootstrap_bundle = predicate.get("bootstrap_attestation_bundle_sha256")
+        proof_digest = predicate.get("path_copy_proof_sha256")
+        path_copy_family = predicate.get("path_copy_family")
+        inserted_digest = predicate.get("path_copy_inserted_digest")
+        if (
+            type(parent_commit) is not str
+            or _GIT_SHA_RE.fullmatch(parent_commit) is None
+            or parent_commit == expected.memory_commit_sha
+            or type(parent_bundle) is not str
+            or _SHA256_REF_RE.fullmatch(parent_bundle) is None
+            or type(bootstrap_bundle) is not str
+            or _SHA256_REF_RE.fullmatch(bootstrap_bundle) is None
+            or bootstrap_bundle != value.bootstrap_bundle_sha256
+            or type(proof_digest) is not str
+            or _SHA256_REF_RE.fullmatch(proof_digest) is None
+            or type(path_copy_family) is not str
+            or path_copy_family not in CATALOGUE_FAMILIES
+            or type(inserted_digest) is not str
+            or _SHA256_REF_RE.fullmatch(inserted_digest) is None
+        ):
+            return False
+    return True
+
+
+def _historical_audit_payload(result: Any) -> dict[str, Any]:
+    """Accept only the immutable result type emitted by the Historical Auditor."""
+    from .historical_index_audit import (
+        HistoricalIndexAuditResult,
+        MAX_HISTORICAL_INDEX_AUDIT_API_GETS,
+        MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS,
+    )
+
+    if type(result) is not HistoricalIndexAuditResult:
+        raise CatalogueTrustError(
+            "historical index audit result must be the exact Auditor result type"
+        )
+
+    integer_fields = (
+        "root_descriptor_count",
+        "catalogue_root_descriptor_count",
+        "event_ledger_root_descriptor_count",
+        "facet_lineage_root_descriptor_count",
+        "node_file_count",
+        "reachable_node_count",
+        "orphan_node_count",
+        "node_total_bytes",
+        "tree_get_attempts",
+        "api_get_attempts",
+    )
+    values: dict[str, Any] = {"commit_sha": result.commit_sha}
+    for field in integer_fields:
+        value = getattr(result, field)
+        if type(value) is not int or value < 0:
+            raise CatalogueTrustError(f"historical index audit result has an invalid {field}")
+        values[field] = value
+
+    if type(result.commit_sha) is not str or _GIT_SHA_RE.fullmatch(result.commit_sha) is None:
+        raise CatalogueTrustError("historical index audit result commit SHA is invalid")
+    if (
+        values["root_descriptor_count"]
+        != values["catalogue_root_descriptor_count"]
+        + values["event_ledger_root_descriptor_count"]
+        + values["facet_lineage_root_descriptor_count"]
+        or values["catalogue_root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or values["root_descriptor_count"] > 1_000_000
+        or values["node_total_bytes"] > 16 * 1024 * 1024 * 1024
+        or values["node_file_count"] > 5_000_000
+        or values["reachable_node_count"] > 10_000_000
+        or values["tree_get_attempts"] > MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS
+        or values["api_get_attempts"] > MAX_HISTORICAL_INDEX_AUDIT_API_GETS
+        or values["api_get_attempts"] < values["tree_get_attempts"]
+        or values["node_file_count"] != values["reachable_node_count"]
+        or values["orphan_node_count"] != 0
+    ):
+        raise CatalogueTrustError(
+            "historical index audit result counters exceed their consistency or resource bounds"
+        )
+
+    namespace_counts = result.namespace_node_counts
+    expected_namespaces = ("catalogue", "event_ledger", "facet_lineage")
+    if type(namespace_counts) is not tuple or len(namespace_counts) != len(expected_namespaces):
+        raise CatalogueTrustError("historical index audit namespace counts are malformed")
+    normalized_namespace_counts: list[list[Any]] = []
+    observed_names: list[str] = []
+    for entry in namespace_counts:
+        if (
+            type(entry) is not tuple
+            or len(entry) != 2
+            or type(entry[0]) is not str
+            or type(entry[1]) is not int
+            or entry[1] < 0
+        ):
+            raise CatalogueTrustError("historical index audit namespace counts are malformed")
+        observed_names.append(entry[0])
+        normalized_namespace_counts.append([entry[0], entry[1]])
+    if tuple(observed_names) != expected_namespaces or sum(entry[1] for entry in namespace_counts) != values["node_file_count"]:
+        raise CatalogueTrustError(
+            "historical index audit namespace totals do not reconcile with the node inventory"
+        )
+    values["namespace_node_counts"] = normalized_namespace_counts
+    return values
+
+
+def build_bootstrap_predicate(
+    subject: ExactCatalogueSubject,
+    *,
+    expected_repository: str,
+    audit_profile: Any,
+    audit_report: Mapping[str, Any],
+    historical_index_result: Any,
+) -> dict[str, Any]:
+    """Build a bootstrap predicate only after complete exact-commit audits.
+
+    This builder accepts the report and Historical Index Auditor result, not a
+    caller-provided success flag. A partial report, wrong commit/root binding,
+    audit exception, missing phase or orphan node prevents predicate creation.
+    """
+    from .audit_contract import (
+        AuditProfile,
+        serialize_audit_report,
+    )
+
+    subject = _validated_catalogue_subject(subject)
+    if type(expected_repository) is not str or _REPOSITORY_RE.fullmatch(expected_repository) is None:
+        raise CatalogueTrustError("bootstrap expected repository must be an owner/name pair")
+    if type(audit_profile) is not AuditProfile:
+        raise CatalogueTrustError(
+            "bootstrap audit profile must be the exact AuditProfile type"
+        )
+    try:
+        # Serialize once through Audit Contract's bounded detached snapshot,
+        # then make every authorization decision from that exact byte string.
+        # Reading the original caller Mapping again (especially its .get())
+        # could return a different phase envelope than the report digest below.
+        report_bytes = serialize_audit_report(audit_report)
+        report_snapshot = json.loads(report_bytes.decode("utf-8", errors="strict"))
+        if type(report_snapshot) is not dict:
+            raise ValueError("audit report snapshot is not an object")
+    except Exception:
+        raise CatalogueTrustError("bootstrap audit report is invalid or incomplete") from None
+
+    if audit_profile.sha256 != report_snapshot.get("audit_profile_sha256"):
+        raise CatalogueTrustError("bootstrap audit profile digest does not match the report")
+    if type(audit_profile.required_phases) is not tuple:
+        raise CatalogueTrustError("bootstrap audit profile has an invalid phase list")
+    required_phases = list(audit_profile.required_phases)
+    if any(phase not in required_phases for phase in TRUST_REQUIRED_AUDIT_PHASES):
+        raise CatalogueTrustError("bootstrap audit profile omits a trust-required full-scan phase")
+    coverage = report_snapshot.get("phase_coverage")
+    if (
+        type(coverage) is not dict
+        or coverage.get("required") != required_phases
+        or coverage.get("completed") != required_phases
+        or coverage.get("incomplete") != []
+        or report_snapshot.get("completion_status") != "complete"
+    ):
+        raise CatalogueTrustError("bootstrap audit did not complete every required phase")
+
+    snapshot = report_snapshot.get("snapshot")
+    if type(snapshot) is not dict or (
+        snapshot.get("repository") != expected_repository
+        or snapshot.get("memory_commit_sha") != subject.memory_commit_sha
+        or snapshot.get("catalogue_descriptor_sha256") != subject.catalogue_current_sha256
+        or snapshot.get("catalogue_family_root_sha256") != dict(subject.family_root_sha256)
+    ):
+        raise CatalogueTrustError("bootstrap audit report is not bound to the exact catalogue subject")
+
+    event_head_sha256 = snapshot.get("event_head_sha256")
+    event_root_sha256 = snapshot.get("event_root_sha256")
+    if (
+        type(event_head_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(event_head_sha256) is None
+        or type(event_root_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(event_root_sha256) is None
+    ):
+        raise CatalogueTrustError(
+            "bootstrap audit report does not bind exact EventLedger HEAD and root digests"
+        )
+    lineage_head_sha256 = snapshot.get("facet_assignment_lineage_head_sha256")
+    if lineage_head_sha256 is not None and (
+        type(lineage_head_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(lineage_head_sha256) is None
+    ):
+        raise CatalogueTrustError("bootstrap audit report lineage HEAD digest is malformed")
+    lineage_root_sha256 = snapshot.get("facet_assignment_lineage_root_sha256")
+    required_lineage_roots = {
+        "assignment_event_sequence",
+        "assignment_id",
+        "reviewed_successor",
+        "cardinality_group",
+    }
+    if (
+        type(lineage_root_sha256) is not dict
+        or set(lineage_root_sha256) != required_lineage_roots
+        or any(
+            value is not None
+            and (type(value) is not str or _SHA256_REF_RE.fullmatch(value) is None)
+            for value in lineage_root_sha256.values()
+        )
+        or ((lineage_head_sha256 is None) != all(
+            value is None for value in lineage_root_sha256.values()
+        ))
+    ):
+        raise CatalogueTrustError(
+            "bootstrap audit report lineage HEAD and root digests are not consistently bound"
+        )
+
+    historical = _historical_audit_payload(historical_index_result)
+    if (
+        historical["commit_sha"] != subject.memory_commit_sha
+        or type(historical["root_descriptor_count"]) is not int
+        or historical["root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or type(historical["catalogue_root_descriptor_count"]) is not int
+        or historical["catalogue_root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or type(historical["node_file_count"]) is not int
+        or type(historical["reachable_node_count"]) is not int
+        or historical["node_file_count"] != historical["reachable_node_count"]
+        or type(historical["orphan_node_count"]) is not int
+        or historical["orphan_node_count"] != 0
+    ):
+        raise CatalogueTrustError("historical index audit is incomplete or found orphan nodes")
+
+    return {
+        "format": PREDICATE_FORMAT,
+        "schema_version": 1,
+        "attestation_kind": "bootstrap",
+        "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+        "repository": expected_repository,
+        "memory_commit_sha": subject.memory_commit_sha,
+        "catalogue_current_sha256": subject.catalogue_current_sha256,
+        "catalogue_family_root_sha256": dict(subject.family_root_sha256),
+        "event_head_sha256": event_head_sha256,
+        "event_root_sha256": event_root_sha256,
+        "facet_assignment_lineage_head_sha256": lineage_head_sha256,
+        "facet_assignment_lineage_root_sha256": dict(lineage_root_sha256),
+        "audit_profile_sha256": audit_profile.sha256,
+        "audit_report_sha256": content_digest(report_bytes),
+        "audit_snapshot_sha256": content_digest(canonical_json_bytes(snapshot)),
+        "completed_phases": required_phases,
+        "required_phases": required_phases,
+        "historical_index_audit_sha256": content_digest(canonical_json_bytes(historical)),
+        "historical_index_counts": {
+            "root_descriptor_count": historical["root_descriptor_count"],
+            "catalogue_root_descriptor_count": historical["catalogue_root_descriptor_count"],
+            "event_ledger_root_descriptor_count": historical["event_ledger_root_descriptor_count"],
+            "facet_lineage_root_descriptor_count": historical["facet_lineage_root_descriptor_count"],
+            "node_file_count": historical["node_file_count"],
+            "reachable_node_count": historical["reachable_node_count"],
+            "orphan_node_count": historical["orphan_node_count"],
+            "node_total_bytes": historical["node_total_bytes"],
+            "tree_get_attempts": historical["tree_get_attempts"],
+            "api_get_attempts": historical["api_get_attempts"],
+        },
+    }
+
+
+_BOOTSTRAP_KEYS = frozenset({
+    "format",
+    "schema_version",
+    "attestation_kind",
+    "auditor_protocol_version",
+    "repository",
+    "memory_commit_sha",
+    "catalogue_current_sha256",
+    "catalogue_family_root_sha256",
+    "event_head_sha256",
+    "event_root_sha256",
+    "facet_assignment_lineage_head_sha256",
+    "facet_assignment_lineage_root_sha256",
+    "audit_profile_sha256",
+    "audit_report_sha256",
+    "audit_snapshot_sha256",
+    "completed_phases",
+    "required_phases",
+    "historical_index_audit_sha256",
+    "historical_index_counts",
+})
+_SUCCESSOR_KEYS = _BOOTSTRAP_KEYS | frozenset({
+    "parent_memory_commit_sha",
+    "parent_attestation_bundle_sha256",
+    "bootstrap_attestation_bundle_sha256",
+    "path_copy_proof_sha256",
+    "path_copy_family",
+    "path_copy_inserted_digest",
+    "event_ledger_transition_sha256",
+})
+
+
+def _validate_predicate(
+    predicate: Mapping[str, Any],
+    subject: ExactCatalogueSubject,
+    policy: TrustedSignerPolicy,
+) -> str:
+    if type(predicate) is not dict:
+        raise CatalogueTrustError("attestation predicate must be a canonical JSON object")
+    kind = predicate.get("attestation_kind")
+    expected_keys = _BOOTSTRAP_KEYS if kind == "bootstrap" else (
+        _SUCCESSOR_KEYS if kind == "path_copy" else frozenset()
+    )
+    if not expected_keys or set(predicate) != expected_keys:
+        raise CatalogueTrustError("attestation predicate format or field set is unsupported")
+    if (
+        predicate.get("format") != PREDICATE_FORMAT
+        or type(predicate.get("schema_version")) is not int
+        or predicate.get("schema_version") != 1
+        or predicate.get("auditor_protocol_version") != AUDITOR_PROTOCOL_VERSION
+        or type(predicate.get("repository")) is not str
+        or predicate.get("repository") != policy.repository
+        or predicate.get("memory_commit_sha") != subject.memory_commit_sha
+        or predicate.get("catalogue_current_sha256") != subject.catalogue_current_sha256
+        or predicate.get("catalogue_family_root_sha256") != dict(subject.family_root_sha256)
+        or predicate.get("audit_profile_sha256") != policy.audit_profile_sha256
+    ):
+        raise CatalogueTrustError("attestation predicate does not bind the exact commit/root/profile")
+
+    _require_sha256(predicate.get("audit_report_sha256"), "audit report digest")
+    _require_sha256(predicate.get("audit_snapshot_sha256"), "audit snapshot digest")
+    _require_sha256(predicate.get("event_head_sha256"), "audit EventLedger HEAD digest")
+    _require_sha256(predicate.get("event_root_sha256"), "audit EventLedger root digest")
+    lineage_head_sha256 = predicate.get("facet_assignment_lineage_head_sha256")
+    if lineage_head_sha256 is not None:
+        _require_sha256(lineage_head_sha256, "audit facet-assignment lineage HEAD digest")
+    lineage_root_sha256 = predicate.get("facet_assignment_lineage_root_sha256")
+    expected_lineage_roots = {
+        "assignment_event_sequence",
+        "assignment_id",
+        "reviewed_successor",
+        "cardinality_group",
+    }
+    if (
+        type(lineage_root_sha256) is not dict
+        or set(lineage_root_sha256) != expected_lineage_roots
+    ):
+        raise CatalogueTrustError("attestation predicate lineage root map is malformed")
+    for root_name, root_digest in lineage_root_sha256.items():
+        if root_digest is not None:
+            _require_sha256(
+                root_digest,
+                f"attestation predicate lineage {root_name} root digest",
+            )
+    if (lineage_head_sha256 is None) != all(
+        root_digest is None for root_digest in lineage_root_sha256.values()
+    ):
+        raise CatalogueTrustError(
+            "attestation predicate lineage HEAD and roots are not consistently pinned"
+        )
+    _require_sha256(
+        predicate.get("historical_index_audit_sha256"),
+        "historical index audit digest",
+    )
+    required = predicate.get("required_phases")
+    completed = predicate.get("completed_phases")
+    if (
+        type(required) is not list
+        or not required
+        or len(required) > len(SUPPORTED_AUDIT_PHASES)
+        or any(type(item) is not str for item in required)
+        or len(set(required)) != len(required)
+        or any(phase not in SUPPORTED_AUDIT_PHASES for phase in required)
+        or type(completed) is not list
+        or completed != required
+        or any(phase not in required for phase in TRUST_REQUIRED_AUDIT_PHASES)
+    ):
+        raise CatalogueTrustError("attestation predicate does not prove complete phase coverage")
+    counts = predicate.get("historical_index_counts")
+    if type(counts) is not dict or set(counts) != {
+        "root_descriptor_count",
+        "catalogue_root_descriptor_count",
+        "event_ledger_root_descriptor_count",
+        "facet_lineage_root_descriptor_count",
+        "node_file_count",
+        "reachable_node_count",
+        "orphan_node_count",
+        "node_total_bytes",
+        "tree_get_attempts",
+        "api_get_attempts",
+    }:
+        raise CatalogueTrustError("attestation predicate historical-index counters are malformed")
+    if (
+        any(type(value) is not int or value < 0 for value in counts.values())
+        or counts["root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or counts["catalogue_root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or counts["node_file_count"] != counts["reachable_node_count"]
+        or counts["orphan_node_count"] != 0
+    ):
+        raise CatalogueTrustError("attestation predicate is incomplete or reports orphan nodes")
+
+    if kind == "path_copy":
+        _require_git_sha(predicate.get("parent_memory_commit_sha"), "parent memory commit")
+        _require_sha256(
+            predicate.get("parent_attestation_bundle_sha256"),
+            "parent attestation bundle digest",
+        )
+        _require_sha256(
+            predicate.get("bootstrap_attestation_bundle_sha256"),
+            "bootstrap attestation bundle digest",
+        )
+        _require_sha256(predicate.get("path_copy_proof_sha256"), "path-copy proof digest")
+        family = predicate.get("path_copy_family")
+        if type(family) is not str or family not in CATALOGUE_FAMILIES:
+            raise CatalogueTrustError("path-copy predicate family is invalid")
+        _require_sha256(predicate.get("path_copy_inserted_digest"), "path-copy inserted digest")
+        _require_sha256(
+            predicate.get("event_ledger_transition_sha256"),
+            "successor EventLedger/Lineage transition digest",
+        )
+    return kind
+
+
+def verify_catalogue_root_attestation(
+    bundle: bytes | None,
+    subject: ExactCatalogueSubject,
+    *,
+    policy: TrustedSignerPolicy,
+    verifier: ArtifactAttestationVerifier,
+) -> VerifiedCatalogueRootAttestation:
+    """Verify cryptographic signer identity and all user-controlled predicate fields."""
+    if bundle is not None and (
+        type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES
+    ):
+        raise CatalogueTrustError("attestation bundle is missing or exceeds its byte limit")
+    subject = _validated_catalogue_subject(subject)
+    try:
+        verified = verifier.verify(
+            bundle,
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError("exact-root attestation cryptographic verification failed") from None
+    if not isinstance(verified, VerifiedArtifactAttestation):
+        raise CatalogueTrustError("attestation verifier returned an untrusted result type")
+    if (
+        verified.signature_verified is not True
+        or verified.transparency_verified is not True
+        or verified.signer_repository != policy.repository
+        or verified.signer_repository_id != policy.repository_id
+        or verified.signer_repository_owner_id != policy.repository_owner_id
+        or verified.signer_workflow != policy.signer_workflow
+        or verified.signer_digest != policy.signer_digest
+        or verified.predicate_type != policy.predicate_type
+        or verified.subject_name != subject.subject_name
+        or verified.subject_sha256 != subject.subject_sha256
+        or (
+            bundle is not None
+            and verified.bundle_sha256 != content_digest(bundle)
+        )
+        or type(verified.bundle_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(verified.bundle_sha256) is None
+    ):
+        raise CatalogueTrustError("attestation signature, signer, transparency or subject identity is invalid")
+
+    # Capture one detached canonical predicate snapshot before validation.
+    # A verifier may retain references to nested dictionaries/lists; validate
+    # and expose the same immutable snapshot, not two observations of mutable data.
+    try:
+        predicate_snapshot = _thaw_verified_json_value(verified.predicate)
+        if type(predicate_snapshot) is not dict:
+            raise CatalogueTrustError("attestation predicate must be a JSON object")
+        predicate_bytes = canonical_json_bytes(predicate_snapshot)
+        if len(predicate_bytes) > MAX_ATTESTATION_BYTES:
+            raise CatalogueTrustError("attestation predicate exceeds its byte limit")
+        predicate_snapshot = _strict_json_value(
+            predicate_bytes.decode("utf-8", errors="strict"),
+            "verified signer predicate",
+        )
+        if type(predicate_snapshot) is not dict:
+            raise CatalogueTrustError("attestation predicate must be a JSON object")
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError(
+            "attestation predicate could not be detached from verifier-owned data"
+        ) from None
+
+    kind = _validate_predicate(predicate_snapshot, subject, policy)
+    bootstrap_digest = (
+        verified.bundle_sha256
+        if kind == "bootstrap"
+        else predicate_snapshot["bootstrap_attestation_bundle_sha256"]
+    )
+    return VerifiedCatalogueRootAttestation(
+        subject=subject,
+        predicate=predicate_snapshot,
+        bundle_sha256=verified.bundle_sha256,
+        bootstrap_bundle_sha256=bootstrap_digest,
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
+    )
+
+
+
+@dataclass(frozen=True, slots=True)
+class CataloguePathCopyProof:
+    family: str
+    parent_commit_sha: str
+    child_commit_sha: str
+    inserted_digest: str
+    old_root_sha256: str
+    new_root_sha256: str
+    old_ordered_node_sha256: str
+    new_ordered_node_sha256: str
+    old_membership_node_sha256: str
+    new_membership_node_sha256: str
+    old_record_count: int
+    new_record_count: int
+    node_reads: int
+    unchanged_sibling_refs: int
+    added_node_paths: tuple[str, ...]
+    proof_sha256: str
 
 
 def _validate_catalogue_transition_budgets(
