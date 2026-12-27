@@ -10,7 +10,7 @@
 
 ## Current release override — 2026-12-27 (W1 P0 release complete; annotated tag published; production gate CLOSED (0))
 
-This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow is implemented, accepted and release-marked under **P0**. The production gate remains CLOSED (`0`) after release. V1 remains authoritative; P1 Memory/GitData/Facet and Gateway remain frozen. Do not start or reactivate those lanes until the owner explicitly lifts the freeze.
+This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow is implemented, accepted and release-marked under **P0**. The production gate remains CLOSED (`0`) after release. V1 remains authoritative. By the owner directive of 27 December 2026 ([#436 comment #8112770909](https://github.com/yeatu/obsidianGP/issues/436#issuecomment-8112770909), summarized in [#666 comment #8112771814](https://github.com/yeatu/obsidianGP/issues/666#issuecomment-8112771814)), P1 Memory/GitData/Facet engineering is resumed in synthetic-only mode, including implementation, review, exact-head CI, restacking and guarded merges. This does **not** authorize production Memory reads/writes, live `sfra-memory` mutation, schema/index migration, taxonomy activation, production W1 activation or traffic, deployment, permissions changes, or Gateway work. Gateway remains paused.
 
 ### Owner authorization update — 25 December 2026
 
