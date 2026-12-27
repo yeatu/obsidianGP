@@ -5189,6 +5189,8 @@ def empty_event_ledger_pair_for_commit(
     *,
     leaf_capacity: int = 256,
     fanout: int = 128,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
 ) -> EventLedgerIndexPair:
     """Create an empty four-root bootstrap draft pinned to one exact base commit.
 
@@ -5200,6 +5202,59 @@ def empty_event_ledger_pair_for_commit(
         raise EventLedgerIndexError("event-ledger bootstrap commit SHA is invalid")
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
+    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+    try:
+        network_backed = is_network_backed_gitdata_port(port)
+    except Exception:
+        raise EventLedgerIndexError(
+            "event-ledger bootstrap adapter network classification failed"
+        ) from None
+    if tree_get_budget is None:
+        if request_budget is not None:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap API request budget requires its exact linked Tree GET budget"
+            )
+        if network_backed:
+            raise EventLedgerIndexError(
+                "network-backed event-ledger bootstrap requires linked Tree/API GET budgets"
+            )
+    else:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or not callable(budgeted_reader)
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap requires an exact bounded Tree GET reader"
+            )
+        api_ancestor = tree_get_budget.parent
+        visited: set[int] = set()
+        while type(api_ancestor) is GitTreeRequestBudget:
+            if id(api_ancestor) in visited:
+                raise EventLedgerIndexError(
+                    "event-ledger bootstrap Tree GET budget parent chain contains a cycle"
+                )
+            visited.add(id(api_ancestor))
+            api_ancestor = api_ancestor.parent
+        if (
+            api_ancestor is not None
+            and type(api_ancestor) is not GitHubGetRequestBudget
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap Tree GET budget has an invalid parent chain"
+            )
+        if request_budget is not None and (
+            type(request_budget) is not GitHubGetRequestBudget
+            or api_ancestor is not request_budget
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap requires the exact linked Tree/API GET budget pair"
+            )
+        if request_budget is None and (
+            api_ancestor is not None or network_backed
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap requires the exact linked Tree/API GET budget pair"
+            )
     pair, _root_bytes = build_event_ledger_indexes(
         [],
         leaf_capacity=leaf_capacity,
@@ -5213,4 +5268,7 @@ def empty_event_ledger_pair_for_commit(
         tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
         tree._read_node_path_sharded = True
         tree._read_path_streaming = True
+        tree._read_tree_get_budget = tree_get_budget
+        tree._read_api_request_budget = request_budget
+        tree._read_budgeted_reader = budgeted_reader
     return pair

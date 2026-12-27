@@ -7465,3 +7465,61 @@ def test_streaming_event_audit_rejects_noncanonical_facet_assignment_schema_byte
             page_size=1,
             scan_orphan_facet_assignment_references=True,
         )
+
+
+def test_local_event_ledger_bootstrap_and_sidecar_read_accepts_tree_only_budget() -> None:
+    from sfra_memory.event_ledger import empty_event_ledger_pair_for_commit
+
+    port, _root = make_empty_atomic_ledger_port()
+    # This fake is explicitly local even though it exposes a budgeted
+    # exact-path method; local Tree-only budgets must remain supported.
+    port.network_backed = False
+    tree_budget = GitTreeRequestBudget(64)
+    pair = empty_event_ledger_pair_for_commit(
+        port,
+        port.head,
+        tree_get_budget=tree_budget,
+    )
+
+    payload = event_payload(1)
+    event = event_record(
+        synthetic_id(1),
+        1,
+        content_digest(payload),
+        None,
+    )
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event,
+        payload_object_bytes=payload,
+    )
+
+    assert plan is not None
+    assert pair.ordered._read_port is port
+    assert pair.ordered._read_tree_get_budget is tree_budget
+    assert pair.ordered._read_api_request_budget is None
+    assert pair.ordered._read_budgeted_reader is port.read_file_streaming_with_budget
+    assert tree_budget.used == 1
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in plan.updates
+
+
+def test_network_event_ledger_bootstrap_rejects_tree_only_budget_before_io() -> None:
+    from sfra_memory.event_ledger import empty_event_ledger_pair_for_commit
+
+    port, _root = make_empty_atomic_ledger_port()
+    port.network_backed = True
+    tree_budget = GitTreeRequestBudget(64)
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="exact linked Tree/API GET budget pair",
+    ):
+        empty_event_ledger_pair_for_commit(
+            port,
+            port.head,
+            tree_get_budget=tree_budget,
+        )
+
+    assert port.read_calls == []
+    assert tree_budget.used == 0

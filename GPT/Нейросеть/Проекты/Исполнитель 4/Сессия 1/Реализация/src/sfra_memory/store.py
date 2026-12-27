@@ -3382,7 +3382,12 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "v2 event ledger is missing; only a verified empty candidate catalogue may bootstrap it"
                     )
-                event_pair = empty_event_ledger_pair_for_commit(self.port, head)
+                event_pair = empty_event_ledger_pair_for_commit(
+                    self.port,
+                    head,
+                    tree_get_budget=index_tree_get_budget,
+                    request_budget=index_api_get_budget,
+                )
             else:
                 event_ledger_head = self._json_object(event_ledger_head_raw, "v2 event-ledger HEAD")
                 if canonical_json_bytes(event_ledger_head) != event_ledger_head_raw:
