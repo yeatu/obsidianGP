@@ -579,7 +579,7 @@ class PersistentBPlusTree:
                 )
             if request_budget is None and api_ancestor is not None:
                 raise CatalogueIndexError(
-                    "persisted B+ tree lost its API budget ancestor binding"
+                    "persisted B+ tree lost its exact linked API/Tree GET budget pair"
                 )
             if network_backed and (tree_get_budget is None or request_budget is None):
                 raise CatalogueIndexError(
@@ -887,6 +887,10 @@ class PersistentBPlusTree:
         tree._read_path_streaming = read_path_streaming
         budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
         network_backed = is_network_backed_gitdata_port(port)
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise CatalogueIndexError(
+                "request_budget must be an exact GitHubGetRequestBudget"
+            )
         try:
             api_ancestor = _api_budget_ancestor(tree_get_budget)
         except CatalogueIndexError:
@@ -897,12 +901,9 @@ class PersistentBPlusTree:
             )
         if request_budget is None:
             request_budget = api_ancestor
-        elif (
-            type(request_budget) is not GitHubGetRequestBudget
-            or api_ancestor is not request_budget
-        ):
+        elif api_ancestor is not request_budget:
             raise CatalogueIndexError(
-                "request_budget must be the exact API budget ancestor of tree_get_budget"
+                "Tree GET budget must be parented to the same API GET budget"
             )
         if network_backed and (tree_get_budget is None or request_budget is None):
             raise CatalogueIndexError(
