@@ -269,6 +269,7 @@ class AuditProfile:
         scan_orphan_taxonomy_snapshots: bool = False,
         scan_orphan_facet_assignment_references: bool = False,
         scan_catalogue_objects: bool = False,
+        include_historical_index_reachability: bool = False,
         max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
         max_phase_items_per_invocation: int | None = None,
         max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES,
@@ -285,6 +286,7 @@ class AuditProfile:
             "orphan_taxonomy_snapshots": scan_orphan_taxonomy_snapshots,
             "orphan_assignment_references": scan_orphan_facet_assignment_references,
             "catalogue_objects": scan_catalogue_objects,
+            "historical_node_reachability": include_historical_index_reachability,
         }
         for label, enabled in scan_options.items():
             if type(enabled) is not bool:
