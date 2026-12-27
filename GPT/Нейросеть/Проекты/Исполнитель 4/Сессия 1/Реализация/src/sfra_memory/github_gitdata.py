@@ -1633,16 +1633,22 @@ def capture_gitdata_capabilities(
     active = _GITDATA_CAPABILITY_CONTEXT.get()
     if active is not None and active[0] is port:
         captured_network, captured_reader, captured_branch_head = active[1]
-        budgeted_reader = (
-            captured_reader
-            if read_file_streaming_with_budget is _GITDATA_CAPABILITY_UNSET
-            else read_file_streaming_with_budget
-        )
-        budgeted_branch_head = (
-            captured_branch_head
-            if branch_head_with_budget is _GITDATA_CAPABILITY_UNSET
-            else branch_head_with_budget
-        )
+        if (
+            read_file_streaming_with_budget is not _GITDATA_CAPABILITY_UNSET
+            and read_file_streaming_with_budget is not captured_reader
+        ):
+            raise GitDataError(
+                "GitData adapter exact-read capability differs from the active snapshot"
+            )
+        if (
+            branch_head_with_budget is not _GITDATA_CAPABILITY_UNSET
+            and branch_head_with_budget is not captured_branch_head
+        ):
+            raise GitDataError(
+                "GitData adapter branch-head capability differs from the active snapshot"
+            )
+        budgeted_reader = captured_reader
+        budgeted_branch_head = captured_branch_head
         if budgeted_reader is not None and not callable(budgeted_reader):
             raise GitDataError(
                 "GitData adapter budgeted exact-read capability is invalid"

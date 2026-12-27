@@ -603,6 +603,82 @@ def test_network_backed_gitdata_port_infers_network_from_unmarked_budget_capabil
     assert is_network_backed_gitdata_port(BudgetedBranchResolver()) is True
 
 
+def test_gitdata_capability_context_reuses_one_snapshot_across_nested_captures() -> None:
+    from sfra_memory.github_gitdata import (
+        capture_gitdata_capabilities,
+        gitdata_capability_context,
+    )
+
+    class OneShotNetworkPort:
+        def __init__(self):
+            self.marker_lookups = 0
+            self.reader_lookups = 0
+            self.branch_head_lookups = 0
+
+        @property
+        def network_backed(self):
+            self.marker_lookups += 1
+            if self.marker_lookups > 1:
+                raise AssertionError("network marker must be captured once")
+            return True
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_lookups += 1
+            if self.reader_lookups > 1:
+                raise AssertionError("budgeted exact reader must be captured once")
+            return self._read_with_budget
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_head_lookups += 1
+            if self.branch_head_lookups > 1:
+                raise AssertionError("budgeted branch-head method must be captured once")
+            return self._branch_head_with_budget
+
+        def _read_with_budget(self, *_args, **_kwargs):
+            return b"bounded"
+
+        def _branch_head_with_budget(self, *_args, **_kwargs):
+            return COMMIT_SHA
+
+    port = OneShotNetworkPort()
+    expected = (True, port._read_with_budget, port._branch_head_with_budget)
+
+    with gitdata_capability_context(port) as captured:
+        assert captured == expected
+        assert capture_gitdata_capabilities(port) == captured
+        assert capture_gitdata_capabilities(
+            port,
+            read_file_streaming_with_budget=captured[1],
+            branch_head_with_budget=captured[2],
+        ) == captured
+        with gitdata_capability_context(port) as nested:
+            assert nested is captured
+            assert capture_gitdata_capabilities(port) == captured
+
+        with pytest.raises(
+            GitDataError,
+            match="exact-read capability differs from the active snapshot",
+        ):
+            capture_gitdata_capabilities(
+                port,
+                read_file_streaming_with_budget=lambda *_args, **_kwargs: b"unbudgeted",
+            )
+        with pytest.raises(
+            GitDataError,
+            match="branch-head capability differs from the active snapshot",
+        ):
+            capture_gitdata_capabilities(
+                port,
+                branch_head_with_budget=lambda *_args, **_kwargs: COMMIT_SHA,
+            )
+
+    assert port.marker_lookups == 1
+    assert port.reader_lookups == 1
+    assert port.branch_head_lookups == 1
+
+
 def test_gitdata_capability_snapshot_captures_budgeted_readers_once() -> None:
     class OneShotBudgetedPort:
         def __init__(self) -> None:
