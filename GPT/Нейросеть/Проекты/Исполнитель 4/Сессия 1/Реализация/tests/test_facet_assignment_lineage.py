@@ -1136,6 +1136,7 @@ def test_cardinality_review_history_scan_fails_closed_above_bound():
 def test_lineage_root_loader_supports_local_tree_only_budget() -> None:
     index = make_index()
     port = MemoryPort()
+    port.network_backed = False
     root_bytes, _root_sha = persist(index, port)
     tree_budget = GitTreeRequestBudget(64)
     budget_reads: list[tuple[str, object]] = []

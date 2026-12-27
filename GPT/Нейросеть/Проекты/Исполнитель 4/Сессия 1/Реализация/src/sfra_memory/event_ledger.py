@@ -101,6 +101,8 @@ from .catalogue_index import (
     NodeRef,
     PersistentBPlusTree,
     SHA256_REF_RE,
+    _api_budget_ancestor,
+    _normalize_commit_sha,
     decode_cursor,
     encode_cursor,
 )
@@ -528,12 +530,65 @@ class EventLedgerIndexPair:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
         budgeted_reader: Any | None = None,
+        read_path_streaming: bool | None = True,
     ) -> "EventLedgerIndexPair":
-        """Open all four roots at one immutable commit without scanning the trees."""
-        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-            raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
-        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
-            raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
+        """Open all four roots at one immutable commit without scanning the trees.
+
+        read_path_streaming is a compatibility switch for trusted local adapters.
+        Network-backed ports always require the exact linked Tree/API GET pair.
+        """
+        try:
+            commit_sha = _normalize_commit_sha(commit_sha)
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "event-ledger memory commit SHA is invalid"
+            ) from None
+        if read_path_streaming is not None and type(read_path_streaming) is not bool:
+            raise EventLedgerIndexError(
+                "event-ledger streaming-read compatibility flag must be boolean"
+            )
+        network_backed = is_network_backed_gitdata_port(port)
+        if network_backed and tree_get_budget is None:
+            raise EventLedgerIndexError(
+                "network-backed event-ledger reads require linked Tree/API GET budgets"
+            )
+        if tree_get_budget is not None and read_path_streaming is False:
+            raise EventLedgerIndexError(
+                "Tree GET budgets require streaming persisted reads"
+            )
+        streaming_reads = read_path_streaming is True or tree_get_budget is not None
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise EventLedgerIndexError(
+                "event-ledger reader requires an exact GitHubGetRequestBudget"
+            )
+        if tree_get_budget is None:
+            if request_budget is not None:
+                raise EventLedgerIndexError(
+                    "event-ledger request budget requires its exact linked Tree GET budget"
+                )
+        else:
+            if type(tree_get_budget) is not GitTreeRequestBudget:
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires an exact GitTreeRequestBudget"
+                )
+            try:
+                api_ancestor = _api_budget_ancestor(tree_get_budget)
+            except CatalogueIndexError as exc:
+                raise EventLedgerIndexError(
+                    f"event-ledger Tree budget parent chain is invalid: {exc}"
+                ) from None
+            if request_budget is not None and api_ancestor is not request_budget:
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires the exact linked Tree/API GET budget pair"
+                )
+            if request_budget is None and api_ancestor is not None:
+                raise EventLedgerIndexError(
+                    "event-ledger reader is missing the API budget at the root of its Tree budget chain"
+                )
+            if network_backed and (request_budget is None or api_ancestor is not request_budget):
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires an exact linked Tree/API GET budget pair"
+                )
         if tree_get_budget is not None:
             if budgeted_reader is None:
                 try:
@@ -554,6 +609,8 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "budgeted EventLedger reader requires an invocation Tree GET budget"
             )
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
         required = {
             "event_digest_key",
@@ -608,70 +665,75 @@ class EventLedgerIndexPair:
         )
         leaf_capacity = root["leaf_capacity"]
         fanout = root["fanout"]
-        ordered = PersistentBPlusTree.from_persisted_root(
-            "ordered",
-            ordered_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-            budgeted_reader=budgeted_reader,
-        )
-        event_ids = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            id_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-            budgeted_reader=budgeted_reader,
-        )
-        event_digests = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            digest_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-            budgeted_reader=budgeted_reader,
-        )
-        payload_chunks = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            chunk_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-            budgeted_reader=budgeted_reader,
-        )
-        return cls(
-            ordered,
-            event_ids,
-            event_digests,
-            payload_chunks,
-            commit_sha=commit_sha,
-            root_sha=content_digest(root_bytes),
-        )
+        try:
+            ordered = PersistentBPlusTree.from_persisted_root(
+                "ordered",
+                ordered_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=streaming_reads,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
+            )
+            event_ids = PersistentBPlusTree.from_persisted_root(
+                "mapping",
+                id_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=streaming_reads,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
+            )
+            event_digests = PersistentBPlusTree.from_persisted_root(
+                "mapping",
+                digest_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=streaming_reads,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
+            )
+            payload_chunks = PersistentBPlusTree.from_persisted_root(
+                "mapping",
+                chunk_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=streaming_reads,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
+            )
+            return cls(
+                ordered,
+                event_ids,
+                event_digests,
+                payload_chunks,
+                commit_sha=commit_sha,
+                root_sha=content_digest(root_bytes),
+            )
+        except CatalogueIndexError as exc:
+            raise EventLedgerIndexError(
+                f"persisted event-ledger root initialization failed: {exc}"
+            ) from None
 
     @property
     def event_count(self) -> int:
