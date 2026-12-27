@@ -1389,7 +1389,7 @@ def _validate_catalogue_transition_budgets(
         or not callable(budgeted_reader)
     ):
         raise CatalogueTrustError(
-            "budgeted Catalogue transitions require an exact linked API/Tree pair and read_file_streaming_with_budget()"
+            "budgeted Catalogue transitions require a captured budgeted reader and exact linked API/Tree GET budgets"
         )
     return network_backed, budgeted_reader
 
