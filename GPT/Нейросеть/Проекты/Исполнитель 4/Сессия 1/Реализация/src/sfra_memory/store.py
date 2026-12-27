@@ -9,6 +9,7 @@ from datetime import datetime
 from importlib.resources import files as resource_files
 import hashlib
 import json
+import math
 import re
 import unicodedata
 from typing import Any, Iterator, Mapping, Protocol, Sequence
@@ -1333,8 +1334,21 @@ class MemoryStore:
         # subclasses. Check exact type before bool/len/decode hooks can run.
         if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
             raise MemoryStoreError(f"{label} is not exact, non-empty, bounded built-in bytes")
+        def reject_non_finite_constant(token: str) -> None:
+            raise ValueError(f"{token} is not a JSON number")
+
+        def parse_finite_float(token: str) -> float:
+            value = float(token)
+            if not math.isfinite(value):
+                raise ValueError("JSON number is outside the finite float range")
+            return value
+
         try:
-            value = json.loads(raw.decode("utf-8", errors="strict"))
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                parse_constant=reject_non_finite_constant,
+                parse_float=parse_finite_float,
+            )
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError, OverflowError):
             raise MemoryStoreError(f"{label} is not valid UTF-8 JSON") from None
         if type(value) is not dict:
@@ -1354,6 +1368,8 @@ class MemoryStore:
         if raw_schema is None:
             raise MemorySchemaError(f"required schema is missing: {schema_name}")
         schema = self._json_object(raw_schema, schema_name)
+        if canonical_json_bytes(schema) != raw_schema:
+            raise MemorySchemaError(f"record schema is not canonical JSON: {schema_name}")
         try:
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema, format_checker=FormatChecker())
@@ -1810,6 +1826,8 @@ class MemoryStore:
         if catalogue_raw is None:
             raise MemorySchemaError("facet assignment cannot resolve the memory catalogue")
         catalogue = self._json_object(catalogue_raw, "catalogue")
+        if canonical_json_bytes(catalogue) != catalogue_raw:
+            raise MemorySchemaError("facet assignment catalogue is not canonical JSON")
         taxonomy_ref = catalogue.get("taxonomy")
         if not isinstance(taxonomy_ref, dict):
             raise MemorySchemaError("facet assignment cannot resolve the current taxonomy")
@@ -1828,6 +1846,8 @@ class MemoryStore:
         if expected_hash is not None and content_digest(taxonomy_raw) != expected_hash:
             raise MemorySchemaError("current taxonomy digest does not match the catalogue")
         taxonomy = self._json_object(taxonomy_raw, "taxonomy")
+        if canonical_json_bytes(taxonomy) != taxonomy_raw:
+            raise MemorySchemaError("facet assignment taxonomy is not canonical JSON")
         assignment_digests = catalogue.get("facet_assignments", [])
         if (
             not isinstance(assignment_digests, list)
@@ -1874,6 +1894,8 @@ class MemoryStore:
         if raw_schema is None:
             raise MemorySchemaError("required facet taxonomy schema is missing")
         schema = self._json_object(raw_schema, "facet taxonomy schema")
+        if canonical_json_bytes(schema) != raw_schema:
+            raise MemorySchemaError("facet taxonomy schema is not canonical JSON")
         try:
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema, format_checker=FormatChecker()).validate(taxonomy)
@@ -1924,6 +1946,8 @@ class MemoryStore:
         if expected_digest is not None and content_digest(raw) != expected_digest:
             raise MemoryStoreError("current taxonomy snapshot digest does not match the catalogue")
         taxonomy = self._json_object(raw, "current taxonomy")
+        if canonical_json_bytes(taxonomy) != raw:
+            raise MemoryStoreError("current taxonomy snapshot is not canonical JSON")
         if (
             taxonomy.get("taxonomy_id") != taxonomy_ref.get("taxonomy_id")
             or taxonomy.get("version") != taxonomy_ref.get("version")
@@ -1952,6 +1976,8 @@ class MemoryStore:
         if raw_event is None:
             return None
         event = self._json_object(raw_event, "existing taxonomy event")
+        if canonical_json_bytes(event) != raw_event:
+            raise MemoryStoreError("existing taxonomy event is not canonical JSON")
         metadata = event.get("metadata")
         target = event.get("target")
         if (
@@ -1991,6 +2017,8 @@ class MemoryStore:
         if observed is None or content_digest(observed) != digest:
             raise MemoryStoreError("existing taxonomy event points to a missing or changed snapshot")
         taxonomy = self._json_object(observed, "existing taxonomy snapshot")
+        if canonical_json_bytes(taxonomy) != observed:
+            raise MemoryStoreError("existing taxonomy snapshot is not canonical JSON")
         expected_status = "review" if event_type == "facet_taxonomy_proposed" else "active"
         if (
             taxonomy.get("taxonomy_id") != taxonomy_id
@@ -2195,6 +2223,10 @@ class MemoryStore:
                     raise MemoryStoreError("memory catalogue or ledger is missing")
                 catalogue = self._json_object(catalogue_raw, "catalogue")
                 ledger = self._json_object(ledger_raw, "event head")
+                if canonical_json_bytes(catalogue) != catalogue_raw:
+                    raise MemoryStoreError("catalogue is not canonical JSON")
+                if canonical_json_bytes(ledger) != ledger_raw:
+                    raise MemoryStoreError("event head is not canonical JSON")
                 current_ref = self._taxonomy_ref(catalogue)
                 current_taxonomy = self._read_current_taxonomy(head, current_ref)
                 parent_ref = candidate.get("parent_taxonomy")
@@ -2276,6 +2308,10 @@ class MemoryStore:
                     raise MemoryStoreError("memory catalogue or ledger is missing")
                 catalogue = self._json_object(catalogue_raw, "catalogue")
                 ledger = self._json_object(ledger_raw, "event head")
+                if canonical_json_bytes(catalogue) != catalogue_raw:
+                    raise MemoryStoreError("catalogue is not canonical JSON")
+                if canonical_json_bytes(ledger) != ledger_raw:
+                    raise MemoryStoreError("event head is not canonical JSON")
                 current_ref = self._taxonomy_ref(catalogue)
                 if (
                     current_ref.get("taxonomy_id") != taxonomy_id
@@ -2485,6 +2521,8 @@ class MemoryStore:
             if raw is None or content_digest(raw) != digest:
                 raise MemorySchemaError("facet review predecessor object is missing or inconsistent")
             previous = self._json_object(raw, "existing facet assignment")
+            if canonical_json_bytes(previous) != raw:
+                raise MemorySchemaError("facet review predecessor assignment is not canonical JSON")
             if (
                 previous.get("format") != "sfra.facet-assignment.v1"
                 or previous.get("assignment_id") != logical_record_id(previous, "assignment_id")
@@ -2521,6 +2559,8 @@ class MemoryStore:
             if raw is None or content_digest(raw) != digest:
                 raise MemorySchemaError("knowledge catalogue references a missing or changed object")
             record = self._json_object(raw, "existing knowledge record")
+            if canonical_json_bytes(record) != raw:
+                raise MemorySchemaError("existing knowledge record is not canonical JSON")
             if (
                 record.get("format") != "sfra.knowledge-record.v1"
                 or record.get("record_id") != logical_record_id(record, "record_id")
@@ -2912,6 +2952,10 @@ class MemoryStore:
                 raise MemoryStoreError("memory catalogue or event head is missing")
             catalogue = self._json_object(catalogue_raw, "catalogue")
             ledger = self._json_object(ledger_raw, "event head")
+            if canonical_json_bytes(catalogue) != catalogue_raw:
+                raise MemoryStoreError("catalogue is not canonical JSON")
+            if canonical_json_bytes(ledger) != ledger_raw:
+                raise MemoryStoreError("event head is not canonical JSON")
             if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
                 raise MemoryStoreError("catalogue branch/root identity mismatch")
             if catalogue.get("generation") != ledger.get("sequence"):
@@ -3272,6 +3316,8 @@ class MemoryStore:
             if catalogue_raw is None:
                 raise MemoryStoreError("memory catalogue is missing")
             catalogue = self._json_object(catalogue_raw, "catalogue")
+            if canonical_json_bytes(catalogue) != catalogue_raw:
+                raise MemoryStoreError("candidate v2 catalogue is not canonical JSON")
             if (
                 catalogue.get("format") != "sfra.memory.catalogue.v2"
                 or type(catalogue.get("schema_version")) is not int
@@ -3304,6 +3350,8 @@ class MemoryStore:
                 if legacy_head_raw is not None
                 else None
             )
+            if legacy_head is not None and canonical_json_bytes(legacy_head) != legacy_head_raw:
+                raise MemoryStoreError("legacy event head is not canonical JSON")
             if (
                 not isinstance(legacy_head, Mapping)
                 or set(legacy_head) != {
@@ -3337,6 +3385,8 @@ class MemoryStore:
                 event_pair = empty_event_ledger_pair_for_commit(self.port, head)
             else:
                 event_ledger_head = self._json_object(event_ledger_head_raw, "v2 event-ledger HEAD")
+                if canonical_json_bytes(event_ledger_head) != event_ledger_head_raw:
+                    raise MemoryStoreError("candidate EventLedger HEAD is not canonical JSON")
                 required_head_fields = {
                     "event_count",
                     "event_id_key",
