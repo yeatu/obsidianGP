@@ -61,6 +61,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     MAX_MEMORY_PATH_LENGTH,
     capture_gitdata_capabilities,
+    gitdata_capability_context,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -1420,11 +1421,15 @@ class MemoryStore:
             tree_get_budget=tree_get_budget,
         )
 
-        token = _CANDIDATE_V3_READ_BUDGET.set(context)
-        try:
-            yield context
-        finally:
-            _CANDIDATE_V3_READ_BUDGET.reset(token)
+        with gitdata_capability_context(
+            port,
+            snapshot=(network_backed, budgeted_reader, branch_head_with_budget),
+        ):
+            token = _CANDIDATE_V3_READ_BUDGET.set(context)
+            try:
+                yield context
+            finally:
+                _CANDIDATE_V3_READ_BUDGET.reset(token)
 
     def _candidate_v3_read_context(self) -> _CandidateV3ReadBudgetContext | None:
         """Return the active captured GitData capability snapshot for this exact port."""
