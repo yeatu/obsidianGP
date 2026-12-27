@@ -1070,6 +1070,34 @@ def test_signed_bootstrap_attestation_requires_trusted_signer_and_exact_subject(
         )
 
 
+def test_root_attestation_rejects_spoofed_verifier_result_class() -> None:
+    subject = make_subject("7" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+
+    class SpoofedAttestationResult:
+        @property
+        def __class__(self):
+            return trust_module.VerifiedArtifactAttestation
+
+    class SpoofingVerifier:
+        def verify(self, _bundle, *, subject_bytes, policy):
+            assert subject_bytes == subject.current_bytes
+            assert policy is not None
+            return SpoofedAttestationResult()
+
+    spoofed = SpoofedAttestationResult()
+    assert isinstance(spoofed, trust_module.VerifiedArtifactAttestation)
+    assert type(spoofed) is not trust_module.VerifiedArtifactAttestation
+
+    with pytest.raises(CatalogueTrustError, match="untrusted result type"):
+        trust_module.verify_catalogue_root_attestation(
+            None,
+            subject,
+            policy=policy,
+            verifier=SpoofingVerifier(),
+        )
+
 def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_type():
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
