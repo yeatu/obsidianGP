@@ -1091,8 +1091,6 @@ def test_catalogue_object_path_rejects_str_subclass_before_startswith() -> None:
 
 
 @pytest.mark.parametrize("hostile_field", ["commit_sha", "path", "blob_sha"])
-
-@pytest.mark.parametrize("hostile_field", ["commit_sha", "path", "blob_sha"])
 def test_catalogue_blob_entry_rejects_hostile_identity_strings_before_methods(
     hostile_field: str,
 ) -> None:
