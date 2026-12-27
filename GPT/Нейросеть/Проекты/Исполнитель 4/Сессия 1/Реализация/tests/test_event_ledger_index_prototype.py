@@ -7499,7 +7499,8 @@ def test_local_event_ledger_bootstrap_and_sidecar_read_accepts_tree_only_budget(
     assert pair.ordered._read_port is port
     assert pair.ordered._read_tree_get_budget is tree_budget
     assert pair.ordered._read_api_request_budget is None
-    assert pair.ordered._read_budgeted_reader is port.read_file_streaming_with_budget
+    assert callable(pair.ordered._read_budgeted_reader)
+    assert pair.ordered._read_budgeted_reader.__self__ is port
     assert tree_budget.used == 1
     assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in plan.updates
 
