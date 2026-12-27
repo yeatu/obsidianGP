@@ -344,6 +344,10 @@ class PersistentBPlusTree:
         self._read_node_path_sharded = True
         self._read_path_streaming = False
         self._read_tree_get_budget: Any | None = None
+        self._read_api_request_budget: Any | None = None
+        self._read_budgeted_reader: Any | None = None
+        self._read_network_backed = False
+        self._read_budget_snapshot: tuple[Any, Any | None, Any] | None = None
         # Height metadata is opt-in because EventLedger and Lineage have
         # separate versioned root contracts. Catalogue v3 enables it explicitly;
         # generic B+ trees remain byte-compatible with their existing consumers.
@@ -580,6 +584,49 @@ class PersistentBPlusTree:
             self._maximum_height_cache = None
 
 
+    def _validate_read_budget_binding(self) -> None:
+        """Reject a changed Tree/API budget snapshot before lazy network I/O."""
+        snapshot = getattr(self, "_read_budget_snapshot", None)
+        network_backed = getattr(self, "_read_network_backed", False)
+        if snapshot is None:
+            if network_backed:
+                raise CatalogueIndexError(
+                    "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+                )
+            return
+        expected_tree_budget, expected_request_budget, expected_reader = snapshot
+        current_tree_budget = getattr(self, "_read_tree_get_budget", None)
+        current_request_budget = getattr(self, "_read_api_request_budget", None)
+        current_reader = getattr(self, "_read_budgeted_reader", None)
+        if (
+            current_tree_budget is not expected_tree_budget
+            or current_request_budget is not expected_request_budget
+            or current_reader is not expected_reader
+            or type(current_tree_budget) is not GitTreeRequestBudget
+            or not callable(current_reader)
+        ):
+            raise CatalogueIndexError(
+                "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+            )
+        try:
+            api_ancestor = _api_budget_ancestor(current_tree_budget)
+        except CatalogueIndexError:
+            raise CatalogueIndexError(
+                "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+            ) from None
+        if expected_request_budget is None:
+            if api_ancestor is not None or network_backed:
+                raise CatalogueIndexError(
+                    "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+                )
+        elif (
+            type(expected_request_budget) is not GitHubGetRequestBudget
+            or api_ancestor is not expected_request_budget
+        ):
+            raise CatalogueIndexError(
+                "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+            )
+
     def _load(
         self,
         ref: NodeRef,
@@ -591,6 +638,7 @@ class PersistentBPlusTree:
         raw = self.nodes.get(ref.sha256)
         requested_path: str | None = None
         if raw is None and self._read_port is not None and self._read_commit_sha is not None:
+            self._validate_read_budget_binding()
             digest_hex = ref.sha256.split(":", 1)[1]
             if self._read_node_path_sharded:
                 requested_path = self._read_node_path_prefix + digest_hex[:2] + "/" + digest_hex[2:] + ".json"
@@ -918,6 +966,12 @@ class PersistentBPlusTree:
         tree._read_tree_get_budget = tree_get_budget
         tree._read_api_request_budget = request_budget
         tree._read_budgeted_reader = budgeted_reader
+        tree._read_network_backed = network_backed
+        tree._read_budget_snapshot = (
+            (tree_get_budget, request_budget, budgeted_reader)
+            if tree_get_budget is not None
+            else None
+        )
         tree.root = root
         tree._height_metadata_enabled = root.height is not None
         tree._maximum_height_cache = None
