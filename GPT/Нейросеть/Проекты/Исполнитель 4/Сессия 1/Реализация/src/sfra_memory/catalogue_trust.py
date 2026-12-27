@@ -203,20 +203,28 @@ def _validate_catalogue_transition_budgets(
     tree_get_budget: Any | None,
     request_budget: Any | None,
 ) -> None:
-    """Require exact, shared GET budgets whenever a transition can reach GitHub."""
+    """Require a linked budget pair and a captured budgeted reader for network I/O."""
     from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 
-    network_backed = _current_catalogue_trust_capabilities(port)[1]
-    if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
-        raise CatalogueTrustError("Catalogue transition API budget must be an exact GitHubGetRequestBudget")
-    if tree_get_budget is not None and (
-        type(tree_get_budget) is not GitTreeRequestBudget
-        or request_budget is None
+    snapshot = _current_catalogue_trust_capabilities(port)
+    network_backed = snapshot[1]
+    budgeted_reader = snapshot[2]
+    no_budgets = tree_get_budget is None and request_budget is None
+    if no_budgets:
+        if network_backed:
+            raise CatalogueTrustError(
+                "network-backed Catalogue transitions require shared API and Tree GET budgets"
+            )
+        return
+    if (
+        type(request_budget) is not GitHubGetRequestBudget
+        or type(tree_get_budget) is not GitTreeRequestBudget
         or tree_get_budget.parent is not request_budget
+        or not callable(budgeted_reader)
     ):
-        raise CatalogueTrustError("Catalogue transition Tree budget must be an exact child of its API budget")
-    if network_backed and (request_budget is None or tree_get_budget is None):
-        raise CatalogueTrustError("network-backed Catalogue transitions require shared API and Tree GET budgets")
+        raise CatalogueTrustError(
+            "Catalogue transitions require an exact linked API/Tree budget pair and captured budgeted reader"
+        )
 
 
 def _charge_online_attestation_lookup(request_budget: Any | None) -> None:
@@ -253,23 +261,32 @@ class _CountingReadPort:
         key = (commit_sha, path)
         if key in self.cache:
             return self.cache[key]
-        if (
-            callable(self.budgeted_reader)
-            and self.tree_get_budget is not None
-            and self.request_budget is not None
-        ):
+        if self.tree_get_budget is not None or self.request_budget is not None:
+            if (
+                self.tree_get_budget is None
+                or self.request_budget is None
+                or not callable(self.budgeted_reader)
+            ):
+                raise CatalogueTrustError(
+                    "budgeted Catalogue path-copy read requires the exact budget-aware adapter"
+                )
             value = self.budgeted_reader(
                 commit_sha,
                 path,
                 tree_get_budget=self.tree_get_budget,
                 request_budget=self.request_budget,
             )
-        elif callable(self.streaming_reader):
-            value = self.streaming_reader(commit_sha, path)
-        elif callable(self.exact_reader):
-            value = self.exact_reader(commit_sha, path)
         else:
-            raise CatalogueTrustError("Catalogue trust exact commit reader is unavailable")
+            if self.network_backed:
+                raise CatalogueTrustError(
+                    "network-backed Catalogue path-copy reads require linked API/Tree GET budgets"
+                )
+            if callable(self.streaming_reader):
+                value = self.streaming_reader(commit_sha, path)
+            elif callable(self.exact_reader):
+                value = self.exact_reader(commit_sha, path)
+            else:
+                raise CatalogueTrustError("Catalogue trust exact commit reader is unavailable")
         self.cache[key] = value
         self.read_order.append(key)
         return value
@@ -615,18 +632,29 @@ def _read_exact_commit_file(
 ) -> bytes | None:
     if type(path) is not str or not path.startswith("memory/v1/") or ".." in path.split("/"):
         raise CatalogueTrustError("exact commit file path is outside memory/v1")
+    from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+
     snapshot = _current_catalogue_trust_capabilities(port)
     budgeted = snapshot[2]
-    if (
-        callable(budgeted)
-        and tree_get_budget is not None
-        and request_budget is not None
-    ):
+    if tree_get_budget is not None or request_budget is not None:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+            or not callable(budgeted)
+        ):
+            raise CatalogueTrustError(
+                "exact commit read requires the exact linked API/Tree GET budgets and captured budgeted reader"
+            )
         return budgeted(
             commit_sha,
             path,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+        )
+    if snapshot[1]:
+        raise CatalogueTrustError(
+            "network-backed exact commit reads require linked API/Tree GET budgets"
         )
     streaming = snapshot[4]
     if callable(streaming):
