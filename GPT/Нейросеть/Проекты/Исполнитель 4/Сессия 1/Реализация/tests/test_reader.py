@@ -1392,7 +1392,15 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
     class OneShotCapabilityPort:
         def __init__(self):
             self.capability_lookups = 0
+            self.network_marker_lookups = 0
             self.reads = []
+
+        @property
+        def network_backed(self):
+            self.network_marker_lookups += 1
+            if self.network_marker_lookups > 1:
+                raise AssertionError("B+ reader must not re-read a caller-controlled network marker")
+            return True
 
         @property
         def read_file_streaming_with_budget(self):
@@ -1417,10 +1425,13 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
         def read_file(self, commit_sha, path):
             raise AssertionError("budgeted B+ reads must not fall back to unbudgeted reads")
 
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
     port = OneShotCapabilityPort()
-    # Reader captures this adapter capability once and passes the exact same
-    # callable into the lazy B+ reader. The constructor must not perform a
-    # second caller-controlled attribute lookup.
+    # Reader captures these adapter capabilities once and passes the exact
+    # same snapshots into the lazy B+ reader. The constructor must not perform
+    # a second caller-controlled attribute lookup.
+    captured_network_backed = is_network_backed_gitdata_port(port)
     captured_reader = port.read_file_streaming_with_budget
     api_budget = GitHubGetRequestBudget(limit=10, purpose="test Catalogue API budget")
     tree_budget = GitTreeRequestBudget(
@@ -1435,10 +1446,12 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
         tree_get_budget=tree_budget,
         request_budget=api_budget,
         budgeted_reader=captured_reader,
+        network_backed=captured_network_backed,
     )
 
     assert reader.page(0, 1) == [(0, digest)]
     assert port.capability_lookups == 1
+    assert port.network_marker_lookups == 1
     assert len(port.reads) == 1
     assert api_budget.used == 1
     assert tree_budget.used == 1
