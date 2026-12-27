@@ -292,13 +292,23 @@ def test_reader_interaction_item_count_excludes_only_chunk_manifest() -> None:
 
 
 def test_chunked_interaction_projector_preflight_accepts_json_escapes_and_whitespace() -> None:
+    value = {"escaped": 'quote: " and slash: \\', "nested": {"value": 1}}
+    canonical = canonical_json_bytes(value)
     raw = (
-        b'[{ "escaped" : "quote: \\" and slash: \\\\", \r\n'
-        b' "nested" : { "value" : 1 } }]'
+        canonical
+        .replace(b'{"escaped":', b'{ "escaped" : ')
+        .replace(b',"nested":', b', \t\r\n "nested" : ')
+        .replace(b'{"value":', b'{ "value" : ')
+        .replace(b'}}', b' } }')
     )
-    projected = _project_chunked_json_array(raw)
-    assert projected == [{"escaped": 'quote: " and slash: \\', "nested": {"value": 1}}]
 
+    # The lexical preflight accepts valid JSON whitespace and escaped strings,
+    # even though the persisted transcript itself must use canonical JSON.
+    assert reader_module._preflight_reader_json_entry_item_edges(
+        raw.decode("utf-8"),
+        maximum_items=3,
+    ) == 3
+    assert _project_chunked_json_array(b"[" + canonical + b"]") == [value]
 
 def test_chunked_interaction_projector_preflights_item_count_before_raw_decode(monkeypatch) -> None:
     import sfra_memory.reader as reader_module
