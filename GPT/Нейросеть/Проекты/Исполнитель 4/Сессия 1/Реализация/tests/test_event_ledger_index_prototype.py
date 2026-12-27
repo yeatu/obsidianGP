@@ -7870,3 +7870,88 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     assert unbudgeted_calls == []
     assert api_budget.used == 1
     assert tree_budget.used >= 1
+
+def test_event_ledger_root_factory_supports_local_tree_only_budget() -> None:
+    _pair, descriptor = build_event_ledger_indexes([])
+    files = persist_all_nodes(_pair)
+
+    class LocalTreeBudgetPort(LedgerPort):
+        network_backed = False
+
+        def __init__(self, source):
+            super().__init__(source)
+            self.budget_calls = []
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            self.budget_calls.append((tree_get_budget, request_budget))
+            tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    port = LocalTreeBudgetPort(files)
+    tree_budget = GitTreeRequestBudget(64)
+    opened = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "c" * 40,
+        descriptor,
+        read_path_streaming=True,
+        tree_get_budget=tree_budget,
+    )
+
+    assert opened.event_count == 0
+    assert tree_budget.used > 0
+    assert port.budget_calls
+    assert all(tree is tree_budget and api is None for tree, api in port.budget_calls)
+
+
+def test_event_ledger_root_factory_rejects_tree_only_budget_for_network_port_before_reads() -> None:
+    _pair, descriptor = build_event_ledger_indexes([])
+    files = persist_all_nodes(_pair)
+
+    class NetworkTreeOnlyPort(LedgerPort):
+        network_backed = True
+
+        def __init__(self, source):
+            super().__init__(source)
+            self.budget_calls = []
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            self.budget_calls.append((commit_sha, path))
+            tree_get_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    port = NetworkTreeOnlyPort(files)
+    tree_budget = GitTreeRequestBudget(64)
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="exact linked Tree/API GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "c" * 40,
+            descriptor,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+        )
+
+    assert port.calls == []
+    assert port.budget_calls == []
+    assert tree_budget.used == 0
+
+
