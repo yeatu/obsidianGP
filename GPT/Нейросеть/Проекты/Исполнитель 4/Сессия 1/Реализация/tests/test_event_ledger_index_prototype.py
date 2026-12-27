@@ -7607,3 +7607,18 @@ def test_event_ledger_root_factory_rejects_tree_only_budget_for_network_port_bef
     assert port.calls == []
     assert port.budget_calls == []
     assert tree_budget.used == 0
+
+def test_streaming_event_audit_rejects_duplicate_keys_in_taxonomy_schema() -> None:
+    port = make_valid_candidate_taxonomy_history()
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    raw = port.snapshots[port.head][schema_path]
+    assert b'"type":"object"' in raw
+    # json.loads() would keep the final "object" value and validate this schema.
+    port.snapshots[port.head][schema_path] = raw.replace(
+        b'"type":"object"',
+        b'"type":"array","type":"object"',
+        1,
+    )
+
+    with pytest.raises(EventLedgerStreamAuditError, match="facet taxonomy schema is invalid"):
+        audit_event_ledger_stream(port, port.head, page_size=1)
