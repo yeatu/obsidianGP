@@ -1033,7 +1033,6 @@ class MemoryReader:
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
             budgeted_reader=budgeted_reader,
-            network_backed=network_backed,
         )
         if raw is None:
             raise MemoryReadError("memory catalogue is missing at the requested commit")
@@ -1139,7 +1138,6 @@ class MemoryReader:
                 request_budget=request_budget,
                 budgeted_reader=budgeted_reader,
                 branch_head_with_budget=branch_head_with_budget,
-                network_backed=network_backed,
             )
         except GitDataError:
             raise MemoryReadError(
