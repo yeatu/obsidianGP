@@ -540,6 +540,7 @@ class FacetAssignmentLineageIndex:
                 read_path_streaming=True,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
             )
             for node_ref in refs
         ]
