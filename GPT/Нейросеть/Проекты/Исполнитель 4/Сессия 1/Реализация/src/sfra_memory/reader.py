@@ -1178,6 +1178,7 @@ class MemoryReader:
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
                     budgeted_reader=budgeted_reader,
+                    network_backed=network_backed,
                 )
                 if index_reader.record_count != count:
                     raise MemoryReadError("v2 catalogue family root count differs from its pointer")
