@@ -3084,3 +3084,84 @@ def test_event_ledger_index_delta_rejects_unreferenced_added_node_blob():
             tree_get_budget=None,
             request_budget=None,
         )
+
+
+def test_catalogue_path_copy_reuses_a_single_captured_budgeted_reader() -> None:
+    base_port = FakeGitDataPort()
+    parent_sha = "d" * 40
+    child_sha = "e" * 40
+    parent_root = seed_pair(
+        base_port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 25)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    child_root, _changed = append_pair(
+        base_port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+
+    class OneShotNetworkPort:
+        network_backed = True
+
+        def __init__(self, wrapped: FakeGitDataPort) -> None:
+            self._wrapped = wrapped
+            self.budgeted_reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            if self.budgeted_reader_lookups > 1:
+                raise AssertionError(
+                    "Catalogue Trust must capture the budgeted exact reader once per proof"
+                )
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self._wrapped.read_file(commit_sha, exact_path)
+
+        def __getattr__(self, name: str):
+            return getattr(self._wrapped, name)
+
+    port = OneShotNetworkPort(base_port)
+    request_budget = GitHubGetRequestBudget(
+        limit=512,
+        purpose="synthetic one-shot Catalogue Trust proof",
+    )
+    tree_get_budget = GitTreeRequestBudget(
+        limit=384,
+        purpose="synthetic one-shot Catalogue Trust tree proof",
+        parent=request_budget,
+    )
+
+    proof = verify_catalogue_pair_path_copy(
+        port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+
+    assert proof.old_record_count == 24
+    assert proof.new_record_count == 25
+    assert proof.added_node_paths
+    assert port.budgeted_reader_lookups == 1
+    assert request_budget.used > 0
+    assert tree_get_budget.used > 0
