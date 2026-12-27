@@ -849,7 +849,10 @@ def _snapshot_transition_scalar_mapping(
     expected_entries: list[tuple[Any, Any]] = []
     copied: dict[str, Any] = {}
     try:
-        iterator = iter(dict.items(value) if is_builtin_dict else value)
+        try:
+            iterator = iter(dict.items(value) if is_builtin_dict else value)
+        except Exception:
+            raise ValueError(f"{label} mapping could not be enumerated safely") from None
         while True:
             try:
                 entry = next(iterator)
@@ -873,7 +876,10 @@ def _snapshot_transition_scalar_mapping(
             if not canonical_key or canonical_key in copied:
                 raise ValueError(f"{label} contains an empty or duplicate canonical key")
             if not is_builtin_dict:
-                item = value[canonical_key]
+                try:
+                    item = value[canonical_key]
+                except Exception:
+                    raise ValueError(f"{label} mapping could not be read safely") from None
             copied[canonical_key] = _normalize_facet_filter_scalar(
                 item,
                 f"{label}.{canonical_key}",
@@ -886,7 +892,10 @@ def _snapshot_transition_scalar_mapping(
             # Custom Mapping values are captured once into immutable scalars.
             # Recheck the bounded key inventory after callbacks so a lookup
             # cannot silently add, remove or rename a transition field.
-            iterator = iter(value)
+            try:
+                iterator = iter(value)
+            except Exception:
+                raise ValueError(f"{label} mapping changed during snapshot") from None
             current_keys: list[str] = []
             while True:
                 try:
