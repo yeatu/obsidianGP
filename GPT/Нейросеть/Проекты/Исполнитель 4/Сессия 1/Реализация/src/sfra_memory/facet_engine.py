@@ -972,7 +972,20 @@ def _snapshot_transition_assignment(
         return normalized
     except FacetValidationError:
         raise
-    except ValueError:
+    except ValueError as exc:
+        # The effective-assignment preflight snapshots target/review before
+        # this transition-specific pass. Preserve only the two bounded nested
+        # field-count errors whose labels are generated internally; never
+        # reflect arbitrary caller-controlled Mapping exception text.
+        if type(exc) is ValueError:
+            message = ValueError.__str__(exc)
+            for nested_field in ("target", "review"):
+                if message.endswith(
+                    f".{nested_field} exceeds the configured field-count limit"
+                ):
+                    raise FacetValidationError(
+                        f"{label}.{nested_field} exceeds the configured field-count limit"
+                    ) from None
         raise FacetValidationError(f"{label} could not be snapshotted safely") from None
     except Exception:
         raise FacetValidationError(f"{label} could not be snapshotted safely") from None
