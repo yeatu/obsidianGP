@@ -26,6 +26,7 @@ from sfra_memory.github_gitdata import (
     GitTreeRequestBudget,
     MEMORY_BRANCH,
     MEMORY_ROOT,
+    is_network_backed_gitdata_port,
 )
 
 
@@ -759,6 +760,63 @@ def test_audit_catalogue_objects_share_invocation_api_and_tree_budgets_with_blob
     # every content-bearing Blob GET is charged directly to the invocation.
     assert api_budget.used == tree_budget.used + len(port.api_blob_budgets)
     assert api_budget.used > tree_budget.used
+
+
+def test_catalogue_object_audit_infers_network_from_unmarked_budgeted_reader_once() -> None:
+    class UnmarkedOneShotBudgetedPort(BudgetedBlobEntryFixturePort):
+        network_backed = None
+        is_network_backed = None
+
+        def __init__(self, files):
+            super().__init__(files)
+            self.reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_lookups += 1
+            if self.reader_lookups > 1:
+                raise AssertionError("budgeted exact-read capability must be captured once")
+            return self._read_with_budget
+
+        def _read_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            return super().read_file_streaming_with_budget(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+
+    port = UnmarkedOneShotBudgetedPort(populated_fixture().files)
+    api_budget = GitHubGetRequestBudget(128, purpose="unmarked synthetic API budget")
+    tree_budget = GitTreeRequestBudget(
+        128,
+        purpose="unmarked synthetic Tree budget",
+        parent=api_budget,
+    )
+
+    result = audit_catalogue_object_files(
+        port,
+        PINNED_COMMIT,
+        page_size=2,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert result.complete is True
+    assert result.object_file_count == 8
+    assert port.reader_lookups == 1
+    assert port.walk_budgets == [tree_budget]
+    assert all(item is tree_budget for item in port.read_budgets)
+    assert port.api_walk_budgets == [api_budget]
+    assert all(item is api_budget for item in port.api_read_budgets)
+    assert is_network_backed_gitdata_port(port) is True
 
 
 def test_audit_catalogue_objects_rejects_missing_api_budget_for_nested_tree_scope_before_reads() -> None:
