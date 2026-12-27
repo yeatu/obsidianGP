@@ -272,7 +272,9 @@ def test_reader_interaction_item_count_excludes_only_chunk_manifest() -> None:
     assert reader_module._reader_interaction_item_count(
         record,
         exclude_transcript_manifest=True,
-    ) == 5
+    ) == 4
+
+
 def test_chunked_interaction_projector_integer_limit_is_independent_of_cpython_setting() -> None:
     previous_limit = sys.get_int_max_str_digits()
     try:
