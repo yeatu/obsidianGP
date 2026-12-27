@@ -34,10 +34,12 @@ from .event_ledger import (
 )
 from .github_gitdata import (
     MAX_BLOB_BYTES,
+    GitDataError,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
-    is_network_backed_gitdata_port,
+    capture_gitdata_capabilities,
+    gitdata_capability_context,
 )
 from .historical_index_audit import (
     DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
@@ -61,8 +63,14 @@ class CatalogueBootstrapAuditEvidence:
 
 def _read_exact_catalogue_current(port: Any, commit_sha: str) -> bytes:
     """Read current.json from one exact commit with a bounded path resolver."""
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = is_network_backed_gitdata_port(port)
+    try:
+        network_backed, budgeted_reader, _budgeted_branch_head = (
+            capture_gitdata_capabilities(port)
+        )
+    except GitDataError:
+        raise CatalogueTrustError(
+            "exact Catalogue bootstrap adapter capability snapshot is invalid"
+        ) from None
     if callable(budgeted_reader):
         api_budget = GitHubGetRequestBudget(
             16,
@@ -144,7 +152,7 @@ def _snapshot_from_event_report(report: Any, subject: ExactCatalogueSubject, rep
     return snapshot
 
 
-def build_exact_catalogue_bootstrap_audit_evidence(
+def _build_exact_catalogue_bootstrap_audit_evidence_impl(
     port: Any,
     commit_sha: str,
     *,
@@ -338,3 +346,28 @@ def build_exact_catalogue_bootstrap_audit_evidence(
         historical_index_audit_sha256=predicate["historical_index_audit_sha256"],
         predicate_bytes=predicate_bytes,
     )
+
+def build_exact_catalogue_bootstrap_audit_evidence(
+    port: Any,
+    commit_sha: str,
+    *,
+    repository: str = "yeatu/obsidianGP",
+    max_event_api_gets: int = DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
+    max_historical_api_gets: int = DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
+) -> CatalogueBootstrapAuditEvidence:
+    """Run all bootstrap auditors under one immutable GitData capability snapshot."""
+    try:
+        with gitdata_capability_context(port):
+            return _build_exact_catalogue_bootstrap_audit_evidence_impl(
+                port,
+                commit_sha,
+                repository=repository,
+                max_event_api_gets=max_event_api_gets,
+                max_historical_api_gets=max_historical_api_gets,
+            )
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError(
+            "exact Catalogue bootstrap evidence could not be completed safely"
+        ) from None
