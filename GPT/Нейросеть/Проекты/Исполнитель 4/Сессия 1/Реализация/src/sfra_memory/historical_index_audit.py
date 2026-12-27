@@ -1136,7 +1136,7 @@ def audit_historical_index_nodes(
             "historical GitHub GET limit is outside its configured bound"
         )
 
-    network_backed = isinstance(port, GitHubGitDataPort) or any(
+    network_backed = issubclass(type(port), GitHubGitDataPort) or any(
         getattr(port, marker, False) is True
         for marker in ("network_backed", "is_network_backed")
     )
