@@ -543,8 +543,16 @@ def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets(
             self.budgeted_reads: list[
                 tuple[str, GitTreeRequestBudget, GitHubGetRequestBudget]
             ] = []
+            self.budgeted_reader_lookups = 0
 
-        def read_file_streaming_with_budget(
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            if self.budgeted_reader_lookups > 1:
+                raise AssertionError("lineage invocation must not reacquire its exact-read capability")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
             self,
             commit_sha: str,
             path: str,
@@ -594,6 +602,7 @@ def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets(
         content_digest(reference.to_bytes())
     )
     assert any(path == reference_path for path, _tree_budget, _api_budget in port.budgeted_reads)
+    assert port.budgeted_reader_lookups == 1
     assert port.budgeted_reads
     assert all(tree is tree_budget for _path, tree, _api in port.budgeted_reads)
     assert all(api is api_budget for _path, _tree, api in port.budgeted_reads)

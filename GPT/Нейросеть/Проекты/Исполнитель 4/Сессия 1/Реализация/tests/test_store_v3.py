@@ -5612,11 +5612,28 @@ class _BudgetedCandidatePort:
         self.api_get_attempts = 0
         self.tree_get_attempts = 0
         self.blob_get_attempts = 0
+        self.budgeted_reader_lookups = 0
+        self.branch_head_capability_lookups = 0
+        self.network_marker_lookups = 0
+
+    @property
+    def network_backed(self):
+        self.network_marker_lookups += 1
+        if self.network_marker_lookups > 1:
+            raise AssertionError("candidate V3 append must not reacquire its network marker")
+        return True
 
     def __getattr__(self, name):
         return getattr(self.delegate, name)
 
-    def branch_head(self, branch, *, request_budget=None):
+    @property
+    def branch_head_with_budget(self):
+        self.branch_head_capability_lookups += 1
+        if self.branch_head_capability_lookups > 1:
+            raise AssertionError("candidate V3 append must not reacquire its branch-head capability")
+        return self._branch_head_with_budget
+
+    def _branch_head_with_budget(self, branch, *, request_budget=None):
         assert request_budget is not None
         self.branch_head_budgets.append(request_budget)
         if not any(request_budget is item for item in self.request_budgets):
@@ -5625,7 +5642,17 @@ class _BudgetedCandidatePort:
         self.api_get_attempts += 1
         return self.delegate.branch_head(branch)
 
-    def read_file_streaming_with_budget(
+    def branch_head(self, branch, *, request_budget=None):
+        return self._branch_head_with_budget(branch, request_budget=request_budget)
+
+    @property
+    def read_file_streaming_with_budget(self):
+        self.budgeted_reader_lookups += 1
+        if self.budgeted_reader_lookups > 1:
+            raise AssertionError("candidate V3 append must not reacquire its exact-read capability")
+        return self._read_file_streaming_with_budget
+
+    def _read_file_streaming_with_budget(
         self,
         commit_sha,
         path,
@@ -5665,6 +5692,9 @@ def test_v3_append_shares_one_real_get_budget_across_branch_schema_indexes_and_a
     assert len(port.request_budgets) == 1
     budget = port.request_budgets[0]
     assert port.branch_head_budgets == [budget]
+    assert port.network_marker_lookups == 1
+    assert port.branch_head_capability_lookups == 1
+    assert port.budgeted_reader_lookups == 1
     assert port.read_budgets
     assert all(item is budget for item in port.read_budgets)
     assert port.tree_budgets

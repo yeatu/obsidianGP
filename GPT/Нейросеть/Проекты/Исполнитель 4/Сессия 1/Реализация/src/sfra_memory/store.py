@@ -59,6 +59,7 @@ from .github_gitdata import (
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
     MAX_MEMORY_PATH_LENGTH,
+    capture_gitdata_capabilities,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -108,8 +109,11 @@ _ID_FIELDS = {
 @dataclass(slots=True)
 class _CandidateV3ReadBudgetContext:
     port: Any
-    request_budget: GitHubGetRequestBudget
-    tree_get_budget: GitTreeRequestBudget
+    network_backed: bool
+    budgeted_reader: Any | None
+    branch_head_with_budget: Any | None
+    request_budget: GitHubGetRequestBudget | None
+    tree_get_budget: GitTreeRequestBudget | None
 
 
 _CANDIDATE_V3_READ_BUDGET: ContextVar[_CandidateV3ReadBudgetContext | None] = ContextVar(
@@ -1365,15 +1369,22 @@ class MemoryStore:
     def _candidate_v3_read_budget(self) -> Iterator[_CandidateV3ReadBudgetContext | None]:
         """Install one shared GET/Tree budget for one candidate V3 append call."""
         port = self.port
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-        network_backed = getattr(port, "network_backed", False) is True
+        try:
+            network_backed, budgeted_reader, branch_head_with_budget = (
+                capture_gitdata_capabilities(port)
+            )
+        except GitDataError as exc:
+            raise MemoryStoreError(
+                f"candidate V3 GitData capabilities could not be captured: {exc}"
+            ) from None
         if network_backed and not callable(budgeted_reader):
             raise MemoryStoreError(
                 "network-backed candidate V3 appends require read_file_streaming_with_budget() "
                 "to enforce a shared GitHub GET request ceiling"
             )
 
-        context = None
+        request_budget = None
+        tree_get_budget = None
         if callable(budgeted_reader):
             request_budget = GitHubGetRequestBudget(
                 limit=_MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS,
@@ -1384,11 +1395,14 @@ class MemoryStore:
                 purpose="candidate V3 Store append Git tree reads",
                 parent=request_budget,
             )
-            context = _CandidateV3ReadBudgetContext(
-                port=port,
-                request_budget=request_budget,
-                tree_get_budget=tree_get_budget,
-            )
+        context = _CandidateV3ReadBudgetContext(
+            port=port,
+            network_backed=network_backed,
+            budgeted_reader=budgeted_reader,
+            branch_head_with_budget=branch_head_with_budget,
+            request_budget=request_budget,
+            tree_get_budget=tree_get_budget,
+        )
 
         token = _CANDIDATE_V3_READ_BUDGET.set(context)
         try:
@@ -1408,6 +1422,22 @@ class MemoryStore:
         context = _CANDIDATE_V3_READ_BUDGET.get()
         if context is None or context.port is not self.port:
             return self.port.branch_head(MEMORY_BRANCH)
+        if callable(context.branch_head_with_budget):
+            try:
+                return context.branch_head_with_budget(
+                    MEMORY_BRANCH,
+                    request_budget=context.request_budget,
+                )
+            except GitDataError as exc:
+                raise MemoryStoreError(
+                    f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
+                ) from None
+            except TypeError:
+                raise MemoryStoreError(
+                    "budgeted candidate V3 ports must accept request_budget for branch_head()"
+                ) from None
+        if context.request_budget is None:
+            return self.port.branch_head(MEMORY_BRANCH)
         try:
             return self.port.branch_head(
                 MEMORY_BRANCH,
@@ -1425,22 +1455,27 @@ class MemoryStore:
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
         context = _CANDIDATE_V3_READ_BUDGET.get()
         if context is not None and context.port is self.port:
-            budgeted_reader = getattr(self.port, "read_file_streaming_with_budget", None)
-            if not callable(budgeted_reader):
+            budgeted_reader = context.budgeted_reader
+            if callable(budgeted_reader):
+                if context.tree_get_budget is None or context.request_budget is None:
+                    raise MemoryStoreError(
+                        "candidate V3 append has an incomplete budgeted exact-commit reader context"
+                    )
+                try:
+                    return budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=context.tree_get_budget,
+                        request_budget=context.request_budget,
+                    )
+                except GitDataError as exc:
+                    raise MemoryStoreError(
+                        f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
+                    ) from None
+            if context.network_backed:
                 raise MemoryStoreError(
-                    "candidate V3 append lost its budgeted exact-commit reader"
+                    "candidate V3 append lost its captured budgeted exact-commit reader"
                 )
-            try:
-                return budgeted_reader(
-                    head,
-                    path,
-                    tree_get_budget=context.tree_get_budget,
-                    request_budget=context.request_budget,
-                )
-            except GitDataError as exc:
-                raise MemoryStoreError(
-                    f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
-                ) from None
 
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
@@ -1580,14 +1615,22 @@ class MemoryStore:
                 raise FacetAssignmentLineageError(
                     "facet-assignment lineage root is missing or corrupt"
                 )
+            context = _CANDIDATE_V3_READ_BUDGET.get()
             tree_get_budget, request_budget = self._candidate_v3_read_budgets()
+            capability_snapshot: dict[str, Any] = {}
+            if context is not None and context.port is self.port:
+                capability_snapshot = {
+                    "capabilities_captured": True,
+                    "network_backed": context.network_backed,
+                    "budgeted_reader": context.budgeted_reader,
+                }
             index = FacetAssignmentLineageIndex.from_root_descriptor(
                 self.port,
                 head,
                 root_bytes,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
-                network_backed=getattr(self.port, "network_backed", False) is True,
+                **capability_snapshot,
             )
             if index.assignment_event_count != sidecar_head["assignment_event_count"]:
                 raise FacetAssignmentLineageError(
