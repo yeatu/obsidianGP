@@ -1110,7 +1110,19 @@ class MemoryReader:
             network_backed, budgeted_reader, branch_head_with_budget = (
                 capture_gitdata_capabilities(self.port)
             )
-        except GitDataError:
+        except GitDataError as exc:
+            detail = str(exc)
+            if detail == "GitData adapter network marker is invalid":
+                raise MemoryReadError(
+                    "Catalogue page adapter network marker is invalid"
+                ) from None
+            if detail in {
+                "GitData adapter network marker lookup failed",
+                "GitData adapter budget capability lookup failed",
+            }:
+                raise MemoryReadError(
+                    "Catalogue page adapter capabilities could not be captured"
+                ) from None
             raise MemoryReadError(
                 "Catalogue page adapter network classification failed"
             ) from None
