@@ -5,6 +5,12 @@ import pytest
 
 import sfra_memory.reader as reader_module
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_index import (
+    PersistentCatalogueIndexReader,
+    build_catalogue_indexes,
+    catalogue_index_node_path,
+)
+from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestPart,
     build_payload_chunk_manifest_v2,
@@ -1115,3 +1121,389 @@ def test_reader_requires_exact_commit_interaction_item_schema():
     ):
         reader.restore_session("session-restored")
 
+@pytest.mark.parametrize("commit_sha", [None, HEAD])
+def test_catalogue_page_charges_snapshot_reads_to_shared_get_budget(
+    monkeypatch,
+    commit_sha,
+) -> None:
+    class BudgetedReaderPort(ReaderPort):
+        def __init__(self, record):
+            super().__init__(record)
+            self.branch_budget_calls = []
+            self.budgeted_reads = []
+            self.request_budget = None
+
+        def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+            self.branch_budget_calls.append(branch)
+            self.request_budget = request_budget
+            request_budget.consume()
+            return self.branch_head(branch)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.budgeted_reads.append((commit_sha, path))
+            self.request_budget = request_budget
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    monkeypatch.setattr(reader_module, "MAX_CATALOGUE_PAGE_API_GETS", 1)
+    port = BudgetedReaderPort(sample_record())
+
+    with pytest.raises(MemoryReadError, match="snapshot or bounded GET budget"):
+        MemoryReader(port).read_catalogue_page(
+            "interaction_records",
+            limit=10,
+            commit_sha=commit_sha,
+        )
+
+    assert port.branch_budget_calls == ([] if commit_sha is not None else [BRANCH])
+    assert port.budgeted_reads == [(HEAD, CATALOGUE)]
+    assert port.request_budget is not None
+    assert port.request_budget.used == 1
+
+
+def test_catalogue_page_reuses_captured_budgeted_read_capability() -> None:
+    class OneShotCapabilityPort(ReaderPort):
+        def __init__(self):
+            super().__init__(sample_record())
+            self.read_capability_lookups = 0
+            self.budgeted_reads = []
+            self.api_budget = None
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.read_capability_lookups += 1
+            if self.read_capability_lookups > 1:
+                raise AssertionError("Reader must not re-read a caller-controlled capability")
+            return self._read_with_budget
+
+        def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+            self.api_budget = request_budget
+            request_budget.consume()
+            return self.branch_head(branch)
+
+        def _read_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.budgeted_reads.append((commit_sha, path))
+            self.api_budget = request_budget
+            tree_get_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    port = OneShotCapabilityPort()
+    page = MemoryReader(port).read_catalogue_page(
+        "interaction_records",
+        limit=10,
+    )
+
+    assert page["memory_commit_sha"] == HEAD
+    assert port.read_capability_lookups == 1
+    assert port.budgeted_reads == [(HEAD, CATALOGUE)]
+    assert port.api_budget is not None
+    assert port.api_budget.used == 2
+
+
+def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() -> None:
+    digest = "sha256:" + ("a" * 64)
+    ordered, _membership, root_bytes = build_catalogue_indexes(
+        [digest],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    nodes = {
+        catalogue_index_node_path(node_digest): raw
+        for node_digest, raw in ordered.nodes.items()
+    }
+
+    class OneShotCapabilityPort:
+        def __init__(self):
+            self.capability_lookups = 0
+            self.reads = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.capability_lookups += 1
+            if self.capability_lookups > 1:
+                raise AssertionError("B+ reader must not re-read a caller-controlled capability")
+            return self._read_with_budget
+
+        def _read_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == HEAD
+            self.reads.append(path)
+            tree_get_budget.consume()
+            return nodes.get(path)
+
+        def read_file(self, commit_sha, path):
+            raise AssertionError("budgeted B+ reads must not fall back to unbudgeted reads")
+
+    port = OneShotCapabilityPort()
+    api_budget = GitHubGetRequestBudget(limit=10, purpose="test Catalogue API budget")
+    tree_budget = GitTreeRequestBudget(
+        limit=10,
+        purpose="test Catalogue Tree budget",
+        parent=api_budget,
+    )
+    reader = PersistentCatalogueIndexReader(
+        port,
+        HEAD,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert reader.page(0, 1) == [(0, digest)]
+    assert port.capability_lookups == 1
+    assert len(port.reads) == 1
+    assert api_budget.used == 1
+    assert tree_budget.used == 1
+
+
+def test_catalogue_page_normalizes_hostile_family_and_cursor_before_string_operations() -> None:
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled __bool__ must not run")
+
+    port = ReaderPort(sample_record())
+    read_calls = []
+    original_read = port.read_file
+
+    def track_read(commit_sha, path):
+        read_calls.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file = track_read
+    reader = MemoryReader(port)
+
+    page = reader.read_catalogue_page(
+        HostileText("knowledge_records"),
+        limit=10,
+        commit_sha=HEAD,
+    )
+    assert page["family"] == "knowledge_records"
+    assert page["items"] == []
+
+    with pytest.raises(MemoryReadError, match="catalogue cursor is invalid"):
+        reader.read_catalogue_page(
+            "knowledge_records",
+            limit=10,
+            cursor=HostileText("not-a-valid-cursor"),
+            commit_sha=HEAD,
+        )
+    assert read_calls
+    assert all(type(commit_sha) is str for commit_sha, _path in read_calls)
+
+
+@pytest.mark.parametrize("field", ["family", "cursor"])
+def test_catalogue_page_rejects_oversized_text_before_adapter_access(field: str) -> None:
+    class OversizedText(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled __bool__ must not run")
+
+    port = ReaderPort(sample_record())
+    branch_head_calls = []
+    read_calls = []
+
+    def forbidden_branch_head(branch=BRANCH):
+        branch_head_calls.append(branch)
+        raise AssertionError("invalid page text must be rejected before branch-head lookup")
+
+    def forbidden_read_file(commit_sha, path):
+        read_calls.append((commit_sha, path))
+        raise AssertionError("invalid page text must be rejected before adapter reads")
+
+    port.branch_head = forbidden_branch_head
+    port.read_file = forbidden_read_file
+    kwargs = {"family": "knowledge_records", "limit": 10}
+    if field == "family":
+        kwargs["family"] = OversizedText("x" * 65)
+    else:
+        kwargs["cursor"] = OversizedText("x" * 513)
+
+    with pytest.raises(MemoryReadError, match="catalogue page family or cursor is invalid"):
+        MemoryReader(port).read_catalogue_page(**kwargs)
+
+    assert branch_head_calls == []
+    assert read_calls == []
+
+
+def test_reader_rejects_hostile_non_string_class_without_adapter_access() -> None:
+    class HostileScalar:
+        def __getattribute__(self, name):
+            if name == "__class__":
+                raise AssertionError("Reader validation must not inspect caller __class__")
+            return object.__getattribute__(self, name)
+
+    port = ReaderPort(sample_record())
+    branch_head_calls = []
+    read_calls = []
+    original_read = port.read_file
+
+    def tracked_branch_head(branch=BRANCH):
+        branch_head_calls.append(branch)
+        return HEAD
+
+    def tracked_read_file(commit_sha, path):
+        read_calls.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.branch_head = tracked_branch_head
+    port.read_file = tracked_read_file
+    reader = MemoryReader(port)
+
+    with pytest.raises(MemoryReadError, match="memory commit identity is invalid"):
+        reader.list_interactions(commit_sha=HostileScalar())
+
+    with pytest.raises(MemoryReadError, match="catalogue page family or cursor is invalid"):
+        reader.read_catalogue_page(HostileScalar(), limit=5)
+
+    with pytest.raises(MemoryReadError, match="catalogue page family or cursor is invalid"):
+        reader.read_catalogue_page("knowledge_records", limit=5, cursor=HostileScalar())
+
+    assert branch_head_calls == []
+    assert read_calls == []
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "alternate_marker"),
+    [
+        (1, None),
+        ("true", False),
+        (False, 1),
+    ],
+)
+def test_catalogue_page_rejects_malformed_network_markers_before_io(
+    network_marker,
+    alternate_marker,
+) -> None:
+    class InvalidMarkerPort(ReaderPort):
+        network_backed = network_marker
+        is_network_backed = alternate_marker
+
+        def __init__(self, record):
+            super().__init__(record)
+            self.branch_head_calls = 0
+            self.read_calls = 0
+
+        def branch_head(self, branch=BRANCH):
+            self.branch_head_calls += 1
+            return super().branch_head(branch)
+
+        def read_file(self, commit_sha, path):
+            self.read_calls += 1
+            return super().read_file(commit_sha, path)
+
+    port = InvalidMarkerPort(sample_record())
+    with pytest.raises(
+        MemoryReadError,
+        match="Catalogue page adapter network marker is invalid",
+    ):
+        MemoryReader(port).read_catalogue_page("knowledge_records", limit=10)
+
+    assert port.branch_head_calls == 0
+    assert port.read_calls == 0
+
+
+def test_catalogue_page_normalizes_network_marker_descriptor_failure_before_io() -> None:
+    class HostileMarkerPort(ReaderPort):
+        @property
+        def network_backed(self):
+            raise RuntimeError("CALLER_CONTROLLED_MARKER_DETAIL")
+
+        def __init__(self, record):
+            super().__init__(record)
+            self.branch_head_calls = 0
+            self.read_calls = 0
+
+        def branch_head(self, branch=BRANCH):
+            self.branch_head_calls += 1
+            return super().branch_head(branch)
+
+        def read_file(self, commit_sha, path):
+            self.read_calls += 1
+            return super().read_file(commit_sha, path)
+
+    port = HostileMarkerPort(sample_record())
+    with pytest.raises(
+        MemoryReadError,
+        match="Catalogue page adapter capabilities could not be captured",
+    ) as caught:
+        MemoryReader(port).read_catalogue_page("knowledge_records", limit=10)
+
+    assert "CALLER_CONTROLLED_MARKER_DETAIL" not in str(caught.value)
+    assert port.branch_head_calls == 0
+    assert port.read_calls == 0
+
+
+def test_network_backed_catalogue_page_reader_rejects_missing_budget_capability_before_reads() -> None:
+    class NetworkReaderPort(ReaderPort):
+        network_backed = True
+
+        def __init__(self, record):
+            super().__init__(record)
+            self.branch_head_calls = []
+            self.read_calls = []
+
+        def branch_head(self, branch=BRANCH):
+            self.branch_head_calls.append(branch)
+            return super().branch_head(branch)
+
+        def read_file(self, commit_sha, path):
+            self.read_calls.append((commit_sha, path))
+            return super().read_file(commit_sha, path)
+
+    port = NetworkReaderPort(sample_record())
+
+    with pytest.raises(
+        MemoryReadError,
+        match="network-backed Catalogue pages require read_file_streaming_with_budget",
+    ):
+        MemoryReader(port).read_catalogue_page(
+            "interaction_records",
+            limit=10,
+        )
+
+    assert port.branch_head_calls == []
+    assert port.read_calls == []
