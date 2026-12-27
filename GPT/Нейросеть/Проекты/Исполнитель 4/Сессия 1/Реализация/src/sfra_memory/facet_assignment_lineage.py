@@ -419,31 +419,23 @@ class FacetAssignmentLineageIndex:
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
         from .github_gitdata import (
+            GitDataError,
             GitHubGetRequestBudget,
-            GitHubGitDataPort,
             GitTreeRequestBudget,
+            capture_gitdata_capabilities,
         )
 
+        if type(network_backed) is not bool:
+            raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
         try:
-            network_marker = getattr(port, "network_backed", False)
-            alternate_network_marker = getattr(port, "is_network_backed", False)
-            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-        except Exception:
+            inferred_network_backed, budgeted_reader, _budgeted_branch_head = (
+                capture_gitdata_capabilities(port)
+            )
+        except GitDataError:
             raise FacetAssignmentLineageError(
                 "lineage reader capability markers could not be inspected safely"
             ) from None
-        if (
-            type(network_backed) is not bool
-            or type(network_marker) is not bool
-            or type(alternate_network_marker) is not bool
-        ):
-            raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
-        network_backed = (
-            network_backed
-            or issubclass(type(port), GitHubGitDataPort)
-            or network_marker
-            or alternate_network_marker
-        )
+        network_backed = network_backed or inferred_network_backed
         if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise FacetAssignmentLineageError("lineage reader Tree GET budget is invalid")
         if request_budget is not None:
