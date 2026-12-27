@@ -115,8 +115,79 @@ class FakeGitDataPort:
                         "producer": {
                             "type": "object",
                             "required": ["component", "version"],
-                            "properties": {"component": {"type": "string"}, "version": {"type": "string"}}
-                        },
+                            "properties": {"component": {"type": "string"}, "vedef test_v3_store_rejects_sidecar_mutation_after_exact_root_attestation_before_lazy_readdef test_v3_store_rejects_attestation_with_incorrect_event_ledger_bindings(
+    attestation_mode: str,
+) -> None:
+    port = make_v2_fake_port()
+    port.catalogue_root_attestation_mode = attestation_mode
+    before_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="sidecar bytes do not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v3-sidecar-digest-" + attestation_mode,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:02:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert port.commits == 0
+    assert port.index_node_reads == []
+    assert port.trusted_commit_publications == 0
+
+
+tr,
+) -> None:
+    port = make_v2_fake_port()
+    before_head = port.head
+    snapshot = port.snapshots[before_head]
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    path_to_corrupt = (
+        EVENT_LEDGER_HEAD_PATH
+        if corrupt_path_kind == "event_head"
+        else event_head["root_path"]
+    )
+
+    def corrupt_after_attestation(files):
+        if corrupt_path_kind == "event_head":
+            files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+                **event_head,
+                "event_count": 1,
+                "sequence": 1,
+            })
+        else:
+            files[path_to_corrupt] = b"corrupt-after-attestation"
+
+    port.after_catalogue_attestation = corrupt_after_attestation
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="sidecar bytes do not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v3-sidecar-race-" + corrupt_path_kind,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:01:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert port.commits == 0
+    assert len(port.catalogue_root_attestation_reads) == 1
+    assert port.index_node_reads_before_attestation == [0]
+    assert port.index_node_reads == []
+    assert port.trusted_commit_publications == 0
+
+             },
                         "payload": {
                             "type": "object",
                             "required": ["media_type", "sha256", "byte_size", "parts"],
@@ -5166,3 +5237,52 @@ def test_store_v2_rejects_branch_budget_only_adapter_before_any_reads() -> None:
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+
+def test_v3_store_rejects_mixed_family_root_formats_before_any_index_node_reads() -> None:
+    port = make_v2_fake_port(height_metadata_enabled=False)
+    snapshot = port.snapshots[port.head]
+    family = "knowledge_records"
+    ordered, membership, v3_root_bytes = build_catalogue_indexes([])
+    for tree in (ordered, membership):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[catalogue_index_node_path(node_digest)] = node_bytes
+    v3_root_digest = content_digest(v3_root_bytes)
+    v3_root_path = (
+        f"memory/v1/catalogue/index-roots/{family}/sha256/"
+        f"{v3_root_digest.split(':', 1)[1]}.json"
+    )
+    snapshot[v3_root_path] = v3_root_bytes
+    catalogue = json.loads(snapshot[CATALOGUE].decode("utf-8"))
+    catalogue["catalogue_indexes"][family] = {
+        "path": v3_root_path,
+        "sha256": v3_root_digest,
+        "count": 0,
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+    original_head = port.head
+
+    # The incoming interaction selects the still-legacy V2 family. A gate
+    # based only on the selected family would skip trust and continue.
+    with pytest.raises(
+        MemoryStoreError,
+        match="cannot mix legacy and V3 family root formats",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-mixed-family-root-formats",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.catalogue_root_attestation_reads == []
+    assert port.index_node_reads == []
+    assert port.catalogue_root_descriptor_reads
+    assert len(port.catalogue_root_descriptor_reads) == 4
+
+
