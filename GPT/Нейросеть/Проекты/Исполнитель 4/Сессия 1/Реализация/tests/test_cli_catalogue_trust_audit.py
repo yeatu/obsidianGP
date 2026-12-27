@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from sfra_memory import cli
 
 
@@ -440,3 +442,46 @@ def test_audit_catalogue_successor_cli_requires_pinned_policy_before_github_read
     assert capsys.readouterr().err.strip() == "SFRA_MEMORY_CATALOGUE_SUCCESSOR_AUDIT_FAILED"
     assert calls == []
     assert not output_dir.exists()
+
+
+def test_catalogue_trust_policy_from_environment_is_fail_closed_when_unconfigured(
+    monkeypatch,
+):
+    for variable in cli._CATALOGUE_TRUST_ENV_FIELDS.values():
+        monkeypatch.delenv(variable, raising=False)
+
+    assert cli._catalogue_trust_policy_from_environment("yeatu/obsidianGP") is None
+
+
+def test_catalogue_trust_policy_from_environment_requires_every_pinned_field(
+    monkeypatch,
+):
+    variables = cli._CATALOGUE_TRUST_ENV_FIELDS
+    monkeypatch.setenv(variables["repository_id"], "1366399016")
+
+    with pytest.raises(ValueError, match="every pinned signer field"):
+        cli._catalogue_trust_policy_from_environment("yeatu/obsidianGP")
+
+
+def test_catalogue_trust_policy_from_environment_builds_exact_repository_policy(
+    monkeypatch,
+):
+    variables = cli._CATALOGUE_TRUST_ENV_FIELDS
+    values = {
+        "repository_id": "1366399016",
+        "repository_owner_id": "80479754",
+        "signer_workflow": "yeatu/obsidianGP/.github/workflows/catalogue-trust.yml",
+        "signer_digest": "a" * 40,
+        "audit_profile_sha256": "sha256:" + "b" * 64,
+    }
+    for field, value in values.items():
+        monkeypatch.setenv(variables[field], value)
+
+    policy = cli._catalogue_trust_policy_from_environment("yeatu/obsidianGP")
+
+    assert policy.repository == "yeatu/obsidianGP"
+    assert policy.repository_id == values["repository_id"]
+    assert policy.repository_owner_id == values["repository_owner_id"]
+    assert policy.signer_workflow == values["signer_workflow"]
+    assert policy.signer_digest == values["signer_digest"]
+    assert policy.audit_profile_sha256 == values["audit_profile_sha256"]
