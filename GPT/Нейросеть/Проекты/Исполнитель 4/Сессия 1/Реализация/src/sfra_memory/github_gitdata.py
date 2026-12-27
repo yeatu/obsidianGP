@@ -263,6 +263,8 @@ class GitHubGitDataPort:
         *,
         api_url: str = "https://api.github.com",
         timeout: float = 20.0,
+        catalogue_trust_policy: Any | None = None,
+        catalogue_attestation_verifier: Any | None = None,
     ) -> None:
         if not isinstance(repository, str) or not _REPO_RE.fullmatch(repository):
             raise ValueError("repository must use owner/name syntax")
