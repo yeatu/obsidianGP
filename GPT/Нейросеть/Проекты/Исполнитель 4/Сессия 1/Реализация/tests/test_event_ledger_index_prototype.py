@@ -6684,10 +6684,31 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
     port.network_backed = True
     port.read_file = unbudgeted_read
     port.read_file_streaming = unbudgeted_read
-    port.read_file_streaming_with_budget = budgeted_read
     port.iter_file_entries = iter_file_entries
     port.read_blob_entry = read_blob_entry
 
+    class OneShotNetworkPort:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+            self.budgeted_reader_lookups = 0
+
+        @property
+        def network_backed(self):
+            return True
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            if self.budgeted_reader_lookups > 1:
+                raise AssertionError(
+                    "network-backed exact-read capability must be captured once per audit"
+                )
+            return budgeted_read
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+    port = OneShotNetworkPort(port)
     result = audit_event_ledger_stream(
         port,
         exact_commit,
@@ -6703,6 +6724,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
     assert result.orphan_taxonomy_snapshot_count == 0
     assert result.orphan_facet_assignment_reference_count == 0
     assert unbudgeted_reads == []
+    assert port.budgeted_reader_lookups == 1
     assert read_budgets
     assert walk_budgets
     shared_budget = read_budgets[0]

@@ -543,8 +543,9 @@ def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets(
             self.budgeted_reads: list[
                 tuple[str, GitTreeRequestBudget, GitHubGetRequestBudget]
             ] = []
+            self.budgeted_reader_lookups = 0
 
-        def read_file_streaming_with_budget(
+        def _read_file_streaming_with_budget(
             self,
             commit_sha: str,
             path: str,
@@ -556,6 +557,15 @@ def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets(
             tree_get_budget.consume()
             request_budget.consume()
             return self.read_file(commit_sha, path)
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            if self.budgeted_reader_lookups > 1:
+                raise AssertionError(
+                    "lineage must reuse its captured exact reader for roots and references"
+                )
+            return self._read_file_streaming_with_budget
 
     port = BudgetedMemoryPort()
     index = make_index()
@@ -590,6 +600,7 @@ def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets(
 
     assert reference is not None
     assert reference.assignment_sha256 == assignment_sha
+    assert port.budgeted_reader_lookups == 1
     reference_path = facet_assignment_lineage_reference_path(
         content_digest(reference.to_bytes())
     )

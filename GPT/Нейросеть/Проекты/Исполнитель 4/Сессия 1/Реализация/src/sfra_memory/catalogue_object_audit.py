@@ -27,7 +27,6 @@ from .catalogue_index import (
 from .github_gitdata import (
     GitDataError,
     GitHubGetRequestBudget,
-    GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MEMORY_BRANCH,
@@ -468,6 +467,7 @@ def audit_catalogue_object_files(
                 tree_get_budget=(tree_get_budget if network_backed else None),
                 request_budget=(request_budget if network_backed else None),
                 budgeted_reader=(budgeted_reader if network_backed else None),
+                network_backed=network_backed,
             )
         except CatalogueIndexError as exc:
             raise CatalogueObjectAuditError(

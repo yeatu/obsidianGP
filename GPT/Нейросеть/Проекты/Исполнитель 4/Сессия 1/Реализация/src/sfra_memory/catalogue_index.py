@@ -1424,26 +1424,65 @@ class CatalogueIndexPair:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
         budgeted_reader: Any | None = None,
+        network_backed: Any = _NETWORK_CLASSIFICATION_UNSET,
     ) -> "CatalogueIndexPair":
         """Open a lazy append view over a persisted immutable pair of roots."""
         if type(read_path_streaming) is not bool:
             raise CatalogueIndexError("streaming-read flag must be boolean")
-        if tree_get_budget is not None and budgeted_reader is None:
+        captured_reader = budgeted_reader
+        if network_backed is _NETWORK_CLASSIFICATION_UNSET:
             try:
-                budgeted_reader = getattr(
-                    port,
-                    "read_file_streaming_with_budget",
-                    None,
-                )
-            except Exception:
+                if captured_reader is None:
+                    network_backed, captured_reader, _branch_head_reader = (
+                        capture_gitdata_capabilities(port)
+                    )
+                else:
+                    network_backed, _captured_reader, _branch_head_reader = (
+                        capture_gitdata_capabilities(
+                            port,
+                            read_file_streaming_with_budget=captured_reader,
+                        )
+                    )
+            except GitDataError:
                 raise CatalogueIndexError(
-                    "bounded Catalogue page read capability could not be captured"
+                    "catalogue pair adapter capabilities could not be captured"
                 ) from None
-            if not callable(budgeted_reader):
+        elif type(network_backed) is not bool:
+            raise CatalogueIndexError(
+                "catalogue pair network-backed classification is invalid"
+            )
+        if issubclass(type(port), GitHubGitDataPort):
+            network_backed = True
+        if network_backed and tree_get_budget is None:
+            raise CatalogueIndexError(
+                "network-backed Catalogue pairs require linked API/Tree GET budgets"
+            )
+        if tree_get_budget is not None:
+            if captured_reader is None:
+                try:
+                    captured_reader = getattr(
+                        port,
+                        "read_file_streaming_with_budget",
+                        None,
+                    )
+                except Exception:
+                    raise CatalogueIndexError(
+                        "bounded Catalogue page read capability could not be captured"
+                    ) from None
+            if not callable(captured_reader):
                 raise CatalogueIndexError(
                     "bounded Catalogue page reads require read_file_streaming_with_budget()"
                 )
-        reader = PersistentCatalogueIndexReader(port, commit_sha, root_bytes)
+        # This reader validates only the supplied immutable root descriptor.
+        # All actual node reads happen through the two trees below, which reuse
+        # the same captured network snapshot, budget pair and exact-read callable.
+        reader = PersistentCatalogueIndexReader(
+            port,
+            commit_sha,
+            root_bytes,
+            budgeted_reader=None,
+            network_backed=network_backed,
+        )
         ordered = PersistentBPlusTree.from_persisted_root(
             "ordered",
             reader.ordered_root,
@@ -1456,7 +1495,7 @@ class CatalogueIndexPair:
             read_path_streaming=read_path_streaming,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
-            budgeted_reader=budgeted_reader,
+            budgeted_reader=captured_reader,
         )
         membership = PersistentBPlusTree.from_persisted_root(
             "membership",
@@ -1470,7 +1509,7 @@ class CatalogueIndexPair:
             read_path_streaming=read_path_streaming,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
-            budgeted_reader=budgeted_reader,
+            budgeted_reader=captured_reader,
         )
         return cls(ordered, membership)
 

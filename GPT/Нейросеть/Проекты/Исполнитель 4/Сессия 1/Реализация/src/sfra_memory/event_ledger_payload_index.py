@@ -129,6 +129,7 @@ class EventLedgerPayloadChunkIndex:
         *,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
+        budgeted_reader: Any | None = None,
     ) -> None:
         self._port = port
         self.commit_sha = commit_sha
@@ -136,8 +137,13 @@ class EventLedgerPayloadChunkIndex:
         self._payload_chunks = payload_chunks
         self._tree_get_budget = None
         self._request_budget = None
+        self._budgeted_reader = budgeted_reader
         if tree_get_budget is not None:
-            self.bind_tree_get_budget(tree_get_budget, request_budget=request_budget)
+            self.bind_tree_get_budget(
+                tree_get_budget,
+                request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
+            )
         elif request_budget is not None:
             raise EventLedgerPayloadIndexError(
                 "GitHub GET request budget requires a Tree GET budget"
@@ -152,6 +158,7 @@ class EventLedgerPayloadChunkIndex:
         *,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
+        budgeted_reader: Any | None = None,
     ) -> "EventLedgerPayloadChunkIndex":
         """Open only the payload-chunk root at one exact commit.
 
@@ -162,6 +169,26 @@ class EventLedgerPayloadChunkIndex:
         """
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise EventLedgerPayloadIndexError("payload index commit SHA is invalid")
+        if tree_get_budget is not None:
+            if budgeted_reader is None:
+                try:
+                    budgeted_reader = getattr(
+                        port,
+                        "read_file_streaming_with_budget",
+                        None,
+                    )
+                except Exception:
+                    raise EventLedgerPayloadIndexError(
+                        "bounded payload-index read capability could not be captured"
+                    ) from None
+            if not callable(budgeted_reader):
+                raise EventLedgerPayloadIndexError(
+                    "bounded payload-index reads require read_file_streaming_with_budget()"
+                )
+        elif budgeted_reader is not None:
+            raise EventLedgerPayloadIndexError(
+                "budgeted payload-index reader requires an invocation Tree GET budget"
+            )
         try:
             value_contract = parse_payload_chunk_root_value_contract(root_bytes)
             if value_contract.schema_version == 2:
@@ -171,6 +198,7 @@ class EventLedgerPayloadChunkIndex:
                     root_bytes,
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
                 )
                 return cls(
                     port,
@@ -179,6 +207,7 @@ class EventLedgerPayloadChunkIndex:
                     pair.payload_chunks,
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
                 )
 
             root = json.loads(root_bytes.decode("utf-8", errors="strict"))
@@ -203,6 +232,7 @@ class EventLedgerPayloadChunkIndex:
                 read_path_streaming=True,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
             )
             return cls(
                 port,
@@ -211,6 +241,7 @@ class EventLedgerPayloadChunkIndex:
                 tree,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
             )
         except (
             CatalogueIndexError,
@@ -232,17 +263,33 @@ class EventLedgerPayloadChunkIndex:
         tree_get_budget: Any,
         *,
         request_budget: Any | None = None,
+        budgeted_reader: Any | None = None,
     ) -> None:
-        """Bind the shared Tree/API budgets to B+ node and descriptor reads."""
-        if not callable(getattr(self._port, "read_file_streaming_with_budget", None)):
+        """Bind shared budgets and one captured exact-read capability."""
+        if budgeted_reader is None:
+            budgeted_reader = self._budgeted_reader
+        if budgeted_reader is None:
+            try:
+                budgeted_reader = getattr(
+                    self._port,
+                    "read_file_streaming_with_budget",
+                    None,
+                )
+            except Exception:
+                raise EventLedgerPayloadIndexError(
+                    "bounded v3 payload read capability could not be captured"
+                ) from None
+        if not callable(budgeted_reader):
             raise EventLedgerPayloadIndexError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
             )
+        self._budgeted_reader = budgeted_reader
         self._tree_get_budget = tree_get_budget
         if request_budget is not None:
             self._request_budget = request_budget
         self._payload_chunks._read_tree_get_budget = tree_get_budget
         self._payload_chunks._read_api_request_budget = self._request_budget
+        self._payload_chunks._read_budgeted_reader = budgeted_reader
 
     def clear_cache(self) -> None:
         """Drop lazy B+ node/reference caches after one bounded audit page."""
@@ -326,11 +373,7 @@ class EventLedgerPayloadChunkIndex:
         descriptor_path = payload_chunk_location_object_path(value)
         active_budget = tree_get_budget if tree_get_budget is not None else self._tree_get_budget
         if active_budget is not None:
-            bounded_read = getattr(
-                self._port,
-                "read_file_streaming_with_budget",
-                None,
-            )
+            bounded_read = self._budgeted_reader
             if not callable(bounded_read):
                 raise EventLedgerPayloadIndexError(
                     "bounded v3 descriptor reads require read_file_streaming_with_budget()"
