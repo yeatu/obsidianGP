@@ -4838,3 +4838,42 @@ def test_catalogue_trust_malformed_network_markers_require_budgets_before_local_
 
     assert port.streaming_reads == []
     assert port.exact_reads == []
+
+@pytest.mark.parametrize("chain_kind", ["cycle", "over_depth"])
+def test_gitdata_tree_delta_rejects_invalid_budget_ancestry_before_network_io(
+    chain_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-test-token")
+    requests: list[tuple[str, str]] = []
+
+    def reject_request(method: str, route: str, *args: Any, **kwargs: Any):
+        requests.append((method, route))
+        raise AssertionError("invalid budget ancestry must fail before GitHub I/O")
+
+    monkeypatch.setattr(port, "_request", reject_request)
+    budget = GitTreeRequestBudget(limit=128, purpose="tree-diff ancestry regression")
+    tail = budget
+    if chain_kind == "cycle":
+        budget.parent = budget
+    else:
+        for _ in range(64):
+            parent = GitTreeRequestBudget(
+                limit=128,
+                purpose="tree-diff ancestry regression",
+            )
+            tail.parent = parent
+            tail = parent
+
+    with pytest.raises(
+        ValueError,
+        match="bounded acyclic parent chain",
+    ):
+        port.compare_commit_tree_paths(
+            "1" * 40,
+            "2" * 40,
+            "memory/v1/",
+            tree_get_budget=budget,
+        )
+
+    assert requests == []
