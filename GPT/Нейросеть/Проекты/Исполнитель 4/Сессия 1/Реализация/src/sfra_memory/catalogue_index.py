@@ -26,6 +26,7 @@ from .canonical import canonical_json_bytes, content_digest
 from .github_gitdata import (
     GitDataError,
     GitHubGetRequestBudget,
+    GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     is_network_backed_gitdata_port,
@@ -69,6 +70,9 @@ _MAX_CURSOR_SEQUENCE_VALUE = 10 ** _MAX_CURSOR_SEQUENCE_DIGITS - 1
 
 class CatalogueIndexError(ValueError):
     """An index identity, ordering, size, or cursor invariant failed."""
+
+
+_NETWORK_CLASSIFICATION_UNSET = object()
 
 
 def _safe_isinstance(value: Any, expected_type: type) -> bool:
@@ -1844,6 +1848,7 @@ class PersistentCatalogueIndexReader:
         tree_get_budget: GitTreeRequestBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
         budgeted_reader: Any | None = None,
+        network_backed: Any = _NETWORK_CLASSIFICATION_UNSET,
     ) -> None:
         commit_sha = _normalize_commit_sha(commit_sha)
         if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
@@ -1854,12 +1859,21 @@ class PersistentCatalogueIndexReader:
             raise CatalogueIndexError("catalogue page requires a linked API/Tree GET budget pair")
         if tree_get_budget is not None and tree_get_budget.parent is not request_budget:
             raise CatalogueIndexError("catalogue page Tree GET budget is not linked to its API budget")
-        try:
-            network_backed = is_network_backed_gitdata_port(port)
-        except GitDataError:
+        if network_backed is _NETWORK_CLASSIFICATION_UNSET:
+            try:
+                network_backed = is_network_backed_gitdata_port(port)
+            except GitDataError:
+                raise CatalogueIndexError(
+                    "catalogue page adapter network classification failed"
+                ) from None
+        elif type(network_backed) is not bool:
             raise CatalogueIndexError(
-                "catalogue page adapter network classification failed"
-            ) from None
+                "catalogue page adapter network classification is invalid"
+            )
+        elif issubclass(type(port), GitHubGitDataPort):
+            # Never allow a caller-supplied snapshot to downgrade the concrete
+            # GitHub adapter's known network-backed classification.
+            network_backed = True
         if tree_get_budget is not None:
             if budgeted_reader is None:
                 try:
