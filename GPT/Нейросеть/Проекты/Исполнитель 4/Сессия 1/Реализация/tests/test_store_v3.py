@@ -1068,6 +1068,31 @@ def test_v3_store_rejects_unmarked_real_github_port_before_any_branch_read(monke
     assert reads == []
 
 
+def test_v3_store_does_not_dispatch_spoofable_port_class_attribute() -> None:
+    candidate = _candidate_port()
+
+    class HostileClassProxy:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled port __class__ must not be inspected")
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+    port = HostileClassProxy(candidate)
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-hostile-class-proxy", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert result.commit_sha == candidate.head
+    assert len(candidate.snapshots) == 2
+
+
 def test_v3_store_rejects_new_flat_chunk_paths():
     port = _candidate_port()
     record, chunks = _chunked_interaction(path_scheme=FLAT_SHA256_V1)
