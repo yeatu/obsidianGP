@@ -16,7 +16,8 @@ Read-only invariants passed: zero network requests, zero Issue comments, source 
 
 **Latest merge verification:** PR #2191 exact-head checks (W1 synthetic Issue, fixture, pilot harness and E2/E3/B1 benchmark) passed. Post-merge W1 fixture [#52049947922](https://github.com/yeatu/obsidianGP/actions/runs/52049947922) passed. Pilot harness [#52049947926](https://github.com/yeatu/obsidianGP/actions/runs/52049947926) passed, but its actual real-materials job was correctly SKIPPED on push.
 
-**Canary not yet started.** The next P0 operation is a bounded, actively AI-monitored sequence: meaningful result for the pilot-verified open-work register at `Хоггвартс/Устройство Хогвартса.md`, heading `7. Открытые вопросы и направления дальнейшей работы` (21 expected bullets); safe no-result; unsupported-operation rejection; and same-Issue duplicate/retry recovery. Enable the single gate variable only for that window, verify provenance/hash/UTF-8 bounds, latency and cleanup, and restore `0` immediately on any stop condition. The first release marker remains pending.---
+**Canary not yet started.** The next P0 operation is a bounded, actively AI-monitored sequence: meaningful result for the pilot-verified open-work register at `Хоггвартс/Устройство Хогвартса.md`, heading `7. Открытые вопросы и направления дальнейшей работы` (21 expected bullets); safe no-result; unsupported-operation rejection; and same-Issue duplicate/retry recovery. Enable the single gate variable only for that window, verify provenance/hash/UTF-8 bounds, latency and cleanup, and restore `0` immediately on any stop condition. The first release marker remains pending.
+---
 
 ## Owner-approved operating envelope — 2026-12-09
 
