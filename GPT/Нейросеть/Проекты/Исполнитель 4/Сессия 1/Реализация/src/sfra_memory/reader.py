@@ -340,7 +340,7 @@ class _JsonArrayObjectProjector:
                     index += 1
                     if (
                         self._object_depth == 0
-                        and self._array_depth == 0
+                        and self._array_depth == 1
                         and not self._in_string
                     ):
                         break
@@ -348,7 +348,7 @@ class _JsonArrayObjectProjector:
                 self._entry_parts.append(text[segment_start:index])
                 if (
                     self._object_depth == 0
-                    and self._array_depth == 0
+                    and self._array_depth == 1
                     and not self._in_string
                 ):
                     raw_entry = "".join(self._entry_parts)
@@ -417,7 +417,9 @@ class _JsonArrayObjectProjector:
                 )
             self._entry_parts.append("{")
             self._object_depth = 1
-            self._array_depth = 0
+            # Count the outer transcript array while enforcing the same
+            # whole-document depth limit as the non-streaming JSON parser.
+            self._array_depth = 1
             self._in_string = False
             self._escaped = False
             index += 1
