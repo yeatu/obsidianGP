@@ -2712,3 +2712,112 @@ def test_mapping_replace_is_not_available_for_non_mapping_indexes() -> None:
     tree = PersistentBPlusTree("ordered")
     with pytest.raises(CatalogueIndexError, match="only by mapping indexes"):
         tree.replace(digest_for(1), digest_for(2))
+
+def test_persistent_catalogue_reader_forwards_one_shared_page_budget_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(513)
+    commit_sha = "a" * 40
+    api_budget = GitHubGetRequestBudget(limit=256)
+    tree_budget = GitTreeRequestBudget(limit=256, parent=api_budget)
+    observed: list[tuple[object, object | None, str]] = []
+
+    def read_budgeted(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        observed.append((tree_get_budget, request_budget, exact_path))
+        tree_get_budget.consume()
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+    reader = PersistentCatalogueIndexReader(
+        port,
+        commit_sha,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert reader.page(37, 7) == [(sequence, values[sequence]) for sequence in range(37, 44)]
+    assert len(observed) > 1
+    assert all(tree is tree_budget and api is api_budget for tree, api, _ in observed)
+    assert tree_budget.used == len(observed)
+    assert api_budget.used == len(observed)
+
+
+def test_persistent_catalogue_reader_stops_on_shared_page_budget_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        GitDataError,
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(513)
+    api_budget = GitHubGetRequestBudget(limit=1)
+    tree_budget = GitTreeRequestBudget(limit=1, parent=api_budget)
+    observed_paths: list[str] = []
+
+    def read_budgeted(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        observed_paths.append(exact_path)
+        tree_get_budget.consume()
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+    reader = PersistentCatalogueIndexReader(
+        port,
+        "a" * 40,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    with pytest.raises(GitDataError, match="non-recursive Git tree GET budget"):
+        reader.page(37, 7)
+
+    assert len(observed_paths) == 1
+    assert tree_budget.used == 1
+    assert api_budget.used == 1
+
+
+def test_persistent_catalogue_reader_rejects_unbudgeted_network_port_before_node_reads() -> None:
+    _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(20)
+    port.network_backed = True
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed Catalogue pages require linked API/Tree GET budgets",
+    ):
+        PersistentCatalogueIndexReader(
+            port,
+            "a" * 40,
+            root_bytes,
+        )
+
+    assert port.calls == []
