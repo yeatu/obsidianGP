@@ -1350,7 +1350,6 @@ class MemoryStore:
         try:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
-                object_pairs_hook=reject_duplicate_keys,
                 parse_constant=reject_non_finite_constant,
                 parse_float=parse_finite_float,
             )
