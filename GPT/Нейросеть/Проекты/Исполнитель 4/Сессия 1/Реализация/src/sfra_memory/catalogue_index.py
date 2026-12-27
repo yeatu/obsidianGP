@@ -1847,7 +1847,7 @@ class PersistentCatalogueIndexReader:
         *,
         tree_get_budget: GitTreeRequestBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
-        budgeted_reader: Any | None = None,
+        budgeted_reader: Any = _NETWORK_CLASSIFICATION_UNSET,
         network_backed: Any = _NETWORK_CLASSIFICATION_UNSET,
     ) -> None:
         commit_sha = _normalize_commit_sha(commit_sha)
@@ -1859,11 +1859,20 @@ class PersistentCatalogueIndexReader:
             raise CatalogueIndexError("catalogue page requires a linked API/Tree GET budget pair")
         if tree_get_budget is not None and tree_get_budget.parent is not request_budget:
             raise CatalogueIndexError("catalogue page Tree GET budget is not linked to its API budget")
-        if network_backed is _NETWORK_CLASSIFICATION_UNSET or budgeted_reader is None:
+        if network_backed is _NETWORK_CLASSIFICATION_UNSET or budgeted_reader is _NETWORK_CLASSIFICATION_UNSET:
             try:
-                captured_network_backed, captured_budgeted_reader, _branch_head_reader = (
-                    capture_gitdata_capabilities(port)
-                )
+                if budgeted_reader is _NETWORK_CLASSIFICATION_UNSET:
+                    captured_network_backed, captured_budgeted_reader, _branch_head_reader = (
+                        capture_gitdata_capabilities(port)
+                    )
+                    budgeted_reader = captured_budgeted_reader
+                else:
+                    captured_network_backed, _captured_reader, _branch_head_reader = (
+                        capture_gitdata_capabilities(
+                            port,
+                            read_file_streaming_with_budget=budgeted_reader,
+                        )
+                    )
             except GitDataError:
                 raise CatalogueIndexError(
                     "catalogue page adapter capabilities could not be captured"
@@ -1874,8 +1883,8 @@ class PersistentCatalogueIndexReader:
                 raise CatalogueIndexError(
                     "catalogue page adapter network classification is invalid"
                 )
-            if budgeted_reader is None:
-                budgeted_reader = captured_budgeted_reader
+            else:
+                network_backed = network_backed or captured_network_backed
         elif type(network_backed) is not bool:
             raise CatalogueIndexError(
                 "catalogue page adapter network classification is invalid"
