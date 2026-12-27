@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import hmac
 import json
@@ -1608,6 +1610,9 @@ class GitHubGitDataPort:
 
 
 _GITDATA_CAPABILITY_UNSET = object()
+_GITDATA_CAPABILITY_CONTEXT: ContextVar[
+    tuple[Any, tuple[bool, Any | None, Any | None]] | None
+] = ContextVar("sfra_gitdata_capability_context", default=None)
 
 
 def capture_gitdata_capabilities(
@@ -1625,8 +1630,31 @@ def capture_gitdata_capabilities(
     are reserved for trusted local adapters and skip optional network-only
     capability getters.
     """
+    active = _GITDATA_CAPABILITY_CONTEXT.get()
+    if active is not None and active[0] is port:
+        captured_network, captured_reader, captured_branch_head = active[1]
+        budgeted_reader = (
+            captured_reader
+            if read_file_streaming_with_budget is _GITDATA_CAPABILITY_UNSET
+            else read_file_streaming_with_budget
+        )
+        budgeted_branch_head = (
+            captured_branch_head
+            if branch_head_with_budget is _GITDATA_CAPABILITY_UNSET
+            else branch_head_with_budget
+        )
+        if budgeted_reader is not None and not callable(budgeted_reader):
+            raise GitDataError(
+                "GitData adapter budgeted exact-read capability is invalid"
+            )
+        if budgeted_branch_head is not None and not callable(budgeted_branch_head):
+            raise GitDataError(
+                "GitData adapter budgeted branch-head capability is invalid"
+            )
+        return captured_network, budgeted_reader, budgeted_branch_head
+
     concrete_github_adapter = issubclass(type(port), GitHubGitDataPort)
-    marker_values: list[object] = []
+    marker_values: list[object]
     if not concrete_github_adapter:
         for name in ("network_backed", "is_network_backed"):
             try:
@@ -1682,6 +1710,26 @@ def capture_gitdata_capabilities(
         or callable(budgeted_branch_head)
     )
     return network_backed, budgeted_reader, budgeted_branch_head
+
+
+
+
+@contextmanager
+def gitdata_capability_context(
+    port: Any,
+) -> Iterator[tuple[bool, Any | None, Any | None]]:
+    """Reuse one captured adapter capability set across nested audit components."""
+    active = _GITDATA_CAPABILITY_CONTEXT.get()
+    if active is not None and active[0] is port:
+        yield active[1]
+        return
+
+    snapshot = capture_gitdata_capabilities(port)
+    token = _GITDATA_CAPABILITY_CONTEXT.set((port, snapshot))
+    try:
+        yield snapshot
+    finally:
+        _GITDATA_CAPABILITY_CONTEXT.reset(token)
 
 
 def is_network_backed_gitdata_port(
