@@ -7778,3 +7778,52 @@ def test_event_ledger_empty_local_bootstrap_skips_optional_budget_getter() -> No
         pair.event_digests,
         pair.payload_chunks,
     ))
+
+def test_event_ledger_root_factory_preserves_explicit_network_reader_snapshot() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    pair, descriptor = build_event_ledger_indexes(rows)
+    source_port = LedgerPort(persist_all_nodes(pair))
+
+    class ExplicitReaderNetworkPort(LedgerPort):
+        network_backed = True
+
+        def __init__(self, files):
+            super().__init__(files)
+            self.reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_lookups += 1
+            raise AssertionError("an explicit reader snapshot must not re-read the port capability")
+
+    port = ExplicitReaderNetworkPort(source_port.files)
+    api_budget = GitHubGetRequestBudget(64)
+    tree_budget = GitTreeRequestBudget(64, parent=api_budget)
+
+    def explicit_reader(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
+        return port.read_file(commit_sha, path)
+
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+        budgeted_reader=explicit_reader,
+    )
+
+    assert loaded.event_count == 1
+    assert port.reader_lookups == 0
+    assert tree_budget.used > 0
+    assert api_budget.used >= tree_budget.used
+
+
