@@ -10,7 +10,7 @@ from sfra_memory.catalogue_index import (
     build_catalogue_indexes,
     catalogue_index_node_path,
 )
-from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitHubGitDataPort, GitTreeRequestBudget
 from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestPart,
     build_payload_chunk_manifest_v2,
@@ -1169,6 +1169,80 @@ def test_catalogue_page_charges_snapshot_reads_to_shared_get_budget(
     assert port.budgeted_reads == [(HEAD, CATALOGUE)]
     assert port.request_budget is not None
     assert port.request_budget.used == 1
+
+
+def test_reader_github_branch_head_fallback_uses_budgeted_base_method() -> None:
+    source = ReaderPort(sample_record())
+    port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-test-token")
+    branch_head_override_calls = []
+    request_calls = []
+    budgeted_reads = []
+
+    def forbidden_instance_branch_head(*_args, **_kwargs):
+        branch_head_override_calls.append(True)
+        raise AssertionError("caller-controlled branch_head override must not run")
+
+    def budgeted_request(
+        method,
+        route,
+        payload=None,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        request_calls.append((method, route))
+        assert method == "GET"
+        assert route == "/repos/yeatu/obsidianGP/git/ref/heads/sfra-memory"
+        assert request_budget is not None
+        request_budget.consume()
+        return {"object": {"sha": HEAD}}
+
+    def budgeted_read(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        budgeted_reads.append((commit_sha, path))
+        assert commit_sha == HEAD
+        tree_get_budget.consume()
+        return source.read_file(commit_sha, path)
+
+    # Model a third-party instance override that could otherwise return an
+    # unchecked branch SHA without charging the invocation-wide API budget.
+    port.branch_head = forbidden_instance_branch_head
+    port._request = budgeted_request
+    port.read_file_streaming_with_budget = budgeted_read
+
+    api_budget = GitHubGetRequestBudget(
+        limit=10,
+        purpose="synthetic Reader branch-head and Catalogue API budget",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=10,
+        purpose="synthetic Reader Catalogue Tree budget",
+        parent=api_budget,
+    )
+    head, catalogue = MemoryReader(port)._snapshot(
+        None,
+        allow_v2=True,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+        budgeted_reader=budgeted_read,
+        branch_head_with_budget=None,
+        network_backed=True,
+    )
+
+    assert head == HEAD
+    assert catalogue["format"] == "sfra.memory.catalogue.v1"
+    assert branch_head_override_calls == []
+    assert request_calls == [
+        ("GET", "/repos/yeatu/obsidianGP/git/ref/heads/sfra-memory")
+    ]
+    assert budgeted_reads == [(HEAD, CATALOGUE)]
+    assert api_budget.used == 2
+    assert tree_budget.used == 1
 
 
 def test_catalogue_page_normalizes_hostile_family_and_cursor_before_string_operations() -> None:
