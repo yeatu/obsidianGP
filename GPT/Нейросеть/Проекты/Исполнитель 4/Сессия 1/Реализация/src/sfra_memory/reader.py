@@ -71,6 +71,8 @@ _MAX_KNOWLEDGE_RECORDS = 1000
 _MAX_FACET_ASSIGNMENTS = 5000
 _MAX_COMPUTATION_ARTIFACTS = 5000
 _MAX_READER_JSON_DEPTH = 64
+_MAX_READER_INTERACTION_ENTRIES = 50_000
+_MAX_READER_JSON_ITEMS = 50_000
 _MAX_READER_INTEGER_TOKEN_DIGITS = 4300
 _ARTIFACT_KINDS = frozenset({
     "e1_index_snapshot",
@@ -160,6 +162,62 @@ class MemoryReadError(RuntimeError):
     """A durable memory object is missing or fails integrity checks."""
 
 
+def _reader_count_json_items(
+    root_values: Any,
+    *,
+    initial_item_count: int = 0,
+) -> int:
+    """Count bounded JSON value edges iteratively without recursive hooks."""
+    if (
+        type(initial_item_count) is not int
+        or not 0 <= initial_item_count <= _MAX_READER_JSON_ITEMS
+    ):
+        raise MemoryReadError(
+            "interaction transcript exceeds the configured JSON item-count limit"
+        )
+    pending = list(root_values)
+    if len(pending) > _MAX_READER_JSON_ITEMS - initial_item_count:
+        raise MemoryReadError(
+            "interaction transcript exceeds the configured JSON item-count limit"
+        )
+    item_count = initial_item_count + len(pending)
+    while pending:
+        current = pending.pop()
+        if type(current) is dict:
+            child_count = dict.__len__(current)
+            if child_count > _MAX_READER_JSON_ITEMS - item_count:
+                raise MemoryReadError(
+                    "interaction transcript exceeds the configured JSON item-count limit"
+                )
+            item_count += child_count
+            pending.extend(value for _key, value in dict.items(current))
+        elif type(current) is list:
+            child_count = list.__len__(current)
+            if child_count > _MAX_READER_JSON_ITEMS - item_count:
+                raise MemoryReadError(
+                    "interaction transcript exceeds the configured JSON item-count limit"
+                )
+            item_count += child_count
+            pending.extend(list.__getitem__(current, index) for index in range(child_count))
+    return item_count
+
+
+def _reader_interaction_item_count(
+    record: Any,
+    *,
+    exclude_transcript_manifest: bool,
+) -> int:
+    """Count record metadata and inline/transcript values using the Writer/Auditor edge convention."""
+    if type(record) is not dict:
+        raise MemoryReadError("interaction record is not an exact JSON object")
+    roots = [
+        value
+        for key, value in dict.items(record)
+        if not (exclude_transcript_manifest and key == "transcript_payload")
+    ]
+    return _reader_count_json_items(roots)
+
+
 @lru_cache(maxsize=1)
 def _catalogue_v2_validator() -> Draft202012Validator:
     """Load the packaged, strict candidate v2 catalogue schema once."""
@@ -236,7 +294,21 @@ class _JsonArrayObjectProjector:
 
     _JSON_WHITESPACE = " \t\r\n"
 
-    def __init__(self, on_object: Any) -> None:
+    def __init__(
+        self,
+        on_object: Any,
+        *,
+        initial_item_count: int = 0,
+    ) -> None:
+        if (
+            type(initial_item_count) is not int
+            or not 0 <= initial_item_count <= _MAX_READER_JSON_ITEMS
+        ):
+            raise MemoryReadError(
+                "interaction transcript exceeds the configured JSON item-count limit"
+            )
+        self._item_count = initial_item_count
+        self._entry_count = 0
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
         self._json = json.JSONDecoder(
             object_pairs_hook=_reject_duplicate_reader_json_pairs,
@@ -387,6 +459,15 @@ class _JsonArrayObjectProjector:
                         raise MemoryReadError(
                             "interaction transcript payload is not canonical JSON entries"
                         )
+                    if self._entry_count >= _MAX_READER_INTERACTION_ENTRIES:
+                        raise MemoryReadError(
+                            "interaction transcript exceeds the configured entry-count limit"
+                        )
+                    self._item_count = _reader_count_json_items(
+                        (item,),
+                        initial_item_count=self._item_count,
+                    )
+                    self._entry_count += 1
                     self._on_object(item)
                     self._entry_parts.clear()
                     self._object_depth = 0
@@ -2477,13 +2558,18 @@ class MemoryReader:
         head: str,
         record: Mapping[str, Any],
     ) -> list[dict[str, Any]]:
-        """Load inline or chunked transcript entries with exact digest verification."""
+        """Load bounded inline or chunked transcript entries from one exact commit."""
         entries = record.get("entries", [])
         manifest = record.get("transcript_payload")
         validator = self._load_interaction_entry_validator(head)
         if manifest is None:
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryReadError("interaction record entries are invalid")
+            if len(entries) > _MAX_READER_INTERACTION_ENTRIES:
+                raise MemoryReadError(
+                    "interaction transcript exceeds the configured entry-count limit"
+                )
+            _reader_interaction_item_count(record, exclude_transcript_manifest=False)
             for entry in entries:
                 self._validate_interaction_entry(validator, entry)
             return entries
@@ -2491,34 +2577,29 @@ class MemoryReader:
             raise MemoryReadError("chunked interaction also contains inline transcript entries")
         if not isinstance(manifest, Mapping):
             raise MemoryReadError("interaction transcript manifest is invalid")
-        combined = self._read_payload_manifest_bytes(
+
+        projected: list[dict[str, Any]] = []
+
+        def collect(entry: Mapping[str, Any]) -> None:
+            self._validate_interaction_entry(validator, entry)
+            projected.append(entry if type(entry) is dict else dict(entry))
+
+        projector = _JsonArrayObjectProjector(
+            collect,
+            initial_item_count=_reader_interaction_item_count(
+                record,
+                exclude_transcript_manifest=True,
+            ),
+        )
+        self._verify_payload_manifest_chunks(
             head,
             manifest,
             namespace="interactions",
             expected_media_type="application/vnd.sfra.interaction-entries+json",
+            on_chunk=projector.feed,
         )
-        try:
-            decoded = _loads_reader_json(combined.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, RecursionError, ValueError):
-            # Use the same preflight depth, duplicate-key, finite-number and
-            # independent integer-digit bounds as every other Reader JSON path.
-            raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
-        if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
-            raise MemoryReadError("interaction transcript payload must be an array of entry objects")
-        try:
-            canonical = canonical_json_bytes(decoded)
-        except (RecursionError, ValueError):
-            raise MemoryReadError(
-                "interaction transcript payload is not canonical JSON entries"
-            ) from None
-        if canonical != combined:
-            raise MemoryReadError(
-                "interaction transcript payload is not canonical JSON entries"
-            )
-        for entry in decoded:
-            self._validate_interaction_entry(validator, entry)
-        return decoded
-
+        projector.finish()
+        return projected
 
     def _load_interaction_decisions(
         self,
@@ -2542,6 +2623,11 @@ class MemoryReader:
         if manifest is None:
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryReadError("interaction record entries are invalid")
+            if len(entries) > _MAX_READER_INTERACTION_ENTRIES:
+                raise MemoryReadError(
+                    "interaction transcript exceeds the configured entry-count limit"
+                )
+            _reader_interaction_item_count(record, exclude_transcript_manifest=False)
             for entry in entries:
                 collect(entry)
             return decisions
@@ -2551,7 +2637,13 @@ class MemoryReader:
         if not isinstance(manifest, Mapping):
             raise MemoryReadError("interaction transcript manifest is invalid")
 
-        projector = _JsonArrayObjectProjector(collect)
+        projector = _JsonArrayObjectProjector(
+            collect,
+            initial_item_count=_reader_interaction_item_count(
+                record,
+                exclude_transcript_manifest=True,
+            ),
+        )
         self._verify_payload_manifest_chunks(
             head,
             manifest,
