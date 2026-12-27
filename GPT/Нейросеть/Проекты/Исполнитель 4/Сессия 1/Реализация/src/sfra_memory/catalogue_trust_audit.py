@@ -81,6 +81,7 @@ class CatalogueBootstrapAuditEvidence:
     historical_index_result: HistoricalIndexAuditResult
 
 
+@dataclass(frozen=True, slots=True)
 class CatalogueSuccessorAuditEvidence:
     """Exact child audit and path-copy proof ready for a separate trusted signer."""
 
