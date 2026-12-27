@@ -1394,7 +1394,6 @@ def test_reader_exact_file_forwards_captured_network_classification_and_budgets(
     ):
         observed.append((commit_sha, path, tree_get_budget, request_budget))
         tree_get_budget.consume()
-        request_budget.consume()
         return port.read_file(commit_sha, path)
 
     raw = reader._read_exact_file(
