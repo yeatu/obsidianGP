@@ -1604,3 +1604,29 @@ class GitHubGitDataPort:
             {"sha": commit_sha, "force": False},
         )
         return commit_sha
+
+
+
+def is_network_backed_gitdata_port(port: Any) -> bool:
+    """Classify a GitData adapter without trusting its class or marker hooks.
+
+    The concrete GitHub adapter is detected from type(port), which cannot be
+    spoofed by an instance-level __class__ property. Other adapters may opt in
+    with exact boolean markers. Invalid or raising markers fail closed rather
+    than selecting an unbudgeted local-read path.
+    """
+    if issubclass(type(port), GitHubGitDataPort):
+        return True
+
+    values: list[object] = []
+    for name in ("network_backed", "is_network_backed"):
+        try:
+            value = getattr(port, name, None)
+        except Exception:
+            raise GitDataError(
+                "GitData adapter network marker lookup failed"
+            ) from None
+        if value is not None and type(value) is not bool:
+            raise GitDataError("GitData adapter network marker is invalid")
+        values.append(value)
+    return any(value is True for value in values)
