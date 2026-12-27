@@ -1844,6 +1844,7 @@ class PersistentCatalogueIndexReader:
         tree_get_budget: GitTreeRequestBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
         budgeted_reader: Any | None = None,
+        network_backed: bool | None = None,
     ) -> None:
         commit_sha = _normalize_commit_sha(commit_sha)
         if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
@@ -1854,12 +1855,15 @@ class PersistentCatalogueIndexReader:
             raise CatalogueIndexError("catalogue page requires a linked API/Tree GET budget pair")
         if tree_get_budget is not None and tree_get_budget.parent is not request_budget:
             raise CatalogueIndexError("catalogue page Tree GET budget is not linked to its API budget")
-        try:
-            network_backed = is_network_backed_gitdata_port(port)
-        except GitDataError:
-            raise CatalogueIndexError(
-                "catalogue page adapter network classification failed"
-            ) from None
+        if network_backed is None:
+            try:
+                network_backed = is_network_backed_gitdata_port(port)
+            except GitDataError:
+                raise CatalogueIndexError(
+                    "catalogue page adapter network classification failed"
+                ) from None
+        elif type(network_backed) is not bool:
+            raise CatalogueIndexError("catalogue page network-backed flag is invalid")
         if tree_get_budget is not None:
             if budgeted_reader is None:
                 try:
