@@ -3161,6 +3161,7 @@ def test_v2_writer_deduplicates_reused_chunk_references_across_events_and_audits
 
 def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
     port = make_v2_fake_port()
+    original_event_ledger_head = port.snapshots[port.head][EVENT_LEDGER_HEAD_PATH]
     legacy = json.loads(port.snapshots[port.head][LEDGER])
     legacy.update({
         "sequence": 1,
@@ -3182,7 +3183,7 @@ def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
         )
     assert port.head == before
     assert len(port.snapshots) == 1
-    assert EVENT_LEDGER_HEAD_PATH not in port.snapshots[before]
+    assert port.snapshots[before][EVENT_LEDGER_HEAD_PATH] == original_event_ledger_head
 
 
 def test_v2_writer_rejects_legacy_history_even_when_v2_ledger_already_exists():
