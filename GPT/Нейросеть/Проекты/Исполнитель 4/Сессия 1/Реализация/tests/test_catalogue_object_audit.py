@@ -1139,8 +1139,6 @@ def test_catalogue_object_audit_rejects_hostile_commit_sha_before_reads() -> Non
 
 
 @pytest.mark.parametrize("budget_kind", ["tree", "api"])
-
-@pytest.mark.parametrize("budget_kind", ["tree", "api"])
 def test_catalogue_object_audit_rejects_budget_subclasses_before_parent_access(
     budget_kind: str,
 ) -> None:
