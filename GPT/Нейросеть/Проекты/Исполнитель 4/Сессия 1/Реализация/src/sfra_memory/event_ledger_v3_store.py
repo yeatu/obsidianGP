@@ -101,7 +101,15 @@ def _read_exact(store: Any, commit_sha: str, path: str) -> bytes | None:
 
 
 def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
-    return store._json_object(raw, label)
+    # The V3 EventLedger can contain valid JSON with duplicate keys or a
+    # noncanonical encoding. Validate its exact stored bytes at every read.
+    value = store._json_object(raw, label)
+    try:
+        if canonical_json_bytes(value) != raw:
+            raise MemoryStoreError(f"{label} is not canonical JSON")
+    except (TypeError, ValueError, RecursionError):
+        raise MemoryStoreError(f"{label} is not canonical JSON") from None
+    return value
 
 
 def _validate_catalogue(catalogue: dict[str, Any]) -> None:
