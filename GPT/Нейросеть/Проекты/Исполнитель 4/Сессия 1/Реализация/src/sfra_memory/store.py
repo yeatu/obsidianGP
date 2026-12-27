@@ -3717,6 +3717,7 @@ class MemoryStore:
                         root_bytes,
                         tree_get_budget=index_tree_get_budget,
                         request_budget=index_api_get_budget,
+                        budgeted_reader=budgeted_reader,
                     )
                     if event_pair.event_count != event_count:
                         raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
