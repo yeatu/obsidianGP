@@ -827,11 +827,14 @@ class GitHubGitDataPort:
             child_trees: list[tuple[str, str]] = []
             for item in entries:
                 name = item["path"]
-                full_path = f"{base_path}/{name}"
-                if len(full_path) > MAX_MEMORY_PATH_LENGTH:
+                # Reject a composed path before allocating the concatenated string.
+                # The direct child name was already checked as one safe segment.
+                maximum_child_length = MAX_MEMORY_PATH_LENGTH - len(base_path) - 1
+                if maximum_child_length < 0 or len(name) > maximum_child_length:
                     raise GitDataError(
                         "memory tree path exceeds the configured path length limit"
                     )
+                full_path = f"{base_path}/{name}"
                 entry_type = item.get("type")
                 mode = item.get("mode")
                 if entry_type == "tree" and mode == "040000":
