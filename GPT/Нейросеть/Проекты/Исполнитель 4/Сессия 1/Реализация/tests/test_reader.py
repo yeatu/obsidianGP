@@ -1165,6 +1165,114 @@ def test_catalogue_page_charges_snapshot_reads_to_shared_get_budget(
     assert port.request_budget.used == 1
 
 
+def test_catalogue_page_reuses_captured_budgeted_read_capability() -> None:
+    class OneShotCapabilityPort(ReaderPort):
+        def __init__(self):
+            super().__init__(sample_record())
+            self.read_capability_lookups = 0
+            self.budgeted_reads = []
+            self.api_budget = None
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.read_capability_lookups += 1
+            if self.read_capability_lookups > 1:
+                raise AssertionError("Reader must not re-read a caller-controlled capability")
+            return self._read_with_budget
+
+        def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+            self.api_budget = request_budget
+            request_budget.consume()
+            return self.branch_head(branch)
+
+        def _read_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.budgeted_reads.append((commit_sha, path))
+            self.api_budget = request_budget
+            tree_get_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    port = OneShotCapabilityPort()
+    page = MemoryReader(port).read_catalogue_page(
+        "interaction_records",
+        limit=10,
+    )
+
+    assert page["memory_commit_sha"] == HEAD
+    assert port.read_capability_lookups == 1
+    assert port.budgeted_reads == [(HEAD, CATALOGUE)]
+    assert port.api_budget is not None
+    assert port.api_budget.used == 2
+
+
+def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() -> None:
+    digest = "sha256:" + ("a" * 64)
+    ordered, _membership, root_bytes = build_catalogue_indexes(
+        [digest],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    nodes = {
+        catalogue_index_node_path(node_digest): raw
+        for node_digest, raw in ordered.nodes.items()
+    }
+
+    class OneShotCapabilityPort:
+        def __init__(self):
+            self.capability_lookups = 0
+            self.reads = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.capability_lookups += 1
+            if self.capability_lookups > 1:
+                raise AssertionError("B+ reader must not re-read a caller-controlled capability")
+            return self._read_with_budget
+
+        def _read_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == HEAD
+            self.reads.append(path)
+            tree_get_budget.consume()
+            return nodes.get(path)
+
+        def read_file(self, commit_sha, path):
+            raise AssertionError("budgeted B+ reads must not fall back to unbudgeted reads")
+
+    port = OneShotCapabilityPort()
+    api_budget = GitHubGetRequestBudget(limit=10, purpose="test Catalogue API budget")
+    tree_budget = GitTreeRequestBudget(
+        limit=10,
+        purpose="test Catalogue Tree budget",
+        parent=api_budget,
+    )
+    reader = PersistentCatalogueIndexReader(
+        port,
+        HEAD,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert reader.page(0, 1) == [(0, digest)]
+    assert port.capability_lookups == 1
+    assert len(port.reads) == 1
+    assert api_budget.used == 1
+    assert tree_budget.used == 1
+
+
 def test_catalogue_page_normalizes_hostile_family_and_cursor_before_string_operations() -> None:
     class HostileText(str):
         def __len__(self):
