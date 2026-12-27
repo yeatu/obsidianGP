@@ -531,6 +531,8 @@ def make_synthetic_event(
     sequence: int = 1,
     previous_event_sha256: str | None = None,
     payload_bytes: bytes | None = None,
+    actor_type: str = "assistant",
+    actor_id: str = "synthetic-runner",
 ):
     event_type = {
         "knowledge_record": "knowledge_record_added",
@@ -539,7 +541,7 @@ def make_synthetic_event(
         "facet_assignment": "facet_assignment_proposed",
     }[record_kind]
     event = {
-        "actor": {"actor_id": "synthetic-runner", "actor_type": "assistant"},
+        "actor": {"actor_id": actor_id, "actor_type": actor_type},
         "created_at": "2026-12-20T12:00:00Z",
         "event_id": event_id,
         "event_type": event_type,
