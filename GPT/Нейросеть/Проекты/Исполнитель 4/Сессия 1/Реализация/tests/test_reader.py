@@ -291,6 +291,15 @@ def test_reader_interaction_item_count_excludes_only_chunk_manifest() -> None:
 
 
 
+def test_chunked_interaction_projector_preflight_accepts_json_escapes_and_whitespace() -> None:
+    raw = (
+        b'[{ "escaped" : "quote: \\" and slash: \\\\", \r\n'
+        b' "nested" : { "value" : 1 } }]'
+    )
+    projected = _project_chunked_json_array(raw)
+    assert projected == [{"escaped": 'quote: " and slash: \\', "nested": {"value": 1}}]
+
+
 def test_chunked_interaction_projector_preflights_item_count_before_raw_decode(monkeypatch) -> None:
     import sfra_memory.reader as reader_module
 

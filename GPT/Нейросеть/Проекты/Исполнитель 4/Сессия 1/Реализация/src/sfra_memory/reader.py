@@ -303,7 +303,7 @@ def _preflight_reader_json_entry_item_edges(
     frames: list[tuple[str, str]] = [("object", "key_or_end")]
 
     def skip_whitespace(index: int) -> int:
-        while index < text_length and text[index] in " \\t\\r\\n":
+        while index < text_length and text[index] in " \t\r\n":
             index += 1
         return index
 
@@ -313,7 +313,7 @@ def _preflight_reader_json_entry_item_edges(
         index += 1
         while index < text_length:
             character = text[index]
-            if character == "\\\\":
+            if character == "\\":
                 index += 2
             elif character == '"':
                 return index + 1
@@ -338,7 +338,7 @@ def _preflight_reader_json_entry_item_edges(
         if character == '"':
             return skip_string(index)
         start = index
-        while index < text_length and text[index] not in ",]} \\t\\r\\n":
+        while index < text_length and text[index] not in ",]} \t\r\n":
             index += 1
         if index == start:
             raise MemoryReadError("interaction transcript entry contains invalid JSON")
