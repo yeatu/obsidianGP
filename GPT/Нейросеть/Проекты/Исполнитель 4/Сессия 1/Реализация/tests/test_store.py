@@ -1754,6 +1754,61 @@ def seed_candidate_assignment_environment(port: FakeGitDataPort) -> str:
     return taxonomy_sha
 
 
+def seed_auditable_candidate_assignment_environment(port: FakeGitDataPort) -> str:
+    """Seed an active V2 taxonomy without migrating a non-empty V1 event ledger."""
+    v1_taxonomy_sha = seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+
+    # A new V2 EventLedger begins from the canonical immutable V1 draft,
+    # not from a pre-activated V1 snapshot.
+    v1_taxonomy = candidate_assignment_taxonomy()
+    v1_taxonomy.update({"status": "draft", "review": None})
+    v1_taxonomy_raw = canonical_json_bytes(v1_taxonomy)
+    v1_taxonomy_sha = content_digest(v1_taxonomy_raw)
+    snapshot["memory/v1/taxonomy/core-v1.json"] = v1_taxonomy_raw
+
+    taxonomy = candidate_assignment_taxonomy()
+    taxonomy.update({
+        "version": 2,
+        "created_at": "2026-12-09T09:45:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": v1_taxonomy_sha,
+        },
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T09:50:00Z",
+            "outcome": "approved",
+        },
+    })
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    taxonomy_path = (
+        "memory/v1/taxonomy/sfra.core-v2-active-"
+        f"{taxonomy_sha.split(':', 1)[1]}.json"
+    )
+    snapshot[taxonomy_path] = taxonomy_raw
+
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"] = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "path": taxonomy_path,
+        "sha256": taxonomy_sha,
+        "status": "active",
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    # The V2 writer may bootstrap only from the verified empty V1 ledger.
+    # This fixture deliberately provides the active taxonomy as an exact
+    # snapshot, rather than asking the V1 Store to append history that V2
+    # cannot safely adopt.
+    legacy_head = json.loads(snapshot[LEDGER])
+    assert legacy_head["sequence"] == 0
+    assert legacy_head["event_sha256"] is None
+    return taxonomy_sha
+
 def make_candidate_assignment(value="artifact.kind.one", *, state="proposed", origin="model",
                               created_at="2026-12-09T10:00:00Z", supersedes=None,
                               review=None):
@@ -3673,3 +3728,145 @@ def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+
+def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment("artifact.kind.one")
+    proposal["taxonomy"]["version"] = 2
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-first-proposal",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    review_time = "2026-12-09T10:15:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    reviewed = store.append_record_v2(
+        rejected,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-rejected-successor",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+        target_type="facet_assignment",
+    )
+    assert reviewed.sequence == 2
+
+    replacement = make_candidate_assignment(
+        "artifact.kind.two",
+        created_at="2026-12-09T10:20:00Z",
+    )
+    replacement["taxonomy"]["version"] = 2
+    replacement["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    replacement["assignment_id"] = logical_record_id(replacement, "assignment_id")
+    appended = store.append_record_v2(
+        replacement,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-valid-replacement",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=replacement["created_at"],
+        target_type="facet_assignment",
+    )
+    assert appended.sequence == 3
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.taxonomy_snapshots_verified == 2
+    assert audited.facet_assignment_events_verified == 3
+    assert audited.facet_assignment_reviews_verified == 1
+
+
+def test_v2_writer_releases_cardinality_slot_only_after_all_parallel_proposals_are_rejected():
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+
+    def append(record, event_id, actor_type="assistant", actor_id="model"):
+        record["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+        record["assignment_id"] = logical_record_id(record, "assignment_id")
+        return store.append_record_v2(
+            record,
+            record_kind="facet_assignment",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=record["created_at"],
+            target_type="facet_assignment",
+        )
+
+    def reject(proposal, timestamp, event_id):
+        child = dict(proposal)
+        child.update({
+            "state": "rejected",
+            "origin": "reviewer",
+            "created_at": timestamp,
+            "supersedes": proposal["assignment_id"],
+            "review": {
+                "reviewer": "owner",
+                "reviewed_at": timestamp,
+                "outcome": "rejected",
+            },
+        })
+        return append(child, event_id, actor_type="user", actor_id="owner")
+
+    first = make_candidate_assignment(
+        "artifact.kind.one",
+        created_at="2026-12-09T10:00:00Z",
+    )
+    second = make_candidate_assignment(
+        "artifact.kind.one",
+        created_at="2026-12-09T10:01:00Z",
+    )
+    append(first, "facet-cardinality-release-first")
+    append(second, "facet-cardinality-release-second")
+
+    reject(first, "2026-12-09T10:02:00Z", "facet-cardinality-release-reject-first")
+
+    different = make_candidate_assignment(
+        "artifact.kind.two",
+        created_at="2026-12-09T10:03:00Z",
+    )
+    before_conflict_head = port.head
+    before_conflict_snapshots = len(port.snapshots)
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        append(different, "facet-cardinality-release-blocked")
+    assert port.head == before_conflict_head
+    assert len(port.snapshots) == before_conflict_snapshots
+
+    reject(second, "2026-12-09T10:04:00Z", "facet-cardinality-release-reject-second")
+    released = append(different, "facet-cardinality-release-accepted")
+
+    assert released.sequence == 5
+    assert len(port.snapshots) == 6
