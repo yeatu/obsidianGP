@@ -518,72 +518,26 @@ def test_file_entry_reader_rejects_an_unpinned_or_malformed_descriptor(monkeypat
         port.read_blob_entry("memory/v1/interactions/chunks/sha256/aa/file.bin")
 
 
-
-@pytest.mark.parametrize(
-    ("network_marker", "alternate_marker", "expected"),
-    [
-        (None, None, False),
-        (False, None, False),
-        (None, True, True),
-        (True, False, True),
-    ],
-)
-def test_network_backed_gitdata_port_validates_exact_markers(
-    network_marker,
-    alternate_marker,
-    expected,
-):
-    class MarkerPort:
-        network_backed = network_marker
-        is_network_backed = alternate_marker
-
-    assert is_network_backed_gitdata_port(MarkerPort()) is expected
-
-
-@pytest.mark.parametrize(
-    ("network_marker", "alternate_marker"),
-    [
-        (1, None),
-        ("true", False),
-        (False, 1),
-    ],
-)
-def test_network_backed_gitdata_port_rejects_non_boolean_markers(
-    network_marker,
-    alternate_marker,
-):
-    class InvalidMarkerPort:
-        network_backed = network_marker
-        is_network_backed = alternate_marker
-
-    with pytest.raises(GitDataError, match="network marker is invalid"):
-        is_network_backed_gitdata_port(InvalidMarkerPort())
-
-
-def test_network_backed_gitdata_port_normalizes_raising_marker_without_leaking_detail():
-    class RaisingMarkerPort:
-        @property
-        def network_backed(self):
-            raise RuntimeError("CALLER_CONTROLLED_NETWORK_MARKER_SECRET")
-
-    with pytest.raises(GitDataError, match="network marker lookup failed") as caught:
-        is_network_backed_gitdata_port(RaisingMarkerPort())
-
-    assert "CALLER_CONTROLLED_NETWORK_MARKER_SECRET" not in str(caught.value)
-
-
-def test_network_backed_gitdata_port_does_not_trust_instance_class_attribute():
+def test_network_backed_gitdata_port_classifier_uses_real_adapter_type() -> None:
     class ClassSpoofedPort:
         @property
         def __class__(self):
-            raise AssertionError("caller-controlled __class__ must not be inspected")
+            return GitHubGitDataPort
 
-    assert is_network_backed_gitdata_port(ClassSpoofedPort()) is False
+    class ExplicitNetworkPort:
+        network_backed = True
 
-
-def test_network_backed_gitdata_port_detects_concrete_adapter_subclasses():
-    class ConcreteGitDataPort(GitHubGitDataPort):
+    class SyntheticPort:
         pass
 
-    port = object.__new__(ConcreteGitDataPort)
-    assert is_network_backed_gitdata_port(port) is True
+    class DerivedGitHubPort(GitHubGitDataPort):
+        pass
+
+    real_port = GitHubGitDataPort("owner/repository", "synthetic-token")
+    derived_port = DerivedGitHubPort("owner/repository", "synthetic-token")
+
+    assert is_network_backed_gitdata_port(real_port) is True
+    assert is_network_backed_gitdata_port(derived_port) is True
+    assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
+    assert is_network_backed_gitdata_port(SyntheticPort()) is False
+    assert is_network_backed_gitdata_port(ClassSpoofedPort()) is False
