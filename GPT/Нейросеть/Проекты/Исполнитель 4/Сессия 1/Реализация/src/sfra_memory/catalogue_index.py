@@ -713,27 +713,27 @@ class PersistentBPlusTree:
         tree._read_node_path_prefix = node_path_prefix
         tree._read_node_path_sharded = node_path_sharded
         tree._read_path_streaming = read_path_streaming
-        if tree_get_budget is not None and not callable(
-            getattr(port, "read_file_streaming_with_budget", None)
-        ):
-            raise CatalogueIndexError(
-                "bounded persisted index reads require read_file_streaming_with_budget()"
-            )
-        if tree_get_budget is not None and not callable(
-            getattr(port, "read_file_streaming_with_budget", None)
-        ):
-            raise CatalogueIndexError(
-                "bounded persisted index reads require read_file_streaming_with_budget()"
-            )
+        budgeted_reader = None
+        if tree_get_budget is not None:
+            try:
+                budgeted_reader = getattr(
+                    port,
+                    "read_file_streaming_with_budget",
+                    None,
+                )
+            except Exception:
+                raise CatalogueIndexError(
+                    "bounded persisted index read capability could not be captured"
+                ) from None
+            if not callable(budgeted_reader):
+                raise CatalogueIndexError(
+                    "bounded persisted index reads require read_file_streaming_with_budget()"
+                )
         if request_budget is not None and tree_get_budget is None:
             raise CatalogueIndexError("API request budget requires a Tree GET budget")
         tree._read_tree_get_budget = tree_get_budget
         tree._read_api_request_budget = request_budget
-        tree._read_budgeted_reader = (
-            getattr(port, "read_file_streaming_with_budget", None)
-            if tree_get_budget is not None
-            else None
-        )
+        tree._read_budgeted_reader = budgeted_reader
         tree.root = root
         tree._height_metadata_enabled = root.height is not None
         tree._maximum_height_cache = None
