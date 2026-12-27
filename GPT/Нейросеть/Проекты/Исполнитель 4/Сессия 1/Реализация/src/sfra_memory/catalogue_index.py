@@ -184,18 +184,29 @@ def _validate_tree_group_snapshot_binding(
     if budgeted_reader is _NETWORK_CLASSIFICATION_UNSET:
         budgeted_reader = retained_reader
     if network_backed is _NETWORK_CLASSIFICATION_UNSET:
-        try:
-            captured_network, _captured_reader, _branch_reader = (
-                capture_gitdata_capabilities(
-                    first._read_port,
-                    read_file_streaming_with_budget=budgeted_reader,
+        retained_network = getattr(
+            first,
+            "_read_network_backed",
+            _NETWORK_CLASSIFICATION_UNSET,
+        )
+        if retained_network is not _NETWORK_CLASSIFICATION_UNSET:
+            # Persisted roots already carry the invocation-time classification.
+            # Re-reading optional adapter markers here can consume a one-shot
+            # getter or discard an explicit-local bounded reader.
+            network_backed = retained_network
+        else:
+            try:
+                captured_network, _captured_reader, _branch_reader = (
+                    capture_gitdata_capabilities(
+                        first._read_port,
+                        read_file_streaming_with_budget=budgeted_reader,
+                    )
                 )
-            )
-        except GitDataError:
-            raise CatalogueIndexError(
-                f"{label} adapter capabilities could not be captured"
-            ) from None
-        network_backed = captured_network
+            except GitDataError:
+                raise CatalogueIndexError(
+                    f"{label} adapter capabilities could not be captured"
+                ) from None
+            network_backed = captured_network
     if type(network_backed) is not bool:
         raise CatalogueIndexError(f"{label} network-backed marker is invalid")
     if budgeted_reader is not None and not callable(budgeted_reader):
