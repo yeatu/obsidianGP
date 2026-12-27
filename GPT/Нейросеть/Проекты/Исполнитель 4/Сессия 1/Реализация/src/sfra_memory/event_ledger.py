@@ -75,7 +75,12 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
     _MAX_CARDINALITY_ASSIGNMENT_SCAN,
 )
-from .github_gitdata import MEMORY_ROOT
+from .github_gitdata import (
+    MEMORY_ROOT,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    is_network_backed_gitdata_port,
+)
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     parse_payload_chunk_manifest,
@@ -1128,18 +1133,72 @@ def prepare_event_ledger_commit(
     if facet_assignment_lineage is None:
         exact_port = getattr(pair.ordered, "_read_port", None)
         if exact_port is not None:
-            sidecar_reader = getattr(exact_port, "read_file_streaming", None)
-            if not callable(sidecar_reader):
-                sidecar_reader = getattr(exact_port, "read_file", None)
-            if callable(sidecar_reader):
+            tree_get_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
+            request_budget = getattr(pair.ordered, "_read_api_request_budget", None)
+            budgeted_reader = getattr(pair.ordered, "_read_budgeted_reader", None)
+            try:
+                network_backed = is_network_backed_gitdata_port(exact_port)
+            except Exception:
+                raise EventLedgerIndexError(
+                    "EventLedger sidecar adapter network classification failed"
+                ) from None
+
+            if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+                raise EventLedgerIndexError(
+                    "EventLedger sidecar API budget must be an exact GitHubGetRequestBudget"
+                )
+            if tree_get_budget is None:
+                if request_budget is not None:
+                    raise EventLedgerIndexError(
+                        "EventLedger sidecar API budget requires its exact Tree GET budget"
+                    )
+                if network_backed:
+                    raise EventLedgerIndexError(
+                        "network-backed EventLedger sidecar reads require linked API/Tree GET budgets"
+                    )
+                sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+                if not callable(sidecar_reader):
+                    sidecar_reader = getattr(exact_port, "read_file", None)
+                if not callable(sidecar_reader):
+                    raise EventLedgerIndexError(
+                        "local EventLedger sidecar exact-path reader is unavailable"
+                    )
                 existing_sidecar_head = sidecar_reader(
                     expected_head_sha,
                     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
                 )
-                if existing_sidecar_head is not None:
-                    raise EventLedgerIndexError(
-                        "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
+            else:
+                if (
+                    type(tree_get_budget) is not GitTreeRequestBudget
+                    or not callable(budgeted_reader)
+                    or (
+                        request_budget is not None
+                        and tree_get_budget.parent is not request_budget
                     )
+                    or (
+                        request_budget is None
+                        and tree_get_budget.parent is not None
+                    )
+                    or (
+                        network_backed
+                        and request_budget is None
+                    )
+                ):
+                    raise EventLedgerIndexError(
+                        "EventLedger sidecar read requires an exact bounded Tree budget and linked API budget for network adapters"
+                    )
+                read_kwargs = {"tree_get_budget": tree_get_budget}
+                if request_budget is not None:
+                    read_kwargs["request_budget"] = request_budget
+                existing_sidecar_head = budgeted_reader(
+                    expected_head_sha,
+                    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                    **read_kwargs,
+                )
+            if existing_sidecar_head is not None:
+                raise EventLedgerIndexError(
+                    "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
+                )
     if facet_assignment_lineage is not None:
         if (
             facet_assignment_lineage.commit_sha is not None
