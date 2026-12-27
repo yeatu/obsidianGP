@@ -138,6 +138,8 @@ def _load_catalogue_v2_validator() -> Draft202012Validator:
         schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
         if not isinstance(schema, dict):
             raise ValueError("catalogue v2 schema must be an object")
+        if canonical_json_bytes(schema) != schema_bytes:
+            raise ValueError("catalogue v2 schema bytes are not canonical JSON")
         Draft202012Validator.check_schema(schema)
         return Draft202012Validator(schema, format_checker=FormatChecker())
     except (OSError, SchemaError, TypeError, ValueError, CatalogueObjectAuditError):
