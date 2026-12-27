@@ -263,6 +263,8 @@ class GitHubGitDataPort:
         *,
         api_url: str = "https://api.github.com",
         timeout: float = 20.0,
+        catalogue_trust_policy: Any | None = None,
+        catalogue_attestation_verifier: Any | None = None,
     ) -> None:
         if not isinstance(repository, str) or not _REPO_RE.fullmatch(repository):
             raise ValueError("repository must use owner/name syntax")
@@ -270,8 +272,20 @@ class GitHubGitDataPort:
             raise ValueError("a GitHub token is required")
         if not isinstance(api_url, str) or not api_url.startswith("https://"):
             raise ValueError("api_url must use HTTPS")
+        if catalogue_trust_policy is not None:
+            from .catalogue_trust import TrustedSignerPolicy
+
+            if (
+                type(catalogue_trust_policy) is not TrustedSignerPolicy
+                or catalogue_trust_policy.repository != repository
+            ):
+                raise ValueError(
+                    "Catalogue trust policy is not pinned to this exact repository"
+                )
         self.repository = repository
         self._token = token
+        self._catalogue_trust_policy = catalogue_trust_policy
+        self._catalogue_attestation_verifier = catalogue_attestation_verifier
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
         # Entries are short-lived capabilities: only this adapter instance may

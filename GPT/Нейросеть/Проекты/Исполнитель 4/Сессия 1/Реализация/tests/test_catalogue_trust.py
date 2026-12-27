@@ -531,6 +531,8 @@ def make_synthetic_event(
     sequence: int = 1,
     previous_event_sha256: str | None = None,
     payload_bytes: bytes | None = None,
+    actor_type: str = "assistant",
+    actor_id: str = "synthetic-runner",
 ):
     event_type = {
         "knowledge_record": "knowledge_record_added",
