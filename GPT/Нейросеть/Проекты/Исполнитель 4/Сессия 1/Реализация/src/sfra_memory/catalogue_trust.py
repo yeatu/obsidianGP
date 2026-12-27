@@ -1534,7 +1534,7 @@ class _CountingReadPort:
         return self.read_file(commit_sha, path)
 
 
-def verify_catalogue_pair_path_copy(
+def _verify_catalogue_pair_path_copy_impl(
     port: Any,
     *,
     family: str,
@@ -1569,7 +1569,8 @@ def verify_catalogue_pair_path_copy(
     )
     if type(max_node_reads) is not int or not 1 <= max_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS:
         raise CatalogueTrustError("path-copy node-read ceiling is invalid")
-    verify_commit = getattr(port, "verify_trusted_memory_commit", None)
+    trust_snapshot = _current_catalogue_trust_capabilities(port)
+    verify_commit = trust_snapshot[7]
     if not callable(verify_commit):
         raise CatalogueTrustError("path-copy verifier requires an exact signed commit-parent verifier")
     try:
@@ -1584,7 +1585,7 @@ def verify_catalogue_pair_path_copy(
     except Exception:
         raise CatalogueTrustError("child commit parent/signature verification failed") from None
 
-    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    compare_trees = trust_snapshot[6]
     if not callable(compare_trees):
         raise CatalogueTrustError("path-copy verifier requires exact Git tree-delta enumeration")
     try:
@@ -1852,6 +1853,14 @@ def verify_catalogue_pair_path_copy(
         proof_sha256=content_digest(canonical_json_bytes(payload)),
     )
 
+def verify_catalogue_pair_path_copy(*args: Any, **kwargs: Any):
+    port = kwargs.get("port", args[0] if args else None)
+    if port is None:
+        raise TypeError("verify_catalogue_pair_path_copy requires a GitData port")
+    with _catalogue_trust_read_context(port):
+        return _verify_catalogue_pair_path_copy_impl(*args, **kwargs)
+
+
 
 def _read_exact_commit_file(
     port: Any,
@@ -2013,7 +2022,8 @@ def _verify_event_ledger_index_append_delta(
         or content_digest(parent_root_bytes) == content_digest(child_root_bytes)
     ):
         raise CatalogueTrustError("EventLedger append delta root descriptors are invalid")
-    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    trust_snapshot = _current_catalogue_trust_capabilities(port)
+    compare_trees = trust_snapshot[6]
     if not callable(compare_trees):
         raise CatalogueTrustError(
             "EventLedger append delta requires exact Git tree-delta enumeration"
@@ -2046,6 +2056,7 @@ def _verify_event_ledger_index_append_delta(
             legacy_index_view(parent_root_bytes, parent_payload_contract.schema_version),
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=trust_snapshot[2],
         )
         new_pair = EventLedgerIndexPair.from_root_descriptor(
             port,
@@ -2053,6 +2064,7 @@ def _verify_event_ledger_index_append_delta(
             legacy_index_view(child_root_bytes, child_payload_contract.schema_version),
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=trust_snapshot[2],
         )
     except CatalogueTrustError:
         raise
@@ -3056,7 +3068,7 @@ def _verify_lineage_namespace_noop(
     request_budget: Any | None,
 ) -> None:
     """Reject any Lineage node/root/reference mutation for a non-assignment event."""
-    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    compare_trees = _current_catalogue_trust_capabilities(port)[6]
     if not callable(compare_trees):
         raise CatalogueTrustError(
             "Lineage continuity requires exact Git tree-delta enumeration"
@@ -3131,6 +3143,7 @@ def _verify_facet_assignment_lineage_index_append_delta(
     """Prove the exact bounded four-root Lineage append for one assignment event."""
     parent_sha = _require_git_sha(parent_commit_sha, "Lineage delta parent commit")
     child_sha = _require_git_sha(child_commit_sha, "Lineage delta child commit")
+    trust_snapshot = _current_catalogue_trust_capabilities(port)
     if type(child_lineage_root_bytes) is not bytes or not child_lineage_root_bytes:
         raise CatalogueTrustError("child Lineage append root descriptor is missing")
     child_root_descriptor = _strict_json_object(
@@ -3155,6 +3168,9 @@ def _verify_facet_assignment_lineage_index_append_delta(
                 parent_lineage_root_bytes,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                network_backed=trust_snapshot[1],
+                capabilities_captured=True,
+                budgeted_reader=trust_snapshot[2],
             )
         except FacetAssignmentLineageError:
             raise CatalogueTrustError(
@@ -3167,6 +3183,9 @@ def _verify_facet_assignment_lineage_index_append_delta(
             child_lineage_root_bytes,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            network_backed=trust_snapshot[1],
+            capabilities_captured=True,
+            budgeted_reader=trust_snapshot[2],
         )
     except FacetAssignmentLineageError:
         raise CatalogueTrustError(
@@ -3468,7 +3487,7 @@ def _verify_facet_assignment_lineage_index_append_delta(
             "non-cardinality-one facet assignment changed the cardinality-group index"
         )
 
-    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    compare_trees = trust_snapshot[6]
     if not callable(compare_trees):
         raise CatalogueTrustError(
             "Lineage append delta requires exact Git tree-delta enumeration"
@@ -4548,7 +4567,7 @@ def _verify_successor_event_ledger_transition(
         "child_audit_snapshot": child_audit_snapshot,
     }
 
-def build_successor_predicate(
+def _build_successor_predicate_impl(
     parent_bundle: bytes | None,
     parent_subject: ExactCatalogueSubject,
     subject: ExactCatalogueSubject,
@@ -4857,8 +4876,16 @@ def build_successor_predicate(
         "event_ledger_transition_sha256": event_ledger_transition_sha256,
     }
 
+def build_successor_predicate(*args: Any, **kwargs: Any):
+    port = kwargs.get("port")
+    if port is None:
+        raise TypeError("build_successor_predicate requires a GitData port")
+    with _catalogue_trust_read_context(port):
+        return _build_successor_predicate_impl(*args, **kwargs)
 
-def verify_successor_attestation(
+
+
+def _verify_successor_attestation_impl(
     bundle: bytes,
     subject: ExactCatalogueSubject,
     *,
@@ -4926,6 +4953,14 @@ def verify_successor_attestation(
         ),
         _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
     )
+
+def verify_successor_attestation(*args: Any, **kwargs: Any):
+    port = kwargs.get("port")
+    if port is None:
+        raise TypeError("verify_successor_attestation requires a GitData port")
+    with _catalogue_trust_read_context(port):
+        return _verify_successor_attestation_impl(*args, **kwargs)
+
 
 
 def _load_exact_event_ledger_root_snapshot(
@@ -5173,7 +5208,7 @@ def _load_exact_lineage_root_snapshot(
     return head, raw, head["lineage_root_sha256"], root_digests, root_raw
 
 
-def read_exact_catalogue_sidecar_snapshot(
+def _read_exact_catalogue_sidecar_snapshot_impl(
     port: Any,
     commit_sha: str,
     attestation_predicate: Mapping[str, Any],
@@ -5276,3 +5311,11 @@ def read_exact_catalogue_sidecar_snapshot(
     ):
         raise CatalogueTrustError("exact Lineage HEAD/root snapshot is incomplete")
     return event_head_raw, event_root_raw, lineage_head_raw, lineage_root_raw
+def read_exact_catalogue_sidecar_snapshot(*args: Any, **kwargs: Any):
+    port = kwargs.get("port", args[0] if args else None)
+    if port is None:
+        raise TypeError("read_exact_catalogue_sidecar_snapshot requires a GitData port")
+    with _catalogue_trust_read_context(port):
+        return _read_exact_catalogue_sidecar_snapshot_impl(*args, **kwargs)
+
+
