@@ -2288,6 +2288,7 @@ def audit_event_ledger_stream(
         root_bytes,
         tree_get_budget=payload_tree_get_budget,
         request_budget=api_request_budget,
+        budgeted_reader=budgeted_exact_read,
     )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
@@ -2510,6 +2511,7 @@ def audit_event_ledger_stream(
                 tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
                 request_budget=api_request_budget,
                 network_backed=network_backed,
+                budgeted_reader=budgeted_exact_read,
             )
             if lineage.assignment_id_count > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
                 raise FacetAssignmentLineageError(
