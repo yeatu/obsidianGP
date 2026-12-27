@@ -7677,6 +7677,87 @@ def test_event_ledger_root_factory_captures_one_shot_network_reader_once() -> No
     assert api_budget.used >= tree_budget.used
 
 
+
+def test_event_ledger_root_factory_captures_all_network_capabilities_once() -> None:
+    from sfra_memory.github_gitdata import GitHubGetRequestBudget
+    from sfra_memory.github_gitdata import GitTreeRequestBudget
+
+    rows = [(synthetic_id(1), event_sha(1))]
+    pair, descriptor = build_event_ledger_indexes(rows)
+    source_port = LedgerPort(persist_all_nodes(pair))
+
+    class OneShotNetworkCapabilitiesPort(LedgerPort):
+        def __init__(self, files):
+            super().__init__(files)
+            self.network_marker_reads = 0
+            self.secondary_marker_reads = 0
+            self.reader_lookups = 0
+            self.branch_head_lookups = 0
+
+        @property
+        def network_backed(self):
+            self.network_marker_reads += 1
+            if self.network_marker_reads > 1:
+                raise AssertionError("network_backed marker was inspected more than once")
+            return True
+
+        @property
+        def is_network_backed(self):
+            self.secondary_marker_reads += 1
+            if self.secondary_marker_reads > 1:
+                raise AssertionError("is_network_backed marker was inspected more than once")
+            return True
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_lookups += 1
+            if self.reader_lookups > 1:
+                raise AssertionError("budgeted reader was inspected more than once")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
+            return self.read_file(commit_sha, path)
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_head_lookups += 1
+            if self.branch_head_lookups > 1:
+                raise AssertionError("budgeted branch-head capability was inspected more than once")
+            return self._branch_head_with_budget
+
+        def _branch_head_with_budget(self, *_args, **_kwargs):
+            return "b" * 40
+
+    port = OneShotNetworkCapabilitiesPort(source_port.files)
+    api_budget = GitHubGetRequestBudget(64)
+    tree_budget = GitTreeRequestBudget(64, parent=api_budget)
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert loaded.event_count == 1
+    assert port.network_marker_reads == 1
+    assert port.secondary_marker_reads == 1
+    assert port.reader_lookups == 1
+    assert port.branch_head_lookups == 1
+    assert tree_budget.used > 0
+    assert api_budget.used >= tree_budget.used
+
+
 def test_event_ledger_empty_local_bootstrap_skips_optional_budget_getter() -> None:
     class ExplicitLocalPort(LedgerPort):
         network_backed = False
