@@ -1902,10 +1902,6 @@ class PersistentCatalogueIndexReader:
             raise CatalogueIndexError(
                 "budgeted Catalogue page reader requires an invocation Tree GET budget"
             )
-        if network_backed and (tree_get_budget is None or not callable(budgeted_reader)):
-            raise CatalogueIndexError(
-                "network-backed Catalogue pages require linked API/Tree GET budgets and budgeted exact reads"
-            )
         if not _safe_isinstance(root_bytes, bytes):
             raise CatalogueIndexError("catalogue index root is empty or exceeds the Git blob size limit")
         root_size = bytes.__len__(root_bytes)
@@ -1949,6 +1945,7 @@ class PersistentCatalogueIndexReader:
         self._tree_get_budget = tree_get_budget
         self._request_budget = request_budget
         self._budgeted_reader = budgeted_reader
+        self._network_backed = network_backed
         self.root_bytes = root_bytes
         self.root_sha = _digest(root_bytes)
         self.fanout = root["fanout"]
@@ -2046,6 +2043,10 @@ class PersistentCatalogueIndexReader:
         )
         if not path.startswith(INDEX_NODE_PATH_PREFIX) or ".." in path.split("/"):
             raise CatalogueIndexError("index node path escaped the fixed index prefix")
+        if self._network_backed and self._tree_get_budget is None:
+            raise CatalogueIndexError(
+                "network-backed Catalogue pages require linked API/Tree GET budgets and budgeted exact reads"
+            )
         if self._tree_get_budget is not None:
             budgeted_reader = self._budgeted_reader
             if not callable(budgeted_reader):

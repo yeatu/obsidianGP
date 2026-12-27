@@ -2810,18 +2810,22 @@ def test_persistent_catalogue_reader_stops_on_shared_page_budget_exhaustion(
     assert api_budget.used == 3
 
 
-def test_persistent_catalogue_reader_rejects_unbudgeted_network_port_before_node_reads() -> None:
+def test_persistent_catalogue_reader_rejects_unbudgeted_network_node_read_before_io() -> None:
     _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(20)
     port.network_backed = True
 
+    # Opening the immutable root descriptor is metadata-only; it does not
+    # perform a node GET and is also used by CatalogueIndexPair's legacy
+    # append-view constructor. The first lazy node read must still fail closed.
+    reader = PersistentCatalogueIndexReader(
+        port,
+        "a" * 40,
+        root_bytes,
+    )
     with pytest.raises(
         CatalogueIndexError,
         match="network-backed Catalogue pages require linked API/Tree GET budgets",
     ):
-        PersistentCatalogueIndexReader(
-            port,
-            "a" * 40,
-            root_bytes,
-        )
+        reader.page(0, 1)
 
     assert port.calls == []
