@@ -296,6 +296,31 @@ def test_store_taxonomy_ref_rejects_overlong_path_before_splitting():
     assert len(path) > MAX_MEMORY_PATH_LENGTH
 
 
+def test_store_taxonomy_ref_rejects_hostile_string_subclass_before_hooks():
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled startswith must not run")
+
+        def split(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled split must not run")
+
+    catalogue = {
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "path": HostileString("memory/v1/taxonomy/demo.json"),
+            "sha256": None,
+            "status": "active",
+        }
+    }
+
+    with pytest.raises(MemoryStoreError, match="taxonomy pointer is malformed"):
+        MemoryStore._taxonomy_ref(catalogue)
+
+
 def test_append_record_writes_object_event_head_and_catalogue_atomically():
     port = FakeGitDataPort()
     store = MemoryStore(port)
