@@ -1660,7 +1660,7 @@ def capture_gitdata_capabilities(
         return captured_network, budgeted_reader, budgeted_branch_head
 
     concrete_github_adapter = issubclass(type(port), GitHubGitDataPort)
-    marker_values: list[object]
+    marker_values: list[object] = []
     if not concrete_github_adapter:
         for name in ("network_backed", "is_network_backed"):
             try:
