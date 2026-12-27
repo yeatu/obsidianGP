@@ -181,9 +181,10 @@ def _iter_exact_files(
     tree_get_budget: GitTreeRequestBudget,
     request_budget: GitHubGetRequestBudget,
     network_backed: bool,
+    entry_iterator: Any = None,
+    blob_reader: Any = None,
+    budgeted_reader: Any = None,
 ) -> Iterator[tuple[str, bytes]]:
-    entry_iterator = getattr(port, "iter_file_entries", None)
-    blob_reader = getattr(port, "read_blob_entry", None)
     has_iterator = callable(entry_iterator)
     has_reader = callable(blob_reader)
     if has_iterator != has_reader:
@@ -261,7 +262,6 @@ def _iter_exact_files(
         raise HistoricalIndexAuditError(
             f"{label} requires exact-commit iter_paths() or Git blob-entry streaming"
         )
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     if callable(budgeted_reader):
         if network_backed:
             reader = lambda commit, path: budgeted_reader(
@@ -1150,8 +1150,10 @@ def audit_historical_index_nodes(
         raise HistoricalIndexAuditError(
             "historical index audit adapter capability snapshot is invalid"
         ) from None
-    has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
-    has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+    entry_iterator = getattr(port, "iter_file_entries", None)
+    blob_reader = getattr(port, "read_blob_entry", None)
+    has_entry_iterator = callable(entry_iterator)
+    has_blob_reader = callable(blob_reader)
     has_budgeted_reader = callable(budgeted_reader)
     if has_entry_iterator != has_blob_reader:
         raise HistoricalIndexAuditError(
@@ -1296,6 +1298,9 @@ def audit_historical_index_nodes(
                             tree_get_budget=tree_get_budget,
                             request_budget=api_get_budget,
                             network_backed=network_backed,
+                            entry_iterator=entry_iterator,
+                            blob_reader=blob_reader,
+                            budgeted_reader=budgeted_reader,
                         ):
                             digest = _digest_from_path(
                                 node_path,
@@ -1369,6 +1374,9 @@ def audit_historical_index_nodes(
                             tree_get_budget=tree_get_budget,
                             request_budget=api_get_budget,
                             network_backed=network_backed,
+                            entry_iterator=entry_iterator,
+                            blob_reader=blob_reader,
+                            budgeted_reader=budgeted_reader,
                         ):
                             if sum(root_counts.values()) >= max_root_descriptors:
                                 raise HistoricalIndexAuditError(
