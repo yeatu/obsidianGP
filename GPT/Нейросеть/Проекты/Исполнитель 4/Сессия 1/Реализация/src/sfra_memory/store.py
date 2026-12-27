@@ -1296,8 +1296,13 @@ class MemoryStore:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
-        # Persisted JSON is an untrusted boundary. Reject non-standard constants
-        # and float exponents that overflow to infinity before schema validation.
+        # Persisted JSON is an untrusted boundary. Reject hostile byte subclasses,
+        # empty/oversized objects, non-standard constants and overflowing floats.
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryStoreError(
+                f"{label} is not exact, non-empty, bounded built-in bytes"
+            )
+
         def reject_non_finite_constant(token: str) -> None:
             raise ValueError(f"{token} is not a JSON number")
 
@@ -1348,7 +1353,7 @@ class MemoryStore:
         try:
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema, format_checker=FormatChecker()).validate(record)
-        except (SchemaError, ValidationError, TypeError, ValueError) as exc:
+        except (SchemaError, ValidationError, TypeError, ValueError, RecursionError) as exc:
             # Do not echo record values or potentially sensitive content.
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
@@ -1644,7 +1649,7 @@ class MemoryStore:
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema, format_checker=FormatChecker()).validate(taxonomy)
             validate_taxonomy(taxonomy)
-        except (SchemaError, ValidationError, FacetValidationError, TypeError, ValueError) as exc:
+        except (SchemaError, ValidationError, FacetValidationError, TypeError, ValueError, RecursionError) as exc:
             raise MemorySchemaError(
                 f"taxonomy failed validation: {type(exc).__name__}"
             ) from None
