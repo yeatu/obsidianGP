@@ -1418,6 +1418,10 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
             raise AssertionError("budgeted B+ reads must not fall back to unbudgeted reads")
 
     port = OneShotCapabilityPort()
+    # Reader captures this adapter capability once and passes the exact same
+    # callable into the lazy B+ reader. The constructor must not perform a
+    # second caller-controlled attribute lookup.
+    captured_reader = port.read_file_streaming_with_budget
     api_budget = GitHubGetRequestBudget(limit=10, purpose="test Catalogue API budget")
     tree_budget = GitTreeRequestBudget(
         limit=10,
@@ -1430,6 +1434,7 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
         root_bytes,
         tree_get_budget=tree_budget,
         request_budget=api_budget,
+        budgeted_reader=captured_reader,
     )
 
     assert reader.page(0, 1) == [(0, digest)]
