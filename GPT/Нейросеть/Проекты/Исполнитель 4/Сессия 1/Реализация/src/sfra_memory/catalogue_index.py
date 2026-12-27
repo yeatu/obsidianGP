@@ -2147,7 +2147,6 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
         )
         if not _safe_isinstance(value, dict):
             raise ValueError("root JSON value must be an object")
-        canonical = _strict_canonical_json_bytes(value)
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,
@@ -2159,8 +2158,15 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
         raise CatalogueIndexError(
             f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
         ) from None
+
+    try:
+        canonical = _strict_canonical_json_bytes(value)
+    except Exception:
+        # Parsing succeeded. A canonicalizer failure is an integrity failure,
+        # not a malformed JSON parser failure. Keep the two boundaries distinct.
+        raise CatalogueIndexError(f"{label} is not canonical JSON") from None
     if canonical != raw:
-        raise CatalogueIndexError(f"{label} is not a canonical JSON object")
+        raise CatalogueIndexError(f"{label} is not canonical JSON")
     return value
 
 
