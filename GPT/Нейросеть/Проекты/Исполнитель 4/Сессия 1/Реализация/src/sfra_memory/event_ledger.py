@@ -1785,6 +1785,7 @@ def _open_event_ledger_audit_indexes(
                 pair.payload_chunks,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
             )
             return pair, payload_index
 
@@ -1794,6 +1795,7 @@ def _open_event_ledger_audit_indexes(
             root_bytes,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
         legacy_view = dict(root)

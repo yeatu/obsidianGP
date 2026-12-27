@@ -135,6 +135,80 @@ def _chunked_payload_fixture(
     return port, manifest, payload, parts, root_bytes
 
 
+def test_public_v3_audit_reuses_one_captured_budgeted_reader_across_all_roots() -> None:
+    from sfra_memory.event_ledger import _open_event_ledger_audit_indexes
+    from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+
+    source, _manifest, _payload, parts, root_bytes = _chunked_payload_fixture(
+        manifest_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+        index_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+    )
+
+    class OneShotBudgetedPort:
+        network_backed = True
+
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.reader_lookups = 0
+            self.tree_budgets = []
+            self.api_budgets = []
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_lookups += 1
+            if self.reader_lookups > 1:
+                raise AssertionError("EventLedger must reuse its captured exact-read capability")
+            return self._read_with_budget
+
+        def _read_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            self.tree_budgets.append(tree_get_budget)
+            self.api_budgets.append(request_budget)
+            tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
+            return self.wrapped.read_file_streaming(commit_sha, path)
+
+    port = OneShotBudgetedPort(source)
+    api_budget = GitHubGetRequestBudget(128, purpose="synthetic EventLedger API budget")
+    tree_budget = GitTreeRequestBudget(
+        128,
+        purpose="synthetic EventLedger Tree budget",
+        parent=api_budget,
+    )
+    captured_reader = port.read_file_streaming_with_budget
+    pair, payload_index = _open_event_ledger_audit_indexes(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+        budgeted_reader=captured_reader,
+    )
+
+    assert pair.event_count == 1
+    assert payload_index.schema_version == 3
+    resolved = payload_index.resolve("interactions", parts[0].sha256)
+    assert resolved is not None
+    assert resolved.path == parts[0].path
+    assert port.reader_lookups == 1
+    assert port.tree_budgets
+    assert all(item is tree_budget for item in port.tree_budgets)
+    assert port.api_budgets
+    assert all(item is api_budget for item in port.api_budgets)
+    assert tree_budget.used > 0
+    assert api_budget.used > 0
+
+
 def test_auditor_verifies_v3_manifest_through_exact_location_map() -> None:
     port, manifest, payload, parts, root_bytes = _chunked_payload_fixture(
         manifest_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
