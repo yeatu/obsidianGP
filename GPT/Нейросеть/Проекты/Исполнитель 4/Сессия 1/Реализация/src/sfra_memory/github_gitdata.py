@@ -1723,14 +1723,51 @@ def capture_gitdata_capabilities(
 @contextmanager
 def gitdata_capability_context(
     port: Any,
+    *,
+    captured_snapshot: tuple[bool, Any | None, Any | None] | None = None,
 ) -> Iterator[tuple[bool, Any | None, Any | None]]:
-    """Reuse one captured adapter capability set across nested audit components."""
+    """Reuse one captured adapter capability set across nested audit components.
+
+    Callers that have already captured a complete invocation snapshot may seed
+    the context with it. This keeps nested readers from re-querying one-shot
+    marker, exact-read or branch-head properties.
+    """
+    if captured_snapshot is not None:
+        if (
+            type(captured_snapshot) is not tuple
+            or len(captured_snapshot) != 3
+            or type(captured_snapshot[0]) is not bool
+            or (
+                captured_snapshot[1] is not None
+                and not callable(captured_snapshot[1])
+            )
+            or (
+                captured_snapshot[2] is not None
+                and not callable(captured_snapshot[2])
+            )
+        ):
+            raise GitDataError("GitData captured capability snapshot is invalid")
+
     active = _GITDATA_CAPABILITY_CONTEXT.get()
     if active is not None and active[0] is port:
+        if captured_snapshot is not None:
+            current = active[1]
+            if (
+                captured_snapshot[0] is not current[0]
+                or captured_snapshot[1] is not current[1]
+                or captured_snapshot[2] is not current[2]
+            ):
+                raise GitDataError(
+                    "GitData captured capability snapshot differs from the active invocation"
+                )
         yield active[1]
         return
 
-    snapshot = capture_gitdata_capabilities(port)
+    snapshot = (
+        capture_gitdata_capabilities(port)
+        if captured_snapshot is None
+        else captured_snapshot
+    )
     token = _GITDATA_CAPABILITY_CONTEXT.set((port, snapshot))
     try:
         yield snapshot
