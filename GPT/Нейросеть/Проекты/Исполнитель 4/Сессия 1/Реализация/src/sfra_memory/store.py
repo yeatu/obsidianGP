@@ -1664,7 +1664,13 @@ class MemoryStore:
         if raw_head is None:
             if incoming_record_kind != "facet_assignment":
                 return None
-            if self._candidate_event_history_has_facet_assignments(head, event_pair):
+            if self._candidate_event_history_has_facet_assignments(
+                head,
+                event_pair,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
+            ):
                 raise MemoryStoreError(
                     "candidate assignment history exists without its required lineage sidecar"
                 )
@@ -3479,6 +3485,8 @@ class MemoryStore:
                     read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
                     tree_get_budget=index_tree_get_budget,
                     request_budget=index_api_get_budget,
+                    budgeted_reader=budgeted_reader,
+                    network_backed=network_backed,
                 )
                 if index_pair.ordered.root.count != root_count:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
@@ -3646,6 +3654,7 @@ class MemoryStore:
                         root_bytes,
                         tree_get_budget=index_tree_get_budget,
                         request_budget=index_api_get_budget,
+                        budgeted_reader=budgeted_reader,
                     )
                     if event_pair.event_count != event_count:
                         raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
