@@ -1330,6 +1330,7 @@ def _validate_catalogue_transition_budgets(
     *,
     tree_get_budget: Any | None,
     request_budget: Any | None,
+    budgeted_reader: Any | None = None,
 ) -> None:
     """Require exact, shared GET budgets whenever a transition can reach GitHub."""
     from .github_gitdata import (
@@ -1339,7 +1340,8 @@ def _validate_catalogue_transition_budgets(
         is_network_backed_gitdata_port,
     )
 
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+    if budgeted_reader is None:
+        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     network_backed = is_network_backed_gitdata_port(port)
     if tree_get_budget is None and request_budget is None:
         if network_backed:
@@ -1753,6 +1755,7 @@ def _read_exact_commit_file(
         port,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
+        budgeted_reader=budgeted_reader,
     )
     if type(path) is not str or not path.startswith("memory/v1/") or ".." in path.split("/"):
         raise CatalogueTrustError("exact commit file path is outside memory/v1")
