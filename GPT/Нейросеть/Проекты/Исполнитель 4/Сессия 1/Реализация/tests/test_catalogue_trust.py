@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 import hashlib
 import hmac
 import json
