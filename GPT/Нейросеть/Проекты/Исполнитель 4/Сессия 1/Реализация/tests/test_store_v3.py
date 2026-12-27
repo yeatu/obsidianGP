@@ -5682,15 +5682,25 @@ def test_v3_append_captures_budgeted_branch_head_capability_once() -> None:
     class OneShotBudgetedBranchHeadPort(_BudgetedCandidatePort):
         def __init__(self, wrapped):
             super().__init__(wrapped)
+            self.network_marker_lookups = 0
             self.branch_head_capability_lookups = 0
             self._captured_branch_head = self._branch_head_with_budget
+
+        @property
+        def network_backed(self):
+            self.network_marker_lookups += 1
+            if self.network_marker_lookups > 1:
+                raise AssertionError(
+                    "Store and nested index readers must reuse the captured network marker"
+                )
+            return True
 
         @property
         def branch_head_with_budget(self):
             self.branch_head_capability_lookups += 1
             if self.branch_head_capability_lookups > 1:
                 raise AssertionError(
-                    "Store must reuse the captured budgeted branch-head capability"
+                    "Store and nested index readers must reuse the captured budgeted branch-head capability"
                 )
             return self._captured_branch_head
 
@@ -5701,11 +5711,18 @@ def test_v3_append_captures_budgeted_branch_head_capability_once() -> None:
     store = MemoryStore(port)
     assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
 
-    result = store.append_record_v3(
+    first = store.append_record_v3(
         **_v3_assignment_args(assignment, "v3-one-shot-branch-head-capability")
     )
+    successor_assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
+    successor_assignment["value"] = "artifact.kind.two"
+    second = store.append_record_v3(
+        **_v3_assignment_args(successor_assignment, "v3-one-shot-lineage-reopen")
+    )
 
-    assert result.sequence == 1
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert port.network_marker_lookups == 1
     assert port.branch_head_capability_lookups == 1
     assert len(port.request_budgets) == 1
     assert port.branch_head_budgets == port.request_budgets
