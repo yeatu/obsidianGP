@@ -1042,6 +1042,37 @@ def test_historical_audit_does_not_inspect_caller_controlled_port_class() -> Non
     assert wrapped.reads == []
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        pytest.param(False, 1, id="local-plus-integer"),
+        pytest.param(False, "false", id="local-plus-string"),
+        pytest.param(0, False, id="integer-plus-local"),
+    ],
+)
+def test_historical_audit_rejects_malformed_network_markers_before_local_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    delegate = populated_fixture()
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical index audit adapter capability snapshot is invalid",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert delegate.reads == []
+
+
 @pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
 def test_historical_audit_rejects_network_path_only_adapter_before_reads(marker: str) -> None:
     port = populated_fixture()
