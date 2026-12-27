@@ -2115,7 +2115,7 @@ def _snapshot_effective_facet_assignments(
     # the complete list only after every nested Mapping has been normalized.
     # The final check must happen after Mapping reads, not immediately after
     # list enumeration, because those reads execute caller-controlled code.
-    if type(assignments) is list:
+    if issubclass(type(assignments), list):
         try:
             size = list.__len__(assignments)
             if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
@@ -2147,7 +2147,7 @@ def _snapshot_effective_facet_assignments(
     # override iteration, length and indexing. Use the immutable tuple storage
     # directly so its contents, rather than user-defined hooks, define the
     # snapshot. As with lists, reject oversized input before reading elements.
-    if type(assignments) is tuple:
+    if issubclass(type(assignments), tuple):
         try:
             size = tuple.__len__(assignments)
             if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
@@ -2166,13 +2166,17 @@ def _snapshot_effective_facet_assignments(
             raise ValueError("facet assignments could not be enumerated safely") from None
         return snapshot
 
-    # General Sequence implementations keep the public single-pass contract:
-    # do not consult caller-controlled __len__, and never read an item twice.
+    # Other Sequence implementations are read exactly once without consulting
+    # their caller-controlled __len__. Retain only bounded item references while
+    # the iterator runs, and capture builtin Mapping guards before advancing:
+    # a later iterator step may mutate an earlier assignment. Normalize custom
+    # Mapping values only after every yielded builtin mapping has been guarded.
     try:
         iterator = iter(assignments)
     except Exception:
         raise ValueError("facet assignments could not be enumerated safely") from None
 
+    original_items: list[Any] = []
     item_index = 0
     while True:
         try:
@@ -2184,11 +2188,12 @@ def _snapshot_effective_facet_assignments(
 
         if item_index >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
             raise ValueError("facet assignments exceed the configured item-count limit")
-        # Capture and detach each yielded entry before advancing a caller-owned
-        # iterator. Its next step may mutate a previously yielded Mapping.
         preserve_builtin_mapping_guard(item, item_index)
-        snapshot_item(item, item_index)
+        original_items.append(item)
         item_index += 1
+
+    for index, item in enumerate(original_items):
+        snapshot_item(item, index)
 
     verify_mapping_guards()
     return snapshot
