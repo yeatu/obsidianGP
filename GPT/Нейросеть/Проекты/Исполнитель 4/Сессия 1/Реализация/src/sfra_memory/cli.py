@@ -71,6 +71,11 @@ def _parser() -> argparse.ArgumentParser:
     event_audit.add_argument("--repository", required=True)
     event_audit.add_argument("--commit-sha", required=True, help="full exact commit SHA; branch-head lookup is never used")
     event_audit.add_argument("--page-size", type=int, default=256)
+    event_audit.add_argument(
+        "--include-historical-index-reachability",
+        action="store_true",
+        help="leave historical_node_reachability incomplete for the separate Historical Index Auditor",
+    )
     event_audit.add_argument("--scan-orphan-event-records", action="store_true")
     event_audit.add_argument("--scan-orphan-payload-chunks", action="store_true")
     event_audit.add_argument("--scan-orphan-taxonomy-snapshots", action="store_true")
@@ -124,6 +129,32 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
         help="maximum GitHub REST GET attempts for this audit (default: 800; hard maximum: 4096)",
+    )
+
+    bootstrap_audit = commands.add_parser(
+        "audit-catalogue-bootstrap",
+        help="run a complete exact-commit Catalogue, EventLedger and Historical Index trust audit (read-only)",
+    )
+    bootstrap_audit.add_argument("--repository", required=True)
+    bootstrap_audit.add_argument(
+        "--commit-sha",
+        required=True,
+        help="full exact commit SHA; branch-head lookup is never used",
+    )
+    bootstrap_audit.add_argument(
+        "--evidence-dir",
+        required=True,
+        help="new, empty output directory for content-free audit evidence",
+    )
+    bootstrap_audit.add_argument(
+        "--max-event-api-gets",
+        type=int,
+        default=DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
+    )
+    bootstrap_audit.add_argument(
+        "--max-historical-api-gets",
+        type=int,
+        default=DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
     )
 
     preview = commands.add_parser(
@@ -1414,6 +1445,98 @@ def _facet_review_preview(args: argparse.Namespace) -> int:
     return 0
 
 
+
+
+def _audit_catalogue_bootstrap(args: argparse.Namespace, token: str) -> int:
+    """Write content-free evidence into a newly created, no-follow directory."""
+    output_path = Path(args.evidence_dir)
+    directory_fd = None
+    created_directory = False
+    created_files: list[str] = []
+    try:
+        # Atomic mkdir rejects existing paths and symlink targets before any
+        # GitHub client is constructed or any remote read can occur.
+        os.mkdir(output_path, 0o700)
+        created_directory = True
+        directory_fd = os.open(
+            str(output_path),
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        from .catalogue_trust_audit import build_exact_catalogue_bootstrap_audit_evidence
+
+        port = GitHubGitDataPort(args.repository, token)
+        evidence = build_exact_catalogue_bootstrap_audit_evidence(
+            port,
+            args.commit_sha,
+            repository=args.repository,
+            max_event_api_gets=args.max_event_api_gets,
+            max_historical_api_gets=args.max_historical_api_gets,
+        )
+        outputs = {
+            "current.json": evidence.subject.current_bytes,
+            "audit-report.json": evidence.audit_report_bytes,
+            "predicate.json": evidence.predicate_bytes,
+        }
+        for filename, payload in outputs.items():
+            if type(payload) is not bytes:
+                raise ValueError("bootstrap audit evidence payload is not exact bytes")
+            file_fd = os.open(
+                filename,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=directory_fd,
+            )
+            created_files.append(filename)
+            try:
+                view = memoryview(payload)
+                while view:
+                    written = os.write(file_fd, view)
+                    if written <= 0:
+                        raise OSError("short evidence file write")
+                    view = view[written:]
+                os.fsync(file_fd)
+            finally:
+                os.close(file_fd)
+        os.fsync(directory_fd)
+        summary = {
+            "status": "VERIFIED",
+            "repository": args.repository,
+            "memory_commit_sha": evidence.subject.memory_commit_sha,
+            "catalogue_current_sha256": evidence.subject.catalogue_current_sha256,
+            "subject_sha256": evidence.subject.subject_sha256,
+            "audit_profile_sha256": evidence.audit_profile.sha256,
+            "audit_report_sha256": evidence.audit_report_sha256,
+            "historical_index_audit_sha256": evidence.historical_index_audit_sha256,
+            "files": sorted(outputs),
+            "signing_performed": False,
+        }
+        print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+        return 0
+    except Exception:
+        if directory_fd is not None:
+            for filename in created_files:
+                try:
+                    os.unlink(filename, dir_fd=directory_fd)
+                except OSError:
+                    pass
+        if directory_fd is not None:
+            try:
+                os.close(directory_fd)
+            except OSError:
+                pass
+            directory_fd = None
+        if created_directory:
+            try:
+                os.rmdir(output_path)
+            except OSError:
+                pass
+        print("SFRA_MEMORY_CATALOGUE_BOOTSTRAP_AUDIT_FAILED", file=sys.stderr)
+        return 1
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "facet-review-queue":
@@ -1448,6 +1571,9 @@ def main(argv: list[str] | None = None) -> int:
         print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
         return 2
 
+    if args.command == "audit-catalogue-bootstrap":
+        return _audit_catalogue_bootstrap(args, token)
+
     if args.command == "audit-historical-index":
         try:
             port = GitHubGitDataPort(args.repository, token)
@@ -1480,6 +1606,7 @@ def main(argv: list[str] | None = None) -> int:
                 scan_orphan_taxonomy_snapshots=args.scan_orphan_taxonomy_snapshots,
                 scan_orphan_facet_assignment_references=args.scan_orphan_facet_assignment_references,
                 scan_catalogue_objects=args.scan_catalogue_objects,
+                include_historical_index_reachability=args.include_historical_index_reachability,
                 resume_cursor=args.resume_cursor,
                 phase_resume_cursor=args.phase_resume_cursor,
                 max_pages=args.max_pages,
