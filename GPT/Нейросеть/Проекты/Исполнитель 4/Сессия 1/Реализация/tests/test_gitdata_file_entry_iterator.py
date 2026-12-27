@@ -310,6 +310,82 @@ def test_file_entry_iterator_rejects_overlong_prefix_before_api_calls():
         list(port.iter_file_entries(COMMIT_SHA, prefix))
 
 
+def test_legacy_recursive_tree_index_rejects_overlong_path_before_caching(monkeypatch):
+    port = GitHubGitDataPort("owner/repo", "synthetic-token")
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: ROOT_TREE_SHA)
+    overlong_path = "memory/v1/objects/" + ("x" * MAX_MEMORY_PATH_LENGTH)
+    calls = []
+
+    def fake_request(_method, route, _payload=None):
+        calls.append(route)
+        return {
+            "truncated": False,
+            "tree": [
+                {
+                    "path": overlong_path,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": "a" * 40,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(port, "_request", fake_request)
+
+    with pytest.raises(GitDataError, match="memory tree path exceeds the configured path length limit"):
+        port._tree_index(COMMIT_SHA)
+
+    assert len(calls) == 1
+    assert COMMIT_SHA not in port._tree_cache
+
+
+def test_legacy_truncated_tree_bounds_composed_path_before_concatenation(monkeypatch):
+    port = GitHubGitDataPort("owner/repo", "synthetic-token")
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: ROOT_TREE_SHA)
+    parent_name = "a" * 4_000
+    child_name = "b" * 97
+    calls = []
+
+    def fake_request(_method, route, _payload=None):
+        calls.append(route)
+        if route.endswith("?recursive=1"):
+            return {"truncated": True, "tree": []}
+        if route.endswith(f"/git/trees/{ROOT_TREE_SHA}"):
+            return {
+                "truncated": False,
+                "tree": [
+                    {
+                        "path": parent_name,
+                        "mode": "040000",
+                        "type": "tree",
+                        "sha": MEMORY_TREE_SHA,
+                    }
+                ],
+            }
+        if route.endswith(f"/git/trees/{MEMORY_TREE_SHA}"):
+            return {
+                "truncated": False,
+                "tree": [
+                    {
+                        "path": child_name,
+                        "mode": "040000",
+                        "type": "tree",
+                        "sha": V1_TREE_SHA,
+                    }
+                ],
+            }
+        raise AssertionError(f"unexpected tree request: {route}")
+
+    monkeypatch.setattr(port, "_request", fake_request)
+
+    with pytest.raises(GitDataError, match="memory tree path exceeds the configured path length limit"):
+        port._tree_index(COMMIT_SHA)
+
+    assert len(calls) == 3
+    assert not any(route.endswith(f"/git/trees/{V1_TREE_SHA}") for route in calls)
+    assert COMMIT_SHA not in port._tree_cache
+
+
 def test_file_entry_iterator_rejects_overlong_path_before_blob_hydration(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
