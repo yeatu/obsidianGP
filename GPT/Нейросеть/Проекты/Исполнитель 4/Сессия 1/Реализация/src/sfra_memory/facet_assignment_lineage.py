@@ -427,6 +427,7 @@ class FacetAssignmentLineageIndex:
         from .github_gitdata import (
             GitDataError,
             GitHubGetRequestBudget,
+            GitHubGitDataPort,
             GitTreeRequestBudget,
             capture_gitdata_capabilities,
         )
@@ -438,16 +439,23 @@ class FacetAssignmentLineageIndex:
         if capabilities_captured:
             if budgeted_reader is not None and not callable(budgeted_reader):
                 raise FacetAssignmentLineageError("captured lineage reader capability is invalid")
+            if issubclass(type(port), GitHubGitDataPort):
+                network_backed = True
         else:
             try:
                 inferred_network_backed, budgeted_reader, _budgeted_branch_head = (
-                    capture_gitdata_capabilities(port)
+                    capture_gitdata_capabilities(
+                        port,
+                        branch_head_with_budget=None,
+                    )
                 )
             except GitDataError:
                 raise FacetAssignmentLineageError(
                     "lineage reader capability markers could not be inspected safely"
                 ) from None
             network_backed = network_backed or inferred_network_backed
+        if issubclass(type(port), GitHubGitDataPort):
+            network_backed = True
         if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise FacetAssignmentLineageError("lineage reader Tree GET budget is invalid")
         if request_budget is not None:
