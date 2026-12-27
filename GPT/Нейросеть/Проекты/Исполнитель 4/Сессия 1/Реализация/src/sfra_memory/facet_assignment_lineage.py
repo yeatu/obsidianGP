@@ -11,11 +11,13 @@ The live v1 Store/Auditor contract remains authoritative. No migration is perfor
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from .canonical import canonical_json_bytes, content_digest
+from .facet_engine import assignment_validity_intervals_overlap
 from .catalogue_index import (
     CatalogueIndexReadPort,
     GIT_SHA_RE,
@@ -56,6 +58,9 @@ _CARDINALITY_GROUP_KEY_ALGORITHM = (
 _REFERENCE_PATH_ALGORITHM = "sha256-content-addressed-lineage-reference-v1"
 
 _ACTIVE_CARDINALITY_STATES = frozenset({"proposed", "confirmed", "disputed"})
+_CARDINALITY_INACTIVE_STATES = frozenset({"rejected", "superseded"})
+_MAX_CARDINALITY_ASSIGNMENT_SCAN = 5_000
+_MAX_CARDINALITY_HISTORY_SCAN = 5_000
 _REVIEWED_STATES = frozenset({"confirmed", "rejected", "disputed"})
 
 
@@ -120,6 +125,11 @@ class FacetAssignmentLineageReference:
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise FacetAssignmentLineageError(
+            f"{label} is not exact, non-empty, bounded built-in bytes"
+        )
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -128,16 +138,82 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             result[key] = value
         return result
 
+    def reject_non_finite_constant(token: str) -> None:
+        raise ValueError(f"{token} is not a JSON number")
+
+    def parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("JSON number is outside the finite float range")
+        return value
+
+    def preflight_json_depth(text: str) -> None:
+        depth = 0
+        in_string = False
+        escaped = False
+        for character in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+                continue
+            if character == '"':
+                in_string = True
+            elif character == "{" or character == "[":
+                depth += 1
+                if depth > 64:
+                    raise ValueError("JSON nesting exceeds the configured depth limit")
+            elif character == "}" or character == "]":
+                if depth:
+                    depth -= 1
+
+    def parse_bounded_integer(token: str) -> int:
+        # Count digits rather than token characters so the sign is not part
+        # of the 4,300-digit contract. Convert in small chunks so parsing does
+        # not depend on CPython's process-wide int_max_str_digits setting.
+        negative = token.startswith("-")
+        digits = token[1:] if negative else token
+        if len(digits) > 4_300:
+            raise ValueError("JSON integer exceeds the configured digit limit")
+        value = 0
+        for offset in range(0, len(digits), 9):
+            chunk = digits[offset:offset + 9]
+            value = value * (10 ** len(chunk)) + int(chunk)
+        return -value if negative else value
+
     try:
+        text = raw.decode("utf-8", errors="strict")
+        preflight_json_depth(text)
         value = json.loads(
-            raw.decode("utf-8", errors="strict"),
+            text,
             object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_finite_constant,
+            parse_float=parse_finite_float,
+            parse_int=parse_bounded_integer,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
         raise FacetAssignmentLineageError(
-            f"{label} is not valid unambiguous UTF-8 JSON"
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
         ) from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+    if type(value) is not dict:
+        raise FacetAssignmentLineageError(f"{label} is not a canonical JSON object")
+    try:
+        canonical = canonical_json_bytes(value)
+    except (RecursionError, TypeError, UnicodeError, ValueError, OverflowError):
+        raise FacetAssignmentLineageError(
+            f"{label} cannot be represented as bounded canonical JSON"
+        ) from None
+    if canonical != raw:
         raise FacetAssignmentLineageError(f"{label} is not a canonical JSON object")
     return value
 
@@ -348,13 +424,25 @@ class FacetAssignmentLineageIndex:
             GitTreeRequestBudget,
         )
 
-        if type(network_backed) is not bool:
+        try:
+            network_marker = getattr(port, "network_backed", False)
+            alternate_network_marker = getattr(port, "is_network_backed", False)
+            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        except Exception:
+            raise FacetAssignmentLineageError(
+                "lineage reader capability markers could not be inspected safely"
+            ) from None
+        if (
+            type(network_backed) is not bool
+            or type(network_marker) is not bool
+            or type(alternate_network_marker) is not bool
+        ):
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
         network_backed = (
             network_backed
             or isinstance(port, GitHubGitDataPort)
-            or getattr(port, "network_backed", False) is True
-            or getattr(port, "is_network_backed", False) is True
+            or network_marker
+            or alternate_network_marker
         )
         if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise FacetAssignmentLineageError("lineage reader Tree GET budget is invalid")
@@ -373,7 +461,7 @@ class FacetAssignmentLineageIndex:
         if network_backed and (
             tree_get_budget is None
             or request_budget is None
-            or not callable(getattr(port, "read_file_streaming_with_budget", None))
+            or not callable(budgeted_reader)
         ):
             raise FacetAssignmentLineageError(
                 "network-backed facet-assignment lineage requires an invocation Tree GET budget "
@@ -544,6 +632,8 @@ class FacetAssignmentLineageIndex:
                         "budgeted facet-assignment reference reads require "
                         "read_file_streaming_with_budget()"
                     )
+                from .github_gitdata import GitDataError
+
                 try:
                     raw = budgeted_reader(
                         self.commit_sha,
@@ -555,6 +645,11 @@ class FacetAssignmentLineageIndex:
                             else {}
                         ),
                     )
+                except GitDataError:
+                    # Preserve shared GET/Tree budget exhaustion for the Store
+                    # boundary; it is an operational write failure, not corrupt
+                    # lineage metadata.
+                    raise
                 except Exception as exc:
                     raise FacetAssignmentLineageError(
                         "budgeted facet-assignment reference read failed"
@@ -571,7 +666,7 @@ class FacetAssignmentLineageIndex:
                     if callable(streaming_reader)
                     else port.read_file(self.commit_sha, path)
                 )
-        if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
             raise FacetAssignmentLineageError("lineage reference object is missing or corrupt")
         return FacetAssignmentLineageReference.from_bytes(raw)
 
@@ -593,6 +688,7 @@ class FacetAssignmentLineageIndex:
         assignment_id: str,
         predecessor_assignment_id: str | None = None,
         cardinality_group_key: str | None = None,
+        replace_cardinality_group: bool = False,
     ) -> bool:
         """Index one new assignment event; return False only for an exact sequence replay.
 
@@ -609,6 +705,10 @@ class FacetAssignmentLineageIndex:
             _require_sha256(predecessor_assignment_id, "predecessor assignment ID")
         if cardinality_group_key is not None:
             _require_sha256(cardinality_group_key, "cardinality group key")
+        if type(replace_cardinality_group) is not bool:
+            raise FacetAssignmentLineageError("cardinality group replacement flag must be boolean")
+        if replace_cardinality_group and cardinality_group_key is None:
+            raise FacetAssignmentLineageError("cardinality group replacement requires a group key")
 
         reference = FacetAssignmentLineageReference(
             sequence=sequence,
@@ -673,14 +773,21 @@ class FacetAssignmentLineageIndex:
                     "a proposed assignment can have only one reviewed successor"
                 )
 
-        if cardinality_group_key is not None:
-            representative_sha = self.cardinality_groups.get(cardinality_group_key)
-            if representative_sha is not None:
-                representative = self._read_reference(representative_sha)
-                if representative.sequence >= sequence:
-                    raise FacetAssignmentLineageConflict(
-                        "cardinality representative must occur at an earlier event sequence"
-                    )
+        representative_sha = (
+            self.cardinality_groups.get(cardinality_group_key)
+            if cardinality_group_key is not None
+            else None
+        )
+        if replace_cardinality_group and representative_sha is None:
+            raise FacetAssignmentLineageConflict(
+                "cannot replace a missing cardinality-group representative"
+            )
+        if representative_sha is not None:
+            representative = self._read_reference(representative_sha)
+            if representative.sequence >= sequence:
+                raise FacetAssignmentLineageConflict(
+                    "cardinality representative must occur at an earlier event sequence"
+                )
 
         trees = (
             self.assignment_sequences,
@@ -724,13 +831,19 @@ class FacetAssignmentLineageIndex:
             else:
                 new_roots.append(self.reviewed_successors.root)
 
-            if (
-                cardinality_group_key is not None
-                and self.cardinality_groups.get(cardinality_group_key) is None
-            ):
+            if cardinality_group_key is None:
+                new_roots.append(self.cardinality_groups.root)
+            elif representative_sha is None:
                 new_roots.append(
                     self._replacement_root(
                         self.cardinality_groups,
+                        cardinality_group_key,
+                        reference_sha,
+                    )
+                )
+            elif replace_cardinality_group:
+                new_roots.append(
+                    self.cardinality_groups._planned_replace_root(
                         cardinality_group_key,
                         reference_sha,
                     )
@@ -973,28 +1086,301 @@ def validate_cardinality_one_assignment(
     *,
     cardinality_one: bool,
     load_assignment: Callable[[str], Mapping[str, Any]],
-) -> None:
-    """Preserve v1's target+facet grouping and Python value-equality semantics.
+    candidate_v3: bool = False,
+) -> bool:
+    """Check all active group members and request a fresh representative on append.
 
-    The callback must read the representative assignment object from the same
-    exact pinned commit as the lineage roots. Rejected and superseded states are
-    intentionally excluded, matching the current v1 validator.
+    Candidate V3 resolves the bounded assignment-ID tree because the
+    cardinality-group root is only a representative index, not a complete
+    history index. Its cross-root consistency is checked before allowing a
+    write, so a missing or orphaned representative cannot bypass validation.
     """
     group_key = cardinality_group_key_for_assignment(
         assignment,
         cardinality_one=cardinality_one,
     )
     if group_key is None:
-        return
+        return False
+
     representative = index.get_cardinality_representative(group_key)
-    if representative is None:
-        return
-    prior = load_assignment(representative.assignment_sha256)
-    if not isinstance(prior, Mapping):
-        raise FacetAssignmentLineageError("cardinality representative object is invalid")
-    prior_id = prior.get("assignment_id")
-    current_id = assignment.get("assignment_id")
-    if prior_id != current_id and prior.get("value") != assignment.get("value"):
-        raise FacetAssignmentLineageConflict(
-            "single-cardinality facet already has a different active value"
+    if not candidate_v3:
+        # V2 preserves the original first representative, but a rejected
+        # representative must not permanently consume the group. Follow its
+        # immutable review chain, then scan the bounded sequence index for
+        # parallel proposals that may still reserve the cardinality slot.
+        if representative is None:
+            return False
+        if not callable(load_assignment):
+            raise FacetAssignmentLineageError("cardinality assignment reader is unavailable")
+        if index.assignment_event_count > _MAX_CARDINALITY_HISTORY_SCAN:
+            raise FacetAssignmentLineageError(
+                "cardinality assignment history exceeds the bounded review scan limit"
+            )
+
+        current_id = assignment.get("assignment_id")
+        _require_sha256(current_id, "current assignment ID")
+
+        def require_review_successor(
+            predecessor_id: str,
+            predecessor: FacetAssignmentLineageReference,
+            predecessor_assignment: Mapping[str, Any],
+            successor: FacetAssignmentLineageReference,
+        ) -> None:
+            if successor.sequence <= predecessor.sequence:
+                raise FacetAssignmentLineageError(
+                    "cardinality review successor must occur at a later event sequence"
+                )
+            child = load_assignment(successor.assignment_sha256)
+            if not isinstance(child, Mapping):
+                raise FacetAssignmentLineageError(
+                    "cardinality review successor object is invalid"
+                )
+            child_id = child.get("assignment_id")
+            _require_sha256(child_id, "cardinality successor assignment ID")
+            indexed_successor = index.get_assignment_reference(child_id)
+            if (
+                indexed_successor is None
+                or indexed_successor.assignment_sha256 != successor.assignment_sha256
+                or indexed_successor.sequence != successor.sequence
+                or predecessor_assignment.get("state") != "proposed"
+                or child.get("supersedes") != predecessor_id
+                or child.get("state") not in _REVIEWED_STATES
+                or not isinstance(child.get("target"), Mapping)
+                or facet_assignment_cardinality_group_key(
+                    child["target"].get("target_type"),
+                    child["target"].get("target_id"),
+                    child.get("facet_id"),
+                ) != group_key
+                or child.get("taxonomy") != predecessor_assignment.get("taxonomy")
+                or child.get("value") != predecessor_assignment.get("value")
+            ):
+                raise FacetAssignmentLineageError(
+                    "cardinality review successor does not preserve its predecessor group"
+                )
+
+        cursor = representative
+        visited: set[str] = set()
+        terminal: Mapping[str, Any] | None = None
+        while True:
+            prior = load_assignment(cursor.assignment_sha256)
+            if not isinstance(prior, Mapping):
+                raise FacetAssignmentLineageError(
+                    "cardinality representative object is invalid"
+                )
+            prior_id = prior.get("assignment_id")
+            _require_sha256(prior_id, "cardinality representative assignment ID")
+            if prior_id in visited:
+                raise FacetAssignmentLineageError("cardinality review chain contains a cycle")
+            visited.add(prior_id)
+            prior_target = prior.get("target")
+            if (
+                not isinstance(prior_target, Mapping)
+                or facet_assignment_cardinality_group_key(
+                    prior_target.get("target_type"),
+                    prior_target.get("target_id"),
+                    prior.get("facet_id"),
+                ) != group_key
+            ):
+                raise FacetAssignmentLineageError(
+                    "cardinality review chain changes its target or facet group"
+                )
+            successor = index.get_reviewed_successor_reference(prior_id)
+            if successor is None:
+                terminal = prior
+                break
+            require_review_successor(prior_id, cursor, prior, successor)
+            cursor = successor
+
+        if terminal is None:
+            raise FacetAssignmentLineageError(
+                "cardinality review chain has no terminal assignment"
+            )
+        terminal_state = terminal.get("state")
+        if terminal_state in _ACTIVE_CARDINALITY_STATES:
+            if (
+                terminal.get("assignment_id") != current_id
+                and terminal.get("value") != assignment.get("value")
+            ):
+                raise FacetAssignmentLineageConflict(
+                    "single-cardinality facet already has a different active value"
+                )
+            return False
+        if terminal_state not in _CARDINALITY_INACTIVE_STATES:
+            raise FacetAssignmentLineageError(
+                "cardinality representative has an unsupported terminal review state"
+            )
+
+        group_assignments: list[
+            tuple[FacetAssignmentLineageReference, Mapping[str, Any]]
+        ] = []
+        observed_sequences: set[int] = set()
+        representative_found = False
+        for sequence_key, reference_sha in index.iter_assignment_sequence_items():
+            reference = index.read_reference(reference_sha)
+            if sequence_key != facet_assignment_sequence_key(reference.sequence):
+                raise FacetAssignmentLineageError(
+                    "cardinality assignment sequence key does not match its reference"
+                )
+            if reference.sequence in observed_sequences:
+                raise FacetAssignmentLineageError(
+                    "cardinality assignment history repeats an event sequence"
+                )
+            observed_sequences.add(reference.sequence)
+            prior = load_assignment(reference.assignment_sha256)
+            if not isinstance(prior, Mapping):
+                raise FacetAssignmentLineageError(
+                    "cardinality assignment history object is invalid"
+                )
+            prior_id = prior.get("assignment_id")
+            _require_sha256(prior_id, "cardinality history assignment ID")
+            prior_target = prior.get("target")
+            if (
+                not isinstance(prior_target, Mapping)
+                or facet_assignment_cardinality_group_key(
+                    prior_target.get("target_type"),
+                    prior_target.get("target_id"),
+                    prior.get("facet_id"),
+                ) != group_key
+            ):
+                continue
+            if reference.assignment_sha256 == representative.assignment_sha256:
+                representative_found = True
+            group_assignments.append((reference, prior))
+
+        if len(observed_sequences) != index.assignment_event_count:
+            raise FacetAssignmentLineageError(
+                "cardinality assignment history does not match the lineage sequence count"
+            )
+        if not representative_found:
+            raise FacetAssignmentLineageError(
+                "cardinality group representative is absent from its assignment history"
+            )
+
+        for reference, prior in group_assignments:
+            prior_id = prior["assignment_id"]
+            successor = index.get_reviewed_successor_reference(prior_id)
+            if successor is not None:
+                require_review_successor(prior_id, reference, prior, successor)
+                continue
+            state = prior.get("state")
+            if state in _ACTIVE_CARDINALITY_STATES:
+                if (
+                    prior_id != current_id
+                    and prior.get("value") != assignment.get("value")
+                    and assignment_validity_intervals_overlap(prior, assignment)
+                ):
+                    raise FacetAssignmentLineageConflict(
+                        "single-cardinality facet already has a different active value"
+                    )
+            elif state not in _CARDINALITY_INACTIVE_STATES:
+                raise FacetAssignmentLineageError(
+                    "cardinality assignment history contains an unsupported review state"
+                )
+        return False
+
+    assignment_count = index.assignment_id_count
+    if assignment_count > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
+        raise FacetAssignmentLineageError(
+            "cardinality assignment history exceeds the configured scan limit"
         )
+
+    current_id = assignment.get("assignment_id")
+    observed = 0
+    group_found = False
+    representative_found = False
+    for _assignment_key, reference_sha in index.iter_assignment_id_items():
+        observed += 1
+        if observed > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
+            raise FacetAssignmentLineageError(
+                "cardinality assignment history exceeds the configured scan limit"
+            )
+        reference = index.read_reference(reference_sha)
+        prior = load_assignment(reference.assignment_sha256)
+        if not isinstance(prior, Mapping):
+            raise FacetAssignmentLineageError(
+                "cardinality assignment history contains an invalid object"
+            )
+        prior_id = prior.get("assignment_id")
+        if (
+            not isinstance(prior_id, str)
+            or _assignment_key != facet_assignment_id_key(prior_id)
+        ):
+            raise FacetAssignmentLineageError(
+                "assignment-ID index key does not match the referenced assignment identity"
+            )
+        prior_group_key = cardinality_group_key_for_assignment(
+            prior,
+            cardinality_one=True,
+        )
+        if prior_group_key != group_key:
+            continue
+
+        group_found = True
+        if (
+            representative is not None
+            and reference.assignment_sha256 == representative.assignment_sha256
+        ):
+            representative_found = True
+
+        if (
+            prior_id == current_id
+            or prior.get("state") not in _ACTIVE_CARDINALITY_STATES
+        ):
+            continue
+
+        # A reviewed successor consumes its proposed predecessor. Verify that
+        # the indexed successor is a real review record; its own assignment-ID
+        # entry is checked separately during this same bounded scan.
+        if prior.get("state") == "proposed":
+            successor_reference = index.get_reviewed_successor_reference(prior_id)
+            if successor_reference is not None:
+                successor = load_assignment(successor_reference.assignment_sha256)
+                if (
+                    not isinstance(successor, Mapping)
+                    or successor.get("state") not in _REVIEWED_STATES
+                    or successor.get("supersedes") != prior_id
+                ):
+                    raise FacetAssignmentLineageError(
+                        "cardinality review successor does not resolve to its proposed predecessor"
+                    )
+                successor_id = successor.get("assignment_id")
+                indexed_successor = (
+                    index.get_assignment_reference(successor_id)
+                    if isinstance(successor_id, str)
+                    else None
+                )
+                if (
+                    indexed_successor is None
+                    or indexed_successor.assignment_sha256
+                    != successor_reference.assignment_sha256
+                ):
+                    raise FacetAssignmentLineageError(
+                        "cardinality review successor is missing from the assignment-ID index"
+                    )
+                continue
+
+        if (
+            prior.get("value") != assignment.get("value")
+            and assignment_validity_intervals_overlap(prior, assignment)
+        ):
+            raise FacetAssignmentLineageConflict(
+                "single-cardinality facet already has a different active value"
+            )
+
+    if observed != assignment_count:
+        raise FacetAssignmentLineageError(
+            "cardinality assignment history does not match the lineage ID count"
+        )
+    if group_found and representative is None:
+        raise FacetAssignmentLineageError(
+            "cardinality group history is missing its representative index entry"
+        )
+    if representative is not None and not representative_found:
+        raise FacetAssignmentLineageError(
+            "cardinality group representative is absent from its assignment-ID history"
+        )
+
+    # Keep the representative near the latest active append. The full bounded
+    # ID scan above remains authoritative for temporal overlap decisions.
+    return group_found
+

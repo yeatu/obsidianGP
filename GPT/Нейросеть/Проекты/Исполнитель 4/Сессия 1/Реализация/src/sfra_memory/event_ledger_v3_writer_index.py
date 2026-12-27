@@ -89,6 +89,9 @@ class EventLedgerV3IndexWriter:
         port: Any,
         commit_sha: str,
         root_bytes: bytes,
+        *,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> "EventLedgerV3IndexWriter":
         """Open an existing v3 root at its exact commit; reject v2 for mutation.
 
@@ -114,6 +117,8 @@ class EventLedgerV3IndexWriter:
                 port,
                 commit_sha,
                 canonical_json_bytes(legacy_view),
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             pair.root_sha = content_digest(root_bytes)
             if pair.commit_sha != commit_sha:

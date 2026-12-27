@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import bisect
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Sequence
@@ -788,6 +789,66 @@ class PersistentBPlusTree:
             self._store_internal(updated_children[:middle]),
             self._store_internal(updated_children[middle:]),
         ]
+
+    def _replace(
+        self,
+        ref: NodeRef,
+        key: str,
+        value: str,
+        *,
+        is_root: bool = False,
+        depth: int = 0,
+    ) -> NodeRef:
+        """Path-copy one existing mapping value without changing its key or tree bounds."""
+        if depth > MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree exceeds the configured height limit")
+        node = self._load(ref, is_root=is_root)
+        if node["leaf"]:
+            entries = node["entries"]
+            at = bisect.bisect_left(entries, [key])
+            if at >= len(entries) or entries[at][0] != key:
+                raise CatalogueIndexError("mapping index replacement key is missing")
+            if entries[at][1] == value:
+                return ref
+            updated = [list(item) for item in entries]
+            updated[at] = [key, value]
+            return self._store_leaf(updated)
+
+        children = [
+            NodeRef(
+                item["sha256"],
+                item["min"],
+                item["max"],
+                item["count"],
+                item.get("height"),
+            )
+            for item in node["children"]
+        ]
+        maxima = [child.maximum for child in children]
+        at = bisect.bisect_left(maxima, key)
+        if at == len(children):
+            at -= 1
+        replacement = self._replace(
+            children[at],
+            key,
+            value,
+            is_root=False,
+            depth=depth + 1,
+        )
+        if replacement.sha256 == children[at].sha256:
+            return ref
+        updated_children = list(children)
+        updated_children[at] = replacement
+        return self._store_internal(updated_children, is_root=is_root)
+
+    def _planned_replace_root(self, key: str, value: str) -> NodeRef:
+        """Plan a mapping-value replacement without publishing the new root."""
+        if self.kind != "mapping":
+            raise CatalogueIndexError("replace is supported only by mapping indexes")
+        key = _validate_ref(key)
+        value = _validate_ref(value)
+        return self._replace(self.root, key, value, is_root=True)
+
     def append(self, value: str) -> bool:
         """Append a new digest at the next sequence; exact earlier replay is idempotent."""
         if self.kind != "ordered":
@@ -852,6 +913,29 @@ class PersistentBPlusTree:
         if owns_transaction:
             self._finish_transaction()
         return self.root.sha256 != before
+    def replace(self, key: str, value: str) -> bool:
+        """Replace one existing mapping value while preserving historical roots."""
+        if self.kind != "mapping":
+            raise CatalogueIndexError("replace is supported only by mapping indexes")
+        key = _validate_ref(key)
+        value = _validate_ref(value)
+        before = self.root.sha256
+        owns_transaction = self._transaction_created is None
+        if owns_transaction:
+            self._begin_transaction()
+        try:
+            updated_root = self._planned_replace_root(key, value)
+        except Exception:
+            if owns_transaction:
+                self._rollback_transaction()
+                self._finish_transaction()
+            raise
+        # Replacement leaves keys, counts and subtree heights unchanged.
+        self._publish_root(updated_root, None)
+        if owns_transaction:
+            self._finish_transaction()
+        return self.root.sha256 != before
+
     def get(self, key: int | str) -> str | None:
         if self.kind == "ordered":
             if type(key) is not int or key < 0:
@@ -1578,6 +1662,72 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
     ):
         raise CatalogueIndexError("cursor does not belong to the exact memory commit and index root")
     return value["next_sequence"]
+_MAX_CATALOGUE_JSON_DEPTH = 64
+_MAX_CATALOGUE_INTEGER_TOKEN_DIGITS = 4_300
+
+
+def _catalogue_integer_decimal(value: int) -> str:
+    """Format a bounded integer without CPython's process-wide digit limit."""
+    negative = value < 0
+    remaining = -value if negative else value
+    if remaining == 0:
+        return "0"
+    chunks: list[int] = []
+    while remaining:
+        remaining, chunk = divmod(remaining, 1_000_000_000)
+        chunks.append(chunk)
+    prefix = "-" if negative else ""
+    return prefix + str(chunks[-1]) + "".join(
+        f"{chunk:09d}" for chunk in reversed(chunks[:-1])
+    )
+
+
+def _strict_canonical_json_bytes(value: Any) -> bytes:
+    """Canonicalize parsed JSON while keeping large-integer formatting local."""
+    def encode(item: Any, depth: int = 0) -> bytes:
+        if depth > _MAX_CATALOGUE_JSON_DEPTH:
+            raise ValueError("JSON nesting exceeds the configured depth limit")
+        if item is None:
+            return b"null"
+        if item is True:
+            return b"true"
+        if item is False:
+            return b"false"
+        if type(item) is int:
+            return _catalogue_integer_decimal(item).encode("ascii")
+        if type(item) is float:
+            if not math.isfinite(item):
+                raise ValueError("non-finite JSON number")
+            return json.dumps(
+                item,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        if type(item) is str:
+            return canonical_json_bytes(item)
+        if type(item) is list:
+            result = b"[" + b",".join(encode(child, depth + 1) for child in item) + b"]"
+            if len(result) > MAX_BLOB_BYTES:
+                raise ValueError("canonical JSON exceeds the Git blob size limit")
+            return result
+        if type(item) is dict:
+            members: list[bytes] = []
+            for key in sorted(item):
+                if type(key) is not str:
+                    raise ValueError("JSON object key is not a built-in string")
+                members.append(
+                    canonical_json_bytes(key) + b":" + encode(item[key], depth + 1)
+                )
+            result = b"{" + b",".join(members) + b"}"
+            if len(result) > MAX_BLOB_BYTES:
+                raise ValueError("canonical JSON exceeds the Git blob size limit")
+            return result
+        raise ValueError("unsupported parsed JSON value")
+
+    return encode(value)
+
+
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     if not _safe_isinstance(raw, bytes) or bytes.__len__(raw) > MAX_BLOB_BYTES:
         raise CatalogueIndexError(f"{label} is not valid unambiguous UTF-8 JSON")
@@ -1591,21 +1741,73 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             result[key] = value
         return result
 
+    def preflight_json_depth(text: str) -> None:
+        depth = 0
+        in_string = False
+        escaped = False
+        for character in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+                continue
+            if character == '"':
+                in_string = True
+            elif character == "{" or character == "[":
+                depth += 1
+                if depth > _MAX_CATALOGUE_JSON_DEPTH:
+                    raise ValueError("JSON nesting exceeds the configured depth limit")
+            elif character == "}" or character == "]":
+                if depth:
+                    depth -= 1
+
+    def parse_integer(token: str) -> int:
+        negative = token.startswith("-")
+        digits = token[1:] if negative else token
+        if len(digits) > _MAX_CATALOGUE_INTEGER_TOKEN_DIGITS:
+            raise ValueError("JSON integer exceeds the configured digit limit")
+        value = 0
+        for offset in range(0, len(digits), 9):
+            chunk = digits[offset:offset + 9]
+            value = value * (10 ** len(chunk)) + int(chunk)
+        return -value if negative else value
+
+    def parse_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("JSON number is outside the finite float range")
+        return value
+
+    def reject_constant(token: str) -> None:
+        raise ValueError(f"{token} is not a JSON number")
+
     try:
+        text = raw.decode("utf-8", errors="strict")
+        preflight_json_depth(text)
         value = json.loads(
-            raw.decode("utf-8", errors="strict"),
+            text,
             object_pairs_hook=reject_duplicate_keys,
+            parse_int=parse_integer,
+            parse_float=parse_float,
+            parse_constant=reject_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        if not _safe_isinstance(value, dict):
+            raise ValueError("root JSON value must be an object")
+        canonical = _strict_canonical_json_bytes(value)
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
         raise CatalogueIndexError(
-            f"{label} is not valid unambiguous UTF-8 JSON"
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
         ) from None
-    if not _safe_isinstance(value, dict):
-        raise CatalogueIndexError(f"{label} is not a canonical JSON object")
-    try:
-        canonical = canonical_json_bytes(value)
-    except (TypeError, ValueError, UnicodeError, RecursionError):
-        raise CatalogueIndexError(f"{label} is not canonical JSON") from None
     if canonical != raw:
         raise CatalogueIndexError(f"{label} is not a canonical JSON object")
     return value
