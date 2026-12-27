@@ -1428,6 +1428,140 @@ def test_v2_network_writer_uses_one_budgeted_snapshot_for_all_exact_reads() -> N
     assert all(item[2] is tree_budget and item[3] is api_budget for item in port.budgeted_calls)
 
 
+def test_v2_network_writer_reuses_budget_context_for_lineage_sidecar_reads() -> None:
+    delegate = make_v2_fake_port()
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(delegate)
+
+    class BudgetedNetworkPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reader_lookups = 0
+            self.branch_reader_lookups = 0
+            self.budgeted_calls = []
+            self.unbudgeted_reads = 0
+            self.unbudgeted_heads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_lookups += 1
+            if self.reader_lookups > 2:
+                raise AssertionError("one exact reader snapshot is allowed per V2 append")
+
+            def read_exact(
+                commit_sha,
+                exact_path,
+                *,
+                tree_get_budget,
+                request_budget,
+            ):
+                self.budgeted_calls.append(
+                    (commit_sha, exact_path, tree_get_budget, request_budget)
+                )
+                tree_get_budget.consume()
+                return delegate.read_file(commit_sha, exact_path)
+
+            return read_exact
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_reader_lookups += 1
+            if self.branch_reader_lookups > 2:
+                raise AssertionError("one branch-head snapshot is allowed per V2 append")
+
+            def read_head(branch, *, request_budget):
+                return delegate.branch_head(branch, request_budget=request_budget)
+
+            return read_head
+
+        def branch_head(self, *_args, **_kwargs):
+            self.unbudgeted_heads += 1
+            raise AssertionError("network V2 appends must not use unbudgeted branch-head reads")
+
+        def read_file_streaming(self, *_args, **_kwargs):
+            self.unbudgeted_reads += 1
+            raise AssertionError("network V2 appends must not use unbudgeted streaming reads")
+
+        def read_file(self, *_args, **_kwargs):
+            self.unbudgeted_reads += 1
+            raise AssertionError("network V2 appends must not use unbudgeted exact reads")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = BudgetedNetworkPort()
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["version"] = 2
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    created = store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-network-proposal",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    review_time = "2026-12-09T10:15:00Z"
+    reviewed_record = dict(proposal)
+    reviewed_record.update({
+        "state": "confirmed",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    })
+    reviewed_record["assignment_id"] = logical_record_id(
+        reviewed_record,
+        "assignment_id",
+    )
+    reviewed = store.append_record_v2(
+        reviewed_record,
+        record_kind="facet_assignment",
+        event_id="facet-network-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+        target_type="facet_assignment",
+    )
+
+    assert created.sequence == 1
+    assert reviewed.sequence == 2
+    assert port.reader_lookups == 2
+    assert port.branch_reader_lookups == 2
+    assert port.unbudgeted_reads == 0
+    assert port.unbudgeted_heads == 0
+    assert any("facet-assignment-lineage" in path for _, path, _, _ in port.budgeted_calls)
+
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_calls}
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_calls}
+    assert len(api_budgets) == 2
+    assert len(tree_budgets) == 2
+    for api_budget in api_budgets.values():
+        matching_tree = [
+            tree for tree in tree_budgets.values() if tree.parent is api_budget
+        ]
+        assert len(matching_tree) == 1
+        tree_budget = matching_tree[0]
+        assert tree_budget.used == sum(
+            1 for _, _, tree, api in port.budgeted_calls
+            if tree is tree_budget and api is api_budget
+        )
+        expected_api_attempts = (
+            tree_budget.used
+            + sum(1 for _, budget in delegate.branch_head_reads if budget is api_budget)
+            + sum(1 for _, _, budget in delegate.provenance_reads if budget is api_budget)
+        )
+        assert api_budget.used == expected_api_attempts
+
+
 def test_v2_network_writer_rejects_missing_budgeted_exact_reader_before_io() -> None:
     delegate = make_v2_fake_port()
 
