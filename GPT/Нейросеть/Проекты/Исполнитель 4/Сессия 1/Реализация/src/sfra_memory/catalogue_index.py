@@ -875,18 +875,18 @@ class PersistentBPlusTree:
         tree._read_node_path_prefix = node_path_prefix
         tree._read_node_path_sharded = node_path_sharded
         tree._read_path_streaming = read_path_streaming
-        if budgeted_reader is None:
-            try:
-                budgeted_reader = getattr(
+        try:
+            if budgeted_reader is None:
+                network_backed, budgeted_reader, _ = capture_gitdata_capabilities(port)
+            else:
+                network_backed, _captured_reader, _ = capture_gitdata_capabilities(
                     port,
-                    "read_file_streaming_with_budget",
-                    None,
+                    read_file_streaming_with_budget=budgeted_reader,
                 )
-            except Exception:
-                raise CatalogueIndexError(
-                    "bounded persisted index read capability could not be captured"
-                ) from None
-        network_backed = is_network_backed_gitdata_port(port)
+        except GitDataError:
+            raise CatalogueIndexError(
+                "persisted index adapter capabilities could not be captured"
+            ) from None
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise CatalogueIndexError(
                 "request_budget must be an exact GitHubGetRequestBudget"
