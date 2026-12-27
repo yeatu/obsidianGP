@@ -33,6 +33,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     _validated_budget_parent_chain,
+    capture_gitdata_capabilities,
 )
 
 
@@ -82,13 +83,14 @@ def _read_exact(
     network_backed: bool = False,
     tree_get_budget: GitTreeRequestBudget | None = None,
     request_budget: GitHubGetRequestBudget | None = None,
+    budgeted_reader: Any | None = None,
 ) -> bytes | None:
     if network_backed:
         if tree_get_budget is None:
             raise CatalogueObjectAuditError(
                 "network-backed catalogue object reads require the invocation Tree GET budget"
             )
-        reader = getattr(port, "read_file_streaming_with_budget", None)
+        reader = budgeted_reader
         if not callable(reader):
             raise CatalogueObjectAuditError(
                 "network-backed catalogue object reads require read_file_streaming_with_budget()"
@@ -303,12 +305,15 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
     if type(network_backed) is not bool:
         raise CatalogueObjectAuditError("catalogue object audit network-backed flag must be boolean")
-    network_backed = (
-        network_backed
-        or issubclass(type(port), GitHubGitDataPort)
-        or getattr(port, "network_backed", False) is True
-        or getattr(port, "is_network_backed", False) is True
-    )
+    try:
+        inferred_network_backed, budgeted_reader, _budgeted_branch_head = (
+            capture_gitdata_capabilities(port)
+        )
+    except GitDataError:
+        raise CatalogueObjectAuditError(
+            "catalogue object audit adapter capability snapshot is invalid"
+        ) from None
+    network_backed = network_backed or inferred_network_backed
     if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
         raise CatalogueObjectAuditError("catalogue object audit Tree GET budget is invalid")
     if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
@@ -384,7 +389,7 @@ def audit_catalogue_object_files(
         )
     if network_backed and (
         tree_get_budget is None
-        or not callable(getattr(port, "read_file_streaming_with_budget", None))
+        or not callable(budgeted_reader)
     ):
         raise CatalogueObjectAuditError(
             "network-backed catalogue object audit requires a shared Tree GET budget and read_file_streaming_with_budget()"
@@ -401,6 +406,7 @@ def audit_catalogue_object_files(
         network_backed=network_backed,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
+        budgeted_reader=budgeted_reader,
     )
     if catalogue_bytes is None or not 0 < len(catalogue_bytes) <= MAX_BLOB_BYTES:
         raise CatalogueObjectAuditError("candidate v2 catalogue is missing, empty or oversized")
@@ -445,6 +451,7 @@ def audit_catalogue_object_files(
             network_backed=network_backed,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         if (
             root_bytes is None
