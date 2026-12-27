@@ -153,10 +153,16 @@ def _validate_catalogue(catalogue: dict[str, Any]) -> None:
         ) from None
 
 
-def _empty_legacy_head(store: Any, head: str, catalogue: Mapping[str, Any]) -> None:
+def _empty_legacy_head(
+    store: Any,
+    head: str,
+    catalogue: Mapping[str, Any],
+    *,
+    raw_head: bytes | None = None,
+) -> None:
     from .store import MemoryStoreError
 
-    raw = _read_exact(store, head, _LEGACY_HEAD_PATH)
+    raw = raw_head if raw_head is not None else _read_exact(store, head, _LEGACY_HEAD_PATH)
     legacy = _parse_object(store, raw, "legacy event head") if raw is not None else None
     if (
         catalogue.get("generation") != 0
@@ -202,6 +208,22 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
             raise MemoryStoreError(f"empty candidate v3 EventLedger bootstrap failed: {exc}") from None
 
     ledger_head = _parse_object(store, raw_head, "candidate EventLedger HEAD")
+    if ledger_head.get("format") == "sfra.memory.event-head.v1":
+        # EVENT_LEDGER_HEAD_PATH is the same legacy ledger/HEAD.json path.
+        # A fresh V3 candidate therefore begins with an existing empty V1
+        # document, not a missing file. Only that canonical empty state is a
+        # legal bootstrap; populated legacy history remains non-migratable.
+        _empty_legacy_head(store, head, catalogue, raw_head=raw_head)
+        try:
+            tree_get_budget, request_budget = store._candidate_v3_read_budgets()
+            return EventLedgerV3IndexWriter.empty_for_commit(
+                store.port,
+                head,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+        except EventLedgerV3WriterError as exc:
+            raise MemoryStoreError(f"empty candidate v3 EventLedger bootstrap failed: {exc}") from None
     required = {
         "event_count",
         "event_id_key",

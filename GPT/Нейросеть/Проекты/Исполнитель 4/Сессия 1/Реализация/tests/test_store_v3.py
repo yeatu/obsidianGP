@@ -3361,6 +3361,35 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
     }
 
 
+
+def test_v3_store_rejects_non_empty_legacy_event_head_before_bootstrap() -> None:
+    port = _candidate_port()
+    original_head = port.head
+    legacy_event_sha = content_digest(b"synthetic prior legacy event")
+    port.snapshots[original_head]["memory/v1/ledger/HEAD.json"] = canonical_json_bytes({
+        "format": "sfra.memory.event-head.v1",
+        "schema_version": 1,
+        "sequence": 1,
+        "event_id": "legacy-prior-event",
+        "event_sha256": legacy_event_sha,
+        "previous_event_sha256": None,
+    })
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="v3 bootstrap requires a verified empty candidate catalogue and legacy event head",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "v3-non-empty-legacy-head-refused",
+                sample_interaction("must not migrate populated legacy history"),
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_history() -> None:
     port = _candidate_port()
     store = MemoryStore(port)
