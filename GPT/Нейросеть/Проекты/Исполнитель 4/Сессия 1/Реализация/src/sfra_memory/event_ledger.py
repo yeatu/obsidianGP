@@ -78,6 +78,7 @@ from .facet_assignment_lineage import (
 from .github_gitdata import (
     MEMORY_ROOT,
     GitHubGetRequestBudget,
+    GitDataError,
     GitTreeRequestBudget,
     capture_gitdata_capabilities,
     is_network_backed_gitdata_port,
