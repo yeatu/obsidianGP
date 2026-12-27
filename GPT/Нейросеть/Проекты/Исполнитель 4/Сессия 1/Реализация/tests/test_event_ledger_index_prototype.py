@@ -7633,11 +7633,18 @@ def test_event_ledger_root_factory_captures_one_shot_network_reader_once() -> No
     source_port = LedgerPort(persist_all_nodes(pair))
 
     class OneShotNetworkPort(LedgerPort):
-        network_backed = True
-
         def __init__(self, files):
             super().__init__(files)
+            self.marker_lookups = 0
             self.reader_lookups = 0
+            self.branch_head_lookups = 0
+
+        @property
+        def network_backed(self):
+            self.marker_lookups += 1
+            if self.marker_lookups > 1:
+                raise AssertionError("network marker was inspected more than once")
+            return True
 
         @property
         def read_file_streaming_with_budget(self):
@@ -7645,6 +7652,16 @@ def test_event_ledger_root_factory_captures_one_shot_network_reader_once() -> No
             if self.reader_lookups > 1:
                 raise AssertionError("budgeted reader capability was inspected more than once")
             return self._read_file_streaming_with_budget
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_head_lookups += 1
+            if self.branch_head_lookups > 1:
+                raise AssertionError("branch-head capability was inspected more than once")
+            return self._branch_head_with_budget
+
+        def _branch_head_with_budget(self, *args, **kwargs):
+            raise AssertionError("branch-head capability must not be called during root opening")
 
         def _read_file_streaming_with_budget(
             self,
@@ -7671,7 +7688,9 @@ def test_event_ledger_root_factory_captures_one_shot_network_reader_once() -> No
     )
 
     assert loaded.event_count == 1
+    assert port.marker_lookups == 1
     assert port.reader_lookups == 1
+    assert port.branch_head_lookups == 1
     assert port.calls
     assert tree_budget.used > 0
     assert api_budget.used >= tree_budget.used
@@ -7695,3 +7714,44 @@ def test_event_ledger_empty_local_bootstrap_skips_optional_budget_getter() -> No
         pair.event_digests,
         pair.payload_chunks,
     ))
+
+
+
+def test_event_ledger_root_factory_explicit_local_port_reads_optional_capabilities_once_or_not_at_all() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    pair, descriptor = build_event_ledger_indexes(rows)
+    source_port = LedgerPort(persist_all_nodes(pair))
+
+    class ExplicitLocalPort(LedgerPort):
+        def __init__(self, files):
+            super().__init__(files)
+            self.marker_lookups = 0
+            self.optional_reader_lookups = 0
+
+        @property
+        def network_backed(self):
+            self.marker_lookups += 1
+            if self.marker_lookups > 1:
+                raise AssertionError("local network marker was inspected more than once")
+            return False
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.optional_reader_lookups += 1
+            raise AssertionError("unbudgeted local root opening must not inspect optional network reader")
+
+        @property
+        def branch_head_with_budget(self):
+            raise AssertionError("explicit local root opening must skip optional branch-head capability")
+
+    port = ExplicitLocalPort(source_port.files)
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "c" * 40,
+        descriptor,
+    )
+
+    assert loaded.event_count == 1
+    assert port.marker_lookups == 1
+    assert port.optional_reader_lookups == 0
+    assert port.calls
