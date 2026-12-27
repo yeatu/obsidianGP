@@ -467,7 +467,6 @@ def audit_catalogue_object_files(
         )
 
     if type(phase_position) is not int or not 0 <= phase_position < (1 << 63):
-    if type(phase_position) is not int or not 0 <= phase_position < (1 << 63):
         raise CatalogueObjectAuditError("catalogue object audit phase position is outside the bounded range")
     if max_phase_items_per_invocation is not None and (
         type(max_phase_items_per_invocation) is not int
