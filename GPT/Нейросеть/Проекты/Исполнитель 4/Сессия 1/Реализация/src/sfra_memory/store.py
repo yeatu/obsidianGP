@@ -9,6 +9,7 @@ from datetime import datetime
 from importlib.resources import files as resource_files
 import hashlib
 import json
+import math
 import re
 import unicodedata
 from typing import Any, Iterator, Mapping, Protocol, Sequence
@@ -1329,12 +1330,39 @@ class MemoryStore:
         # subclasses. Check exact type before bool/len/decode hooks can run.
         if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
             raise MemoryStoreError(f"{label} is not exact, non-empty, bounded built-in bytes")
+        def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate JSON object key")
+                result[key] = value
+            return result
+
+        def reject_non_finite_constant(token: str) -> None:
+            raise ValueError(f"{token} is not a JSON number")
+
+        def parse_finite_float(token: str) -> float:
+            value = float(token)
+            if not math.isfinite(value):
+                raise ValueError("JSON number is outside the finite float range")
+            return value
+
         try:
-            value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError, OverflowError):
-            raise MemoryStoreError(f"{label} is not valid UTF-8 JSON") from None
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=reject_duplicate_keys,
+                parse_constant=reject_non_finite_constant,
+                parse_float=parse_finite_float,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, TypeError, ValueError, OverflowError):
+            raise MemoryStoreError(f"{label} is not valid UTF-8 JSON or contains ambiguous/non-finite values") from None
         if type(value) is not dict:
             raise MemoryStoreError(f"{label} must contain a JSON object")
+        try:
+            if canonical_json_bytes(value) != raw:
+                raise MemoryStoreError(f"{label} is not canonical JSON")
+        except (CanonicalizationError, TypeError, ValueError, RecursionError):
+            raise MemoryStoreError(f"{label} is not canonical JSON") from None
         return value
 
     def _schema_validate(
