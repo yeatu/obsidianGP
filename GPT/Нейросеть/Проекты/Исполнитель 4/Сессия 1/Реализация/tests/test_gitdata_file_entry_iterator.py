@@ -141,6 +141,117 @@ def make_port(monkeypatch, fake: FakeGitHubApi) -> GitHubGitDataPort:
     )
 
 
+
+@pytest.mark.parametrize(
+    ("include_marker", "marker_value"),
+    [
+        (False, None),
+        (True, None),
+        (True, 0),
+        (True, "false"),
+    ],
+)
+def test_recursive_tree_index_rejects_missing_or_malformed_completeness_marker(
+    monkeypatch,
+    include_marker,
+    marker_value,
+):
+    port = GitHubGitDataPort("owner/repo", "synthetic-token")
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: ROOT_TREE_SHA)
+    response = {"tree": []}
+    if include_marker:
+        response["truncated"] = marker_value
+    calls = []
+
+    def fake_request(_method, route, _payload=None):
+        calls.append(route)
+        return response
+
+    monkeypatch.setattr(port, "_request", fake_request)
+
+    with pytest.raises(
+        GitDataError,
+        match="invalid recursive tree completeness marker",
+    ):
+        port._tree_index(COMMIT_SHA)
+
+    assert len(calls) == 1
+    assert COMMIT_SHA not in port._tree_cache
+
+
+@pytest.mark.parametrize(
+    ("include_marker", "marker_value"),
+    [
+        (False, None),
+        (True, None),
+        (True, 0),
+        (True, "false"),
+        (True, True),
+    ],
+)
+def test_subtree_index_rejects_missing_or_malformed_completeness_marker(
+    monkeypatch,
+    include_marker,
+    marker_value,
+):
+    port = GitHubGitDataPort("owner/repo", "synthetic-token")
+    response = {"tree": []}
+    if include_marker:
+        response["truncated"] = marker_value
+    calls = []
+
+    def fake_request(_method, route, _payload=None):
+        calls.append(route)
+        return response
+
+    monkeypatch.setattr(port, "_request", fake_request)
+
+    with pytest.raises(
+        GitDataError,
+        match="incomplete or invalid memory subtree",
+    ):
+        port._tree_index_from_subtrees(ROOT_TREE_SHA)
+
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("include_marker", "marker_value"),
+    [
+        (False, None),
+        (True, None),
+        (True, 0),
+        (True, "false"),
+        (True, True),
+    ],
+)
+def test_direct_tree_entries_reject_missing_or_malformed_completeness_marker(
+    monkeypatch,
+    include_marker,
+    marker_value,
+):
+    port = GitHubGitDataPort("owner/repo", "synthetic-token")
+    response = {"tree": []}
+    if include_marker:
+        response["truncated"] = marker_value
+    calls = []
+
+    def fake_request(_method, route, _payload=None):
+        calls.append(route)
+        return response
+
+    monkeypatch.setattr(port, "_request", fake_request)
+
+    with pytest.raises(
+        GitDataError,
+        match="incomplete or invalid memory subtree",
+    ):
+        port._tree_entries(ROOT_TREE_SHA)
+
+    assert len(calls) == 1
+    assert ROOT_TREE_SHA not in port._tree_entry_cache
+
+
 def test_file_entry_iterator_rejects_budget_subclasses_before_requests(monkeypatch):
     class HostileApiBudget(GitHubGetRequestBudget):
         def consume(self) -> None:
