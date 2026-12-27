@@ -1627,20 +1627,21 @@ class MemoryStore:
                 network_backed = context.network_backed
         if network_backed is None:
             try:
-                network_backed, captured_reader, _captured_branch_head = (
-                    capture_gitdata_capabilities(
-                        self.port,
-                        read_file_streaming_with_budget=budgeted_reader
-                        if budgeted_reader is not None
-                        else None,
+                if budgeted_reader is None:
+                    network_backed, budgeted_reader, _captured_branch_head = (
+                        capture_gitdata_capabilities(self.port)
                     )
-                )
+                else:
+                    network_backed, budgeted_reader, _captured_branch_head = (
+                        capture_gitdata_capabilities(
+                            self.port,
+                            read_file_streaming_with_budget=budgeted_reader,
+                        )
+                    )
             except GitDataError:
                 raise MemoryStoreError(
                     "candidate lineage could not capture GitData capabilities"
                 ) from None
-            if budgeted_reader is None:
-                budgeted_reader = captured_reader
         if network_backed and (
             type(tree_get_budget) is not GitTreeRequestBudget
             or type(request_budget) is not GitHubGetRequestBudget
