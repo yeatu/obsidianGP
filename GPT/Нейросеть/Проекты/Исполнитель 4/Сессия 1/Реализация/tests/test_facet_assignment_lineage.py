@@ -1131,3 +1131,39 @@ def test_cardinality_review_history_scan_fails_closed_above_bound():
         )
 
     assert reads == []
+
+
+def test_lineage_root_loader_supports_local_tree_only_budget() -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    tree_budget = GitTreeRequestBudget(64)
+    budget_reads: list[tuple[str, object]] = []
+
+    def read_with_tree_budget(
+        commit_sha: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ) -> bytes | None:
+        budget_reads.append((exact_path, request_budget))
+        tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
+        return port.read_file(commit_sha, exact_path)
+
+    port.read_file_streaming_with_budget = read_with_tree_budget
+    opened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+    )
+
+    assert opened.assignment_event_count == 0
+    assert opened._tree_get_budget is tree_budget
+    assert opened._request_budget is None
+    assert tree_budget.used > 0
+    assert budget_reads
+    assert all(request_budget is None for _path, request_budget in budget_reads)
