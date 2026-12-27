@@ -284,6 +284,130 @@ def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[s
     )
 
 
+def _preflight_reader_json_entry_item_edges(
+    text: str,
+    *,
+    maximum_items: int,
+) -> int:
+    """Count one entry's JSON value edges before raw_decode builds its object graph."""
+    if type(text) is not str or not text.startswith("{"):
+        raise MemoryReadError("interaction transcript entry is not a JSON object")
+    if type(maximum_items) is not int or maximum_items < 0:
+        raise MemoryReadError(
+            "interaction transcript exceeds the configured JSON item-count limit"
+        )
+
+    text_length = len(text)
+    position = 1
+    item_count = 0
+    frames: list[tuple[str, str]] = [("object", "key_or_end")]
+
+    def skip_whitespace(index: int) -> int:
+        while index < text_length and text[index] in " \\t\\r\\n":
+            index += 1
+        return index
+
+    def skip_string(index: int) -> int:
+        if index >= text_length or text[index] != '"':
+            raise MemoryReadError("interaction transcript entry contains invalid JSON")
+        index += 1
+        while index < text_length:
+            character = text[index]
+            if character == "\\\\":
+                index += 2
+            elif character == '"':
+                return index + 1
+            else:
+                index += 1
+        raise MemoryReadError("interaction transcript entry contains invalid JSON")
+
+    def consume_value(index: int) -> int:
+        nonlocal item_count
+        if index >= text_length or item_count >= maximum_items:
+            raise MemoryReadError(
+                "interaction transcript exceeds the configured JSON item-count limit"
+            )
+        item_count += 1
+        character = text[index]
+        if character == "{":
+            frames.append(("object", "key_or_end"))
+            return index + 1
+        if character == "[":
+            frames.append(("array", "value_or_end"))
+            return index + 1
+        if character == '"':
+            return skip_string(index)
+        start = index
+        while index < text_length and text[index] not in ",]} \\t\\r\\n":
+            index += 1
+        if index == start:
+            raise MemoryReadError("interaction transcript entry contains invalid JSON")
+        return index
+
+    while frames:
+        position = skip_whitespace(position)
+        if position >= text_length:
+            raise MemoryReadError("interaction transcript entry contains invalid JSON")
+        kind, state = frames[-1]
+        character = text[position]
+
+        if kind == "object":
+            if state == "key_or_end":
+                if character == "}":
+                    frames.pop()
+                    position += 1
+                    continue
+                if character != '"':
+                    raise MemoryReadError("interaction transcript entry contains invalid JSON")
+                position = skip_string(position)
+                frames[-1] = ("object", "colon")
+                continue
+            if state == "colon":
+                if character != ":":
+                    raise MemoryReadError("interaction transcript entry contains invalid JSON")
+                frames[-1] = ("object", "value")
+                position += 1
+                continue
+            if state == "value":
+                frames[-1] = ("object", "comma_or_end")
+                position = consume_value(position)
+                continue
+            if state == "comma_or_end":
+                if character == ",":
+                    frames[-1] = ("object", "key_or_end")
+                    position += 1
+                    continue
+                if character == "}":
+                    frames.pop()
+                    position += 1
+                    continue
+                raise MemoryReadError("interaction transcript entry contains invalid JSON")
+
+        if kind == "array":
+            if state == "value_or_end":
+                if character == "]":
+                    frames.pop()
+                    position += 1
+                    continue
+                frames[-1] = ("array", "comma_or_end")
+                position = consume_value(position)
+                continue
+            if state == "comma_or_end":
+                if character == ",":
+                    frames[-1] = ("array", "value_or_end")
+                    position += 1
+                    continue
+                if character == "]":
+                    frames.pop()
+                    position += 1
+                    continue
+                raise MemoryReadError("interaction transcript entry contains invalid JSON")
+
+    if skip_whitespace(position) != text_length:
+        raise MemoryReadError("interaction transcript entry contains trailing JSON data")
+    return item_count
+
+
 class _JsonArrayObjectProjector:
     """Project JSON array objects incrementally while retaining only one object.
 
@@ -428,6 +552,17 @@ class _JsonArrayObjectProjector:
                     and not self._in_string
                 ):
                     raw_entry = "".join(self._entry_parts)
+                    # Reject excessive JSON value edges before raw_decode builds
+                    # the entry's nested dict/list graph or canonicalization copies it.
+                    if self._item_count >= _MAX_READER_JSON_ITEMS:
+                        raise MemoryReadError(
+                            "interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    self._item_count += 1  # The entry itself is a value in the outer array.
+                    self._item_count += _preflight_reader_json_entry_item_edges(
+                        raw_entry,
+                        maximum_items=_MAX_READER_JSON_ITEMS - self._item_count,
+                    )
                     try:
                         item, end = self._json.raw_decode(raw_entry)
                     except RecursionError:
@@ -459,15 +594,6 @@ class _JsonArrayObjectProjector:
                         raise MemoryReadError(
                             "interaction transcript payload is not canonical JSON entries"
                         )
-                    if self._entry_count >= _MAX_READER_INTERACTION_ENTRIES:
-                        raise MemoryReadError(
-                            "interaction transcript exceeds the configured entry-count limit"
-                        )
-                    self._item_count = _reader_count_json_items(
-                        (item,),
-                        initial_item_count=self._item_count,
-                    )
-                    self._entry_count += 1
                     self._on_object(item)
                     self._entry_parts.clear()
                     self._object_depth = 0
@@ -500,6 +626,11 @@ class _JsonArrayObjectProjector:
                 raise MemoryReadError(
                     "interaction transcript payload must contain entry objects"
                 )
+            if self._entry_count >= _MAX_READER_INTERACTION_ENTRIES:
+                raise MemoryReadError(
+                    "interaction transcript exceeds the configured entry-count limit"
+                )
+            self._entry_count += 1
             self._entry_parts.append("{")
             self._object_depth = 1
             self._array_depth = 0

@@ -291,6 +291,29 @@ def test_reader_interaction_item_count_excludes_only_chunk_manifest() -> None:
 
 
 
+def test_chunked_interaction_projector_preflights_item_count_before_raw_decode(monkeypatch) -> None:
+    import sfra_memory.reader as reader_module
+
+    monkeypatch.setattr(reader_module, "_MAX_READER_JSON_ITEMS", 5)
+    accepted = _project_chunked_json_array(
+        b'[{"nested":{"items":[0]}}]',
+        initial_item_count=1,
+    )
+    assert accepted == [{"nested": {"items": [0]}}]
+
+    class DecoderMustNotRun:
+        def raw_decode(self, *_args, **_kwargs):
+            pytest.fail("raw_decode must not run before the item-count preflight")
+
+    projector = _JsonArrayObjectProjector(lambda _entry: None, initial_item_count=1)
+    projector._json = DecoderMustNotRun()
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript exceeds the configured JSON item-count limit",
+    ):
+        projector.feed(b'[{"nested":{"items":[0,1]}}]')
+
+
 def test_chunked_interaction_projector_integer_limit_is_independent_of_cpython_setting() -> None:
     previous_limit = sys.get_int_max_str_digits()
     try:
