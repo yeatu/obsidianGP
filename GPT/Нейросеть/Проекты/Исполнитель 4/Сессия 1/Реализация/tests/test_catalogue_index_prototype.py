@@ -2735,6 +2735,7 @@ def test_persistent_catalogue_reader_forwards_one_shared_page_budget_pair(
         request_budget=None,
     ):
         observed.append((tree_get_budget, request_budget, exact_path))
+        request_budget.consume()
         tree_get_budget.consume()
         return port.read_file(exact_commit, exact_path)
 
@@ -2781,6 +2782,7 @@ def test_persistent_catalogue_reader_stops_on_shared_page_budget_exhaustion(
         request_budget=None,
     ):
         observed_paths.append(exact_path)
+        request_budget.consume()
         tree_get_budget.consume()
         return port.read_file(exact_commit, exact_path)
 
