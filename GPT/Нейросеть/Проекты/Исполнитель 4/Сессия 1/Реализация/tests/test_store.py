@@ -5019,3 +5019,150 @@ def test_v3_store_reverifies_each_exact_child_commit_instead_of_inheriting_paren
     ]
     assert len(port.catalogue_root_attestation_reads) == 2
     assert port.index_node_reads_before_attestation == [0, 0]
+
+
+def test_verified_catalogue_attestation_deep_freezes_nested_predicate_aliases() -> None:
+    port = make_v2_fake_port()
+    subject = ExactCatalogueSubject.capture(
+        HEAD_1,
+        port.snapshots[HEAD_1][CATALOGUE],
+    )
+    nested_phases = ["events", "index_reconciliation"]
+    nested = {"completed_phases": nested_phases}
+    source = {"audit": nested}
+    verified = VerifiedCatalogueRootAttestation(
+        subject=subject,
+        predicate=MappingProxyType(source),
+        bundle_sha256="sha256:" + "a" * 64,
+        bootstrap_bundle_sha256="sha256:" + "a" * 64,
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
+    )
+
+    nested_phases.append("tampered-after-verification")
+    nested["injected"] = True
+    source["late"] = {"mutable": True}
+
+    assert verified.predicate["audit"]["completed_phases"] == (
+        "events",
+        "index_reconciliation",
+    )
+    assert "injected" not in verified.predicate["audit"]
+    assert "late" not in verified.predicate
+    with pytest.raises(TypeError):
+        verified.predicate["audit"]["late"] = True
+    with pytest.raises(AttributeError):
+        verified.predicate["audit"]["completed_phases"].append("mutable")
+
+
+def test_v2_writer_refuses_unbudgeted_branch_head_when_budgeted_reads_are_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    monkeypatch.setattr(port, "branch_head_with_budget", None)
+    monkeypatch.setattr(
+        port,
+        "branch_head",
+        lambda *_args, **_kwargs: pytest.fail(
+            "budget-capable candidate writer must not use an unbudgeted branch-ref read"
+        ),
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate index reads require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-unbudgeted-branch-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.catalogue_root_attestation_reads == []
+    assert port.index_node_reads == []
+
+
+def test_store_rejects_network_adapter_without_budgeted_file_reader_before_any_reads() -> None:
+    port = make_v2_fake_port()
+    port.network_backed = True
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-network-budgeted-reader-required",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+def test_store_rejects_budgeted_v2_adapter_without_branch_head_budget_before_io() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    port.branch_head_with_budget = None
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-no-budgeted-branch-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+def test_store_v2_rejects_branch_budget_only_adapter_before_any_reads() -> None:
+    port = make_v2_fake_port()
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+    assert callable(port.branch_head_with_budget)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-branch-budget-reader-required",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+    assert port.budgeted_branch_head_reads == []
