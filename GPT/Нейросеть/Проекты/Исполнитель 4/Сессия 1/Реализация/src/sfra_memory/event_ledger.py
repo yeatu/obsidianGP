@@ -2002,7 +2002,7 @@ def audit_event_ledger_stream(
 
     budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
     network_backed = (
-        isinstance(port, GitHubGitDataPort)
+        issubclass(type(port), GitHubGitDataPort)
         or getattr(port, "network_backed", False) is True
         or getattr(port, "is_network_backed", False) is True
     )

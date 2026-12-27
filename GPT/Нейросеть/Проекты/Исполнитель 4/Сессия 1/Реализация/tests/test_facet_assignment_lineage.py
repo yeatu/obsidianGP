@@ -639,6 +639,41 @@ def test_network_backed_reference_read_rejects_unbudgeted_fallback(marker: str) 
     assert port.legacy_read_attempts == []
 
 
+def test_lineage_reader_does_not_inspect_caller_controlled_port_class() -> None:
+    memory_port = MemoryPort()
+    index = make_index()
+    assignment_id = sha(b"lineage-hostile-class-assignment-id")
+    assignment_sha = sha(b"lineage-hostile-class-assignment-object")
+    assert index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"lineage-hostile-class-event"),
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(index, memory_port)
+
+    class HostileClassProxy:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled port __class__ must not be inspected")
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        HostileClassProxy(memory_port),
+        COMMIT,
+        root_bytes,
+    )
+
+    assert reopened.assignment_event_count == 1
+    assert reopened.assignment_id_count == 1
+    assert reopened.get_assignment_reference(assignment_id) is not None
+
+
 def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatch) -> None:
     from sfra_memory.github_gitdata import GitHubGitDataPort
 

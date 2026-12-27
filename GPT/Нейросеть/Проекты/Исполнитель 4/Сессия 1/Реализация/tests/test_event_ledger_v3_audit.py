@@ -1922,6 +1922,10 @@ def test_public_event_ledger_audit_threads_one_api_budget_through_exact_reads() 
     class BudgetedNetworkPort:
         network_backed = True
 
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled port __class__ must not be inspected")
+
         def __init__(self, inner):
             self.inner = inner
             self.request_budgets = []

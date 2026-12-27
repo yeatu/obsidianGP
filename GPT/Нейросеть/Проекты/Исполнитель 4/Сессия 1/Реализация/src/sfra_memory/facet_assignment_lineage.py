@@ -440,7 +440,7 @@ class FacetAssignmentLineageIndex:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
         network_backed = (
             network_backed
-            or isinstance(port, GitHubGitDataPort)
+            or issubclass(type(port), GitHubGitDataPort)
             or network_marker
             or alternate_network_marker
         )
