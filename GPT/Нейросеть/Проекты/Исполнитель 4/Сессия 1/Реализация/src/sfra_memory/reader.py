@@ -705,8 +705,25 @@ class MemoryReader:
         tree_get_budget: GitTreeRequestBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
         budgeted_reader: Any = _READER_CAPABILITY_UNSET,
+        network_backed: Any = _READER_CAPABILITY_UNSET,
     ) -> bytes | None:
         """Read one exact-commit blob, optionally charging a shared page budget."""
+        if network_backed is not _READER_CAPABILITY_UNSET:
+            if type(network_backed) is not bool:
+                raise MemoryReadError(
+                    "Catalogue page adapter network classification is invalid"
+                )
+            if _safe_isinstance(self.port, GitHubGitDataPort):
+                network_backed = True
+            if network_backed and (
+                tree_get_budget is None
+                or request_budget is None
+                or not callable(budgeted_reader)
+                and budgeted_reader is not _READER_CAPABILITY_UNSET
+            ):
+                raise MemoryReadError(
+                    "network-backed exact reads require linked API/Tree GET budgets"
+                )
         if tree_get_budget is not None or request_budget is not None:
             if tree_get_budget is None or request_budget is None:
                 raise MemoryReadError(
@@ -961,6 +978,7 @@ class MemoryReader:
         request_budget: GitHubGetRequestBudget | None = None,
         budgeted_reader: Any = _READER_CAPABILITY_UNSET,
         branch_head_with_budget: Any = _READER_CAPABILITY_UNSET,
+        network_backed: Any = _READER_CAPABILITY_UNSET,
     ) -> tuple[str, dict[str, Any]]:
         # Only None means "use the current branch head". An explicitly supplied
         # falsey value (notably an empty SHA) must fail closed instead of silently
@@ -1015,6 +1033,7 @@ class MemoryReader:
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
             budgeted_reader=budgeted_reader,
+            network_backed=network_backed,
         )
         if raw is None:
             raise MemoryReadError("memory catalogue is missing at the requested commit")
@@ -1128,6 +1147,7 @@ class MemoryReader:
                 request_budget=request_budget,
                 budgeted_reader=budgeted_reader,
                 branch_head_with_budget=branch_head_with_budget,
+                network_backed=network_backed,
             )
         except GitDataError:
             raise MemoryReadError(

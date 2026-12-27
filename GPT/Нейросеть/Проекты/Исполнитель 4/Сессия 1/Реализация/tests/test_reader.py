@@ -1300,6 +1300,68 @@ def test_reader_rejects_hostile_non_string_class_without_adapter_access() -> Non
     assert read_calls == []
 
 
+def test_reader_exact_file_forwards_captured_network_classification_and_budgets() -> None:
+    port = ReaderPort(sample_record())
+    reader = MemoryReader(port)
+    api_budget = GitHubGetRequestBudget(limit=10, purpose="test exact-read API budget")
+    tree_budget = GitTreeRequestBudget(
+        limit=10,
+        purpose="test exact-read Tree budget",
+        parent=api_budget,
+    )
+    observed = []
+
+    def budgeted_reader(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        observed.append((commit_sha, path, tree_get_budget, request_budget))
+        tree_get_budget.consume()
+        request_budget.consume()
+        return port.read_file(commit_sha, path)
+
+    raw = reader._read_exact_file(
+        HEAD,
+        CATALOGUE,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+        budgeted_reader=budgeted_reader,
+        network_backed=True,
+    )
+
+    assert type(raw) is bytes
+    assert observed == [(HEAD, CATALOGUE, tree_budget, api_budget)]
+    assert api_budget.used == 1
+    assert tree_budget.used == 1
+
+
+def test_reader_exact_file_rejects_network_snapshot_without_linked_budgets_before_io() -> None:
+    port = ReaderPort(sample_record())
+    reads = []
+    original_read = port.read_file
+
+    def tracked_read(commit_sha, path):
+        reads.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file = tracked_read
+
+    with pytest.raises(
+        MemoryReadError,
+        match="network-backed exact reads require linked API/Tree GET budgets",
+    ):
+        MemoryReader(port)._read_exact_file(
+            HEAD,
+            CATALOGUE,
+            network_backed=True,
+        )
+
+    assert reads == []
+
+
 def test_network_backed_catalogue_page_reader_rejects_missing_budget_capability_before_reads() -> None:
     class NetworkReaderPort(ReaderPort):
         network_backed = True
