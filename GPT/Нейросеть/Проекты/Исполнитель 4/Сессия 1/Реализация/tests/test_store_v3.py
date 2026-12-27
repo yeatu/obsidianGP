@@ -5769,6 +5769,56 @@ def test_v3_append_shares_one_real_get_budget_across_branch_schema_indexes_and_a
     assert port.api_get_attempts <= 256
 
 
+def test_v3_existing_lineage_reuses_one_shot_network_and_branch_capabilities() -> None:
+    delegate = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(delegate)
+
+    # Seed a valid V3 proposal and sidecar on a local adapter. The budgeted
+    # adapter below must reopen this existing lineage without re-reading any
+    # of its one-shot capability properties.
+    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    seeded = MemoryStore(delegate).append_record_v3(
+        **_v3_assignment_args(proposal, "v3-one-shot-lineage-seed")
+    )
+    assert seeded.sequence == 1
+
+    port = _BudgetedCandidatePort(delegate)
+    store = MemoryStore(port)
+    review_time = "2026-12-22T12:15:00Z"
+    reviewed = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="confirmed",
+        origin="reviewer",
+        created_at=review_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
+    result = store.append_record_v3(
+        **_v3_assignment_args(
+            reviewed,
+            "v3-one-shot-lineage-reopen",
+            actor_type="user",
+            actor_id="owner",
+        )
+    )
+
+    assert result.sequence == 2
+    assert port.network_marker_lookups == 1
+    assert port.branch_head_capability_lookups == 1
+    assert port.budgeted_reader_lookups == 1
+    assert len(port.request_budgets) == 1
+    budget = port.request_budgets[0]
+    assert port.branch_head_budgets == [budget]
+    assert port.read_budgets
+    assert all(item is budget for item in port.read_budgets)
+    assert port.tree_budgets
+    assert all(item.parent is budget for item in port.tree_budgets)
+
+
 def test_v3_assignment_validation_stops_at_shared_get_budget_without_committing(monkeypatch) -> None:
     import sfra_memory.store as store_module
 
