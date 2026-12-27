@@ -179,6 +179,48 @@ def test_event_ledger_public_read_rejects_cleared_persisted_ports() -> None:
     assert port.calls == []
 
 
+
+def test_empty_event_ledger_pair_preserves_one_shot_local_reader_snapshot() -> None:
+    class OneShotLocalPort(LedgerPort):
+        network_backed = False
+
+        def __init__(self) -> None:
+            super().__init__({})
+            self.capability_reads = 0
+            self.reader_calls = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.capability_reads += 1
+            if self.capability_reads > 1:
+                raise AssertionError("local bounded-reader capability was inspected twice")
+            return self.read_budgeted
+
+        def read_budgeted(self, commit_sha, path, *, tree_get_budget):
+            self.reader_calls += 1
+            tree_get_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    port = OneShotLocalPort()
+    tree_budget = GitTreeRequestBudget(
+        limit=8,
+        purpose="synthetic empty EventLedger local bootstrap",
+    )
+    pair = empty_event_ledger_pair_for_commit(
+        port,
+        "a" * 40,
+        tree_get_budget=tree_budget,
+    )
+
+    assert pair.event_count == 0
+    assert pair.root_sha is None
+    assert pair.page(0, 1) == []
+    assert pair.validate() == 0
+    assert port.capability_reads == 1
+    assert port.reader_calls == 0
+    assert tree_budget.used == 0
+
+
 def test_event_ledger_empty_and_single_event_root_contract() -> None:
     pair, descriptor = build_event_ledger_indexes([])
     value = json.loads(descriptor)

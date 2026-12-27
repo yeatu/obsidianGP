@@ -5451,4 +5451,5 @@ def empty_event_ledger_pair_for_commit(
         tree._read_tree_get_budget = tree_get_budget
         tree._read_api_request_budget = request_budget
         tree._read_budgeted_reader = budgeted_reader
+        tree._read_network_backed = network_backed
     return pair
