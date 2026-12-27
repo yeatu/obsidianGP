@@ -1772,10 +1772,30 @@ def capture_gitdata_capabilities(
             "GitData adapter budgeted branch-head capability is invalid"
         )
 
+    # Unmarked blob-entry APIs are also evidence of network-backed access.
+    # Otherwise a persisted B+ reader could silently use an unmetered local
+    # read_file() fallback while the same adapter exposes REST tree/blob APIs.
+    inventory_capability = False
+    try:
+        for name in ("iter_file_entries", "read_blob_entry"):
+            candidate = getattr(port, name, None)
+            if candidate is not None and not callable(candidate):
+                raise GitDataError(
+                    "GitData adapter blob-entry capability is invalid"
+                )
+            inventory_capability = inventory_capability or callable(candidate)
+    except GitDataError:
+        raise
+    except Exception:
+        raise GitDataError(
+            "GitData adapter blob-entry capability lookup failed"
+        ) from None
+
     network_backed = (
         known_network_backed
         or callable(budgeted_reader)
         or callable(budgeted_branch_head)
+        or inventory_capability
     )
     return network_backed, budgeted_reader, budgeted_branch_head
 
