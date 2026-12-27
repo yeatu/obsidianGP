@@ -422,6 +422,7 @@ class FacetAssignmentLineageIndex:
         from .github_gitdata import (
             GitDataError,
             GitHubGetRequestBudget,
+            GitHubGitDataPort,
             GitTreeRequestBudget,
             capture_gitdata_capabilities,
         )
