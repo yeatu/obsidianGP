@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from sfra_memory.catalogue_trust import CatalogueTrustError
 import sfra_memory.catalogue_trust_audit as trust_audit
 from sfra_memory import cli
 
@@ -486,3 +487,24 @@ def test_catalogue_trust_policy_from_environment_builds_exact_repository_policy(
     assert policy.signer_workflow == values["signer_workflow"]
     assert policy.signer_digest == values["signer_digest"]
     assert policy.audit_profile_sha256 == values["audit_profile_sha256"]
+
+def test_catalogue_trust_policy_from_environment_rejects_invalid_signer_pin(
+    monkeypatch,
+):
+    variables = cli._CATALOGUE_TRUST_ENV_FIELDS
+    values = {
+        "repository_id": "1366399016",
+        "repository_owner_id": "80479754",
+        "signer_workflow": (
+            "yeatu/obsidianGP/.github/workflows/catalogue-trust.yml@refs/heads/main"
+        ),
+        "signer_digest": "not-a-full-commit",
+        "audit_profile_sha256": "sha256:" + "b" * 64,
+    }
+    for field, value in values.items():
+        monkeypatch.setenv(variables[field], value)
+
+    with pytest.raises(CatalogueTrustError, match="workflow digest must be a full Git SHA"):
+        cli._catalogue_trust_policy_from_environment("yeatu/obsidianGP")
+
+
