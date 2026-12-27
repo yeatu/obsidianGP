@@ -1063,17 +1063,29 @@ class MemoryReader:
         if cursor == "":
             raise MemoryReadError("catalogue page cursor is invalid")
 
-        budgeted_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
-        )
-        network_backed = _safe_isinstance(self.port, GitHubGitDataPort)
-        if not network_backed:
-            network_backed = (
-                getattr(self.port, "network_backed", False) is True
-                or getattr(self.port, "is_network_backed", False) is True
+        try:
+            # Capture adapter capabilities once for this complete page operation.
+            # Re-reading caller-controlled descriptors after branch resolution or
+            # while descending the B+ tree could switch to an unbudgeted reader.
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
             )
+            branch_head_with_budget = getattr(
+                self.port,
+                "branch_head_with_budget",
+                None,
+            )
+            network_marker = getattr(self.port, "network_backed", False)
+            alternate_network_marker = getattr(self.port, "is_network_backed", False)
+        except Exception:
+            raise MemoryReadError(
+                "Catalogue page adapter capabilities could not be captured"
+            ) from None
+        network_backed = _safe_isinstance(self.port, GitHubGitDataPort) or (
+            network_marker is True or alternate_network_marker is True
+        )
         if network_backed and not callable(budgeted_reader):
             raise MemoryReadError(
                 "network-backed Catalogue pages require read_file_streaming_with_budget()"
@@ -1096,6 +1108,8 @@ class MemoryReader:
                 allow_v2=True,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
+                branch_head_with_budget=branch_head_with_budget,
             )
         except GitDataError:
             raise MemoryReadError(
@@ -1156,6 +1170,7 @@ class MemoryReader:
                     root_path,
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
                 )
             except GitDataError:
                 raise MemoryReadError(
@@ -1170,6 +1185,7 @@ class MemoryReader:
                     root_bytes,
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
                 )
                 if index_reader.record_count != count:
                     raise MemoryReadError("v2 catalogue family root count differs from its pointer")
