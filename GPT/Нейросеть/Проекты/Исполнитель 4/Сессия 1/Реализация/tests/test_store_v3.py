@@ -57,6 +57,71 @@ from test_store import (
 )
 
 
+
+@pytest.mark.parametrize("read_mode", ["direct", "streaming", "budgeted"])
+def test_v3_exact_path_reader_rejects_hostile_bytes_from_all_read_modes(
+    read_mode: str,
+) -> None:
+    class HostileBytes(bytes):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled bytes __class__ must not be read")
+
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+    hostile = HostileBytes(b"x")
+    path = "memory/v1/synthetic/exact-read.json"
+
+    if read_mode == "direct":
+        port.read_file_streaming = None
+        port.read_file = lambda _commit_sha, _path: hostile
+        with pytest.raises(
+            MemoryStoreError,
+            match="candidate v3 exact-path read did not return exact bytes",
+        ):
+            store._read_exact_candidate_file(HEAD_1, path)
+    elif read_mode == "streaming":
+        port.read_file_streaming = lambda _commit_sha, _path: hostile
+        with pytest.raises(
+            MemoryStoreError,
+            match="candidate v3 exact-path read did not return exact bytes",
+        ):
+            store._read_exact_candidate_file(HEAD_1, path)
+    else:
+        port.network_backed = True
+
+        def hostile_budgeted_reader(
+            _commit_sha,
+            _path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            request_budget.consume()
+            return hostile
+
+        port.read_file_streaming_with_budget = hostile_budgeted_reader
+        with store._candidate_v3_read_budget():
+            with pytest.raises(
+                MemoryStoreError,
+                match="candidate v3 exact-path read did not return exact bytes",
+            ):
+                store._read_exact_candidate_file(HEAD_1, path)
+
+
 def test_memory_store_json_object_rejects_bytes_subclasses_before_hooks() -> None:
     class HostileBytes(bytes):
         def __bool__(self):

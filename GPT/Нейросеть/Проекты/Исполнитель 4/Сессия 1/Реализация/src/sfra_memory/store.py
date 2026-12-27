@@ -1481,6 +1481,13 @@ class MemoryStore:
             ) from None
 
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
+        def require_exact_bytes(raw: Any) -> bytes | None:
+            if raw is not None and type(raw) is not bytes:
+                raise MemoryStoreError(
+                    "candidate v3 exact-path read did not return exact bytes"
+                )
+            return raw
+
         context = _CANDIDATE_V3_READ_BUDGET.get()
         if context is not None and context.port is self.port:
             budgeted_reader = context.budgeted_reader
@@ -1490,7 +1497,7 @@ class MemoryStore:
                         "candidate V3 append has an incomplete budgeted exact-commit reader context"
                     )
                 try:
-                    return budgeted_reader(
+                    raw = budgeted_reader(
                         head,
                         path,
                         tree_get_budget=context.tree_get_budget,
@@ -1500,15 +1507,47 @@ class MemoryStore:
                     raise MemoryStoreError(
                         f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
                     ) from None
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate V3 budgeted exact-path read failed"
+                    ) from None
+                return require_exact_bytes(raw)
             if context.network_backed:
                 raise MemoryStoreError(
                     "network-backed candidate V3 append has no budgeted exact-commit reader"
                 )
 
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        try:
+            streaming_reader = getattr(self.port, "read_file_streaming", None)
+        except Exception:
+            raise MemoryStoreError(
+                "candidate V3 exact-path reader capability lookup failed"
+            ) from None
         if callable(streaming_reader):
-            return streaming_reader(head, path)
-        return self.port.read_file(head, path)
+            try:
+                raw = streaming_reader(head, path)
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate V3 streaming exact-path read failed"
+                ) from None
+        else:
+            try:
+                exact_reader = getattr(self.port, "read_file", None)
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate V3 exact-path reader capability lookup failed"
+                ) from None
+            if not callable(exact_reader):
+                raise MemoryStoreError(
+                    "candidate V3 exact-path adapter does not expose a callable reader"
+                )
+            try:
+                raw = exact_reader(head, path)
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate V3 exact-path read failed"
+                ) from None
+        return require_exact_bytes(raw)
 
     @staticmethod
     def _clear_event_pair_caches(event_pair: EventLedgerIndexPair) -> None:
