@@ -324,6 +324,13 @@ def _catalogue_index(
         raise MemoryStoreError("candidate catalogue index root is missing or corrupt")
     try:
         tree_get_budget, request_budget = store._candidate_v3_read_budgets()
+        read_context = store._candidate_v3_read_context()
+        pair_kwargs = {}
+        if read_context is not None:
+            pair_kwargs = {
+                "budgeted_reader": read_context.budgeted_reader,
+                "network_backed": read_context.network_backed,
+            }
         pair = CatalogueIndexPair.from_root_descriptor(
             store.port,
             head,
@@ -331,6 +338,7 @@ def _catalogue_index(
             read_path_streaming=callable(getattr(store.port, "read_file_streaming", None)),
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            **pair_kwargs,
         )
     except CatalogueIndexError:
         raise MemoryStoreError("candidate catalogue index failed exact-head validation") from None
