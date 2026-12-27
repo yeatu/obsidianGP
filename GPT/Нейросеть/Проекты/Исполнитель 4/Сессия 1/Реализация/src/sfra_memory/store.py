@@ -1558,18 +1558,23 @@ class MemoryStore:
             finally:
                 _CANDIDATE_V3_READ_BUDGET.reset(token)
 
-    def _candidate_v3_read_context(self) -> _CandidateV3ReadBudgetContext | None:
-        """Return the active captured GitData capability snapshot for this exact port."""
+    def _candidate_v3_read_context(
+        self,
+    ) -> _CandidateV3ReadBudgetContext | _CandidateV2ReadBudgetContext | None:
+        """Return the active captured capability snapshot for this exact port."""
         context = _CANDIDATE_V3_READ_BUDGET.get()
-        if context is None or context.port is not self.port:
-            return None
-        return context
+        if context is not None and context.port is self.port:
+            return context
+        v2_context = _CANDIDATE_V2_READ_BUDGET.get()
+        if v2_context is not None and v2_context.port is self.port:
+            return v2_context
+        return None
 
     def _candidate_v3_read_budgets(
         self,
     ) -> tuple[GitTreeRequestBudget | None, GitHubGetRequestBudget | None]:
-        context = _CANDIDATE_V3_READ_BUDGET.get()
-        if context is None or context.port is not self.port:
+        context = self._candidate_v3_read_context()
+        if context is None:
             return None, None
         return context.tree_get_budget, context.request_budget
 
@@ -1615,8 +1620,8 @@ class MemoryStore:
                 )
             return raw
 
-        context = _CANDIDATE_V3_READ_BUDGET.get()
-        if context is not None and context.port is self.port:
+        context = self._candidate_v3_read_context()
+        if isinstance(context, _CandidateV3ReadBudgetContext):
             budgeted_reader = context.budgeted_reader
             if callable(budgeted_reader):
                 if context.tree_get_budget is None or context.request_budget is None:
@@ -1630,9 +1635,9 @@ class MemoryStore:
                         tree_get_budget=context.tree_get_budget,
                         request_budget=context.request_budget,
                     )
-                except GitDataError as exc:
+                except GitDataError:
                     raise MemoryStoreError(
-                        f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
+                        "candidate V3 append exhausted its shared GitHub GET budget"
                     ) from None
                 except Exception:
                     raise MemoryStoreError(
@@ -1643,6 +1648,46 @@ class MemoryStore:
                 raise MemoryStoreError(
                     "network-backed candidate V3 append has no budgeted exact-commit reader"
                 )
+        elif isinstance(context, _CandidateV2ReadBudgetContext):
+            if context.network_backed:
+                if (
+                    not callable(context.budgeted_reader)
+                    or context.tree_get_budget is None
+                    or context.request_budget is None
+                ):
+                    raise MemoryStoreError(
+                        "network-backed candidate V2 exact reads require the shared API/Tree GET budget pair"
+                    )
+                try:
+                    raw = context.budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=context.tree_get_budget,
+                        request_budget=context.request_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate V2 budgeted exact-path read failed"
+                    ) from None
+                return require_exact_bytes(raw)
+            # Local V2 helpers reuse the exact stream/file methods captured by
+            # the outer append scope, not a second property lookup.
+            local_reader = (
+                context.streaming_reader
+                if callable(context.streaming_reader)
+                else context.exact_reader
+            )
+            if not callable(local_reader):
+                raise MemoryStoreError(
+                    "candidate V2 local exact-path reader is unavailable"
+                )
+            try:
+                raw = local_reader(head, path)
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate V2 local exact-path read failed"
+                ) from None
+            return require_exact_bytes(raw)
 
         try:
             streaming_reader = getattr(self.port, "read_file_streaming", None)
@@ -1810,9 +1855,9 @@ class MemoryStore:
                     "facet-assignment lineage root is missing or corrupt"
                 )
             tree_get_budget, request_budget = self._candidate_v3_read_budgets()
-            context = _CANDIDATE_V3_READ_BUDGET.get()
+            context = self._candidate_v3_read_context()
             capability_snapshot: dict[str, Any] = {}
-            if context is not None and context.port is self.port:
+            if context is not None:
                 capability_snapshot = {
                     "capabilities_captured": True,
                     "network_backed": context.network_backed,
