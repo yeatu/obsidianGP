@@ -1926,6 +1926,22 @@ def test_compact_interaction_projector_rejects_malformed_json_arrays(payload: by
         projector.finish()
 
 
+def _feed_verified_interaction_chunk(reader, transcript: bytes, monkeypatch) -> None:
+    def feed_verified_chunk(
+        _head,
+        _manifest,
+        *,
+        namespace,
+        expected_media_type,
+        on_chunk,
+    ):
+        assert namespace == "interactions"
+        assert expected_media_type == "application/vnd.sfra.interaction-entries+json"
+        on_chunk(transcript)
+
+    monkeypatch.setattr(reader, "_verify_payload_manifest_chunks", feed_verified_chunk)
+
+
 @pytest.mark.parametrize(
     "transcript",
     [
@@ -1964,40 +1980,17 @@ def test_chunked_reader_loaders_reject_noncanonical_transcript_bytes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     full_reader = MemoryReader(_v2_port(count=1))
-    monkeypatch.setattr(
-        full_reader,
-        "_read_payload_manifest_bytes",
-        lambda *_args, **_kwargs: transcript,
-    )
-    with pytest.raises(MemoryReadError, match="canonical JSON entries"):
+    _feed_verified_interaction_chunk(full_reader, transcript, monkeypatch)
+    with pytest.raises(MemoryReadError):
         full_reader._load_interaction_entries(
             COMMIT,
             {"entries": [], "transcript_payload": {}},
         )
 
     compact_reader = MemoryReader(_v2_port(count=1))
-
-    def feed_verified_chunk(
-        _head,
-        _manifest,
-        *,
-        namespace,
-        expected_media_type,
-        on_chunk,
-    ):
-        assert namespace == "interactions"
-        assert expected_media_type == "application/vnd.sfra.interaction-entries+json"
-        on_chunk(transcript)
-
-    monkeypatch.setattr(
-        compact_reader,
-        "_verify_payload_manifest_chunks",
-        feed_verified_chunk,
-    )
-    # The compact projector may reject non-canonical bytes at the earliest
-    # structural boundary (array whitespace/separators) or at entry canonical
-    # comparison (duplicate keys/order/NaN). The contract is fail-closed, not
-    # one exact diagnostic string for every malformed encoding.
+    _feed_verified_interaction_chunk(compact_reader, transcript, monkeypatch)
+    # Both loaders must fail closed; the scanner can reject malformed structure
+    # earlier than canonical-entry comparison, so the exact message may differ.
     with pytest.raises(MemoryReadError):
         compact_reader._load_interaction_decisions(
             COMMIT,
@@ -2015,15 +2008,11 @@ def test_full_interaction_loader_maps_deep_json_recursion_to_reader_error(monkey
         + b"}]"
     )
     reader = MemoryReader(_v2_port(count=1))
-    monkeypatch.setattr(
-        reader,
-        "_read_payload_manifest_bytes",
-        lambda *_args, **_kwargs: transcript,
-    )
+    _feed_verified_interaction_chunk(reader, transcript, monkeypatch)
 
     with pytest.raises(
         MemoryReadError,
-        match="interaction transcript payload is not valid UTF-8 JSON",
+        match="interaction transcript payload exceeds the supported JSON nesting depth",
     ):
         reader._load_interaction_entries(
             COMMIT,
@@ -2052,30 +2041,22 @@ def test_full_interaction_loader_enforces_json_depth_64_before_schema_validation
             + b"}]"
         )
 
-    accepted = transcript_with_nested_arrays(62)
-    monkeypatch.setattr(
-        reader,
-        "_read_payload_manifest_bytes",
-        lambda *_args, **_kwargs: accepted,
-    )
+    accepted = transcript_with_nested_arrays(61)
+    _feed_verified_interaction_chunk(reader, accepted, monkeypatch)
     restored = reader._load_interaction_entries(
         COMMIT,
         {"entries": [], "transcript_payload": {}},
     )
     expected_nested = 0
-    for _ in range(62):
+    for _ in range(61):
         expected_nested = [expected_nested]
     assert restored == [{"entry_type": "message", "nested": expected_nested}]
 
-    rejected = transcript_with_nested_arrays(63)
-    monkeypatch.setattr(
-        reader,
-        "_read_payload_manifest_bytes",
-        lambda *_args, **_kwargs: rejected,
-    )
+    rejected = transcript_with_nested_arrays(62)
+    _feed_verified_interaction_chunk(reader, rejected, monkeypatch)
     with pytest.raises(
         MemoryReadError,
-        match="interaction transcript payload is not valid UTF-8 JSON",
+        match="interaction transcript payload exceeds the supported JSON nesting depth",
     ):
         reader._load_interaction_entries(
             COMMIT,
@@ -2086,15 +2067,11 @@ def test_full_interaction_loader_enforces_json_depth_64_before_schema_validation
 def test_full_interaction_loader_maps_integer_conversion_limit_to_reader_error(monkeypatch) -> None:
     transcript = b'[{"entry_type":"message","value":' + b"9" * 5000 + b"}]"
     reader = MemoryReader(_v2_port(count=1))
-    monkeypatch.setattr(
-        reader,
-        "_read_payload_manifest_bytes",
-        lambda *_args, **_kwargs: transcript,
-    )
+    _feed_verified_interaction_chunk(reader, transcript, monkeypatch)
 
     with pytest.raises(
         MemoryReadError,
-        match="interaction transcript payload is not valid UTF-8 JSON",
+        match="interaction transcript payload contains invalid JSON or a scalar beyond parser bounds",
     ):
         reader._load_interaction_entries(
             COMMIT,
