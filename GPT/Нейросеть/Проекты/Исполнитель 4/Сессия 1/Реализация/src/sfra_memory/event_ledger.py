@@ -522,12 +522,33 @@ class EventLedgerIndexPair:
         *,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
+        budgeted_reader: Any | None = None,
     ) -> "EventLedgerIndexPair":
         """Open all four roots at one immutable commit without scanning the trees."""
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
         if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
+        if tree_get_budget is not None:
+            if budgeted_reader is None:
+                try:
+                    budgeted_reader = getattr(
+                        port,
+                        "read_file_streaming_with_budget",
+                        None,
+                    )
+                except Exception:
+                    raise EventLedgerIndexError(
+                        "bounded EventLedger node-read capability could not be captured"
+                    ) from None
+            if not callable(budgeted_reader):
+                raise EventLedgerIndexError(
+                    "bounded EventLedger node reads require read_file_streaming_with_budget()"
+                )
+        elif budgeted_reader is not None:
+            raise EventLedgerIndexError(
+                "budgeted EventLedger reader requires an invocation Tree GET budget"
+            )
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
         required = {
             "event_digest_key",
@@ -594,6 +615,7 @@ class EventLedgerIndexPair:
             read_path_streaming=True,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         event_ids = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -607,6 +629,7 @@ class EventLedgerIndexPair:
             read_path_streaming=True,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         event_digests = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -620,6 +643,7 @@ class EventLedgerIndexPair:
             read_path_streaming=True,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         payload_chunks = PersistentBPlusTree.from_persisted_root(
             "mapping",
@@ -633,6 +657,7 @@ class EventLedgerIndexPair:
             read_path_streaming=True,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         return cls(
             ordered,
@@ -1729,6 +1754,7 @@ def _open_event_ledger_audit_indexes(
     *,
     tree_get_budget: Any | None = None,
     request_budget: Any | None = None,
+    budgeted_reader: Any | None = None,
 ):
     """Open event indexes plus the version-aware payload map at one exact commit."""
     from .github_gitdata import GitDataError
@@ -1750,6 +1776,7 @@ def _open_event_ledger_audit_indexes(
                 root_bytes,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
             )
             payload_index = EventLedgerPayloadChunkIndex(
                 port,
@@ -1783,6 +1810,7 @@ def _open_event_ledger_audit_indexes(
             canonical_json_bytes(legacy_view),
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         # Keep the pair's internal B+ cursor bound to the canonical v2
         # compatibility-view descriptor passed to from_root_descriptor().
