@@ -26,6 +26,8 @@ def _safe_isinstance(value: Any, expected_type: type) -> bool:
 
 MEMORY_BRANCH = "sfra-memory"
 MEMORY_ROOT = "memory/v1/"
+# Keep a single persisted memory path within the configured adapter and Auditor limit.
+MAX_MEMORY_PATH_LENGTH = 4_096
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -122,7 +124,7 @@ class GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget usage is invalid")
         if not isinstance(self.purpose, str) or not self.purpose.strip():
             raise ValueError("GitHub GET request budget purpose must be non-empty")
-        if self.parent is not None and not isinstance(self.parent, GitHubGetRequestBudget):
+        if self.parent is not None and type(self.parent) is not GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget parent must be another API budget")
 
     def consume(self) -> None:
@@ -156,9 +158,7 @@ class GitTreeRequestBudget:
             raise ValueError("Git tree request budget usage is invalid")
         if not isinstance(self.purpose, str) or not self.purpose.strip():
             raise ValueError("Git tree request budget purpose must be non-empty")
-        if self.parent is not None and not isinstance(
-            self.parent, (GitTreeRequestBudget, GitHubGetRequestBudget)
-        ):
+        if self.parent is not None and type(self.parent) not in (GitTreeRequestBudget, GitHubGetRequestBudget):
             raise ValueError("Git tree request budget parent must be another request budget")
 
     def child(self, limit: int, *, purpose: str) -> "GitTreeRequestBudget":
@@ -251,8 +251,10 @@ class GitHubGitDataPort:
         tree_get_budget: _TreeGetBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> dict[str, Any]:
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise GitDataError("request budget was not a GitHubGetRequestBudget")
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
+            raise GitDataError("tree request budget was not a GitTreeRequestBudget")
         if tree_get_budget is not None and request_budget is not None:
             # A Tree request consumes its parent chain. If the separately
             # supplied invocation budget is not in that chain, silently
@@ -393,8 +395,12 @@ class GitHubGitDataPort:
 
     @staticmethod
     def _validate_memory_path(path: str) -> str:
-        if not isinstance(path, str) or not path.startswith(MEMORY_ROOT):
+        if type(path) is not str:
             raise ValueError("writes are restricted to memory/v1/**")
+        if not path.startswith(MEMORY_ROOT):
+            raise ValueError("writes are restricted to memory/v1/**")
+        if len(path) > MAX_MEMORY_PATH_LENGTH:
+            raise ValueError("memory path exceeds the configured path length limit")
         if path.startswith("/") or "\\" in path or "\x00" in path:
             raise ValueError("memory path is not a safe relative POSIX path")
         if any(part in {"", ".", ".."} for part in path.split("/")):
@@ -497,7 +503,7 @@ class GitHubGitDataPort:
         *,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> str:
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
         if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
@@ -550,6 +556,16 @@ class GitHubGitDataPort:
                 ):
                     raise GitDataError("GitHub returned an unsafe memory tree entry path")
 
+                # Bound the composed path before allocating the full-path string.
+                # This fallback walks non-recursive Trees, so the parent prefix
+                # has already been validated and name is only one direct child.
+                if len(name) > MAX_MEMORY_PATH_LENGTH or (
+                    prefix
+                    and len(name) > MAX_MEMORY_PATH_LENGTH - len(prefix) - 1
+                ):
+                    raise GitDataError(
+                        "memory tree path exceeds the configured path length limit"
+                    )
                 full_path = f"{prefix}/{name}" if prefix else name
                 if full_path in index:
                     raise GitDataError("GitHub returned duplicate paths in a memory tree")
@@ -592,6 +608,10 @@ class GitHubGitDataPort:
                 if not isinstance(item, dict) or not isinstance(item.get("path"), str):
                     raise GitDataError("GitHub returned an invalid tree entry")
                 entry_path = item["path"]
+                if len(entry_path) > MAX_MEMORY_PATH_LENGTH:
+                    raise GitDataError(
+                        "memory tree path exceeds the configured path length limit"
+                    )
                 if entry_path in index:
                     raise GitDataError("GitHub returned duplicate paths in a memory tree")
                 index[entry_path] = item
@@ -695,9 +715,13 @@ class GitHubGitDataPort:
         was read while walking this pinned commit. Call read_blob_entry(entry)
         to fetch and verify the blob without resolving the path again.
         """
+        if type(prefix) is not str:
+            raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
+        # A single trailing slash is normalized away below.
+        if len(prefix) > MAX_MEMORY_PATH_LENGTH + 1:
+            raise ValueError("memory path prefix exceeds the configured path length limit")
         if (
-            not isinstance(prefix, str)
-            or not prefix.startswith(MEMORY_ROOT)
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or prefix.endswith("//")
             or "\\" in prefix
@@ -705,10 +729,12 @@ class GitHubGitDataPort:
             or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
         ):
             raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
-        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+        if type(commit_sha) is not str or not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
 
         normalized_prefix = prefix.rstrip("/")
+        if len(normalized_prefix) > MAX_MEMORY_PATH_LENGTH:
+            raise ValueError("memory path prefix exceeds the configured path length limit")
         prefix_parts = normalized_prefix.split("/")
         is_payload_chunk_namespace = (
             len(prefix_parts) >= 4
@@ -719,9 +745,9 @@ class GitHubGitDataPort:
         is_payload_location_directory = (
             normalized_prefix == PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY
         )
-        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
         if request_budget is not None:
             if tree_get_budget is None:
@@ -737,9 +763,7 @@ class GitHubGitDataPort:
                 )
         elif tree_get_budget is not None:
             ancestor = tree_get_budget.parent
-            while ancestor is not None and not isinstance(
-                ancestor, GitHubGetRequestBudget
-            ):
+            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
                 ancestor = ancestor.parent
             if ancestor is not None:
                 raise ValueError(
@@ -801,6 +825,13 @@ class GitHubGitDataPort:
             child_trees: list[tuple[str, str]] = []
             for item in entries:
                 name = item["path"]
+                # Reject a composed path before allocating the concatenated string.
+                # The direct child name was already checked as one safe segment.
+                maximum_child_length = MAX_MEMORY_PATH_LENGTH - len(base_path) - 1
+                if maximum_child_length < 0 or len(name) > maximum_child_length:
+                    raise GitDataError(
+                        "memory tree path exceeds the configured path length limit"
+                    )
                 full_path = f"{base_path}/{name}"
                 entry_type = item.get("type")
                 mode = item.get("mode")
@@ -856,14 +887,14 @@ class GitHubGitDataPort:
         the exact commit tree. The returned bytes are checked against that Git
         object SHA and, when present, the tree entry's declared size.
         """
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
-        if not isinstance(entry, GitBlobEntry):
+        if type(entry) is not GitBlobEntry:
             raise TypeError("entry must be a GitBlobEntry returned by iter_file_entries")
-        if not isinstance(entry.commit_sha, str) or not _SHA_RE.fullmatch(entry.commit_sha):
+        if type(entry.commit_sha) is not str or not _SHA_RE.fullmatch(entry.commit_sha):
             raise ValueError("entry commit SHA is invalid")
         self._validate_memory_path(entry.path)
-        if not isinstance(entry.blob_sha, str) or not _SHA_RE.fullmatch(entry.blob_sha):
+        if type(entry.blob_sha) is not str or not _SHA_RE.fullmatch(entry.blob_sha):
             raise ValueError("entry blob SHA is invalid")
         if entry.size is not None and (
             type(entry.size) is not int or entry.size < 0 or entry.size > MAX_BLOB_BYTES
@@ -875,7 +906,7 @@ class GitHubGitDataPort:
             entry.blob_sha,
             entry.size,
         )
-        if not isinstance(entry._signature, str) or not hmac.compare_digest(
+        if type(entry._signature) is not str or not hmac.compare_digest(
             entry._signature,
             expected_signature,
         ):
@@ -909,9 +940,12 @@ class GitHubGitDataPort:
 
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]:
         """List regular files below a fixed memory/v1 prefix at an exact commit."""
+        if type(prefix) is not str:
+            raise ValueError("path listing is restricted to a safe memory/v1 prefix")
+        if len(prefix) > MAX_MEMORY_PATH_LENGTH + 1:
+            raise ValueError("memory path listing prefix exceeds the configured path length limit")
         if (
-            not isinstance(prefix, str)
-            or not prefix.startswith(MEMORY_ROOT)
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or "\\" in prefix
             or "\x00" in prefix
@@ -919,9 +953,15 @@ class GitHubGitDataPort:
         ):
             raise ValueError("path listing is restricted to a safe memory/v1 prefix")
         normalized_prefix = prefix if prefix.endswith("/") else prefix + "/"
+        if len(normalized_prefix) > MAX_MEMORY_PATH_LENGTH:
+            raise ValueError("memory path listing prefix exceeds the configured path length limit")
         index = self._tree_index(commit_sha)
         paths: list[str] = []
         for path, entry in index.items():
+            if type(path) is not str:
+                raise GitDataError("memory tree contains an invalid path entry")
+            if len(path) > MAX_MEMORY_PATH_LENGTH:
+                raise GitDataError("memory tree path exceeds the configured path length limit")
             if not path.startswith(normalized_prefix):
                 continue
             # Recursive Git tree responses include directory entries as well as
@@ -979,9 +1019,9 @@ class GitHubGitDataPort:
         descriptor inventory reads. A caller reuses one budget across B+ node
         loads, descriptor paths and physical prefix walks.
         """
-        if not isinstance(tree_get_budget, GitTreeRequestBudget):
+        if type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
         if request_budget is not None:
             ancestor = tree_get_budget.parent
@@ -993,9 +1033,7 @@ class GitHubGitDataPort:
                 )
         else:
             ancestor = tree_get_budget.parent
-            while ancestor is not None and not isinstance(
-                ancestor, GitHubGetRequestBudget
-            ):
+            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
                 ancestor = ancestor.parent
             if ancestor is not None:
                 raise ValueError(
@@ -1371,11 +1409,11 @@ class GitHubGitDataPort:
     ) -> str:
         if type(require_trusted_memory_commit) is not bool:
             raise ValueError("require_trusted_memory_commit must be boolean")
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
-        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
-        if require_trusted_memory_commit and not isinstance(request_budget, GitHubGetRequestBudget):
+        if require_trusted_memory_commit and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("trusted memory commits require an invocation GET budget")
         if tree_get_budget is not None and request_budget is None:
             raise ValueError("Tree GET budgets require their shared GitHub GET parent")
@@ -1430,7 +1468,7 @@ class GitHubGitDataPort:
 
             tree_cursor: GitTreeRequestBudget | GitHubGetRequestBudget | None = tree_get_budget
             while tree_cursor is not None and tree_cursor is not request_budget:
-                if isinstance(tree_cursor, GitTreeRequestBudget):
+                if type(tree_cursor) is GitTreeRequestBudget:
                     if tree_cursor.limit - tree_cursor.used < maximum_tree_attempts:
                         raise GitDataError(
                             "memory commit cannot reserve the shared Tree GET budget for verified read-back"

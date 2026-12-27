@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import heapq
 import json
+import math
 import re
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -35,7 +36,7 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES, MAX_MEMORY_PATH_LENGTH
 from .store import GitDataPort
 from .entity_registry import (
     EntityRegistryValidationError,
@@ -69,6 +70,10 @@ _MAX_INTERACTION_RECORDS = 1000
 _MAX_KNOWLEDGE_RECORDS = 1000
 _MAX_FACET_ASSIGNMENTS = 5000
 _MAX_COMPUTATION_ARTIFACTS = 5000
+_MAX_READER_JSON_DEPTH = 64
+_MAX_READER_INTERACTION_ENTRIES = 50_000
+_MAX_READER_JSON_ITEMS = 50_000
+_MAX_READER_INTEGER_TOKEN_DIGITS = 4300
 _ARTIFACT_KINDS = frozenset({
     "e1_index_snapshot",
     "e2_search_index",
@@ -83,8 +88,134 @@ _ARTIFACT_KINDS = frozenset({
 })
 
 
+def _reject_duplicate_reader_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("memory reader JSON contains duplicate object keys")
+        result[key] = value
+    return result
+
+
+def _preflight_reader_json_depth(text: str) -> None:
+    """Enforce a stable nesting limit before the recursive stdlib decoder runs."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in str.__iter__(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{" or character == "[":
+            depth += 1
+            if depth > _MAX_READER_JSON_DEPTH:
+                raise ValueError("memory reader JSON exceeds the nesting limit")
+        elif character == "}" or character == "]":
+            depth -= 1
+
+
+def _parse_reader_integer_token(token: str) -> int:
+    """Parse a bounded integer without depending on CPython's process-wide digit setting."""
+    digits = token[1:] if token.startswith("-") else token
+    if len(digits) > _MAX_READER_INTEGER_TOKEN_DIGITS:
+        raise ValueError("memory reader JSON integer token exceeds the digit limit")
+    value = 0
+    for offset in range(0, len(digits), 9):
+        chunk = digits[offset:offset + 9]
+        value = value * (10 ** len(chunk)) + int(chunk)
+    return -value if token.startswith("-") else value
+
+
+def _parse_reader_float_token(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("memory reader JSON float is not finite")
+    return value
+
+
+def _reject_reader_json_constant(token: str) -> None:
+    raise ValueError(f"memory reader JSON contains a non-standard constant: {token}")
+
+
+def _loads_reader_json(text: str) -> Any:
+    """Decode bounded strict JSON with duplicate-key and finite-number checks."""
+    if type(text) is not str:
+        raise ValueError("memory reader JSON text must be a built-in string")
+    _preflight_reader_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_reader_json_pairs,
+        parse_int=_parse_reader_integer_token,
+        parse_float=_parse_reader_float_token,
+        parse_constant=_reject_reader_json_constant,
+    )
+
+
 class MemoryReadError(RuntimeError):
     """A durable memory object is missing or fails integrity checks."""
+
+
+def _reader_count_json_items(
+    root_values: Any,
+    *,
+    initial_item_count: int = 0,
+) -> int:
+    """Count bounded JSON value edges iteratively without recursive hooks."""
+    if (
+        type(initial_item_count) is not int
+        or not 0 <= initial_item_count <= _MAX_READER_JSON_ITEMS
+    ):
+        raise MemoryReadError(
+            "interaction transcript exceeds the configured JSON item-count limit"
+        )
+    pending = list(root_values)
+    if len(pending) > _MAX_READER_JSON_ITEMS - initial_item_count:
+        raise MemoryReadError(
+            "interaction transcript exceeds the configured JSON item-count limit"
+        )
+    item_count = initial_item_count + len(pending)
+    while pending:
+        current = pending.pop()
+        if type(current) is dict:
+            child_count = dict.__len__(current)
+            if child_count > _MAX_READER_JSON_ITEMS - item_count:
+                raise MemoryReadError(
+                    "interaction transcript exceeds the configured JSON item-count limit"
+                )
+            item_count += child_count
+            pending.extend(value for _key, value in dict.items(current))
+        elif type(current) is list:
+            child_count = list.__len__(current)
+            if child_count > _MAX_READER_JSON_ITEMS - item_count:
+                raise MemoryReadError(
+                    "interaction transcript exceeds the configured JSON item-count limit"
+                )
+            item_count += child_count
+            pending.extend(list.__getitem__(current, index) for index in range(child_count))
+    return item_count
+
+
+def _reader_interaction_item_count(
+    record: Any,
+    *,
+    exclude_transcript_manifest: bool,
+) -> int:
+    """Count record metadata and inline/transcript values using the Writer/Auditor edge convention."""
+    if type(record) is not dict:
+        raise MemoryReadError("interaction record is not an exact JSON object")
+    roots = [
+        value
+        for key, value in dict.items(record)
+        if not (exclude_transcript_manifest and key == "transcript_payload")
+    ]
+    return _reader_count_json_items(roots)
 
 
 @lru_cache(maxsize=1)
@@ -92,9 +223,17 @@ def _catalogue_v2_validator() -> Draft202012Validator:
     """Load the packaged, strict candidate v2 catalogue schema once."""
     try:
         raw = files("sfra_memory").joinpath("schemas", "catalogue-v2.schema.json").read_bytes()
-        schema = json.loads(raw.decode("utf-8", errors="strict"))
+        schema = _loads_reader_json(raw.decode("utf-8", errors="strict"))
         Draft202012Validator.check_schema(schema)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        SchemaError,
+        TypeError,
+        ValueError,
+        RecursionError,
+    ):
         raise MemoryReadError("packaged v2 catalogue schema is missing or invalid") from None
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
@@ -103,7 +242,7 @@ def _validate_catalogue_v2(catalogue: Mapping[str, Any]) -> None:
     """Reject incomplete/extended candidate v2 catalogues before any index I/O."""
     try:
         _catalogue_v2_validator().validate(catalogue)
-    except ValidationError:
+    except (ValidationError, RecursionError):
         # Catalogue fields are metadata, but keep the error projection stable and terse.
         raise MemoryReadError("v2 catalogue failed strict schema validation") from None
 
@@ -145,6 +284,130 @@ def _sort_candidates_newest(candidates: Sequence[dict[str, Any]]) -> list[dict[s
     )
 
 
+def _preflight_reader_json_entry_item_edges(
+    text: str,
+    *,
+    maximum_items: int,
+) -> int:
+    """Count one entry's JSON value edges before raw_decode builds its object graph."""
+    if type(text) is not str or not text.startswith("{"):
+        raise MemoryReadError("interaction transcript entry is not a JSON object")
+    if type(maximum_items) is not int or maximum_items < 0:
+        raise MemoryReadError(
+            "interaction transcript exceeds the configured JSON item-count limit"
+        )
+
+    text_length = len(text)
+    position = 1
+    item_count = 0
+    frames: list[tuple[str, str]] = [("object", "key_or_end")]
+
+    def skip_whitespace(index: int) -> int:
+        while index < text_length and text[index] in " \t\r\n":
+            index += 1
+        return index
+
+    def skip_string(index: int) -> int:
+        if index >= text_length or text[index] != '"':
+            raise MemoryReadError("interaction transcript entry contains invalid JSON")
+        index += 1
+        while index < text_length:
+            character = text[index]
+            if character == "\\":
+                index += 2
+            elif character == '"':
+                return index + 1
+            else:
+                index += 1
+        raise MemoryReadError("interaction transcript entry contains invalid JSON")
+
+    def consume_value(index: int) -> int:
+        nonlocal item_count
+        if index >= text_length or item_count >= maximum_items:
+            raise MemoryReadError(
+                "interaction transcript exceeds the configured JSON item-count limit"
+            )
+        item_count += 1
+        character = text[index]
+        if character == "{":
+            frames.append(("object", "key_or_end"))
+            return index + 1
+        if character == "[":
+            frames.append(("array", "value_or_end"))
+            return index + 1
+        if character == '"':
+            return skip_string(index)
+        start = index
+        while index < text_length and text[index] not in ",]} \t\r\n":
+            index += 1
+        if index == start:
+            raise MemoryReadError("interaction transcript entry contains invalid JSON")
+        return index
+
+    while frames:
+        position = skip_whitespace(position)
+        if position >= text_length:
+            raise MemoryReadError("interaction transcript entry contains invalid JSON")
+        kind, state = frames[-1]
+        character = text[position]
+
+        if kind == "object":
+            if state == "key_or_end":
+                if character == "}":
+                    frames.pop()
+                    position += 1
+                    continue
+                if character != '"':
+                    raise MemoryReadError("interaction transcript entry contains invalid JSON")
+                position = skip_string(position)
+                frames[-1] = ("object", "colon")
+                continue
+            if state == "colon":
+                if character != ":":
+                    raise MemoryReadError("interaction transcript entry contains invalid JSON")
+                frames[-1] = ("object", "value")
+                position += 1
+                continue
+            if state == "value":
+                frames[-1] = ("object", "comma_or_end")
+                position = consume_value(position)
+                continue
+            if state == "comma_or_end":
+                if character == ",":
+                    frames[-1] = ("object", "key_or_end")
+                    position += 1
+                    continue
+                if character == "}":
+                    frames.pop()
+                    position += 1
+                    continue
+                raise MemoryReadError("interaction transcript entry contains invalid JSON")
+
+        if kind == "array":
+            if state == "value_or_end":
+                if character == "]":
+                    frames.pop()
+                    position += 1
+                    continue
+                frames[-1] = ("array", "comma_or_end")
+                position = consume_value(position)
+                continue
+            if state == "comma_or_end":
+                if character == ",":
+                    frames[-1] = ("array", "value_or_end")
+                    position += 1
+                    continue
+                if character == "]":
+                    frames.pop()
+                    position += 1
+                    continue
+                raise MemoryReadError("interaction transcript entry contains invalid JSON")
+
+    if skip_whitespace(position) != text_length:
+        raise MemoryReadError("interaction transcript entry contains trailing JSON data")
+    return item_count
+
+
 class _JsonArrayObjectProjector:
     """Project JSON array objects incrementally while retaining only one object.
 
@@ -155,9 +418,28 @@ class _JsonArrayObjectProjector:
 
     _JSON_WHITESPACE = " \t\r\n"
 
-    def __init__(self, on_object: Any) -> None:
+    def __init__(
+        self,
+        on_object: Any,
+        *,
+        initial_item_count: int = 0,
+    ) -> None:
+        if (
+            type(initial_item_count) is not int
+            or not 0 <= initial_item_count <= _MAX_READER_JSON_ITEMS
+        ):
+            raise MemoryReadError(
+                "interaction transcript exceeds the configured JSON item-count limit"
+            )
+        self._item_count = initial_item_count
+        self._entry_count = 0
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
-        self._json = json.JSONDecoder()
+        self._json = json.JSONDecoder(
+            object_pairs_hook=_reject_duplicate_reader_json_pairs,
+            parse_int=_parse_reader_integer_token,
+            parse_float=_parse_reader_float_token,
+            parse_constant=_reject_reader_json_constant,
+        )
         self._on_object = on_object
         self._entry_parts: list[str] = []
         self._object_depth = 0
@@ -229,6 +511,12 @@ class _JsonArrayObjectProjector:
                             self._in_string = True
                         elif character == "{":
                             self._object_depth += 1
+                            # The outer transcript array is handled by the separator state machine,
+                            # but still counts toward the same whole-payload depth limit.
+                            if 1 + self._object_depth + self._array_depth >= _MAX_READER_JSON_DEPTH:
+                                raise MemoryReadError(
+                                    "interaction transcript payload exceeds the supported JSON nesting depth"
+                                )
                         elif character == "}":
                             self._object_depth -= 1
                             if self._object_depth < 0:
@@ -237,6 +525,12 @@ class _JsonArrayObjectProjector:
                                 )
                         elif character == "[":
                             self._array_depth += 1
+                            # The outer transcript array is handled by the separator state machine,
+                            # but still counts toward the same whole-payload depth limit.
+                            if 1 + self._object_depth + self._array_depth >= _MAX_READER_JSON_DEPTH:
+                                raise MemoryReadError(
+                                    "interaction transcript payload exceeds the supported JSON nesting depth"
+                                )
                         elif character == "]":
                             self._array_depth -= 1
                             if self._array_depth < 0:
@@ -258,6 +552,17 @@ class _JsonArrayObjectProjector:
                     and not self._in_string
                 ):
                     raw_entry = "".join(self._entry_parts)
+                    # Reject excessive JSON value edges before raw_decode builds
+                    # the entry's nested dict/list graph or canonicalization copies it.
+                    if self._item_count >= _MAX_READER_JSON_ITEMS:
+                        raise MemoryReadError(
+                            "interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    self._item_count += 1  # The entry itself is a value in the outer array.
+                    self._item_count += _preflight_reader_json_entry_item_edges(
+                        raw_entry,
+                        maximum_items=_MAX_READER_JSON_ITEMS - self._item_count,
+                    )
                     try:
                         item, end = self._json.raw_decode(raw_entry)
                     except RecursionError:
@@ -321,6 +626,11 @@ class _JsonArrayObjectProjector:
                 raise MemoryReadError(
                     "interaction transcript payload must contain entry objects"
                 )
+            if self._entry_count >= _MAX_READER_INTERACTION_ENTRIES:
+                raise MemoryReadError(
+                    "interaction transcript exceeds the configured entry-count limit"
+                )
+            self._entry_count += 1
             self._entry_parts.append("{")
             self._object_depth = 1
             self._array_depth = 0
@@ -339,6 +649,10 @@ class MemoryReader:
         # unbounded history of snapshots.
         self._snapshot_meta: dict[str, tuple[str, int]] = {}
         self._payload_index_cache: dict[tuple[str, str], EventLedgerPayloadChunkIndex] = {}
+        self._interaction_entry_validator_cache: dict[str, Draft202012Validator] = {}
+        self._interaction_record_validator_cache: dict[str, Draft202012Validator] = {}
+        self._computation_artifact_validator_cache: dict[str, Draft202012Validator] = {}
+        self._knowledge_record_validator_cache: dict[str, Draft202012Validator] = {}
 
     def _remember_snapshot(self, head: str, catalogue: Mapping[str, Any]) -> None:
         catalogue_format = catalogue.get("format")
@@ -351,10 +665,16 @@ class MemoryReader:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        # Adapter payloads and this parser are trust boundaries. Reject bytes
+        # subclasses before decode/len/truthiness can dispatch to caller hooks.
+        if type(raw) is not bytes:
+            raise MemoryReadError(f"{label} is not exact built-in bytes")
         try:
-            value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise MemoryReadError(f"{label} is not valid UTF-8 JSON") from None
+            value = _loads_reader_json(raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise MemoryReadError(
+                f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+            ) from None
         if not isinstance(value, dict):
             raise MemoryReadError(f"{label} must be a JSON object")
         return value
@@ -362,9 +682,16 @@ class MemoryReader:
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
         """Read one blob at an exact commit without requiring a commit-wide path index."""
         streaming_reader = getattr(self.port, "read_file_streaming", None)
-        if callable(streaming_reader):
-            return streaming_reader(commit_sha, path)
-        return self.port.read_file(commit_sha, path)
+        raw = (
+            streaming_reader(commit_sha, path)
+            if callable(streaming_reader)
+            else self.port.read_file(commit_sha, path)
+        )
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryReadError(
+                "exact-commit memory reader returned non-exact bytes"
+            )
+        return raw
 
     def _load_payload_chunk_index(
         self,
@@ -883,6 +1210,96 @@ class MemoryReader:
             raise MemoryReadError(f"{label} is not canonical JSON")
         return value
 
+    def _load_knowledge_record_validator(
+        self,
+        head: str,
+    ) -> Draft202012Validator:
+        """Load the Knowledge record schema from one exact immutable memory commit."""
+        cached = self._knowledge_record_validator_cache.get(head)
+        if cached is not None:
+            return cached
+        schema_path = f"{MEMORY_ROOT}schemas/knowledge-record.schema.json"
+        raw = self._read_exact_file(head, schema_path)
+        if raw is None:
+            raise MemoryReadError("required knowledge record schema is missing")
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryReadError("knowledge record schema is invalid or oversized")
+        schema = self._json_object(raw, "knowledge record schema")
+        try:
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(
+                schema,
+                format_checker=FormatChecker(),
+            )
+        except (SchemaError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "knowledge record schema is missing or invalid at the exact commit"
+            ) from None
+        self._knowledge_record_validator_cache[head] = validator
+        while len(self._knowledge_record_validator_cache) > 8:
+            self._knowledge_record_validator_cache.pop(
+                next(iter(self._knowledge_record_validator_cache))
+            )
+        return validator
+
+    def _validate_knowledge_record_schema(
+        self,
+        head: str,
+        record: Mapping[str, Any],
+    ) -> None:
+        validator = self._load_knowledge_record_validator(head)
+        try:
+            validator.validate(record)
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "v2 knowledge record schema or logical identity is invalid at the exact commit"
+            ) from None
+
+    def _load_computation_artifact_validator(
+        self,
+        head: str,
+    ) -> Draft202012Validator:
+        """Load the artifact record schema from one exact immutable memory commit."""
+        cached = self._computation_artifact_validator_cache.get(head)
+        if cached is not None:
+            return cached
+        schema_path = f"{MEMORY_ROOT}schemas/computation-artifact.schema.json"
+        raw = self._read_exact_file(head, schema_path)
+        if raw is None:
+            raise MemoryReadError("required computation artifact schema is missing")
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryReadError("computation artifact schema is invalid or oversized")
+        schema = self._json_object(raw, "computation artifact schema")
+        try:
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(
+                schema,
+                format_checker=FormatChecker(),
+            )
+        except (SchemaError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "computation artifact schema is missing or invalid at the exact commit"
+            ) from None
+        self._computation_artifact_validator_cache[head] = validator
+        while len(self._computation_artifact_validator_cache) > 8:
+            self._computation_artifact_validator_cache.pop(
+                next(iter(self._computation_artifact_validator_cache))
+            )
+        return validator
+
+    def _validate_computation_artifact_schema(
+        self,
+        head: str,
+        record: Mapping[str, Any],
+    ) -> None:
+        validator = self._load_computation_artifact_validator(head)
+        try:
+            validator.validate(record)
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "v2 computation artifact schema or logical identity is invalid at the exact commit"
+            ) from None
+
     def _candidate_v2_facet_assignments(
         self,
         head: str,
@@ -971,7 +1388,8 @@ class MemoryReader:
             or not taxonomy_id
             or type(version) is not int
             or version < 1
-            or not isinstance(path, str)
+            or type(path) is not str
+            or len(path) > MAX_MEMORY_PATH_LENGTH
             or not path.startswith(f"{MEMORY_ROOT}taxonomy/")
             or any(part in {"", ".", ".."} for part in path.split("/"))
         ):
@@ -1030,14 +1448,55 @@ class MemoryReader:
         return assignment
 
     @staticmethod
-    @staticmethod
     def _assignment_targets_record(
         assignment: Mapping[str, Any],
         record: Mapping[str, Any],
+        *,
+        object_sha256: str | None = None,
+        legacy_latest_object_sha256: str | None = None,
     ) -> bool:
         target = assignment.get("target")
         if not isinstance(target, Mapping):
             return False
+
+        record_kind = record.get("record_kind")
+        body = record.get("body")
+        if record_kind == "entity":
+            entity = body.get("entity") if isinstance(body, Mapping) else None
+            return (
+                target.get("target_type") == "entity"
+                and isinstance(entity, Mapping)
+                and target.get("target_id") == entity.get("entity_id")
+                and (
+                    target.get("content_hash") == object_sha256
+                    if target.get("content_hash") is not None
+                    else (
+                        legacy_latest_object_sha256 is None
+                        or object_sha256 == legacy_latest_object_sha256
+                    )
+                )
+            )
+        if record_kind == "relation":
+            relation = body.get("relation") if isinstance(body, Mapping) else None
+            return (
+                target.get("target_type") == "relation"
+                and isinstance(relation, Mapping)
+                and target.get("target_id") == relation.get("relation_id")
+                and (
+                    target.get("content_hash") == object_sha256
+                    if target.get("content_hash") is not None
+                    else (
+                        legacy_latest_object_sha256 is None
+                        or object_sha256 == legacy_latest_object_sha256
+                    )
+                )
+            )
+
+        # Registry IDs are not generic Knowledge record IDs. A typed target
+        # must resolve through a record carrying the matching typed envelope.
+        if target.get("target_type") in {"entity", "relation"}:
+            return False
+
         if "artifact_id" in record:
             payload = record.get("payload")
             source = record.get("source_binding")
@@ -1056,14 +1515,6 @@ class MemoryReader:
             )
         target_id = target.get("target_id")
         candidates = {record.get("record_id")}
-        body = record.get("body")
-        if isinstance(body, Mapping):
-            entity = body.get("entity")
-            relation = body.get("relation")
-            if isinstance(entity, Mapping) and isinstance(entity.get("entity_id"), str):
-                candidates.add(entity["entity_id"])
-            if isinstance(relation, Mapping) and isinstance(relation.get("relation_id"), str):
-                candidates.add(relation["relation_id"])
         source = record.get("source")
         if isinstance(source, Mapping):
             candidates.update({
@@ -1209,12 +1660,14 @@ class MemoryReader:
                 self._load_v2_catalogue_object(head, digest, label="v2 knowledge object")
                 if candidate_v2 else self._load_object(head, digest)
             )
-            if candidate_v2 and (
-                type(record.get("schema_version")) is not int
-                or record.get("schema_version") != 1
-                or record.get("record_id") != logical_record_id(record, "record_id")
-            ):
-                raise MemoryReadError("v2 knowledge record schema or logical identity is invalid")
+            if candidate_v2:
+                self._validate_knowledge_record_schema(head, record)
+                if (
+                    type(record.get("schema_version")) is not int
+                    or record.get("schema_version") != 1
+                    or record.get("record_id") != logical_record_id(record, "record_id")
+                ):
+                    raise MemoryReadError("v2 knowledge record schema or logical identity is invalid")
             if record.get("format") != "sfra.knowledge-record.v1":
                 raise MemoryReadError("knowledge catalogue points to a different record type")
             record_id = record.get("record_id")
@@ -1228,13 +1681,59 @@ class MemoryReader:
                 or len(set(raw_refs)) != len(raw_refs)
             ):
                 raise MemoryReadError("knowledge record facet reference list is invalid or oversized")
+            loaded_records.append((digest, record))
+
+        try:
+            knowledge_registry = build_entity_registry(
+                [record for _digest, record in loaded_records]
+            )
+        except EntityRegistryValidationError:
+            raise MemoryReadError("knowledge records contain an invalid entity registry or relation link") from None
+
+        digest_by_typed_record_id = {
+            record["record_id"]: digest
+            for digest, record in loaded_records
+            if record.get("record_kind") in {"entity", "relation"}
+        }
+        legacy_latest_revision_digests: dict[tuple[str, str], str] = {}
+        for target_type, family_name in (("entity", "entities"), ("relation", "relations")):
+            latest_records = knowledge_registry.get(family_name)
+            if not isinstance(latest_records, Mapping):
+                raise MemoryReadError("Entity Registry latest revision projection is malformed")
+            for target_id, latest_record in latest_records.items():
+                record_id = latest_record.get("record_id") if isinstance(latest_record, Mapping) else None
+                latest_digest = digest_by_typed_record_id.get(record_id) if isinstance(record_id, str) else None
+                if not isinstance(latest_digest, str) or not _SHA256_RE.fullmatch(latest_digest):
+                    raise MemoryReadError(
+                        f"{target_type} latest Registry revision has no exact immutable object binding"
+                    )
+                legacy_latest_revision_digests[(target_type, target_id)] = latest_digest
+
+        def legacy_latest_digest_for_assignment(assignment: Mapping[str, Any]) -> str | None:
+            target = assignment.get("target")
+            if (
+                not isinstance(target, Mapping)
+                or target.get("target_type") not in {"entity", "relation"}
+                or target.get("content_hash") is not None
+            ):
+                return None
+            return legacy_latest_revision_digests.get(
+                (target.get("target_type"), target.get("target_id"))
+            )
+
+        for digest, record in loaded_records:
+            raw_refs = record.get("facet_assignments", [])
             for assignment_digest in raw_refs:
                 assignment = catalogue_assignments.get(assignment_digest)
                 if assignment is None:
                     raise MemoryReadError("knowledge record references a facet assignment outside the catalogue")
-                if not self._assignment_targets_record(assignment, record):
+                if not self._assignment_targets_record(
+                    assignment,
+                    record,
+                    object_sha256=digest,
+                    legacy_latest_object_sha256=legacy_latest_digest_for_assignment(assignment),
+                ):
                     raise MemoryReadError("facet assignment target does not match its knowledge record")
-            loaded_records.append((digest, record))
 
         result_by_digest: dict[str, list[dict[str, Any]]] = {}
         matched_assignment_owners: dict[str, str] = {}
@@ -1266,7 +1765,12 @@ class MemoryReader:
                 for assignment_digest, assignment in assignments_by_target_id.get(target_id, []):
                     if assignment_digest in seen_assignment_digests:
                         continue
-                    if not self._assignment_targets_record(assignment, record):
+                    if not self._assignment_targets_record(
+                        assignment,
+                        record,
+                        object_sha256=digest,
+                        legacy_latest_object_sha256=legacy_latest_digest_for_assignment(assignment),
+                    ):
                         continue
                     previous_owner = matched_assignment_owners.get(assignment_digest)
                     if previous_owner is not None and previous_owner != digest:
@@ -1284,7 +1788,7 @@ class MemoryReader:
         # belongs to one knowledge target. Reject orphaned or ambiguous targets
         # instead of silently hiding them from search and review.
         knowledge_target_types = {
-            "document", "node", "passage", "entity", "claim", "fact",
+            "document", "node", "passage", "entity", "relation", "claim", "fact",
             "event", "decision", "plan", "question",
         }
         for assignment_digest, assignment in catalogue_assignments.items():
@@ -1300,10 +1804,6 @@ class MemoryReader:
             }
             for digest, record in loaded_records
         ]
-        try:
-            build_entity_registry([item["record"] for item in result])
-        except EntityRegistryValidationError:
-            raise MemoryReadError("knowledge records contain an invalid entity registry or relation link") from None
         return result[-limit:] if limit is not None else result
 
     def _candidate_v2_entity_registry_snapshot(
@@ -1431,6 +1931,38 @@ class MemoryReader:
         except EntityRegistryValidationError:
             raise MemoryReadError("v2 entity registry failed identity, revision or relation validation") from None
 
+        typed_revision_items: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for record in knowledge_records:
+            record_kind = record.get("record_kind")
+            if record_kind not in {"entity", "relation"}:
+                continue
+            body = record.get("body")
+            typed_body = body.get(record_kind) if isinstance(body, Mapping) else None
+            stable_id = (
+                typed_body.get(f"{record_kind}_id")
+                if isinstance(typed_body, Mapping)
+                else None
+            )
+            record_id = record.get("record_id")
+            item = item_by_record_id.get(record_id)
+            object_sha256 = item.get("object_sha256") if isinstance(item, Mapping) else None
+            if (
+                not isinstance(stable_id, str)
+                or not stable_id
+                or not isinstance(object_sha256, str)
+                or not _SHA256_RE.fullmatch(object_sha256)
+                or not isinstance(item, dict)
+            ):
+                raise MemoryReadError(
+                    "v2 Entity Registry revision has no exact immutable object binding"
+                )
+            revision_key = (record_kind, stable_id, object_sha256)
+            if revision_key in typed_revision_items:
+                raise MemoryReadError(
+                    "v2 Entity Registry repeats an exact typed revision binding"
+                )
+            typed_revision_items[revision_key] = item
+
         assignment_pointer = indexes.get("facet_assignments")
         assignment_count = (
             assignment_pointer.get("count")
@@ -1518,31 +2050,52 @@ class MemoryReader:
                     prior_assignments.append(assignment)
                     target_type = target["target_type"]
                     target_id = target["target_id"]
-                    selected_record: Mapping[str, Any] | None = None
-                    if target_type == "entity":
-                        selected_record = registry["entities"].get(target_id)
-                        if selected_record is None:
-                            raise MemoryReadError("v2 entity facet assignment points to a missing entity")
-                    elif target_type == "relation":
-                        selected_record = registry["relations"].get(target_id)
-                        if selected_record is None:
-                            raise MemoryReadError("v2 relation facet assignment points to a missing relation")
+                    selected_item: dict[str, Any] | None = None
+                    if target_type in {"entity", "relation"}:
+                        target_content_hash = target.get("content_hash")
+                        if target_content_hash is None:
+                            selected_record = (
+                                registry["entities"].get(target_id)
+                                if target_type == "entity"
+                                else registry["relations"].get(target_id)
+                            )
+                            if selected_record is None:
+                                raise MemoryReadError(
+                                    f"v2 {target_type} facet assignment points to a missing {target_type}"
+                                )
+                            selected_item = item_by_record_id.get(selected_record.get("record_id"))
+                        else:
+                            if (
+                                not isinstance(target_content_hash, str)
+                                or not _SHA256_RE.fullmatch(target_content_hash)
+                            ):
+                                raise MemoryReadError(
+                                    f"v2 {target_type} facet assignment content hash is malformed"
+                                )
+                            selected_item = typed_revision_items.get(
+                                (target_type, target_id, target_content_hash)
+                            )
+                            if selected_item is None:
+                                raise MemoryReadError(
+                                    f"v2 {target_type} facet assignment content hash does not match an exact Registry revision"
+                                )
+                        if selected_item is None:
+                            raise MemoryReadError(
+                                f"v2 {target_type} facet assignment resolved to a missing immutable record"
+                            )
                     else:
                         matches = [
-                            record
-                            for record in latest_records
-                            if self._assignment_targets_record(assignment, record)
+                            item
+                            for item in item_by_record_id.values()
+                            if self._assignment_targets_record(assignment, item["record"])
                         ]
                         if len(matches) > 1:
                             raise MemoryReadError("v2 facet assignment target matches multiple registry records")
                         if matches:
-                            selected_record = matches[0]
+                            selected_item = matches[0]
 
-                    if selected_record is not None:
-                        item = item_by_record_id.get(selected_record.get("record_id"))
-                        if item is None:
-                            raise MemoryReadError("v2 facet assignment resolved to a missing immutable record")
-                        item["facet_assignments"].append(assignment)
+                    if selected_item is not None:
+                        selected_item["facet_assignments"].append(assignment)
 
                 assignment_observed += len(digests)
                 next_cursor = page.get("next_cursor")
@@ -1898,10 +2451,17 @@ class MemoryReader:
             if record.get("format") != "sfra.interaction-record.v1":
                 raise MemoryReadError("interaction catalogue points to a different record type")
             interaction_id = record.get("interaction_id")
-            if not isinstance(interaction_id, str) or not _SHA256_RE.fullmatch(interaction_id):
-                raise MemoryReadError("interaction record logical identity is invalid")
-            if logical_record_id(record, "interaction_id") != interaction_id:
-                raise MemoryReadError("interaction record logical identity does not match its content")
+            if (
+                not isinstance(interaction_id, str)
+                or not _SHA256_RE.fullmatch(interaction_id)
+                or logical_record_id(record, "interaction_id") != interaction_id
+            ):
+                raise MemoryReadError("interaction record identity is invalid (logical identity mismatch)")
+            if candidate_v2:
+                # Check the immutable full-record contract after version and
+                # logical identity so callers receive the specific fail-closed
+                # reason before any transcript hydration is attempted.
+                self._validate_interaction_record_schema(head, record)
             if interaction_id in records_by_id:
                 raise MemoryReadError("multiple interaction records share one logical identity")
             item = {
@@ -2049,48 +2609,128 @@ class MemoryReader:
             "total_matches": len(selected),
         }
     
+    def _load_interaction_entry_validator(
+        self,
+        head: str,
+    ) -> Draft202012Validator:
+        """Load the transcript entry contract from the exact immutable memory commit."""
+        cached = self._interaction_entry_validator_cache.get(head)
+        if cached is not None:
+            return cached
+        raw = self._read_exact_file(
+            head,
+            f"{MEMORY_ROOT}schemas/interaction-record.schema.json",
+        )
+        if raw is None:
+            raise MemoryReadError("required interaction record schema is missing")
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise MemoryReadError("interaction record schema is invalid or oversized")
+        schema = self._json_object(raw, "interaction record schema")
+        try:
+            Draft202012Validator.check_schema(schema)
+            entry_schema = (
+                schema.get("properties", {})
+                .get("entries", {})
+                .get("items")
+            )
+            if not isinstance(entry_schema, Mapping):
+                raise ValueError("exact entries.items schema is missing")
+            record_validator = Draft202012Validator(
+                schema,
+                format_checker=FormatChecker(),
+            )
+            entry_validator = record_validator.evolve(schema=entry_schema)
+            self._interaction_record_validator_cache[head] = record_validator
+            self._interaction_entry_validator_cache[head] = entry_validator
+            while len(self._interaction_entry_validator_cache) > 8:
+                evicted_head = next(iter(self._interaction_entry_validator_cache))
+                self._interaction_entry_validator_cache.pop(evicted_head)
+                self._interaction_record_validator_cache.pop(evicted_head, None)
+            return entry_validator
+        except (SchemaError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "interaction record schema has no valid exact entries.items contract"
+            ) from None
+
+    def _validate_interaction_record_schema(
+        self,
+        head: str,
+        record: Mapping[str, Any],
+    ) -> None:
+        # Loading the item validator also creates the full-record validator from
+        # the same exact schema snapshot.
+        self._load_interaction_entry_validator(head)
+        validator = self._interaction_record_validator_cache.get(head)
+        if validator is None:
+            raise MemoryReadError(
+                "interaction record schema has no exact-commit validator"
+            )
+        try:
+            validator.validate(record)
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "v2 interaction record failed its exact-commit schema"
+            ) from None
+
+    @staticmethod
+    def _validate_interaction_entry(
+        validator: Draft202012Validator,
+        entry: Mapping[str, Any],
+    ) -> None:
+        try:
+            validator.validate(entry)
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            raise MemoryReadError(
+                "interaction transcript entry failed its exact-commit schema"
+            ) from None
+
     def _load_interaction_entries(
         self,
         head: str,
         record: Mapping[str, Any],
     ) -> list[dict[str, Any]]:
-        """Load inline or chunked transcript entries with exact digest verification."""
+        """Load bounded inline or chunked transcript entries from one exact commit."""
         entries = record.get("entries", [])
         manifest = record.get("transcript_payload")
+        validator = self._load_interaction_entry_validator(head)
         if manifest is None:
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryReadError("interaction record entries are invalid")
+            if len(entries) > _MAX_READER_INTERACTION_ENTRIES:
+                raise MemoryReadError(
+                    "interaction transcript exceeds the configured entry-count limit"
+                )
+            _reader_interaction_item_count(record, exclude_transcript_manifest=False)
+            for entry in entries:
+                self._validate_interaction_entry(validator, entry)
             return entries
         if entries != []:
             raise MemoryReadError("chunked interaction also contains inline transcript entries")
         if not isinstance(manifest, Mapping):
             raise MemoryReadError("interaction transcript manifest is invalid")
-        combined = self._read_payload_manifest_bytes(
+
+        projected: list[dict[str, Any]] = []
+
+        def collect(entry: Mapping[str, Any]) -> None:
+            self._validate_interaction_entry(validator, entry)
+            projected.append(entry if type(entry) is dict else dict(entry))
+
+        projector = _JsonArrayObjectProjector(
+            collect,
+            initial_item_count=_reader_interaction_item_count(
+                record,
+                exclude_transcript_manifest=True,
+            ),
+        )
+        self._verify_payload_manifest_chunks(
             head,
             manifest,
             namespace="interactions",
             expected_media_type="application/vnd.sfra.interaction-entries+json",
+            on_chunk=projector.feed,
         )
-        try:
-            decoded = json.loads(combined.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
-            # json.loads() also exposes CPython's integer-string conversion
-            # limit as ValueError, not only malformed JSONDecodeError.
-            raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
-        if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
-            raise MemoryReadError("interaction transcript payload must be an array of entry objects")
-        try:
-            canonical = canonical_json_bytes(decoded)
-        except (RecursionError, ValueError):
-            raise MemoryReadError(
-                "interaction transcript payload is not canonical JSON entries"
-            ) from None
-        if canonical != combined:
-            raise MemoryReadError(
-                "interaction transcript payload is not canonical JSON entries"
-            )
-        return decoded
-
+        projector.finish()
+        return projected
 
     def _load_interaction_decisions(
         self,
@@ -2101,8 +2741,10 @@ class MemoryReader:
         entries = record.get("entries", [])
         manifest = record.get("transcript_payload")
         decisions: list[dict[str, Any]] = []
+        validator = self._load_interaction_entry_validator(head)
 
         def collect(entry: Mapping[str, Any]) -> None:
+            self._validate_interaction_entry(validator, entry)
             if entry.get("entry_type") == "decision":
                 decisions.append({
                     "entry_id": entry.get("entry_id"),
@@ -2112,6 +2754,11 @@ class MemoryReader:
         if manifest is None:
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryReadError("interaction record entries are invalid")
+            if len(entries) > _MAX_READER_INTERACTION_ENTRIES:
+                raise MemoryReadError(
+                    "interaction transcript exceeds the configured entry-count limit"
+                )
+            _reader_interaction_item_count(record, exclude_transcript_manifest=False)
             for entry in entries:
                 collect(entry)
             return decisions
@@ -2121,7 +2768,13 @@ class MemoryReader:
         if not isinstance(manifest, Mapping):
             raise MemoryReadError("interaction transcript manifest is invalid")
 
-        projector = _JsonArrayObjectProjector(collect)
+        projector = _JsonArrayObjectProjector(
+            collect,
+            initial_item_count=_reader_interaction_item_count(
+                record,
+                exclude_transcript_manifest=True,
+            ),
+        )
         self._verify_payload_manifest_chunks(
             head,
             manifest,
@@ -2168,6 +2821,8 @@ class MemoryReader:
             or logical_record_id(record, "interaction_id") != interaction_id
         ):
             raise MemoryReadError("interaction transcript record identity is invalid")
+        if candidate_v2:
+            self._validate_interaction_record_schema(head, record)
         return self._load_interaction_entries(head, record)
 
     def restore_session(
@@ -2500,14 +3155,21 @@ class MemoryReader:
                 return False
             if producer_version is not None and producer.get("version") != producer_version:
                 return False
-            if node_id is not None and not any(item.get("node_id") == node_id for item in node_refs):
-                return False
-            if node_content_hash is not None and not any(
-                item.get("content_hash") == node_content_hash for item in node_refs
-            ):
-                return False
-            if node_role is not None and not any(item.get("role") == node_role for item in node_refs):
-                return False
+            if node_id is not None or node_content_hash is not None or node_role is not None:
+                # A node ID, its content hash and role form one provenance
+                # reference. Independent presence checks could combine the ID
+                # from one node with the hash from another and return a false
+                # positive Context Pack / index match.
+                if not any(
+                    (node_id is None or item.get("node_id") == node_id)
+                    and (
+                        node_content_hash is None
+                        or item.get("content_hash") == node_content_hash
+                    )
+                    and (node_role is None or item.get("role") == node_role)
+                    for item in node_refs
+                ):
+                    return False
             if interaction_ref is not None and interaction_ref not in interaction_refs:
                 return False
             return True
@@ -2521,11 +3183,13 @@ class MemoryReader:
                 self._load_v2_catalogue_object(head, digest, label="v2 computation artifact")
                 if candidate_v2 else self._load_object(head, digest)
             )
-            if candidate_v2 and (
-                type(record.get("schema_version")) is not int
-                or record.get("schema_version") != 1
-            ):
-                raise MemoryReadError("v2 computation artifact has an unsupported schema version")
+            if candidate_v2:
+                self._validate_computation_artifact_schema(head, record)
+                if (
+                    type(record.get("schema_version")) is not int
+                    or record.get("schema_version") != 1
+                ):
+                    raise MemoryReadError("v2 computation artifact has an unsupported schema version")
             if record.get("format") != "sfra.computation-artifact.v1":
                 raise MemoryReadError("artifact catalogue points to a different record type")
             artifact_id = record.get("artifact_id")
@@ -2859,14 +3523,16 @@ class MemoryReader:
             )
             if candidate_v2 else self._load_object(head, artifact_sha256)
         )
-        if candidate_v2 and (
-            type(artifact.get("schema_version")) is not int
-            or artifact.get("schema_version") != 1
-            or not isinstance(artifact.get("artifact_id"), str)
-            or not _SHA256_RE.fullmatch(artifact["artifact_id"])
-            or artifact["artifact_id"] != logical_record_id(artifact, "artifact_id")
-        ):
-            raise MemoryReadError("v2 computation artifact schema or logical identity is invalid")
+        if candidate_v2:
+            self._validate_computation_artifact_schema(head, artifact)
+            if (
+                type(artifact.get("schema_version")) is not int
+                or artifact.get("schema_version") != 1
+                or not isinstance(artifact.get("artifact_id"), str)
+                or not _SHA256_RE.fullmatch(artifact["artifact_id"])
+                or artifact["artifact_id"] != logical_record_id(artifact, "artifact_id")
+            ):
+                raise MemoryReadError("v2 computation artifact schema or logical identity is invalid")
         if candidate_v2 and artifact.get("format") != "sfra.computation-artifact.v1":
             raise MemoryReadError("v2 artifact payload reference points to another record type")
         payload = artifact.get("payload")
