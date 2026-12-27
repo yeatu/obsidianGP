@@ -263,7 +263,7 @@ The canary acceptance is a small, bounded evidence set, not a traffic ramp:
 
 ## Canary execution record — 27 December 2026 (four outcomes completed; gate closed)
 
-Canonical implementation/source pair: current main `9ed007bd7fd4105922049530bb810a551fea4f6b`, accepted W1 worker/runtime `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4`, immutable `ГП/` source `0905644488c4a8b92e2273e4479ec5a0c183f4c9`. The main descendants after real-source run #52050471030 are documentation-only; worker/runtime, pilot workflow, permissions and source are unchanged.
+Canonical implementation/source pair at first-marker publication: main `8a39f41796a030ef6ecf74f38b40d88abb7c6301`, accepted W1 worker/runtime `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4`, immutable `ГП/` source `0905644488c4a8b92e2273e4479ec5a0c183f4c9`.
 
 1. **Meaningful search — PASS:** owner-authored [Issue #2193](https://github.com/yeatu/obsidianGP/issues/2193), original run [#52053358945](https://github.com/yeatu/obsidianGP/actions/runs/52053358945), code SHA `505f5827d0d3287f10804c9b8d47a20d0106f406`. Transport COMPLETED, business `budget_limited`, one included item from `Хоггвартс/Устройство Хогвартса.md`, section 7, all 21 expected task bullets. Exact path, Node ID and content hash were verified against source SHA `090564...`; the projected fragment digest matched the returned content hash. STARTED/COMPLETED body digest matched; worker and cleanup SUCCESS.
 2. **Safe no-result — PASS:** owner-authored [Issue #2194](https://github.com/yeatu/obsidianGP/issues/2194), [run #52053711305](https://github.com/yeatu/obsidianGP/actions/runs/52053711305). Transport COMPLETED, business `empty`, content `no_content`; zero candidates, inspections, included/deferred items, source reads, response items, bytes, exceptions and diagnostics. STARTED/COMPLETED digest matched; worker and cleanup SUCCESS.
@@ -278,9 +278,9 @@ Canonical implementation/source pair: current main `9ed007bd7fd4105922049530bb81
 
 ### Final safe-hold
 
-- A fresh direct non-browser GET after docs PR #2200 confirmed `SFRA_W1_PRODUCTION_ENABLED="0"` on canonical main `9ed007...`; the isolated scheduler/readback run [#51950645885 attempt 5](https://github.com/yeatu/obsidianGP/actions/runs/51950645885), job #160939998494, logged gate `0` and retention 90 days.
+- A fresh direct non-browser GET after docs PR #2200 confirmed `SFRA_W1_PRODUCTION_ENABLED="0"` on main `9ed007...`. The owner tag-publication record [#2035 comment #8111684338](https://github.com/yeatu/obsidianGP/issues/2035#issuecomment-8111684338) records another exact `0` readback immediately before tag creation on main `8a39f417...`, with zero active production worker runs. The isolated scheduler/readback run [#51950645885 attempt 5](https://github.com/yeatu/obsidianGP/actions/runs/51950645885), job #160939998494, logged gate `0` and retention 90 days.
 - No active production worker runs remain. No source/runtime/workflow/permissions or Vault changes were made by the canary. P1 Memory/V3 and Gateway remain outside this P0 release.
-- Functional W1 P0 acceptance is PASS with the unsupported-operation job-conclusion qualification and process deviation above. The first release marker is pending final docs-sync PR checks and post-merge verification.
+- Functional W1 P0 acceptance is PASS with the unsupported-operation job-conclusion qualification and replay-coordination deviation above. The first annotated release marker is published as [`sfra-w1-first-release-2026-12-27`](https://github.com/yeatu/obsidianGP/tree/sfra-w1-first-release-2026-12-27), tag object `f7de973d71926544296102303f4681836b17b37b`, targeting `8a39f41796a030ef6ecf74f38b40d88abb7c6301`. No GitHub Release object was published. Keep the gate at `0`; no further production Issue/canary is authorized or required under this bounded record.
 ## 5. Stop conditions
 
 Stop the specific production worker operation and preserve the original Issue/history if any of the following occurs:
