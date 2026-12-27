@@ -288,6 +288,8 @@ class GitHubGitDataPort:
         *,
         api_url: str = "https://api.github.com",
         timeout: float = 20.0,
+        catalogue_trust_policy: Any | None = None,
+        catalogue_attestation_verifier: Any | None = None,
     ) -> None:
         if not isinstance(repository, str) or not _REPO_RE.fullmatch(repository):
             raise ValueError("repository must use owner/name syntax")
@@ -295,8 +297,20 @@ class GitHubGitDataPort:
             raise ValueError("a GitHub token is required")
         if not isinstance(api_url, str) or not api_url.startswith("https://"):
             raise ValueError("api_url must use HTTPS")
+        if catalogue_trust_policy is not None:
+            from .catalogue_trust import TrustedSignerPolicy
+
+            if (
+                type(catalogue_trust_policy) is not TrustedSignerPolicy
+                or catalogue_trust_policy.repository != repository
+            ):
+                raise ValueError(
+                    "Catalogue trust policy is not pinned to this exact repository"
+                )
         self.repository = repository
         self._token = token
+        self._catalogue_trust_policy = catalogue_trust_policy
+        self._catalogue_attestation_verifier = catalogue_attestation_verifier
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
         # Entries are short-lived capabilities: only this adapter instance may
@@ -514,6 +528,51 @@ class GitHubGitDataPort:
         if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
             raise GitDataError("GitHub returned an invalid memory branch head")
         return sha
+
+    def verify_catalogue_root_attestation(
+        self,
+        subject: Any,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> Any | None:
+        """Verify an exact-root attestation using a pinned repository signer.
+
+        No trust policy means no attestation result, leaving admission fail-closed.
+        Online lookup reserves the complete bounded result allowance before
+        verifier execution so partial budget exhaustion cannot yield an
+        ambiguous trust decision.
+        """
+        policy = self._catalogue_trust_policy
+        if policy is None:
+            return None
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise GitDataError(
+                "online Catalogue attestation verification requires a shared GET request budget"
+            )
+        try:
+            from .catalogue_trust import (
+                GhAttestationVerifier,
+                MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
+                verify_catalogue_root_attestation as verify_attestation,
+            )
+
+            for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+                request_budget.consume()
+            verifier = self._catalogue_attestation_verifier
+            if verifier is None:
+                verifier = GhAttestationVerifier(token=self._token)
+            return verify_attestation(
+                None,
+                subject,
+                policy=policy,
+                verifier=verifier,
+            )
+        except GitDataError:
+            raise
+        except Exception:
+            raise GitDataError(
+                "GitHub Catalogue root attestation verification failed"
+            ) from None
 
     def verify_trusted_memory_commit(
         self,
