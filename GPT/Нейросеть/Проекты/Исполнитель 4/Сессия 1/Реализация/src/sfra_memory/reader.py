@@ -1077,12 +1077,19 @@ class MemoryReader:
                 "branch_head_with_budget",
                 None,
             )
-            network_marker = getattr(self.port, "network_backed", False)
-            alternate_network_marker = getattr(self.port, "is_network_backed", False)
+            network_marker = getattr(self.port, "network_backed", None)
+            alternate_network_marker = getattr(self.port, "is_network_backed", None)
         except Exception:
             raise MemoryReadError(
                 "Catalogue page adapter capabilities could not be captured"
             ) from None
+        if any(
+            marker is not None and type(marker) is not bool
+            for marker in (network_marker, alternate_network_marker)
+        ):
+            raise MemoryReadError(
+                "Catalogue page adapter network marker is invalid"
+            )
         network_backed = _safe_isinstance(self.port, GitHubGitDataPort) or (
             network_marker is True or alternate_network_marker is True
         )
