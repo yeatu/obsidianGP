@@ -2002,15 +2002,29 @@ def capture_gitdata_capabilities(
             raise GitDataError(
                 "GitData adapter exact-read capability differs from the active snapshot"
             )
-        if (
-            branch_head_with_budget is not _GITDATA_CAPABILITY_UNSET
-            and branch_head_with_budget is not captured_branch_head
-        ):
+        if branch_head_with_budget is _GITDATA_CAPABILITY_UNSET:
+            budgeted_branch_head = captured_branch_head
+        elif branch_head_with_budget is None:
+            # A nested caller may deliberately omit an irrelevant optional
+            # branch-head capability. This does not mutate the active snapshot
+            # and must not trigger another adapter getter lookup.
+            budgeted_branch_head = None
+        elif branch_head_with_budget is captured_branch_head:
+            budgeted_branch_head = captured_branch_head
+        else:
             raise GitDataError(
                 "GitData adapter branch-head capability differs from the active snapshot"
             )
-        budgeted_reader = captured_reader
-        budgeted_branch_head = captured_branch_head
+        if read_file_streaming_with_budget is _GITDATA_CAPABILITY_UNSET:
+            budgeted_reader = captured_reader
+        elif read_file_streaming_with_budget is None:
+            budgeted_reader = None
+        elif read_file_streaming_with_budget is captured_reader:
+            budgeted_reader = captured_reader
+        else:
+            raise GitDataError(
+                "GitData adapter exact-read capability differs from the active snapshot"
+            )
         if budgeted_reader is not None and not callable(budgeted_reader):
             raise GitDataError(
                 "GitData adapter budgeted exact-read capability is invalid"
