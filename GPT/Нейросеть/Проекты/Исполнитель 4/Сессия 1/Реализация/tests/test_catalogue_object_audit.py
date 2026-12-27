@@ -788,6 +788,35 @@ def test_audit_catalogue_objects_rejects_missing_api_budget_for_nested_tree_scop
     assert tree_budget.used == 0
 
 
+def test_catalogue_object_audit_does_not_inspect_caller_controlled_port_class() -> None:
+    wrapped = BudgetedBlobEntryFixturePort(populated_fixture().files)
+
+    class HostileClassProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled port __class__ must not be inspected")
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="network-backed catalogue object audit requires a shared Tree GET budget",
+    ):
+        audit_catalogue_object_files(
+            HostileClassProxy(wrapped),
+            PINNED_COMMIT,
+            page_size=2,
+        )
+
+    assert wrapped.reads == []
+    assert wrapped.entry_paths == []
+    assert wrapped.blob_reads == []
+
+
 def test_audit_catalogue_objects_rejects_network_path_only_adapter_before_reads() -> None:
     port = NetworkPathOnlyFixturePort(populated_fixture().files)
     budget = GitTreeRequestBudget(128, purpose="synthetic network-only guard")
