@@ -59,6 +59,7 @@ HEAD_1 = "0" * 40
 
 
 class FakeGitDataPort:
+    network_backed = False
     def __init__(self):
         self.head = HEAD_1
         self.snapshots = {
@@ -115,79 +116,8 @@ class FakeGitDataPort:
                         "producer": {
                             "type": "object",
                             "required": ["component", "version"],
-                            "properties": {"component": {"type": "string"}, "vedef test_v3_store_rejects_sidecar_mutation_after_exact_root_attestation_before_lazy_readdef test_v3_store_rejects_attestation_with_incorrect_event_ledger_bindings(
-    attestation_mode: str,
-) -> None:
-    port = make_v2_fake_port()
-    port.catalogue_root_attestation_mode = attestation_mode
-    before_head = port.head
-
-    with pytest.raises(
-        MemoryStoreError,
-        match="sidecar bytes do not match the exact-root audit attestation",
-    ):
-        MemoryStore(port).append_record_v2(
-            sample_interaction(),
-            record_kind="interaction_record",
-            event_id="v3-sidecar-digest-" + attestation_mode,
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:02:00Z",
-            target_type="interaction",
-        )
-
-    assert port.head == before_head
-    assert port.commits == 0
-    assert port.index_node_reads == []
-    assert port.trusted_commit_publications == 0
-
-
-tr,
-) -> None:
-    port = make_v2_fake_port()
-    before_head = port.head
-    snapshot = port.snapshots[before_head]
-    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
-    path_to_corrupt = (
-        EVENT_LEDGER_HEAD_PATH
-        if corrupt_path_kind == "event_head"
-        else event_head["root_path"]
-    )
-
-    def corrupt_after_attestation(files):
-        if corrupt_path_kind == "event_head":
-            files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
-                **event_head,
-                "event_count": 1,
-                "sequence": 1,
-            })
-        else:
-            files[path_to_corrupt] = b"corrupt-after-attestation"
-
-    port.after_catalogue_attestation = corrupt_after_attestation
-
-    with pytest.raises(
-        MemoryStoreError,
-        match="sidecar bytes do not match the exact-root audit attestation",
-    ):
-        MemoryStore(port).append_record_v2(
-            sample_interaction(),
-            record_kind="interaction_record",
-            event_id="v3-sidecar-race-" + corrupt_path_kind,
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:01:00Z",
-            target_type="interaction",
-        )
-
-    assert port.head == before_head
-    assert port.commits == 0
-    assert len(port.catalogue_root_attestation_reads) == 1
-    assert port.index_node_reads_before_attestation == [0]
-    assert port.index_node_reads == []
-    assert port.trusted_commit_publications == 0
-
-             },
+                            "properties": {"component": {"type": "string"}, "version": {"type": "string"}}
+                        },
                         "payload": {
                             "type": "object",
                             "required": ["media_type", "sha256", "byte_size", "parts"],
@@ -5284,5 +5214,6 @@ def test_v3_store_rejects_mixed_family_root_formats_before_any_index_node_reads(
     assert port.index_node_reads == []
     assert port.catalogue_root_descriptor_reads
     assert len(port.catalogue_root_descriptor_reads) == 4
+
 
 
