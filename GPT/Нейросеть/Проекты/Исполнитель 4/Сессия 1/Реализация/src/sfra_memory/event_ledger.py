@@ -1861,6 +1861,7 @@ def audit_event_ledger_stream(
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
     scan_catalogue_objects: bool = False,
+    include_historical_index_reachability: bool = False,
     resume_cursor: str | None = None,
     phase_resume_cursor: str | None = None,
     max_pages: int | None = None,
@@ -1977,6 +1978,7 @@ def audit_event_ledger_stream(
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
             scan_orphan_facet_assignment_references=scan_orphan_facet_assignment_references,
             scan_catalogue_objects=scan_catalogue_objects,
+            include_historical_index_reachability=include_historical_index_reachability,
         )
     except AuditContractError as exc:
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
@@ -4929,7 +4931,11 @@ def audit_event_ledger_stream(
                     catalogue_object_bytes_verified=None,
                     catalogue_object_family_counts=None,
                     audit_profile_sha256=audit_profile_sha256,
-                    audit_report=build_report(audit_profile.required_phases[:-1]),
+                    audit_report=build_report(
+                        audit_profile.required_phases[
+                            :-2 if include_historical_index_reachability else -1
+                        ]
+                    ),
                     inventory_items_scanned=inventory_items_scanned,
                     resume_phase="catalogue_objects",
                     verified_phase_items=catalogue_object_summary.next_position,
@@ -5000,7 +5006,12 @@ def audit_event_ledger_stream(
                 for family, count in catalogue_object_summary.family_counts
             },
         }
-    audit_report = build_report(audit_profile.required_phases, phase_counts)
+    completed_phases = (
+        audit_profile.required_phases[:-1]
+        if include_historical_index_reachability
+        else audit_profile.required_phases
+    )
+    audit_report = build_report(completed_phases, phase_counts)
 
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
