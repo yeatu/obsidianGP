@@ -19,9 +19,13 @@ from typing import Any
 from .canonical import canonical_json_bytes, content_digest
 from .facet_engine import assignment_validity_intervals_overlap
 from .catalogue_index import (
+    CatalogueIndexError,
     CatalogueIndexReadPort,
     GIT_SHA_RE,
     MAX_BLOB_BYTES,
+    _api_budget_ancestor,
+    _normalize_commit_sha,
+    _validate_tree_group_snapshot_binding,
     NodeRef,
     PersistentBPlusTree,
     SHA256_REF_RE,
@@ -343,7 +347,7 @@ class FacetAssignmentLineageIndex:
         new_references: Mapping[str, bytes] | None = None,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
-        network_backed: bool = False,
+        network_backed: bool | None = None,
         budgeted_reader: Any | None = None,
     ) -> None:
         trees = (
@@ -372,10 +376,11 @@ class FacetAssignmentLineageIndex:
             or last_assignment_event_sequence < sequence_count
         ):
             raise FacetAssignmentLineageError("lineage last sequence is inconsistent with its event count")
-        if commit_sha is not None and (
-            not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha)
-        ):
-            raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
+        if commit_sha is not None:
+            try:
+                commit_sha = _normalize_commit_sha(commit_sha)
+            except CatalogueIndexError:
+                raise FacetAssignmentLineageError("lineage memory commit SHA is invalid") from None
         if root_sha is not None:
             _require_sha256(root_sha, "lineage root digest")
         self.assignment_sequences = assignment_sequences
@@ -386,14 +391,34 @@ class FacetAssignmentLineageIndex:
         self.root_sha = root_sha
         self.last_assignment_event_sequence = last_assignment_event_sequence
         self._new_references = dict(new_references or {})
+        self._tree_get_budget = tree_get_budget
+        self._request_budget = request_budget
+        if budgeted_reader is None:
+            budgeted_reader = getattr(assignment_sequences, "_read_budgeted_reader", None)
+        if network_backed is None:
+            if assignment_sequences._read_port is None:
+                network_backed = False
+            else:
+                from .github_gitdata import GitDataError, capture_gitdata_capabilities
+                try:
+                    network_backed, _captured_reader, _branch_reader = (
+                        capture_gitdata_capabilities(
+                            assignment_sequences._read_port,
+                            read_file_streaming_with_budget=budgeted_reader,
+                        )
+                    )
+                except GitDataError:
+                    raise FacetAssignmentLineageError(
+                        "lineage adapter capabilities could not be captured"
+                    ) from None
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
         if budgeted_reader is not None and not callable(budgeted_reader):
             raise FacetAssignmentLineageError("budgeted lineage reader capability is invalid")
-        self._tree_get_budget = tree_get_budget
-        self._request_budget = request_budget
         self._network_backed = network_backed
         self._budgeted_reader = budgeted_reader
+        self._read_path_streaming = assignment_sequences._read_path_streaming
+        self._validate_snapshot_binding()
 
     @classmethod
     def create_empty(
@@ -422,8 +447,12 @@ class FacetAssignmentLineageIndex:
         capabilities_captured: bool = False,
         budgeted_reader: Any | None = None,
     ) -> "FacetAssignmentLineageIndex":
-        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-            raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
+        try:
+            commit_sha = _normalize_commit_sha(commit_sha)
+        except CatalogueIndexError:
+            raise FacetAssignmentLineageError(
+                "lineage memory commit SHA is invalid"
+            ) from None
         from .github_gitdata import (
             GitDataError,
             GitHubGetRequestBudget,
@@ -454,20 +483,33 @@ class FacetAssignmentLineageIndex:
             network_backed = network_backed or inferred_network_backed
         if issubclass(type(port), GitHubGitDataPort):
             network_backed = True
-        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise FacetAssignmentLineageError("lineage reader Tree GET budget is invalid")
+        api_ancestor = _api_budget_ancestor(tree_get_budget)
         if request_budget is not None:
-            if not isinstance(request_budget, GitHubGetRequestBudget) or tree_get_budget is None:
+            if type(request_budget) is not GitHubGetRequestBudget or tree_get_budget is None:
                 raise FacetAssignmentLineageError(
-                    "lineage reader GitHub GET budget requires a valid Tree GET budget"
+                    "lineage reader requires the exact linked Tree/API GET budget pair"
                 )
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
+            if api_ancestor is not request_budget:
                 raise FacetAssignmentLineageError(
-                    "lineage Tree and GitHub GET budgets must share the same parent chain"
+                    "lineage Tree and GitHub GET budgets must share the exact parent chain"
                 )
+        elif api_ancestor is not None:
+            raise FacetAssignmentLineageError(
+                "lineage reader requires the exact linked Tree/API GET budget pair"
+            )
+        if tree_get_budget is not None and budgeted_reader is None:
+            try:
+                budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+            except Exception:
+                raise FacetAssignmentLineageError(
+                    "lineage reader budgeted capability could not be captured"
+                ) from None
+        if tree_get_budget is not None and not callable(budgeted_reader):
+            raise FacetAssignmentLineageError(
+                "lineage reader requires read_file_streaming_with_budget()"
+            )
         if network_backed and (
             tree_get_budget is None
             or request_budget is None
@@ -573,25 +615,68 @@ class FacetAssignmentLineageIndex:
             budgeted_reader=budgeted_reader,
         )
 
+    def _validate_snapshot_binding(self) -> None:
+        trees = (
+            self.assignment_sequences,
+            self.assignment_ids,
+            self.reviewed_successors,
+            self.cardinality_groups,
+        )
+        if any(type(tree) is not PersistentBPlusTree for tree in trees):
+            raise FacetAssignmentLineageError(
+                "lineage requires exact built-in B+ tree instances"
+            )
+        if (
+            self._tree_get_budget
+            is not getattr(self.assignment_sequences, "_read_tree_get_budget", None)
+            or self._request_budget
+            is not getattr(self.assignment_sequences, "_read_api_request_budget", None)
+        ):
+            raise FacetAssignmentLineageError(
+                "lineage object budgets do not match its exact persisted tree bindings"
+            )
+        try:
+            _validate_tree_group_snapshot_binding(
+                trees,
+                self.commit_sha,
+                label="facet-assignment lineage index group",
+                expected_path_config=(
+                    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+                    True,
+                    self._read_path_streaming,
+                ),
+                network_backed=self._network_backed,
+                budgeted_reader=self._budgeted_reader,
+            )
+        except CatalogueIndexError:
+            raise FacetAssignmentLineageError(
+                "lineage indexes are not pinned to one exact shared memory snapshot"
+            ) from None
+
     @property
     def assignment_event_count(self) -> int:
+        self._validate_snapshot_binding()
         return self.assignment_sequences.root.count
 
     @property
     def assignment_id_count(self) -> int:
+        self._validate_snapshot_binding()
         return self.assignment_ids.root.count
 
     @property
     def reviewed_successor_count(self) -> int:
+        self._validate_snapshot_binding()
         return self.reviewed_successors.root.count
 
     @property
     def cardinality_group_count(self) -> int:
+        self._validate_snapshot_binding()
         return self.cardinality_groups.root.count
 
     @property
     def created_nodes(self) -> dict[str, bytes]:
         """Return only newly created nodes reachable from the four current roots."""
+        self._validate_snapshot_binding()
         result: dict[str, bytes] = {}
         for tree in (
             self.assignment_sequences,
@@ -626,6 +711,7 @@ class FacetAssignmentLineageIndex:
         }
 
     def _read_reference(self, digest: str) -> FacetAssignmentLineageReference:
+        self._validate_snapshot_binding()
         _require_sha256(digest, "lineage reference digest")
         raw = self._new_references.get(digest)
         if raw is None:
@@ -709,6 +795,7 @@ class FacetAssignmentLineageIndex:
         cardinality-one value comparison. This method enforces immutable index
         identity and the single-successor edge.
         """
+        self._validate_snapshot_binding()
         _require_positive_sequence(sequence)
         _require_sha256(event_sha256, "event digest")
         _require_sha256(assignment_sha256, "assignment digest")
@@ -923,13 +1010,15 @@ class FacetAssignmentLineageIndex:
         return reference
 
     def read_reference(self, reference_sha256: str) -> FacetAssignmentLineageReference:
-        """Resolve one content-addressed reference at this draft or pinned commit."""
+        """
+        self._validate_snapshot_binding()Resolve one content-addressed reference at this draft or pinned commit."""
         return self._read_reference(reference_sha256)
 
     def get_assignment_reference(
         self,
         assignment_id: str,
     ) -> FacetAssignmentLineageReference | None:
+        self._validate_snapshot_binding()
         digest = self.assignment_ids.get(facet_assignment_id_key(assignment_id))
         return None if digest is None else self._read_reference(digest)
 
@@ -937,6 +1026,7 @@ class FacetAssignmentLineageIndex:
         self,
         predecessor_assignment_id: str,
     ) -> FacetAssignmentLineageReference | None:
+        self._validate_snapshot_binding()
         digest = self.reviewed_successors.get(
             facet_assignment_predecessor_key(predecessor_assignment_id)
         )
@@ -946,23 +1036,29 @@ class FacetAssignmentLineageIndex:
         self,
         group_key: str,
     ) -> FacetAssignmentLineageReference | None:
+        self._validate_snapshot_binding()
         _require_sha256(group_key, "cardinality group key")
         digest = self.cardinality_groups.get(group_key)
         return None if digest is None else self._read_reference(digest)
 
     def iter_assignment_sequence_items(self) -> Iterator[tuple[str, str]]:
-        return self.assignment_sequences.iter_items()
+        self._validate_snapshot_binding()
+        yield from self.assignment_sequences.iter_items()
 
     def iter_assignment_id_items(self) -> Iterator[tuple[str, str]]:
-        return self.assignment_ids.iter_items()
+        self._validate_snapshot_binding()
+        yield from self.assignment_ids.iter_items()
 
     def iter_reviewed_successor_items(self) -> Iterator[tuple[str, str]]:
-        return self.reviewed_successors.iter_items()
+        self._validate_snapshot_binding()
+        yield from self.reviewed_successors.iter_items()
 
     def iter_cardinality_group_items(self) -> Iterator[tuple[str, str]]:
-        return self.cardinality_groups.iter_items()
+        self._validate_snapshot_binding()
+        yield from self.cardinality_groups.iter_items()
 
     def root_descriptor(self) -> bytes:
+        self._validate_snapshot_binding()
         root = canonical_json_bytes(
             {
                 "assignment_event_count": self.assignment_event_count,

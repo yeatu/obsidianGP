@@ -94,6 +94,166 @@ def _normalize_commit_sha(value: object) -> str:
     return normalized
 
 
+def _api_budget_ancestor(
+    tree_get_budget: GitTreeRequestBudget | None,
+) -> GitHubGetRequestBudget | None:
+    """Return the exact API budget at the root of a bounded Tree budget chain."""
+    if tree_get_budget is None:
+        return None
+    if type(tree_get_budget) is not GitTreeRequestBudget:
+        raise CatalogueIndexError("tree_get_budget must be an exact GitTreeRequestBudget")
+    ancestor = tree_get_budget.parent
+    visited: set[int] = set()
+    for _depth in range(64):
+        if type(ancestor) is GitTreeRequestBudget:
+            identity = id(ancestor)
+            if identity in visited:
+                raise CatalogueIndexError("Tree GET budget parent chain contains a cycle")
+            visited.add(identity)
+            ancestor = ancestor.parent
+            continue
+        if ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
+            raise CatalogueIndexError("Tree GET budget has an invalid parent chain")
+        return ancestor
+    raise CatalogueIndexError("Tree GET budget parent chain exceeds its depth limit")
+
+
+def _validate_tree_group_snapshot_binding(
+    trees: tuple["PersistentBPlusTree", ...],
+    expected_commit_sha: object,
+    *,
+    label: str,
+    expected_path_config: tuple[str, bool, bool] | None = None,
+    network_backed: Any = _NETWORK_CLASSIFICATION_UNSET,
+    budgeted_reader: Any = _NETWORK_CLASSIFICATION_UNSET,
+) -> None:
+    """Require companion B+ trees to retain one exact commit, port and budget snapshot.
+
+    Adapter capabilities are supplied from the invocation snapshot. The validator
+    never re-reads one-shot adapter properties while a later lookup is in flight.
+    """
+    if type(trees) is not tuple or not trees:
+        raise CatalogueIndexError(f"{label} tree group is invalid")
+    if any(type(tree) is not PersistentBPlusTree for tree in trees):
+        raise CatalogueIndexError(f"{label} contains an unsupported B+ tree")
+
+    persisted = tuple(tree for tree in trees if tree._read_port is not None)
+    if not persisted:
+        if any(
+            tree._read_commit_sha is not None
+            or getattr(tree, "_read_tree_get_budget", None) is not None
+            or getattr(tree, "_read_api_request_budget", None) is not None
+            or getattr(tree, "_read_budgeted_reader", None) is not None
+            or tree._read_node_path_prefix != INDEX_NODE_PATH_PREFIX
+            or tree._read_node_path_sharded is not True
+            or tree._read_path_streaming is not False
+            for tree in trees
+        ):
+            raise CatalogueIndexError(
+                f"{label} has detached persisted snapshot binding metadata"
+            )
+        return
+    if len(persisted) != len(trees):
+        raise CatalogueIndexError(f"{label} mixes persisted and in-memory B+ trees")
+    if expected_commit_sha is None:
+        raise CatalogueIndexError(f"{label} has no exact memory commit binding")
+    expected = _normalize_commit_sha(expected_commit_sha)
+
+    first = trees[0]
+    path_prefix = first._read_node_path_prefix
+    path_sharded = first._read_node_path_sharded
+    path_streaming = first._read_path_streaming
+    if (
+        type(path_prefix) is not str
+        or type(path_sharded) is not bool
+        or type(path_streaming) is not bool
+    ):
+        raise CatalogueIndexError(f"{label} persisted path configuration is invalid")
+    if expected_path_config is not None and (
+        type(expected_path_config) is not tuple
+        or len(expected_path_config) != 3
+        or expected_path_config != (path_prefix, path_sharded, path_streaming)
+    ):
+        raise CatalogueIndexError(f"{label} persisted path configuration is not canonical")
+
+    tree_get_budget = getattr(first, "_read_tree_get_budget", None)
+    request_budget = getattr(first, "_read_api_request_budget", None)
+    retained_reader = getattr(first, "_read_budgeted_reader", None)
+    if budgeted_reader is _NETWORK_CLASSIFICATION_UNSET:
+        budgeted_reader = retained_reader
+    if network_backed is _NETWORK_CLASSIFICATION_UNSET:
+        try:
+            captured_network, _captured_reader, _branch_reader = (
+                capture_gitdata_capabilities(
+                    first._read_port,
+                    read_file_streaming_with_budget=budgeted_reader,
+                )
+            )
+        except GitDataError:
+            raise CatalogueIndexError(
+                f"{label} adapter capabilities could not be captured"
+            ) from None
+        network_backed = captured_network
+    if type(network_backed) is not bool:
+        raise CatalogueIndexError(f"{label} network-backed marker is invalid")
+    if budgeted_reader is not None and not callable(budgeted_reader):
+        raise CatalogueIndexError(f"{label} budgeted exact-read capability is invalid")
+    if retained_reader is not budgeted_reader:
+        raise CatalogueIndexError(f"{label} tree does not retain its captured budgeted reader")
+
+    try:
+        api_ancestor = _api_budget_ancestor(tree_get_budget)
+    except CatalogueIndexError:
+        raise CatalogueIndexError(f"{label} has an invalid Tree GET budget chain") from None
+    if request_budget is not None and (
+        type(request_budget) is not GitHubGetRequestBudget
+        or api_ancestor is not request_budget
+    ):
+        raise CatalogueIndexError(
+            f"{label} budgets are not bound to the exact API ancestor of the Tree budget"
+        )
+    if request_budget is None and api_ancestor is not None:
+        raise CatalogueIndexError(
+            f"{label} is missing the API budget at the root of its Tree budget chain"
+        )
+    if network_backed and (
+        tree_get_budget is None
+        or request_budget is None
+        or not callable(budgeted_reader)
+    ):
+        raise CatalogueIndexError(
+            f"{label} network-backed reads require a linked API/Tree GET budget pair"
+        )
+    if tree_get_budget is not None and not path_streaming:
+        raise CatalogueIndexError(f"{label} Tree GET budgets require streaming persisted reads")
+    if tree_get_budget is not None and not callable(budgeted_reader):
+        raise CatalogueIndexError(f"{label} bounded reads require read_file_streaming_with_budget()")
+
+    for tree in trees:
+        try:
+            tree_commit_sha = _normalize_commit_sha(tree._read_commit_sha)
+        except CatalogueIndexError:
+            raise CatalogueIndexError(f"{label} tree is not bound to a valid exact memory commit") from None
+        if tree_commit_sha != expected:
+            raise CatalogueIndexError(f"{label} trees are not all bound to the exact expected memory commit")
+        if (
+            tree._read_port is not first._read_port
+            or getattr(tree, "_read_tree_get_budget", None) is not tree_get_budget
+            or getattr(tree, "_read_api_request_budget", None) is not request_budget
+            or getattr(tree, "_read_budgeted_reader", None) is not budgeted_reader
+        ):
+            raise CatalogueIndexError(f"{label} trees do not share one read port and aggregate request budgets")
+        if (
+            type(tree._read_node_path_prefix) is not str
+            or tree._read_node_path_prefix != path_prefix
+            or type(tree._read_node_path_sharded) is not bool
+            or tree._read_node_path_sharded is not path_sharded
+            or type(tree._read_path_streaming) is not bool
+            or tree._read_path_streaming is not path_streaming
+        ):
+            raise CatalogueIndexError(f"{label} trees do not share one persisted path configuration")
+
+
 def _validate_ref(value: str) -> str:
     if not _safe_isinstance(value, str) or str.__len__(value) != 71:
         raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
