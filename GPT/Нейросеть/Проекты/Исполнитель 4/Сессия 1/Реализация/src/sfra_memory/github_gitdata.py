@@ -1818,6 +1818,32 @@ def gitdata_capability_context(
         _GITDATA_CAPABILITY_CONTEXT.reset(token)
 
 
+def capture_gitdata_local_readers(
+    port: Any,
+    *,
+    network_backed: bool,
+    read_path_streaming: bool,
+) -> tuple[Any | None, Any | None]:
+    """Capture optional local exact-path readers once for one root-opening call."""
+    if type(network_backed) is not bool or type(read_path_streaming) is not bool:
+        raise GitDataError("GitData local reader capture flags are invalid")
+    if network_backed:
+        return None, None
+    streaming_reader = None
+    if read_path_streaming:
+        try:
+            candidate = getattr(port, "read_file_streaming", None)
+        except Exception:
+            candidate = None
+        if callable(candidate):
+            streaming_reader = candidate
+    try:
+        exact_candidate = getattr(port, "read_file", None)
+    except Exception:
+        exact_candidate = None
+    exact_reader = exact_candidate if callable(exact_candidate) else None
+    return streaming_reader, exact_reader
+
 def is_network_backed_gitdata_port(
     port: Any,
     *,
