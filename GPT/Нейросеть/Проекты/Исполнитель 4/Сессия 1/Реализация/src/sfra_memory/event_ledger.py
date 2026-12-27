@@ -81,6 +81,7 @@ from .github_gitdata import (
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
     capture_gitdata_capabilities,
+    gitdata_capability_context,
     is_network_backed_gitdata_port,
 )
 from .payload_chunk_manifest import (
@@ -534,10 +535,89 @@ class EventLedgerIndexPair:
         budgeted_reader: Any | None = None,
         read_path_streaming: bool | None = True,
     ) -> "EventLedgerIndexPair":
-        """Open all four roots at one immutable commit without scanning the trees.
+        """Open all four roots using one invocation-wide adapter snapshot.
 
         read_path_streaming is a compatibility switch for trusted local adapters.
         Network-backed ports always require the exact linked Tree/API GET pair.
+        """
+        try:
+            commit_sha = _normalize_commit_sha(commit_sha)
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "event-ledger memory commit SHA is invalid"
+            ) from None
+        if read_path_streaming is not None and type(read_path_streaming) is not bool:
+            raise EventLedgerIndexError(
+                "event-ledger streaming-read compatibility flag must be boolean"
+            )
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
+
+        try:
+            if budgeted_reader is None:
+                network_backed, captured_reader, branch_head_reader = (
+                    capture_gitdata_capabilities(port)
+                )
+                if captured_reader is not None:
+                    budgeted_reader = captured_reader
+            else:
+                network_backed, _captured_reader, branch_head_reader = (
+                    capture_gitdata_capabilities(
+                        port,
+                        read_file_streaming_with_budget=budgeted_reader,
+                    )
+                )
+        except GitDataError:
+            raise EventLedgerIndexError(
+                "event-ledger adapter capabilities could not be captured"
+            ) from None
+
+        if tree_get_budget is not None and budgeted_reader is None and not network_backed:
+            try:
+                # An explicit local adapter may opt into its Tree-only reader
+                # only when the caller supplied the corresponding Tree budget.
+                budgeted_reader = getattr(
+                    port,
+                    "read_file_streaming_with_budget",
+                    None,
+                )
+            except Exception:
+                raise EventLedgerIndexError(
+                    "bounded EventLedger node-read capability could not be captured"
+                ) from None
+
+        snapshot = (network_backed, budgeted_reader, branch_head_reader)
+        try:
+            with gitdata_capability_context(port, captured_snapshot=snapshot):
+                return cls._from_root_descriptor_impl(
+                    port,
+                    commit_sha,
+                    root_bytes,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
+                    read_path_streaming=read_path_streaming,
+                )
+        except GitDataError:
+            raise EventLedgerIndexError(
+                "event-ledger adapter capability snapshot is inconsistent"
+            ) from None
+
+    @classmethod
+    def _from_root_descriptor_impl(
+        cls,
+        port: CatalogueIndexReadPort,
+        commit_sha: str,
+        root_bytes: bytes,
+        *,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
+        budgeted_reader: Any | None = None,
+        read_path_streaming: bool | None = True,
+    ) -> "EventLedgerIndexPair":
+        """Open all four roots at one immutable commit without scanning the trees.
+
+        The caller holds one GitData capability context across all four roots.
         """
         try:
             commit_sha = _normalize_commit_sha(commit_sha)
