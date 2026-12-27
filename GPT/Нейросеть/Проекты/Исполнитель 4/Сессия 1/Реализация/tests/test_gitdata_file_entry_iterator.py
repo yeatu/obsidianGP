@@ -15,6 +15,7 @@ from sfra_memory.github_gitdata import (
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
+    capture_gitdata_capabilities,
     is_network_backed_gitdata_port,
 )
 
@@ -587,3 +588,102 @@ def test_network_backed_gitdata_port_detects_concrete_adapter_subclasses():
 
     port = object.__new__(ConcreteGitDataPort)
     assert is_network_backed_gitdata_port(port) is True
+
+
+def test_network_backed_gitdata_port_infers_network_from_unmarked_budget_capabilities() -> None:
+    class BudgetedExactReader:
+        def read_file_streaming_with_budget(self, *_args, **_kwargs):
+            return None
+
+    class BudgetedBranchResolver:
+        def branch_head_with_budget(self, *_args, **_kwargs):
+            return "a" * 40
+
+    assert is_network_backed_gitdata_port(BudgetedExactReader()) is True
+    assert is_network_backed_gitdata_port(BudgetedBranchResolver()) is True
+
+
+def test_gitdata_capability_snapshot_captures_budgeted_readers_once() -> None:
+    class OneShotBudgetedPort:
+        def __init__(self) -> None:
+            self.read_lookups = 0
+            self.branch_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.read_lookups += 1
+            if self.read_lookups > 1:
+                raise AssertionError("budgeted exact-read capability was looked up twice")
+            return self._read
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_lookups += 1
+            if self.branch_lookups > 1:
+                raise AssertionError("budgeted branch-head capability was looked up twice")
+            return self._branch
+
+        def _read(self, *_args, **_kwargs):
+            return None
+
+        def _branch(self, *_args, **_kwargs):
+            return "a" * 40
+
+    port = OneShotBudgetedPort()
+    network_backed, budgeted_reader, budgeted_branch_head = (
+        capture_gitdata_capabilities(port)
+    )
+
+    assert network_backed is True
+    assert budgeted_reader == port._read
+    assert budgeted_branch_head == port._branch
+    assert port.read_lookups == 1
+    assert port.branch_lookups == 1
+
+
+def test_explicit_local_gitdata_adapter_skips_optional_budget_capability_getters() -> None:
+    class ExplicitLocalPort:
+        network_backed = False
+        is_network_backed = False
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("trusted local adapters must not resolve network-only readers")
+
+        @property
+        def branch_head_with_budget(self):
+            raise AssertionError("trusted local adapters must not resolve network-only branch readers")
+
+    network_backed, budgeted_reader, budgeted_branch_head = (
+        capture_gitdata_capabilities(ExplicitLocalPort())
+    )
+
+    assert network_backed is False
+    assert budgeted_reader is None
+    assert budgeted_branch_head is None
+
+
+def test_unmarked_gitdata_budget_capability_lookup_failure_fails_closed() -> None:
+    class RaisingBudgetCapability:
+        @property
+        def read_file_streaming_with_budget(self):
+            raise RuntimeError("CALLER_CONTROLLED_BUDGET_CAPABILITY_DETAIL")
+
+    with pytest.raises(
+        GitDataError,
+        match="budget capability lookup failed",
+    ) as caught:
+        capture_gitdata_capabilities(RaisingBudgetCapability())
+
+    assert "CALLER_CONTROLLED_BUDGET_CAPABILITY_DETAIL" not in str(caught.value)
+
+
+def test_unmarked_gitdata_non_callable_budget_capability_fails_closed() -> None:
+    class MalformedBudgetCapability:
+        read_file_streaming_with_budget = "not-callable"
+
+    with pytest.raises(
+        GitDataError,
+        match="budgeted exact-read capability is invalid",
+    ):
+        capture_gitdata_capabilities(MalformedBudgetCapability())
