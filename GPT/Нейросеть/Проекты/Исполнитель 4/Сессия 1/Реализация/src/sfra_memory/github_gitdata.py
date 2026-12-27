@@ -969,6 +969,11 @@ class GitHubGitDataPort:
             for name in sorted(set(old_by_name) | set(new_by_name)):
                 old_item = old_by_name.get(name)
                 new_item = new_by_name.get(name)
+                maximum_child_length = MAX_MEMORY_PATH_LENGTH - len(directory_path) - 1
+                if maximum_child_length < 0 or len(name) > maximum_child_length:
+                    raise GitDataError(
+                        "tree-diff path exceeds the configured path length limit"
+                    )
                 path_value = f"{directory_path}/{name}"
 
                 if old_item is not None and new_item is not None:
