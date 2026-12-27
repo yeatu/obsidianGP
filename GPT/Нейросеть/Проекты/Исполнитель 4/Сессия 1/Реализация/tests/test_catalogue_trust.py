@@ -3520,19 +3520,20 @@ def test_trusted_signer_policy_rejects_noncanonical_workflow_paths(
             audit_profile_sha256=profile.sha256,
         )
 
-def test_counting_path_copy_reader_rejects_adapter_removed_after_initialization(
+def test_counting_path_copy_reader_reuses_captured_adapter_after_live_attribute_removed(
     monkeypatch,
 ) -> None:
     port = FakeGitDataPort()
     api_budget = GitHubGetRequestBudget(
         limit=64,
-        purpose="path-copy adapter mutation regression",
+        purpose="path-copy capability snapshot regression",
     )
     tree_budget = GitTreeRequestBudget(
         limit=128,
-        purpose="path-copy adapter mutation regression",
+        purpose="path-copy capability snapshot regression",
         parent=api_budget,
     )
+    calls = []
 
     def budgeted_reader(
         _commit_sha: str,
@@ -3541,7 +3542,10 @@ def test_counting_path_copy_reader_rejects_adapter_removed_after_initialization(
         tree_get_budget,
         request_budget,
     ) -> bytes:
-        raise AssertionError("adapter is removed before the read")
+        calls.append((_commit_sha, _path))
+        tree_get_budget.consume()
+        request_budget.consume()
+        return b"captured read"
 
     monkeypatch.setattr(
         port,
@@ -3555,25 +3559,19 @@ def test_counting_path_copy_reader_rejects_adapter_removed_after_initialization(
         request_budget=api_budget,
     )
 
-    # Capability may disappear after construction. A budgeted read must fail
-    # closed and must not fall back to ordinary streaming or read_file().
+    # The read capability is captured once. Removing the live attribute later
+    # must not make the invocation switch to an unbudgeted fallback.
     monkeypatch.delattr(
         port,
         "read_file_streaming_with_budget",
         raising=False,
     )
 
-    with pytest.raises(
-        CatalogueTrustError,
-        match="budgeted Catalogue path-copy read requires the exact budget-aware adapter",
-    ):
-        reader.read_file("6" * 40, "memory/v1/events/example.json")
-
+    assert reader.read_file("6" * 40, "memory/v1/events/example.json") == b"captured read"
+    assert calls == [("6" * 40, "memory/v1/events/example.json")]
     assert port.read_order == []
-    assert api_budget.used == 0
-    assert tree_budget.used == 0
-
-
+    assert api_budget.used == 1
+    assert tree_budget.used == 1
 def test_trust_exact_commit_reader_rejects_network_unbudgeted_fallback() -> None:
     class NetworkReaderPort(FakeGitDataPort):
         network_backed = True
