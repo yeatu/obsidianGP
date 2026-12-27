@@ -849,7 +849,10 @@ def _snapshot_transition_scalar_mapping(
     expected_entries: list[tuple[Any, Any]] = []
     copied: dict[str, Any] = {}
     try:
-        iterator = iter(dict.items(value) if is_builtin_dict else value)
+        try:
+            iterator = iter(dict.items(value) if is_builtin_dict else value)
+        except Exception:
+            raise ValueError(f"{label} mapping could not be enumerated safely") from None
         while True:
             try:
                 entry = next(iterator)
@@ -873,7 +876,10 @@ def _snapshot_transition_scalar_mapping(
             if not canonical_key or canonical_key in copied:
                 raise ValueError(f"{label} contains an empty or duplicate canonical key")
             if not is_builtin_dict:
-                item = value[canonical_key]
+                try:
+                    item = value[canonical_key]
+                except Exception:
+                    raise ValueError(f"{label} mapping could not be read safely") from None
             copied[canonical_key] = _normalize_facet_filter_scalar(
                 item,
                 f"{label}.{canonical_key}",
@@ -886,7 +892,10 @@ def _snapshot_transition_scalar_mapping(
             # Custom Mapping values are captured once into immutable scalars.
             # Recheck the bounded key inventory after callbacks so a lookup
             # cannot silently add, remove or rename a transition field.
-            iterator = iter(value)
+            try:
+                iterator = iter(value)
+            except Exception:
+                raise ValueError(f"{label} mapping changed during snapshot") from None
             current_keys: list[str] = []
             while True:
                 try:
@@ -963,12 +972,8 @@ def _snapshot_transition_assignment(
         return normalized
     except FacetValidationError:
         raise
-    except ValueError as exc:
-        # Snapshot helpers normalize callback failures before they reach this
-        # boundary. Preserve their bounded contract errors (for example the
-        # target/review field-count ceiling) instead of hiding them behind a
-        # generic message that makes a valid rejection impossible to diagnose.
-        raise FacetValidationError(str(exc)) from None
+    except ValueError:
+        raise FacetValidationError(f"{label} could not be snapshotted safely") from None
     except Exception:
         raise FacetValidationError(f"{label} could not be snapshotted safely") from None
 
@@ -978,7 +983,7 @@ def _snapshot_transition_prior_assignments(
 ) -> list[Mapping[str, Any]]:
     """Snapshot bounded prior history and detach every predecessor's transition fields."""
     try:
-        if issubclass(type(existing_assignments), Sequence):
+        if type(existing_assignments) in (list, tuple):
             base_snapshot = _snapshot_effective_facet_assignments(existing_assignments)
         else:
             try:
@@ -1002,9 +1007,12 @@ def _snapshot_transition_prior_assignments(
                     )
                 if not issubclass(type(item), Mapping):
                     raise ValueError("existing facet assignments must contain mapping objects")
-                observed.append(item)
+                # Detach each yielded record before requesting the next item.
+                # A caller-controlled generator may mutate an earlier record as
+                # a side effect of advancing its iterator.
+                observed.append(_snapshot_effective_facet_assignments((item,))[0])
 
-            base_snapshot = _snapshot_effective_facet_assignments(tuple(observed))
+            base_snapshot = observed
 
         return [
             _snapshot_transition_assignment(item, f"existing facet assignments[{index}]")
@@ -2107,7 +2115,7 @@ def _snapshot_effective_facet_assignments(
     # the complete list only after every nested Mapping has been normalized.
     # The final check must happen after Mapping reads, not immediately after
     # list enumeration, because those reads execute caller-controlled code.
-    if issubclass(type(assignments), list):
+    if type(assignments) is list:
         try:
             size = list.__len__(assignments)
             if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
@@ -2139,7 +2147,7 @@ def _snapshot_effective_facet_assignments(
     # override iteration, length and indexing. Use the immutable tuple storage
     # directly so its contents, rather than user-defined hooks, define the
     # snapshot. As with lists, reject oversized input before reading elements.
-    if issubclass(type(assignments), tuple):
+    if type(assignments) is tuple:
         try:
             size = tuple.__len__(assignments)
             if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
@@ -2165,7 +2173,7 @@ def _snapshot_effective_facet_assignments(
     except Exception:
         raise ValueError("facet assignments could not be enumerated safely") from None
 
-    original_items: list[Any] = []
+    item_index = 0
     while True:
         try:
             item = next(iterator)
@@ -2174,15 +2182,14 @@ def _snapshot_effective_facet_assignments(
         except Exception:
             raise ValueError("facet assignments could not be enumerated safely") from None
 
-        if len(original_items) >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
+        if item_index >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
             raise ValueError("facet assignments exceed the configured item-count limit")
-        original_items.append(item)
-        # Capture immediately, before the next custom Sequence iterator step
-        # can mutate a previously yielded builtin assignment dictionary.
-        preserve_builtin_mapping_guard(item, len(original_items) - 1)
+        # Capture and detach each yielded entry before advancing a caller-owned
+        # iterator. Its next step may mutate a previously yielded Mapping.
+        preserve_builtin_mapping_guard(item, item_index)
+        snapshot_item(item, item_index)
+        item_index += 1
 
-    for index, item in enumerate(original_items):
-        snapshot_item(item, index)
     verify_mapping_guards()
     return snapshot
 
