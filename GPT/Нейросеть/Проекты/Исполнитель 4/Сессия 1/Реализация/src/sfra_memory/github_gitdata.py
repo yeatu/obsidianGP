@@ -1604,3 +1604,14 @@ class GitHubGitDataPort:
             {"sha": commit_sha, "force": False},
         )
         return commit_sha
+
+
+
+def is_network_backed_gitdata_port(port: Any) -> bool:
+    """Identify the real GitHub adapter without trusting caller-controlled markers.
+
+    Reader page APIs must require shared request budgets whenever they are
+    backed by the GitHub HTTP adapter. Synthetic ports remain testable through
+    their explicit budgeted read capability.
+    """
+    return issubclass(type(port), GitHubGitDataPort)
