@@ -1357,37 +1357,31 @@ def _validate_catalogue_transition_budgets(
     *,
     tree_get_budget: Any | None,
     request_budget: Any | None,
-) -> None:
-    """Require exact, shared GET budgets whenever a transition can reach GitHub."""
+) -> tuple[bool, Any]:
+    """Capture one adapter snapshot and validate any invocation-wide GET budgets."""
     from .github_gitdata import (
+        GitDataError,
         GitHubGetRequestBudget,
-        GitHubGitDataPort,
         GitTreeRequestBudget,
-        is_network_backed_gitdata_port,
+        capture_gitdata_capabilities,
     )
 
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    marker_values: list[object] = []
-    marker_lookup_failed = False
-    for marker in ("network_backed", "is_network_backed"):
-        try:
-            marker_values.append(getattr(port, marker, None))
-        except Exception:
-            marker_lookup_failed = True
-            break
-    marker_values_invalid = any(
-        value is not None and type(value) is not bool
-        for value in marker_values
-    )
-    network_backed = (
-        marker_lookup_failed
-        or marker_values_invalid
-        or is_network_backed_gitdata_port(port)
-    )
+    try:
+        network_backed, budgeted_reader, _branch_head_reader = (
+            capture_gitdata_capabilities(port)
+        )
+    except GitDataError:
+        raise CatalogueTrustError(
+            "Catalogue adapter capabilities could not be captured safely"
+        ) from None
+
     if tree_get_budget is None and request_budget is None:
         if network_backed:
-            raise CatalogueTrustError("network-backed Catalogue transitions require shared API and Tree GET budgets")
-        return
+            raise CatalogueTrustError(
+                "network-backed Catalogue transitions require shared API and Tree GET budgets"
+            )
+        return network_backed, budgeted_reader
+
     if (
         type(request_budget) is not GitHubGetRequestBudget
         or type(tree_get_budget) is not GitTreeRequestBudget
@@ -1397,6 +1391,7 @@ def _validate_catalogue_transition_budgets(
         raise CatalogueTrustError(
             "budgeted Catalogue transitions require an exact linked API/Tree pair and read_file_streaming_with_budget()"
         )
+    return network_backed, budgeted_reader
 
 
 def _charge_online_attestation_lookup(request_budget: Any | None) -> None:
@@ -1419,12 +1414,14 @@ class _CountingReadPort:
         tree_get_budget: Any | None,
         request_budget: Any | None,
     ) -> None:
-        _validate_catalogue_transition_budgets(
+        network_backed, budgeted_reader = _validate_catalogue_transition_budgets(
             port,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
         self.port = port
+        self.network_backed = network_backed
+        self.budgeted_reader = budgeted_reader
         self.tree_get_budget = tree_get_budget
         self.request_budget = request_budget
         self.cache: dict[tuple[str, str], bytes | None] = {}
@@ -1434,23 +1431,26 @@ class _CountingReadPort:
         key = (commit_sha, path)
         if key in self.cache:
             return self.cache[key]
-        budgeted = getattr(self.port, "read_file_streaming_with_budget", None)
         if self.tree_get_budget is not None or self.request_budget is not None:
             if (
                 self.tree_get_budget is None
                 or self.request_budget is None
-                or not callable(budgeted)
+                or not callable(self.budgeted_reader)
             ):
                 raise CatalogueTrustError(
                     "budgeted Catalogue path-copy read requires the exact budget-aware adapter"
                 )
-            value = budgeted(
+            value = self.budgeted_reader(
                 commit_sha,
                 path,
                 tree_get_budget=self.tree_get_budget,
                 request_budget=self.request_budget,
             )
         else:
+            if self.network_backed:
+                raise CatalogueTrustError(
+                    "network-backed Catalogue path-copy reads require shared API and Tree GET budgets"
+                )
             streaming = getattr(self.port, "read_file_streaming", None)
             value = streaming(commit_sha, path) if callable(streaming) else self.port.read_file(
                 commit_sha,
@@ -1791,24 +1791,23 @@ def _read_exact_commit_file(
     tree_get_budget: Any | None,
     request_budget: Any | None,
 ) -> bytes | None:
-    _validate_catalogue_transition_budgets(
+    network_backed, budgeted = _validate_catalogue_transition_budgets(
         port,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
     if type(path) is not str or not path.startswith("memory/v1/") or ".." in path.split("/"):
         raise CatalogueTrustError("exact commit file path is outside memory/v1")
-    budgeted = getattr(port, "read_file_streaming_with_budget", None)
     if tree_get_budget is not None or request_budget is not None:
-        if not callable(budgeted):
-            raise CatalogueTrustError(
-                "budgeted exact commit read requires read_file_streaming_with_budget()"
-            )
         return budgeted(
             commit_sha,
             path,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+        )
+    if network_backed:
+        raise CatalogueTrustError(
+            "network-backed exact commit reads require shared API and Tree GET budgets"
         )
     streaming = getattr(port, "read_file_streaming", None)
     if callable(streaming):
