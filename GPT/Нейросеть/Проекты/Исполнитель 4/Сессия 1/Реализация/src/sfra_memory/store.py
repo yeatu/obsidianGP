@@ -3170,7 +3170,42 @@ class MemoryStore:
             if extra_path != expected_chunk_path:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
+        try:
+            network_backed, budgeted_reader, budgeted_branch_head = (
+                capture_gitdata_capabilities(self.port)
+            )
+        except GitDataError:
+            raise MemoryStoreError(
+                "v2 Store could not capture GitData capabilities"
+            ) from None
+        if network_backed and not callable(budgeted_reader):
+            raise MemoryStoreError(
+                "network-backed v2 Store reads require read_file_streaming_with_budget()"
+            )
+        index_api_get_budget: GitHubGetRequestBudget | None = None
+        index_tree_get_budget: GitTreeRequestBudget | None = None
+
         def read_exact(head: str, path: str) -> bytes | None:
+            if callable(budgeted_reader):
+                if index_api_get_budget is None or index_tree_get_budget is None:
+                    raise MemoryStoreError(
+                        "v2 Store exact read was attempted before its shared GET budgets were initialized"
+                    )
+                try:
+                    return budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                    )
+                except GitDataError:
+                    raise MemoryStoreError(
+                        "v2 Store exact read exhausted its shared GitHub GET budget"
+                    ) from None
+            if network_backed:
+                raise MemoryStoreError(
+                    "network-backed v2 Store refused an unbudgeted exact-commit read"
+                )
             streaming_reader = getattr(self.port, "read_file_streaming", None)
             if callable(streaming_reader):
                 return streaming_reader(head, path)
@@ -3292,10 +3327,9 @@ class MemoryStore:
         ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
         schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
 
-        # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
-        # reads. Reuse one pair across both index trees and all fast-forward
-        # retries so one append cannot reset its read ceiling by retrying.
-        if callable(getattr(self.port, "read_file_streaming_with_budget", None)):
+        # One budget pair spans every V2 exact read and every optimistic retry.
+        # The adapter capability callable above is reused for this entire append.
+        if callable(budgeted_reader):
             index_api_get_budget = GitHubGetRequestBudget(
                 limit=MAX_CATALOGUE_INDEX_API_GETS,
                 purpose="candidate v2 catalogue index mutation",
@@ -3305,19 +3339,25 @@ class MemoryStore:
                 purpose="candidate v2 catalogue index mutation",
                 parent=index_api_get_budget,
             )
-        else:
-            index_api_get_budget = None
-            index_tree_get_budget = None
 
         for _attempt in range(self.max_retries):
-            head = (
-                self.port.branch_head(
-                    MEMORY_BRANCH,
-                    request_budget=index_api_get_budget,
-                )
-                if index_api_get_budget is not None
-                else self.port.branch_head(MEMORY_BRANCH)
-            )
+            try:
+                if index_api_get_budget is not None and callable(budgeted_branch_head):
+                    head = budgeted_branch_head(
+                        MEMORY_BRANCH,
+                        request_budget=index_api_get_budget,
+                    )
+                elif index_api_get_budget is not None:
+                    head = self.port.branch_head(
+                        MEMORY_BRANCH,
+                        request_budget=index_api_get_budget,
+                    )
+                else:
+                    head = self.port.branch_head(MEMORY_BRANCH)
+            except GitDataError:
+                raise MemoryStoreError(
+                    "v2 Store branch-head lookup exhausted its shared GitHub GET budget"
+                ) from None
             self._schema_validate(
                 head,
                 schema_name,
