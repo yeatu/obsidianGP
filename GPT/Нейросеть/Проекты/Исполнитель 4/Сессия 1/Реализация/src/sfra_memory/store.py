@@ -23,6 +23,11 @@ from .catalogue_index import (
     catalogue_index_node_path,
     MAX_PAGE_ENTRIES,
 )
+from .catalogue_trust import (
+    ExactCatalogueSubject,
+    read_exact_catalogue_sidecar_snapshot,
+    validate_verified_catalogue_root_attestation,
+)
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     _validated_event_record,
@@ -61,6 +66,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     MAX_MEMORY_PATH_LENGTH,
     capture_gitdata_capabilities,
+    gitdata_capability_context,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -1293,6 +1299,12 @@ class GitDataPort(Protocol):
         expected_parent_sha: str | None = None,
         request_budget: Any | None = None,
     ) -> bool: ...
+    def verify_catalogue_root_attestation(
+        self,
+        subject: ExactCatalogueSubject,
+        *,
+        request_budget: Any | None = None,
+    ) -> Any | None: ...
     def commit_files(
         self,
         updates: Mapping[str, bytes],
@@ -1382,8 +1394,14 @@ class MemoryStore:
         return validator
 
     @contextmanager
-    def _candidate_v3_read_budget(self) -> Iterator[_CandidateV3ReadBudgetContext | None]:
-        """Install one shared GET/Tree budget for one candidate V3 append call."""
+    def _candidate_v3_read_budget(
+        self,
+        *,
+        request_budget_limit: int = _MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS,
+        tree_budget_limit: int = _MAX_CANDIDATE_V3_APPEND_TREE_GET_ATTEMPTS,
+        purpose: str = "candidate V3 Store append",
+    ) -> Iterator[_CandidateV3ReadBudgetContext | None]:
+        """Install one captured capability set and shared GET/Tree budget for one append."""
         port = self.port
         try:
             network_backed, budgeted_reader, branch_head_with_budget = (
@@ -1401,14 +1419,20 @@ class MemoryStore:
 
         request_budget = None
         tree_get_budget = None
+        if type(request_budget_limit) is not int or request_budget_limit < 1:
+            raise MemoryStoreError("candidate Store API GET budget limit is invalid")
+        if type(tree_budget_limit) is not int or tree_budget_limit < 1:
+            raise MemoryStoreError("candidate Store Tree GET budget limit is invalid")
+        if type(purpose) is not str or not purpose:
+            raise MemoryStoreError("candidate Store GET budget purpose is invalid")
         if callable(budgeted_reader):
             request_budget = GitHubGetRequestBudget(
-                limit=_MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS,
-                purpose="candidate V3 Store append",
+                limit=request_budget_limit,
+                purpose=purpose,
             )
             tree_get_budget = GitTreeRequestBudget(
-                limit=_MAX_CANDIDATE_V3_APPEND_TREE_GET_ATTEMPTS,
-                purpose="candidate V3 Store append Git tree reads",
+                limit=tree_budget_limit,
+                purpose=f"{purpose} Git tree reads",
                 parent=request_budget,
             )
         context = _CandidateV3ReadBudgetContext(
@@ -1597,11 +1621,16 @@ class MemoryStore:
         event_pair: EventLedgerIndexPair,
         *,
         incoming_record_kind: str,
+        pinned_sidecar_snapshot: tuple[bytes, bytes, bytes | None, bytes | None] | None = None,
     ) -> FacetAssignmentLineageIndex | None:
         """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
-        raw_head = self._read_exact_candidate_file(
-            head,
-            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        raw_head = (
+            pinned_sidecar_snapshot[2]
+            if pinned_sidecar_snapshot is not None
+            else self._read_exact_candidate_file(
+                head,
+                FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            )
         )
         if raw_head is None:
             if incoming_record_kind != "facet_assignment":
@@ -1627,9 +1656,13 @@ class MemoryStore:
                 expected_event_count=event_pair.event_count,
                 expected_event_ledger_root_sha256=event_pair.root_sha,
             )
-            root_bytes = self._read_exact_candidate_file(
-                head,
-                sidecar_head["lineage_root_path"],
+            root_bytes = (
+                pinned_sidecar_snapshot[3]
+                if pinned_sidecar_snapshot is not None
+                else self._read_exact_candidate_file(
+                    head,
+                    sidecar_head["lineage_root_path"],
+                )
             )
             if (
                 type(root_bytes) is not bytes
@@ -1822,7 +1855,7 @@ class MemoryStore:
 
     def _validate_facet_assignment(self, head: str, record: dict[str, Any]) -> None:
         catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
-        catalogue_raw = self.port.read_file(head, catalogue_path)
+        catalogue_raw = self._read_exact_candidate_file(head, catalogue_path)
         if catalogue_raw is None:
             raise MemorySchemaError("facet assignment cannot resolve the memory catalogue")
         catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -1839,7 +1872,7 @@ class MemoryStore:
         taxonomy_path = taxonomy_ref.get("path")
         if not isinstance(taxonomy_path, str) or not taxonomy_path.startswith(f"{MEMORY_ROOT}taxonomy/"):
             raise MemorySchemaError("catalogue taxonomy path is outside the taxonomy root")
-        taxonomy_raw = self.port.read_file(head, taxonomy_path)
+        taxonomy_raw = self._read_exact_candidate_file(head, taxonomy_path)
         if taxonomy_raw is None:
             raise MemorySchemaError("current taxonomy object is missing")
         expected_hash = taxonomy_ref.get("sha256")
@@ -1865,7 +1898,7 @@ class MemoryStore:
             object_path = (
                 f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
             )
-            raw_assignment = self.port.read_file(head, object_path)
+            raw_assignment = self._read_exact_candidate_file(head, object_path)
             if raw_assignment is None:
                 raise MemorySchemaError("catalogue facet assignment object is missing")
             existing = self._json_object(raw_assignment, "existing facet assignment")
@@ -3056,6 +3089,36 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
+        """Append one candidate V2/V3 record under one shared exact-read budget."""
+        with gitdata_capability_context(self.port):
+            with self._candidate_v3_read_budget(
+                request_budget_limit=MAX_CATALOGUE_INDEX_API_GETS,
+                tree_budget_limit=MAX_CATALOGUE_INDEX_TREE_GETS,
+                purpose="candidate v2 catalogue index mutation",
+            ):
+                return self._append_record_v2_impl(
+                    record,
+                    record_kind=record_kind,
+                    event_id=event_id,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    created_at=created_at,
+                    target_type=target_type,
+                    additional_objects=additional_objects,
+                )
+
+    def _append_record_v2_impl(
+        self,
+        record: Mapping[str, Any],
+        *,
+        record_kind: str,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+        target_type: str,
+        additional_objects: Mapping[str, bytes] | None = None,
+    ) -> AppendResult:
         """Append one supported record to a candidate v2 catalogue atomically.
 
         Knowledge, Interaction, Computation Artifact and facet-assignment
@@ -3153,10 +3216,7 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         def read_exact(head: str, path: str) -> bytes | None:
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-            if callable(streaming_reader):
-                return streaming_reader(head, path)
-            return self.port.read_file(head, path)
+            return self._read_exact_candidate_file(head, path)
 
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
@@ -3277,29 +3337,30 @@ class MemoryStore:
         # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
         # reads. Reuse one pair across both index trees and all fast-forward
         # retries so one append cannot reset its read ceiling by retrying.
-        if callable(getattr(self.port, "read_file_streaming_with_budget", None)):
-            index_api_get_budget = GitHubGetRequestBudget(
-                limit=MAX_CATALOGUE_INDEX_API_GETS,
-                purpose="candidate v2 catalogue index mutation",
-            )
-            index_tree_get_budget = GitTreeRequestBudget(
-                limit=MAX_CATALOGUE_INDEX_TREE_GETS,
-                purpose="candidate v2 catalogue index mutation",
-                parent=index_api_get_budget,
-            )
-        else:
-            index_api_get_budget = None
-            index_tree_get_budget = None
+        active_read_context = self._candidate_v3_read_context()
+        index_api_get_budget = (
+            active_read_context.request_budget
+            if active_read_context is not None
+            else None
+        )
+        index_tree_get_budget = (
+            active_read_context.tree_get_budget
+            if active_read_context is not None
+            else None
+        )
+        budgeted_reader = (
+            active_read_context.budgeted_reader
+            if active_read_context is not None
+            else None
+        )
+        network_backed = (
+            active_read_context.network_backed
+            if active_read_context is not None
+            else False
+        )
 
         for _attempt in range(self.max_retries):
-            head = (
-                self.port.branch_head(
-                    MEMORY_BRANCH,
-                    request_budget=index_api_get_budget,
-                )
-                if index_api_get_budget is not None
-                else self.port.branch_head(MEMORY_BRANCH)
-            )
+            head = self._candidate_v3_branch_head()
             self._schema_validate(
                 head,
                 schema_name,
@@ -3449,7 +3510,14 @@ class MemoryStore:
                 if root_bytes is None or content_digest(root_bytes) != root_sha:
                     raise MemoryStoreError("v2 event-ledger root descriptor is missing or corrupt")
                 try:
-                    event_pair = EventLedgerIndexPair.from_root_descriptor(self.port, head, root_bytes)
+                    event_pair = EventLedgerIndexPair.from_root_descriptor(
+                        self.port,
+                        head,
+                        root_bytes,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                        budgeted_reader=budgeted_reader,
+                    )
                     if event_pair.event_count != event_count:
                         raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
                     if empty_event_ledger:
