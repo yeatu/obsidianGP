@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 import re
 import subprocess
 import threading
@@ -125,6 +127,12 @@ _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 _VERIFIED_ROOT_ATTESTATION_SEAL = object()
 MAX_CHANGED_NODE_PATHS = 1024
 MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS = 768
+
+_TRUST_READ_CAPABILITIES: ContextVar[tuple[Any, ...] | None] = ContextVar(
+    "sfra_catalogue_trust_read_capabilities",
+    default=None,
+)
+
 MAX_SUCCESSOR_PAYLOAD_CHUNK_REFERENCES = 64
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -147,6 +155,71 @@ TRUST_REQUIRED_AUDIT_PHASES = (
 
 class CatalogueTrustError(RuntimeError):
     """An exact-root attestation or bounded transition proof is invalid."""
+
+
+@contextmanager
+def _catalogue_trust_read_context(port: Any):
+    """Pin all adapter callables for one complete exact-root proof operation."""
+    current = _TRUST_READ_CAPABILITIES.get()
+    if current is not None and current[0] is port:
+        yield current
+        return
+
+    from .github_gitdata import GitDataError, gitdata_capability_context
+
+    try:
+        # The shared GitData context prevents nested components from re-reading
+        # marker and budgeted-reader descriptors during this proof operation.
+        with gitdata_capability_context(port) as gitdata_snapshot:
+            network_backed, budgeted_reader, budgeted_branch_head = gitdata_snapshot
+            streaming_reader = getattr(port, "read_file_streaming", None)
+            exact_reader = getattr(port, "read_file", None)
+            tree_comparer = getattr(port, "compare_commit_tree_paths", None)
+            trusted_commit_verifier = getattr(port, "verify_trusted_memory_commit", None)
+            for name, value in (
+                ("streaming reader", streaming_reader),
+                ("exact reader", exact_reader),
+                ("tree-delta reader", tree_comparer),
+                ("trusted-commit verifier", trusted_commit_verifier),
+            ):
+                if value is not None and not callable(value):
+                    raise CatalogueTrustError(
+                        f"Catalogue trust {name} capability is invalid"
+                    )
+            snapshot = (
+                port,
+                network_backed,
+                budgeted_reader,
+                budgeted_branch_head,
+                streaming_reader,
+                exact_reader,
+                tree_comparer,
+                trusted_commit_verifier,
+            )
+            token = _TRUST_READ_CAPABILITIES.set(snapshot)
+            try:
+                yield snapshot
+            finally:
+                _TRUST_READ_CAPABILITIES.reset(token)
+    except CatalogueTrustError:
+        raise
+    except GitDataError:
+        raise CatalogueTrustError(
+            "Catalogue trust adapter capabilities could not be captured safely"
+        ) from None
+    except Exception:
+        raise CatalogueTrustError(
+            "Catalogue trust adapter capabilities could not be captured safely"
+        ) from None
+
+
+def _current_catalogue_trust_capabilities(port: Any) -> tuple[Any, ...]:
+    """Return one immutable invocation snapshot, capturing it only when needed."""
+    current = _TRUST_READ_CAPABILITIES.get()
+    if current is not None and current[0] is port:
+        return current
+    with _catalogue_trust_read_context(port) as captured:
+        return captured
 
 
 def _require_sha256(value: object, label: str) -> str:
@@ -1358,24 +1431,14 @@ def _validate_catalogue_transition_budgets(
     tree_get_budget: Any | None,
     request_budget: Any | None,
 ) -> tuple[bool, Any]:
-    """Capture one adapter snapshot and validate any invocation-wide GET budgets."""
-    from .github_gitdata import (
-        GitDataError,
-        GitHubGetRequestBudget,
-        GitTreeRequestBudget,
-        capture_gitdata_capabilities,
-    )
+    """Require one captured network/read snapshot and an exact linked GET pair."""
+    from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 
-    try:
-        network_backed, budgeted_reader, _branch_head_reader = (
-            capture_gitdata_capabilities(port)
-        )
-    except GitDataError:
-        raise CatalogueTrustError(
-            "Catalogue adapter capabilities could not be captured safely"
-        ) from None
-
-    if tree_get_budget is None and request_budget is None:
+    snapshot = _current_catalogue_trust_capabilities(port)
+    network_backed = snapshot[1]
+    budgeted_reader = snapshot[2]
+    no_budgets = tree_get_budget is None and request_budget is None
+    if no_budgets:
         if network_backed:
             raise CatalogueTrustError(
                 "network-backed Catalogue transitions require shared API and Tree GET budgets"
@@ -1389,10 +1452,9 @@ def _validate_catalogue_transition_budgets(
         or not callable(budgeted_reader)
     ):
         raise CatalogueTrustError(
-            "budgeted Catalogue transitions require a captured budgeted reader and exact linked API/Tree GET budgets"
+            "budgeted Catalogue transitions require an exact linked API/Tree pair and captured budgeted reader"
         )
     return network_backed, budgeted_reader
-
 
 def _charge_online_attestation_lookup(request_budget: Any | None) -> None:
     """Reserve the maximum bounded GH attestation lookup cost in the invocation budget."""
@@ -1419,9 +1481,12 @@ class _CountingReadPort:
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
+        snapshot = _current_catalogue_trust_capabilities(port)
         self.port = port
         self.network_backed = network_backed
         self.budgeted_reader = budgeted_reader
+        self.streaming_reader = snapshot[4]
+        self.exact_reader = snapshot[5]
         self.tree_get_budget = tree_get_budget
         self.request_budget = request_budget
         self.cache: dict[tuple[str, str], bytes | None] = {}
@@ -1451,11 +1516,16 @@ class _CountingReadPort:
                 raise CatalogueTrustError(
                     "network-backed Catalogue path-copy reads require shared API and Tree GET budgets"
                 )
-            streaming = getattr(self.port, "read_file_streaming", None)
-            value = streaming(commit_sha, path) if callable(streaming) else self.port.read_file(
-                commit_sha,
-                path,
-            )
+            if self.network_backed:
+                raise CatalogueTrustError(
+                    "network-backed Catalogue path-copy reads require shared API and Tree GET budgets"
+                )
+            if callable(self.streaming_reader):
+                value = self.streaming_reader(commit_sha, path)
+            elif callable(self.exact_reader):
+                value = self.exact_reader(commit_sha, path)
+            else:
+                raise CatalogueTrustError("Catalogue trust exact commit reader is unavailable")
         self.cache[key] = value
         self.read_order.append(key)
         return value
@@ -1807,12 +1877,13 @@ def _read_exact_commit_file(
         )
     if network_backed:
         raise CatalogueTrustError(
-            "network-backed exact commit reads require shared API and Tree GET budgets"
+            "network-backed exact commit reads require shared API and Tree GET budgets; captured budgeted reader is unavailable"
         )
-    streaming = getattr(port, "read_file_streaming", None)
+    snapshot = _current_catalogue_trust_capabilities(port)
+    streaming = snapshot[4]
     if callable(streaming):
         return streaming(commit_sha, path)
-    reader = getattr(port, "read_file", None)
+    reader = snapshot[5]
     if not callable(reader):
         raise CatalogueTrustError("exact commit read port is unavailable")
     return reader(commit_sha, path)
