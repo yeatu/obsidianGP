@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sys
 
 import pytest
 
@@ -1976,6 +1977,46 @@ def test_memory_auditor_json_object_normalizes_parser_bounds(raw: bytes) -> None
         match="synthetic auditor object is not valid UTF-8 JSON or exceeds parser bounds",
     ):
         MemoryAuditor._json_object(raw, "synthetic auditor object")
+
+
+def test_memory_auditor_json_object_integer_limit_is_independent_of_cpython_setting() -> None:
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(0)
+        accepted = b'{"value":' + b"9" * 4300 + b"}"
+        parsed = MemoryAuditor._json_object(accepted, "bounded auditor object")
+        assert parsed["value"] > 0
+
+        for digit_count in (4301, 5000):
+            rejected = b'{"value":' + b"9" * digit_count + b"}"
+            with pytest.raises(
+                MemoryAuditError,
+                match="synthetic auditor object is not valid UTF-8 JSON or exceeds parser bounds",
+            ):
+                MemoryAuditor._json_object(rejected, "synthetic auditor object")
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+
+def test_auditor_chunked_interaction_integer_limit_is_independent_of_cpython_setting() -> None:
+    class AcceptEntry:
+        def validate(self, _entry):
+            return None
+
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(0)
+        accepted = b'[{"value":' + b"9" * 4300 + b"}]"
+        MemoryAuditor._validate_chunked_interaction_entries(accepted, AcceptEntry())
+
+        rejected = b'[{"value":' + b"9" * 4301 + b"}]"
+        with pytest.raises(
+            MemoryAuditError,
+            match="chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds",
+        ):
+            MemoryAuditor._validate_chunked_interaction_entries(rejected, AcceptEntry())
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
 
 
 def test_memory_auditor_json_object_normalizes_canonical_serialization_recursion(
