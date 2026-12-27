@@ -5714,10 +5714,26 @@ def test_v3_append_captures_budgeted_branch_head_capability_once() -> None:
     first = store.append_record_v3(
         **_v3_assignment_args(assignment, "v3-one-shot-branch-head-capability")
     )
-    successor_assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
-    successor_assignment["value"] = "artifact.kind.two"
+    review_time = "2026-12-22T12:15:00Z"
+    successor_assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="confirmed",
+        origin="reviewer",
+        created_at=review_time,
+        supersedes=assignment["assignment_id"],
+        review={
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    )
     second = store.append_record_v3(
-        **_v3_assignment_args(successor_assignment, "v3-one-shot-lineage-reopen")
+        **_v3_assignment_args(
+            successor_assignment,
+            "v3-one-shot-lineage-reopen",
+            actor_type="user",
+            actor_id="owner",
+        )
     )
 
     assert first.sequence == 1
