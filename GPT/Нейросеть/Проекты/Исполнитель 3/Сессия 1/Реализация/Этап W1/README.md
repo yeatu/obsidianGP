@@ -1,4 +1,4 @@
-# SFRA Web adapter W1 — current-main runtime/source acceptance PASS; production gate CLOSED (0), canary pending
+# SFRA Web adapter W1 — runtime/source acceptance PASS; partial live-canary evidence recorded; production gate CLOSED (0)
 
 This isolated package implements the approved GitHub Issues → GitHub Actions → SFRA worker transport. The preserved Local MCP lane is not used by this adapter.
 
