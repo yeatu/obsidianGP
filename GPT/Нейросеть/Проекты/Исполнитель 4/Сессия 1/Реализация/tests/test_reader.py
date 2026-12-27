@@ -5,6 +5,12 @@ import pytest
 
 import sfra_memory.reader as reader_module
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_index import (
+    PersistentCatalogueIndexReader,
+    build_catalogue_indexes,
+    catalogue_index_node_path,
+)
+from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestPart,
     build_payload_chunk_manifest_v2,
