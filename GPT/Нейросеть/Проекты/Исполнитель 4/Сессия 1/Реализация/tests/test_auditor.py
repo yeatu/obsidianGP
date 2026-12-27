@@ -1979,6 +1979,36 @@ def test_memory_auditor_json_object_normalizes_parser_bounds(raw: bytes) -> None
         MemoryAuditor._json_object(raw, "synthetic auditor object")
 
 
+def test_memory_auditor_json_object_uses_writer_exact_depth_boundary() -> None:
+    accepted = b'{"child":' * 64 + b'0' + b'}' * 64
+    parsed = MemoryAuditor._json_object(accepted, "bounded auditor object")
+    assert parsed
+
+    rejected = b'{"child":' * 65 + b'0' + b'}' * 65
+    with pytest.raises(
+        MemoryAuditError,
+        match="synthetic auditor object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryAuditor._json_object(rejected, "synthetic auditor object")
+
+
+def test_memory_auditor_json_object_preflights_writer_item_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_AUDITOR_JSON_ITEMS", 3)
+    accepted = b'{"items":[1,2]}'
+    assert MemoryAuditor._json_object(accepted, "bounded auditor object")
+
+    rejected = b'{"items":[1,2,3]}'
+    with pytest.raises(
+        MemoryAuditError,
+        match="synthetic auditor object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryAuditor._json_object(rejected, "synthetic auditor object")
+
+
 def test_memory_auditor_json_object_integer_limit_is_independent_of_cpython_setting() -> None:
     previous_limit = sys.get_int_max_str_digits()
     try:

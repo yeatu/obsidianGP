@@ -79,6 +79,9 @@ _MAX_CHUNKS = 50_000
 _MAX_INTERACTION_ENTRIES = 50_000
 _MAX_INTERACTION_JSON_ITEMS = 50_000
 _MAX_INTERACTION_JSON_DEPTH = 64
+# Every persisted V1 JSON object must obey the same graph bounds as the Writer.
+_MAX_AUDITOR_JSON_ITEMS = _MAX_INTERACTION_JSON_ITEMS
+_MAX_AUDITOR_JSON_DEPTH = _MAX_INTERACTION_JSON_DEPTH
 _MAX_AUDITOR_INTEGER_TOKEN_DIGITS = 4300
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
 # A valid V1 snapshot has at most one taxonomy snapshot per event, plus core-v1,
@@ -100,6 +103,59 @@ class MemoryAuditPort(Protocol):
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str: ...
     def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]: ...
+
+
+def _preflight_auditor_json_bounds(text: str) -> None:
+    """Bound JSON container depth and value edges before materializing the object graph."""
+    stack: list[tuple[str, bool]] = []
+    depth = 0
+    item_count = 0
+    in_string = False
+    escaped = False
+
+    def add_items(count: int = 1) -> None:
+        nonlocal item_count
+        if count > _MAX_AUDITOR_JSON_ITEMS - item_count:
+            raise ValueError("stored JSON exceeds the configured item-count limit")
+        item_count += count
+
+    for character in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+
+        if character == '"':
+            if stack and stack[-1][0] == "array" and stack[-1][1]:
+                add_items()
+                stack[-1] = ("array", False)
+            in_string = True
+        elif character == "[" or character == "{":
+            if stack and stack[-1][0] == "array" and stack[-1][1]:
+                add_items()
+                stack[-1] = ("array", False)
+            depth += 1
+            if depth > _MAX_AUDITOR_JSON_DEPTH:
+                raise ValueError("stored JSON exceeds the configured nesting limit")
+            stack.append(("array", True) if character == "[" else ("object", False))
+        elif character == ":":
+            add_items()
+        elif character == ",":
+            if stack and stack[-1][0] == "array":
+                add_items()
+        elif character == "]" or character == "}":
+            if stack:
+                stack.pop()
+            if depth:
+                depth -= 1
+        elif not character.isspace():
+            if stack and stack[-1][0] == "array" and stack[-1][1]:
+                add_items()
+                stack[-1] = ("array", False)
 
 
 def _parse_auditor_integer_token(token: str) -> int:
@@ -463,8 +519,10 @@ class MemoryAuditor:
         if type(raw) is not bytes:
             raise MemoryAuditError(f"{label} is not exact built-in bytes")
         try:
+            text = raw.decode("utf-8", errors="strict")
+            _preflight_auditor_json_bounds(text)
             value = json.loads(
-                raw.decode("utf-8", errors="strict"),
+                text,
                 object_pairs_hook=cls._reject_duplicate_pairs,
                 parse_int=_parse_auditor_integer_token,
             )
