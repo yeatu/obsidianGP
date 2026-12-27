@@ -801,6 +801,7 @@ def _verify_current_root_anchors(
     tree_get_budget: GitTreeRequestBudget,
     request_budget: GitHubGetRequestBudget,
     network_backed: bool,
+    budgeted_reader: Any | None = None,
 ) -> None:
     catalogue_raw = _read_exact(
         port,
@@ -1470,6 +1471,7 @@ def audit_historical_index_nodes(
                     tree_get_budget=tree_get_budget,
                     request_budget=api_get_budget,
                     network_backed=network_backed,
+                    budgeted_reader=budgeted_reader,
                 )
 
                 orphan_rows = connection.execute(
