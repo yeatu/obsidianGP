@@ -783,7 +783,7 @@ def append_record_v3(
     )
 
     if (
-        isinstance(store.port, GitHubGitDataPort)
+        issubclass(type(store.port), GitHubGitDataPort)
         or getattr(store.port, "candidate_v3_write_enabled", False) is not True
     ):
         raise MemoryStoreError(
