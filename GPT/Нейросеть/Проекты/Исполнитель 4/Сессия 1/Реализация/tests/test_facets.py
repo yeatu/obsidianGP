@@ -1921,8 +1921,7 @@ def test_reopen_transition_allows_new_value_only_after_prior_validity_window_end
         )
 
 
-@pytest.mark.parametrize(
-    def test_review_transition_snapshots_generated_history_before_advancing_iterator():
+def test_review_transition_snapshots_generated_history_before_advancing_iterator():
     predecessor = assignment(state="proposed")
     predecessor_id = "sha256:" + "a" * 64
     predecessor["assignment_id"] = predecessor_id
@@ -2018,7 +2017,9 @@ def test_review_transition_snapshots_list_subclass_history_before_next_item():
     assert predecessor["target"]["target_id"] == "node-after"
 
 
-("transition", "state", "origin", "review_outcome"),
+
+@pytest.mark.parametrize(
+    ("transition", "state", "origin", "review_outcome"),
     [
         ("review", "confirmed", "reviewer", "confirmed"),
         ("supersession", "superseded", "reviewer", "rejected"),
