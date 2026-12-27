@@ -556,6 +556,16 @@ class GitHubGitDataPort:
                 ):
                     raise GitDataError("GitHub returned an unsafe memory tree entry path")
 
+                # Bound the composed path before allocating the full-path string.
+                # This fallback walks non-recursive Trees, so the parent prefix
+                # has already been validated and name is only one direct child.
+                if len(name) > MAX_MEMORY_PATH_LENGTH or (
+                    prefix
+                    and len(name) > MAX_MEMORY_PATH_LENGTH - len(prefix) - 1
+                ):
+                    raise GitDataError(
+                        "memory tree path exceeds the configured path length limit"
+                    )
                 full_path = f"{prefix}/{name}" if prefix else name
                 if full_path in index:
                     raise GitDataError("GitHub returned duplicate paths in a memory tree")
@@ -598,6 +608,10 @@ class GitHubGitDataPort:
                 if not isinstance(item, dict) or not isinstance(item.get("path"), str):
                     raise GitDataError("GitHub returned an invalid tree entry")
                 entry_path = item["path"]
+                if len(entry_path) > MAX_MEMORY_PATH_LENGTH:
+                    raise GitDataError(
+                        "memory tree path exceeds the configured path length limit"
+                    )
                 if entry_path in index:
                     raise GitDataError("GitHub returned duplicate paths in a memory tree")
                 index[entry_path] = item
