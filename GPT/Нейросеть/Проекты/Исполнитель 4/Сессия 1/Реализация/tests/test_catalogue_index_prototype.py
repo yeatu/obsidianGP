@@ -2468,7 +2468,11 @@ def test_catalogue_strict_json_normalizes_canonicalization_recursion(
     def unexpected_recursion(_value: object) -> bytes:
         raise RecursionError("synthetic canonicalizer recursion")
 
-    monkeypatch.setattr(catalogue_index, "canonical_json_bytes", unexpected_recursion)
+    monkeypatch.setattr(
+        catalogue_index,
+        "_strict_canonical_json_bytes",
+        unexpected_recursion,
+    )
     with pytest.raises(CatalogueIndexError, match="not canonical JSON"):
         catalogue_index._strict_json_object(b"{}", "catalogue index root")
 
