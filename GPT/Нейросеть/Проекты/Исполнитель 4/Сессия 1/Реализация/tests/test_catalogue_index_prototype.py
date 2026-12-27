@@ -2829,3 +2829,80 @@ def test_persistent_catalogue_reader_rejects_unbudgeted_network_node_read_before
         reader.page(0, 1)
 
     assert port.calls == []
+
+
+
+def test_persisted_tree_explicit_local_adapter_skips_budget_capability_getter() -> None:
+    values, ordered, _membership, _root, source_port, _reader = make_pinned_reader(20)
+
+    class ExplicitLocalPort(InMemoryPinnedReadPort):
+        network_backed = False
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("explicit local adapters must not expose optional network capabilities")
+
+    port = ExplicitLocalPort(source_port.files)
+    lazy = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+    )
+
+    lazy.nodes.clear()
+    lazy.refs.clear()
+    assert lazy.get(0) == values[0]
+    assert port.calls
+
+
+def test_persisted_tree_captures_unmarked_network_budget_capability_once() -> None:
+    values, ordered, _membership, _root, source_port, _reader = make_pinned_reader(20)
+
+    class OneShotNetworkPort(InMemoryPinnedReadPort):
+        def __init__(self, files):
+            super().__init__(files)
+            self.capability_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.capability_reads += 1
+            if self.capability_reads > 1:
+                raise AssertionError("budgeted reader capability was inspected more than once")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    port = OneShotNetworkPort(source_port.files)
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered.root,
+            leaf_capacity=ordered.leaf_capacity,
+            fanout=ordered.fanout,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+        )
+
+    assert port.capability_reads == 1
+    assert port.calls == []
