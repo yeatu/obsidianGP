@@ -1,11 +1,20 @@
 import json
 import sqlite3
+from types import MappingProxyType
 
 import pytest
 
 import sfra_memory.store as store_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_trust import (
+    AUDITOR_PROTOCOL_VERSION,
+    PREDICATE_FORMAT,
+    TRUST_REQUIRED_AUDIT_PHASES,
+    ExactCatalogueSubject,
+    VerifiedCatalogueRootAttestation,
+    _VERIFIED_ROOT_ATTESTATION_SEAL,
+)
 from sfra_memory.catalogue_index import (
     FORMAT_NODE,
     FORMAT_ROOT,
@@ -21,6 +30,7 @@ from sfra_memory.event_ledger import (
     EVENT_RECORD_PATH_PREFIX,
     EventLedgerIndexPair,
     audit_event_ledger_stream,
+    build_event_ledger_indexes,
     event_ledger_node_path,
     event_payload_object_path,
     event_record_path,
