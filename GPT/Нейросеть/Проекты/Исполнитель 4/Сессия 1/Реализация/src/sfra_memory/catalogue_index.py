@@ -671,6 +671,7 @@ class PersistentBPlusTree:
         read_path_streaming: bool = False,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
+        budgeted_reader: Any | None = None,
     ) -> "PersistentBPlusTree":
         """Create a lazy mutation view over one immutable exact-commit root."""
         commit_sha = _normalize_commit_sha(commit_sha)
@@ -713,18 +714,18 @@ class PersistentBPlusTree:
         tree._read_node_path_prefix = node_path_prefix
         tree._read_node_path_sharded = node_path_sharded
         tree._read_path_streaming = read_path_streaming
-        budgeted_reader = None
         if tree_get_budget is not None:
-            try:
-                budgeted_reader = getattr(
-                    port,
-                    "read_file_streaming_with_budget",
-                    None,
-                )
-            except Exception:
-                raise CatalogueIndexError(
-                    "bounded persisted index read capability could not be captured"
-                ) from None
+            if budgeted_reader is None:
+                try:
+                    budgeted_reader = getattr(
+                        port,
+                        "read_file_streaming_with_budget",
+                        None,
+                    )
+                except Exception:
+                    raise CatalogueIndexError(
+                        "bounded persisted index read capability could not be captured"
+                    ) from None
             if not callable(budgeted_reader):
                 raise CatalogueIndexError(
                     "bounded persisted index reads require read_file_streaming_with_budget()"
@@ -1422,10 +1423,26 @@ class CatalogueIndexPair:
         read_path_streaming: bool = False,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
+        budgeted_reader: Any | None = None,
     ) -> "CatalogueIndexPair":
         """Open a lazy append view over a persisted immutable pair of roots."""
         if type(read_path_streaming) is not bool:
             raise CatalogueIndexError("streaming-read flag must be boolean")
+        if tree_get_budget is not None and budgeted_reader is None:
+            try:
+                budgeted_reader = getattr(
+                    port,
+                    "read_file_streaming_with_budget",
+                    None,
+                )
+            except Exception:
+                raise CatalogueIndexError(
+                    "bounded Catalogue page read capability could not be captured"
+                ) from None
+            if not callable(budgeted_reader):
+                raise CatalogueIndexError(
+                    "bounded Catalogue page reads require read_file_streaming_with_budget()"
+                )
         reader = PersistentCatalogueIndexReader(port, commit_sha, root_bytes)
         ordered = PersistentBPlusTree.from_persisted_root(
             "ordered",
@@ -1439,6 +1456,7 @@ class CatalogueIndexPair:
             read_path_streaming=read_path_streaming,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         membership = PersistentBPlusTree.from_persisted_root(
             "membership",
@@ -1452,6 +1470,7 @@ class CatalogueIndexPair:
             read_path_streaming=read_path_streaming,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         return cls(ordered, membership)
 
