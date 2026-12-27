@@ -1158,18 +1158,38 @@ def prepare_event_ledger_commit(
             if sidecar_tree_budget is not None:
                 if (
                     type(sidecar_tree_budget) is not GitTreeRequestBudget
-                    or type(sidecar_api_budget) is not GitHubGetRequestBudget
-                    or sidecar_tree_budget.parent is not sidecar_api_budget
                     or not callable(budgeted_sidecar_reader)
+                ):
+                    raise EventLedgerIndexError(
+                        "facet-assignment sidecar read requires an exact bounded Tree GET reader"
+                    )
+                try:
+                    sidecar_api_ancestor = _api_budget_ancestor(sidecar_tree_budget)
+                except CatalogueIndexError:
+                    raise EventLedgerIndexError(
+                        "facet-assignment sidecar read has an invalid Tree GET budget chain"
+                    ) from None
+                network_backed = is_network_backed_gitdata_port(exact_port)
+                if sidecar_api_budget is not None and (
+                    type(sidecar_api_budget) is not GitHubGetRequestBudget
+                    or sidecar_api_ancestor is not sidecar_api_budget
                 ):
                     raise EventLedgerIndexError(
                         "facet-assignment sidecar read requires the exact linked Tree/API GET budget pair"
                     )
+                if sidecar_api_budget is None and (
+                    sidecar_api_ancestor is not None or network_backed
+                ):
+                    raise EventLedgerIndexError(
+                        "facet-assignment sidecar read requires the exact linked Tree/API GET budget pair"
+                    )
+                read_kwargs = {"tree_get_budget": sidecar_tree_budget}
+                if sidecar_api_budget is not None:
+                    read_kwargs["request_budget"] = sidecar_api_budget
                 existing_sidecar_head = budgeted_sidecar_reader(
                     expected_head_sha,
                     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-                    tree_get_budget=sidecar_tree_budget,
-                    request_budget=sidecar_api_budget,
+                    **read_kwargs,
                 )
             else:
                 network_backed = is_network_backed_gitdata_port(exact_port)
