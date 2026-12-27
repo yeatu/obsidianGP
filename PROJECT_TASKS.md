@@ -8,9 +8,9 @@
 
 # SFRA — оперативная панель проекта
 
-## Current release override — 2026-12-27 (W1 source acceptance PASS; partial live canary stopped on cross-agent duplicates; gate CLOSED (0))
+## Current release override — 2026-12-27 (W1 P0 release complete; annotated tag published; production gate CLOSED (0))
 
-This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow remains the controlling **P0**. V1 remains authoritative; V3 Memory Store/Reader/Auditor remains **P1**; Gateway is outside release scope.
+This section supersedes earlier P0/active-lane snapshots below. The first usable SFRA Web workflow is implemented, accepted and release-marked under **P0**. The production gate remains CLOSED (`0`) after release. V1 remains authoritative; P1 Memory/GitData/Facet and Gateway remain frozen. Do not start or reactivate those lanes until the owner explicitly lifts the freeze.
 
 ### Owner authorization update — 25 December 2026
 
@@ -97,7 +97,7 @@ This update supersedes the older current-status rows and next-step instructions 
 
 - **W1 P0 functional acceptance:** PASS. Full-corpus read-only source acceptance and all four bounded canary request outcomes are recorded above, including the qualified `REJECTED` Actions result and the replay operator-allocation deviation.
 - **First release marker:** PUBLISHED as annotated tag [`sfra-w1-first-release-2026-12-27`](https://github.com/yeatu/obsidianGP/tree/sfra-w1-first-release-2026-12-27), object `f7de973d71926544296102303f4681836b17b37b`, target `8a39f41796a030ef6ecf74f38b40d88abb7c6301`. The tag is unsigned; no GitHub Release object was published.
-- **Production hold:** `SFRA_W1_PRODUCTION_ENABLED="0"`; no further production Issue/canary traffic is authorized or needed for this bounded W1 release. P1 Memory/V3 and Gateway remain excluded.
+- **Production hold:** `SFRA_W1_PRODUCTION_ENABLED="0"`; no further production Issue/canary traffic is authorized or needed for this bounded W1 release. P1 Memory/GitData/Facet and Gateway remain frozen and excluded until the owner explicitly lifts the freeze.
 Historical production run #48912079802 admitted Issue #914 and rejected its malformed body as `invalid_json` before selecting an operation; it is not successful live-source acceptance. The old statements that no settings write is authorized, that no AI may change the gate, or that W1 requires an external independent security approval/named human monitor are superseded by regulation §0.5. Do not query Secrets.
 
 Do not replay historical #558/#645 requests from stale worker runs; use a fresh linked Issue and UUIDv4 only after gates authorize live acceptance. P1 Memory/V3, migration, session registry and optional local MCP remain deferred. V1 remains authoritative. Gateway remains outside scope and is not a P0 dependency.
