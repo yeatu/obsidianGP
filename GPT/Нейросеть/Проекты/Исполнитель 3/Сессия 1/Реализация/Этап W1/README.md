@@ -544,3 +544,17 @@ This section closes the **synthetic transport and fixture Read Source** checks o
 - Read-only controls passed: zero network requests, zero Issue comments, source unchanged/clean, no source text or artifact upload, all temporary builds removed. Elapsed 481.297 sec.
 
 This closes the gap between the current worker SHA and the older manual source-acceptance runs. It is still a read-only harness with in-memory Issue/comment ports, not a live production Issue response or canary. The exact-current-main configuration readback #51761207545 confirms gate value `1` and retention 90 days. The current connected GitHub token returns 403 due to missing `Variables: write`; no gate change has occurred. The current-main source pilot, gate-off rollback, live response, three-outcome AI-monitored canary and first release marker remain outstanding. External security approval and named human monitoring are not required under regulation §0.5.
+
+
+## Exact-current-main release checkpoint — 2026-12-27
+
+Canonical `main` is `fef93a90c5a2ff2cfacc3b55eb1c6a651a78fa66`. The accepted W1 worker/source pair is still `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4` / `0905644488c4a8b92e2273e4479ec5a0c183f4c9`. The current-main comparison is 8 ahead / 0 behind and contains only five documentation/readback workflow-and-test paths; the production Issue-worker workflow, real-materials pilot workflow, W1 runtime files and `ГП/` source subtree are unchanged.
+
+- Current-main configuration readback [#51950645885](https://github.com/yeatu/obsidianGP/actions/runs/51950645885) is SUCCESS and reports `SFRA_W1_PRODUCTION_ENABLED="1"` and 90-day Actions retention. All six jobs passed.
+- W1 fixture [#51950645916](https://github.com/yeatu/obsidianGP/actions/runs/51950645916) is SUCCESS. Pilot harness [#51950645869](https://github.com/yeatu/obsidianGP/actions/runs/51950645869) is SUCCESS, but `real-materials-pilot` was SKIPPED on the push event. Do not treat it as a new manual source acceptance.
+- The full-corpus manual read-only pilot [#51764116186](https://github.com/yeatu/obsidianGP/actions/runs/51764116186) remains PASS for the unchanged accepted worker/pilot workflow and immutable source pair. It is not a live originating-Issue response or canary.
+- **Production use remains on hold:** the current gate value `"1"` is not the required safe-hold value. Do not send live production requests or start a canary until the owner sets only `SFRA_W1_PRODUCTION_ENABLED` to `"0"` in [Repository Actions Variables](https://github.com/yeatu/obsidianGP/settings/variables/actions), a fresh readback confirms `"0"`, and the documented gate-off admission/worker-skip test passes.
+- The connected ChatGPT GitHub integration has no workflow-dispatch or repository-variable write action; Desktop Commander is offline. No settings, permissions, secrets or source data were changed.
+
+The supported request format and response/retry instructions above describe the intended user path; they do not mean the production worker is released while this gate remains open.
+
