@@ -3,6 +3,7 @@ import sys
 
 import pytest
 
+import sfra_memory.reader as reader_module
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestPart,
@@ -176,9 +177,17 @@ def test_memory_reader_json_object_rejects_ambiguous_or_over_bound_json(raw: byt
 
 
 
-def _project_chunked_json_array(raw: bytes, *, chunk_size: int = 11) -> list[dict]:
+def _project_chunked_json_array(
+    raw: bytes,
+    *,
+    chunk_size: int = 11,
+    initial_item_count: int = 0,
+) -> list[dict]:
     projected = []
-    projector = _JsonArrayObjectProjector(projected.append)
+    projector = _JsonArrayObjectProjector(
+        projected.append,
+        initial_item_count=initial_item_count,
+    )
     for offset in range(0, len(raw), chunk_size):
         projector.feed(raw[offset:offset + chunk_size])
     projector.finish()
@@ -227,6 +236,43 @@ def test_chunked_interaction_projector_uses_strict_json_number_and_key_hooks(ent
         _project_chunked_json_array(b"[" + entry + b"]")
 
 
+def test_chunked_interaction_projector_enforces_writer_entry_and_item_limits(monkeypatch) -> None:
+    monkeypatch.setattr(reader_module, "_MAX_READER_INTERACTION_ENTRIES", 2)
+    monkeypatch.setattr(reader_module, "_MAX_READER_JSON_ITEMS", 100)
+    assert _project_chunked_json_array(b"[{},{}]") == [{}, {}]
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript exceeds the configured entry-count limit",
+    ):
+        _project_chunked_json_array(b"[{},{},{}]")
+
+    monkeypatch.setattr(reader_module, "_MAX_READER_INTERACTION_ENTRIES", 100)
+    monkeypatch.setattr(reader_module, "_MAX_READER_JSON_ITEMS", 3)
+    assert _project_chunked_json_array(
+        b'[{"x":0}]',
+        initial_item_count=1,
+    ) == [{"x": 0}]
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript exceeds the configured JSON item-count limit",
+    ):
+        _project_chunked_json_array(
+            b'[{"x":0}]',
+            initial_item_count=2,
+        )
+
+
+def test_reader_interaction_item_count_excludes_only_chunk_manifest() -> None:
+    record = {
+        "format": "sfra.interaction-record.v1",
+        "entries": [],
+        "summary": {"value": "bounded"},
+        "transcript_payload": {"parts": [{"sha256": "not-counted-by-record-preflight"}]},
+    }
+    assert reader_module._reader_interaction_item_count(
+        record,
+        exclude_transcript_manifest=True,
+    ) == 5
 def test_chunked_interaction_projector_integer_limit_is_independent_of_cpython_setting() -> None:
     previous_limit = sys.get_int_max_str_digits()
     try:
