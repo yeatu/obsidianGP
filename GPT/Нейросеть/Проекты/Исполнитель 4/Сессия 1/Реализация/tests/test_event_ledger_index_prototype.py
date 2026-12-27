@@ -96,6 +96,47 @@ def persist_all_nodes(pair: EventLedgerIndexPair) -> dict[str, bytes]:
     return result
 
 
+def test_event_ledger_root_loader_falls_back_when_optional_local_streaming_reader_raises() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    delegate = LedgerPort(persist_all_nodes(source_pair))
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+
+            def tracked(commit_sha: str, exact_path: str) -> bytes | None:
+                self.read_calls.append((commit_sha, exact_path))
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked
+
+    port = ExplicitLocalPortWithUnavailableStreamingReader()
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+        read_path_streaming=True,
+    )
+
+    assert loaded.ordered._read_path_streaming is True
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.read_calls
+    assert all(commit_sha == "a" * 40 for commit_sha, _path in port.read_calls)
+
+
 def test_event_ledger_empty_and_single_event_root_contract() -> None:
     pair, descriptor = build_event_ledger_indexes([])
     value = json.loads(descriptor)
