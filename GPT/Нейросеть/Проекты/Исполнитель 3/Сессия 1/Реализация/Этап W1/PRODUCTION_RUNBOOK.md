@@ -235,12 +235,15 @@ Latest exact-current-main safe-hold readback [#51950645885 attempt 3](https://gi
 - [x] Reconcile expected source/target state and record exact provenance: current main/code SHA `636aefb09a01969cf7ff1637461f79ea7af29e30`; accepted worker/runtime SHA `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4`; immutable source SHA `0905644488c4a8b92e2273e4479ec5a0c183f4c9`; exact-current-main real-source/recovery [pilot #52048201517](https://github.com/yeatu/obsidianGP/actions/runs/52048201517); AI security review [#8062037896](https://github.com/yeatu/obsidianGP/issues/2035#issuecomment-8062037896); dependency audit [#51760874774](https://github.com/yeatu/obsidianGP/actions/runs/51760874774); gate readback attempt 3 #51950645885. Worker/source paths remain unchanged.
 - [x] Canary plan prepared for one owner-authored `[SFRA]` Issue at a time. Meaningful case is the pilot-verified query `Открытые вопросы и направления дальнейшей работы: магическая система и факультеты, Кубок Хогвартса, ученическая экономика, награды и школьные пространства.` Expected source: `Хоггвартс/Устройство Хогвартса.md`, heading `7. Открытые вопросы и направления дальнейшей работы` (21 expected bullets in the real-source pilot). The active AI operator will monitor run/jobs/logs/originating-Issue readback; Section 4 defines no-result, unsupported-operation and same-Issue replay cases, provenance/hash/UTF-8 bounds, latency, cleanup and stop conditions. This records the plan, not a canary result.
 - [x] Gate-off rollback verified after readback `0`: owner-authored [Issue #2187](https://github.com/yeatu/obsidianGP/issues/2187); [run #52047506394](https://github.com/yeatu/obsidianGP/actions/runs/52047506394) shows `admission=SKIPPED` and `w1-worker=SKIPPED`; zero Issue comments and no source checkout/read.
-- [ ] The AI participant initiating the canary actively watches the Actions run and originating Issue, records failures without content/credential exposure, and may use a second AI participant for cross-checking; no named human monitor is required.
-- [ ] Only after all above PASS may AI participants use the standing owner authorization in regulation §0.5.4 to enable the gate for the bounded canary.
+- [x] The AI participant initiating the canary actively monitored the Actions runs and originating Issues, recorded outcomes without content/credential exposure, and stopped on the first cross-agent duplicate condition; see [Issue #2035 comment #8111424266](https://github.com/yeatu/obsidianGP/issues/2035#issuecomment-8111424266).
+- [x] After the pre-activation checks passed, the AI participant used the standing owner authorization in regulation §0.5.4 to enable the one gate variable for a bounded window, then restored it to `0` and verified readback after the stop condition.
+- [ ] Before any further canary window, establish one exclusive AI canary coordinator and confirm that all other AI participants pause production `[SFRA]` Issue submissions until the gate is back at `0`. This coordination precondition was not met on 27 December; duplicate Issues appeared and the canary was stopped.
 
 ## 4. Controlled canary procedure
 
 The canary is a production action and must not be used to replace any missing pre-activation gate. Before starting it, the acceptance record must show that Sections 3A–3E are PASS on the exact code/source commits. Use only owner-authored Issues, the supported request format above, and one request per Issue.
+
+**Exclusive-coordinator requirement:** before setting the gate to `1`, name one AI canary coordinator in Issue #2035 and ensure every other AI participant pauses creation of production `[SFRA]` Issues for the entire window. All participants authenticate as the same owner account, so GitHub author identity alone cannot distinguish independent AI submitters. Re-read the open `[SFRA]` Issues and active worker runs immediately before enabling. Any unplanned or duplicate request during the window is a stop condition: restore gate `0`, verify readback, preserve all original Issues and do not retry.
 
 The canary acceptance is a small, bounded evidence set, not a traffic ramp:
 
@@ -257,6 +260,17 @@ The canary acceptance is a small, bounded evidence set, not a traffic ramp:
 7. Confirm no writes occurred outside the originating Issue comments, all temporary SQLite/manifest/sidecar workspaces were removed, and the source checkout remained at the exact pinned commit and clean.
 8. Stop after this bounded evidence set. Do not increase traffic or expand the operation scope until AI participants have reviewed and documented all outcomes, any findings are resolved, and the release owner has marked P0 acceptance complete.
 
+## Canary execution record — 27 December 2026 (bounded; stopped)
+
+Canonical implementation/source pair: main `505f5827d0d3287f10804c9b8d47a20d0106f406`, accepted worker/runtime `88476509b5cb1fea7ad3ea6e81370c0b1bd5fca4`, immutable `ГП/` source `0905644488c4a8b92e2273e4479ec5a0c183f4c9`. Worker and source code paths did not change from the exact-main pilot; main's post-pilot delta was documentation-only.
+
+1. **Meaningful search — PASS:** Issue [#2193](https://github.com/yeatu/obsidianGP/issues/2193), run [#52053358945](https://github.com/yeatu/obsidianGP/actions/runs/52053358945). Terminal COMPLETED, business `budget_limited`, one included item from `Хоггвартс/Устройство Хогвартса.md`, section 7, all 21 expected bullets. Path/Node ID/content hash were verified against the pinned source; projected fragment SHA-256 matched the returned content hash. Body digest matched STARTED/COMPLETED; worker SUCCESS.
+2. **Safe no-result — PASS:** Issue [#2194](https://github.com/yeatu/obsidianGP/issues/2194), run [#52053711305](https://github.com/yeatu/obsidianGP/actions/runs/52053711305). Terminal COMPLETED, business `empty`, zero candidates, inspected/included/deferred items, source reads, response items, exceptions and bytes. Body digest matched; worker SUCCESS.
+3. **Unsupported operation — safe REJECTED:** Issue [#2198](https://github.com/yeatu/obsidianGP/issues/2198), run [#52053927108](https://github.com/yeatu/obsidianGP/actions/runs/52053927108). STARTED→REJECTED, `unsupported_operation`, digest matched, no business-result projection. Job conclusion FAILURE is expected because the entrypoint maps REJECTED to exit code 1; stdout is `SFRA_W1_OUTCOME=REJECTED`, not FAILED. Parser rejection occurs before E1/E3, SearchVault, ReadSource and temp workspace creation.
+4. **Duplicate/replay — NOT ACCEPTED / NOT EXERCISED:** concurrent duplicate Issues #2195/#2196/#2197 duplicated #2194; #2199 duplicated #2198. They were closed with original bodies/history preserved. #2195 and #2196 worker jobs were cancelled before Run W1; #2197 and #2199 produced redundant terminal responses and do not count as separate cases. This cross-agent overlap triggered the stop rule.
+
+After the stop condition, only `SFRA_W1_PRODUCTION_ENABLED` was restored to `0` through the authorized API route. PATCH and immediate GET succeeded; a later independent GET confirmed `0` on current main. No active worker runs remain. No release marker/tag was published. The canary is partial evidence only; P0 release acceptance remains incomplete until duplicate/replay suppression is exercised in a genuinely exclusive coordinator window and reviewed in Issue #2035.
+
 ## 5. Stop conditions
 
 Stop the specific production worker operation and preserve the original Issue/history if any of the following occurs:
@@ -266,6 +280,7 @@ Stop the specific production worker operation and preserve the original Issue/hi
 - code/source SHA mismatch, dirty or wrong-origin checkout, symlink/special file, path escape, missing/extra source subtree or unexpected sfra-state;
 - dependency pin mismatch, test failure, failed exact read, manifest/SQLite/E3 verification failure or Node ID/Content Hash mismatch;
 - duplicate/unauthenticated marker, comment pagination overflow, nonterminal state ambiguity or idempotency conflict;
+- concurrent AI participants creating duplicate or unplanned owner-authored `[SFRA]` Issues while the production gate is `1`, or inability to guarantee one exclusive canary coordinator;
 - response contains non-allowlisted content, wrong snapshot, oversized UTF-8 body, raw source in logs, or a target other than the originating Issue;
 - workspace cleanup, monitoring, readback or rollback evidence is incomplete.
 
