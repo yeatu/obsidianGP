@@ -77,8 +77,8 @@ from .facet_assignment_lineage import (
 )
 from .github_gitdata import (
     MEMORY_ROOT,
-    GitHubGetRequestBudget,
     GitDataError,
+    GitHubGetRequestBudget,
     GitTreeRequestBudget,
     capture_gitdata_capabilities,
     is_network_backed_gitdata_port,
@@ -593,12 +593,32 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger streaming-read compatibility flag must be boolean"
             )
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+            raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         try:
-            network_backed, budgeted_reader, _ = capture_gitdata_capabilities(port)
+            if budgeted_reader is None:
+                network_backed, captured_reader, _ = capture_gitdata_capabilities(port)
+                if captured_reader is not None:
+                    budgeted_reader = captured_reader
+            else:
+                network_backed, _captured_reader, _ = capture_gitdata_capabilities(
+                    port,
+                    read_file_streaming_with_budget=budgeted_reader,
+                )
         except GitDataError:
             raise EventLedgerIndexError(
                 "event-ledger adapter capabilities could not be captured"
             ) from None
+        if tree_get_budget is not None and budgeted_reader is None and not network_backed:
+            try:
+                # Explicit local adapters may opt into a Tree-only reader when
+                # the caller supplied a Tree budget; otherwise optional network
+                # capability getters are never inspected.
+                budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+            except Exception:
+                raise EventLedgerIndexError(
+                    "bounded EventLedger node-read capability could not be captured"
+                ) from None
         if network_backed and tree_get_budget is None:
             raise EventLedgerIndexError(
                 "network-backed event-ledger reads require linked Tree/API GET budgets"
@@ -641,17 +661,6 @@ class EventLedgerIndexPair:
                     "event-ledger reader requires an exact linked Tree/API GET budget pair"
                 )
         if tree_get_budget is not None:
-            if budgeted_reader is None and not network_backed:
-                try:
-                    budgeted_reader = getattr(
-                        port,
-                        "read_file_streaming_with_budget",
-                        None,
-                    )
-                except Exception:
-                    raise EventLedgerIndexError(
-                        "bounded EventLedger node-read capability could not be captured"
-                    ) from None
             if not callable(budgeted_reader):
                 raise EventLedgerIndexError(
                     "bounded EventLedger node reads require read_file_streaming_with_budget()"
@@ -660,8 +669,6 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "budgeted EventLedger reader requires an invocation Tree GET budget"
             )
-        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
-            raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
         required = {
             "event_digest_key",
@@ -5323,13 +5330,21 @@ def empty_event_ledger_pair_for_commit(
         raise EventLedgerIndexError("event-ledger bootstrap commit SHA is invalid")
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     try:
-        network_backed = is_network_backed_gitdata_port(port)
-    except Exception:
+        network_backed, budgeted_reader, _ = capture_gitdata_capabilities(port)
+    except GitDataError:
         raise EventLedgerIndexError(
-            "event-ledger bootstrap adapter network classification failed"
+            "event-ledger bootstrap adapter capabilities could not be captured"
         ) from None
+    if tree_get_budget is not None and budgeted_reader is None and not network_backed:
+        try:
+            # Explicit local adapters may opt into a Tree-only reader only when
+            # the caller explicitly supplies the corresponding Tree budget.
+            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        except Exception:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap bounded reader could not be captured"
+            ) from None
     if tree_get_budget is None:
         if request_budget is not None:
             raise EventLedgerIndexError(
