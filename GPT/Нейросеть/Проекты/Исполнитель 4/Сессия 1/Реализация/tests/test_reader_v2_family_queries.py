@@ -2062,7 +2062,7 @@ def test_full_interaction_loader_enforces_json_depth_64_before_schema_validation
         COMMIT,
         {"entries": [], "transcript_payload": {}},
     )
-    expected_nested: Any = 0
+    expected_nested = 0
     for _ in range(62):
         expected_nested = [expected_nested]
     assert restored == [{"entry_type": "message", "nested": expected_nested}]
