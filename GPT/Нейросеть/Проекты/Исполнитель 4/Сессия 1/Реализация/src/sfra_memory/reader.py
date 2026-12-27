@@ -89,6 +89,7 @@ _MAX_READER_JSON_DEPTH = 64
 _MAX_READER_INTERACTION_ENTRIES = 50_000
 _MAX_READER_JSON_ITEMS = 50_000
 _MAX_READER_INTEGER_TOKEN_DIGITS = 4300
+_READER_CAPABILITY_UNSET = object()
 MAX_CATALOGUE_PAGE_TREE_GETS = 1_024
 MAX_CATALOGUE_PAGE_API_GETS = 4_096
 _ARTIFACT_KINDS = frozenset({
@@ -703,6 +704,7 @@ class MemoryReader:
         *,
         tree_get_budget: GitTreeRequestBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
+        budgeted_reader: Any = _READER_CAPABILITY_UNSET,
     ) -> bytes | None:
         """Read one exact-commit blob, optionally charging a shared page budget."""
         if tree_get_budget is not None or request_budget is not None:
@@ -710,11 +712,17 @@ class MemoryReader:
                 raise MemoryReadError(
                     "bounded exact-path reads require both page budgets"
                 )
-            budgeted_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
-            )
+            if budgeted_reader is _READER_CAPABILITY_UNSET:
+                try:
+                    budgeted_reader = getattr(
+                        self.port,
+                        "read_file_streaming_with_budget",
+                        None,
+                    )
+                except Exception:
+                    raise MemoryReadError(
+                        "bounded exact-path read capability could not be captured"
+                    ) from None
             if not callable(budgeted_reader):
                 raise MemoryReadError(
                     "bounded exact-path reads require read_file_streaming_with_budget()"
@@ -951,22 +959,30 @@ class MemoryReader:
         allow_v2: bool = False,
         tree_get_budget: GitTreeRequestBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
+        budgeted_reader: Any = _READER_CAPABILITY_UNSET,
+        branch_head_with_budget: Any = _READER_CAPABILITY_UNSET,
     ) -> tuple[str, dict[str, Any]]:
         # Only None means "use the current branch head". An explicitly supplied
         # falsey value (notably an empty SHA) must fail closed instead of silently
         # switching the read to a different snapshot.
         if commit_sha is None and request_budget is not None:
-            budgeted_branch_head = getattr(
-                self.port,
-                "branch_head_with_budget",
-                None,
-            )
-            if callable(budgeted_branch_head):
-                head = budgeted_branch_head(
+            if branch_head_with_budget is _READER_CAPABILITY_UNSET:
+                try:
+                    branch_head_with_budget = getattr(
+                        self.port,
+                        "branch_head_with_budget",
+                        None,
+                    )
+                except Exception:
+                    raise MemoryReadError(
+                        "bounded Catalogue branch-head capability could not be captured"
+                    ) from None
+            if callable(branch_head_with_budget):
+                head = branch_head_with_budget(
                     MEMORY_BRANCH,
                     request_budget=request_budget,
                 )
-            elif isinstance(self.port, GitHubGitDataPort):
+            elif _safe_isinstance(self.port, GitHubGitDataPort):
                 head = self.port.branch_head(
                     MEMORY_BRANCH,
                     request_budget=request_budget,
@@ -998,6 +1014,7 @@ class MemoryReader:
             f"{MEMORY_ROOT}catalogue/current.json",
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         if raw is None:
             raise MemoryReadError("memory catalogue is missing at the requested commit")
@@ -1066,12 +1083,27 @@ class MemoryReader:
         if cursor == "":
             raise MemoryReadError("catalogue page cursor is invalid")
 
-        budgeted_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
-        )
-        network_backed = is_network_backed_gitdata_port(self.port)
+        try:
+            # Capture adapter read capabilities once for this page invocation.
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            branch_head_with_budget = getattr(
+                self.port,
+                "branch_head_with_budget",
+                None,
+            )
+            network_backed = is_network_backed_gitdata_port(self.port)
+        except GitDataError:
+            raise MemoryReadError(
+                "Catalogue page adapter network classification failed"
+            ) from None
+        except Exception:
+            raise MemoryReadError(
+                "Catalogue page adapter capabilities could not be captured"
+            ) from None
         if network_backed and not callable(budgeted_reader):
             raise MemoryReadError(
                 "network-backed Catalogue pages require read_file_streaming_with_budget()"
@@ -1094,6 +1126,8 @@ class MemoryReader:
                 allow_v2=True,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
+                branch_head_with_budget=branch_head_with_budget,
             )
         except GitDataError:
             raise MemoryReadError(
@@ -1154,6 +1188,7 @@ class MemoryReader:
                     root_path,
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
                 )
             except GitDataError:
                 raise MemoryReadError(
@@ -1168,6 +1203,7 @@ class MemoryReader:
                     root_bytes,
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
                 )
                 if index_reader.record_count != count:
                     raise MemoryReadError("v2 catalogue family root count differs from its pointer")

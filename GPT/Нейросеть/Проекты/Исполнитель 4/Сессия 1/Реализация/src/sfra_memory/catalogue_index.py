@@ -1853,15 +1853,32 @@ class PersistentCatalogueIndexReader:
             raise CatalogueIndexError("catalogue page requires a linked API/Tree GET budget pair")
         if tree_get_budget is not None and tree_get_budget.parent is not request_budget:
             raise CatalogueIndexError("catalogue page Tree GET budget is not linked to its API budget")
-        network_backed = is_network_backed_gitdata_port(port)
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        try:
+            network_backed = is_network_backed_gitdata_port(port)
+        except GitDataError:
+            raise CatalogueIndexError(
+                "catalogue page adapter network classification failed"
+            ) from None
+        if tree_get_budget is not None:
+            try:
+                budgeted_reader = getattr(
+                    port,
+                    "read_file_streaming_with_budget",
+                    None,
+                )
+            except Exception:
+                raise CatalogueIndexError(
+                    "bounded Catalogue page read capability could not be captured"
+                ) from None
+            if not callable(budgeted_reader):
+                raise CatalogueIndexError(
+                    "bounded Catalogue page reads require read_file_streaming_with_budget()"
+                )
+        else:
+            budgeted_reader = None
         if network_backed and (tree_get_budget is None or not callable(budgeted_reader)):
             raise CatalogueIndexError(
                 "network-backed Catalogue pages require linked API/Tree GET budgets and budgeted exact reads"
-            )
-        if tree_get_budget is not None and not callable(budgeted_reader):
-            raise CatalogueIndexError(
-                "bounded Catalogue page reads require read_file_streaming_with_budget()"
             )
         if not _safe_isinstance(root_bytes, bytes):
             raise CatalogueIndexError("catalogue index root is empty or exceeds the Git blob size limit")
@@ -1905,6 +1922,7 @@ class PersistentCatalogueIndexReader:
         self.commit_sha = commit_sha
         self._tree_get_budget = tree_get_budget
         self._request_budget = request_budget
+        self._budgeted_reader = budgeted_reader
         self.root_bytes = root_bytes
         self.root_sha = _digest(root_bytes)
         self.fanout = root["fanout"]
@@ -2002,24 +2020,27 @@ class PersistentCatalogueIndexReader:
         )
         if not path.startswith(INDEX_NODE_PATH_PREFIX) or ".." in path.split("/"):
             raise CatalogueIndexError("index node path escaped the fixed index prefix")
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
-        budgeted_reader = getattr(self.port, "read_file_streaming_with_budget", None)
+        if self._tree_get_budget is not None:
+            budgeted_reader = self._budgeted_reader
+            if not callable(budgeted_reader):
+                raise CatalogueIndexError(
+                    "bounded Catalogue page reads require read_file_streaming_with_budget()"
+                )
 
-        def read_exact(node_path: str) -> bytes | None:
-            if self._tree_get_budget is not None:
-                if not callable(budgeted_reader):
-                    raise CatalogueIndexError(
-                        "bounded Catalogue page reads require read_file_streaming_with_budget()"
-                    )
+            def read_exact(node_path: str) -> bytes | None:
                 return budgeted_reader(
                     self.commit_sha,
                     node_path,
                     tree_get_budget=self._tree_get_budget,
                     request_budget=self._request_budget,
                 )
-            if callable(streaming_reader):
-                return streaming_reader(self.commit_sha, node_path)
-            return self.port.read_file(self.commit_sha, node_path)
+        else:
+            streaming_reader = getattr(self.port, "read_file_streaming", None)
+
+            def read_exact(node_path: str) -> bytes | None:
+                if callable(streaming_reader):
+                    return streaming_reader(self.commit_sha, node_path)
+                return self.port.read_file(self.commit_sha, node_path)
 
         raw = read_exact(path)
         if raw is None and is_root and self._node_path_sharded_by_kind[kind]:
