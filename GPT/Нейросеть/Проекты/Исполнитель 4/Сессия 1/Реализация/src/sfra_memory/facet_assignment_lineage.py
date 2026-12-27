@@ -404,11 +404,13 @@ class FacetAssignmentLineageIndex:
                 raise FacetAssignmentLineageError(
                     "lineage reader Tree budget has an invalid parent chain"
                 )
-        if request_budget is None:
-            request_budget = api_ancestor
-        elif api_ancestor is not request_budget:
+        if request_budget is None and api_ancestor is not None:
             raise FacetAssignmentLineageError(
-                "lineage reader requires the exact API budget ancestor of its Tree budget"
+                "lineage reader requires an exact linked Tree/API GET budget pair"
+            )
+        if request_budget is not None and api_ancestor is not request_budget:
+            raise FacetAssignmentLineageError(
+                "lineage reader requires an exact linked Tree/API GET budget pair"
             )
         if network_backed and (
             tree_get_budget is None
