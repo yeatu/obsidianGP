@@ -1041,6 +1041,13 @@ class MemoryReader:
         if raw is None:
             raise MemoryReadError("memory catalogue is missing at the requested commit")
         catalogue = self._json_object(raw, "memory catalogue")
+        try:
+            if canonical_json_bytes(catalogue) != raw:
+                raise MemoryReadError("memory catalogue is not canonical JSON")
+        except MemoryReadError:
+            raise
+        except Exception:
+            raise MemoryReadError("memory catalogue is not canonical JSON") from None
         if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
             raise MemoryReadError("memory catalogue branch/root identity mismatch")
         catalogue_format = catalogue.get("format")
@@ -1110,7 +1117,19 @@ class MemoryReader:
             network_backed, budgeted_reader, branch_head_with_budget = (
                 capture_gitdata_capabilities(self.port)
             )
-        except GitDataError:
+        except GitDataError as exc:
+            detail = str(exc)
+            if detail == "GitData adapter network marker is invalid":
+                raise MemoryReadError(
+                    "Catalogue page adapter network marker is invalid"
+                ) from None
+            if detail in {
+                "GitData adapter network marker lookup failed",
+                "GitData adapter budget capability lookup failed",
+            }:
+                raise MemoryReadError(
+                    "Catalogue page adapter capabilities could not be captured"
+                ) from None
             raise MemoryReadError(
                 "Catalogue page adapter network classification failed"
             ) from None
