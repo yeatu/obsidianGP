@@ -9,7 +9,7 @@ from sfra_memory.payload_chunk_manifest import (
     build_payload_chunk_manifest_v2,
 )
 from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
-from sfra_memory.reader import MemoryReadError, MemoryReader
+from sfra_memory.reader import MemoryReadError, MemoryReader, _JsonArrayObjectProjector
 
 
 BRANCH = "sfra-memory"
@@ -173,6 +173,72 @@ def test_memory_reader_json_object_rejects_ambiguous_or_over_bound_json(raw: byt
         match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
     ):
         MemoryReader._json_object(raw, "synthetic reader object")
+
+
+
+def _project_chunked_json_array(raw: bytes, *, chunk_size: int = 11) -> list[dict]:
+    projected = []
+    projector = _JsonArrayObjectProjector(projected.append)
+    for offset in range(0, len(raw), chunk_size):
+        projector.feed(raw[offset:offset + chunk_size])
+    projector.finish()
+    return projected
+
+
+def test_chunked_interaction_projector_enforces_depth_boundary_and_ignores_strings() -> None:
+    maximum_array_depth = 63  # plus the root object: 64 nested containers total
+    accepted_entry = (
+        b'{"value":'
+        + b"[" * maximum_array_depth
+        + b"0"
+        + b"]" * maximum_array_depth
+        + b',"text":"[[[[ brackets and } braces stay inside this string ]]]]"}'
+    )
+    projected = _project_chunked_json_array(b"[" + accepted_entry + b"]")
+    assert len(projected) == 1
+    assert projected[0]["text"] == "[[[[ brackets and } braces stay inside this string ]]]]"
+
+    excessive_depth = maximum_array_depth + 1
+    rejected_entry = (
+        b'{"value":'
+        + b"[" * excessive_depth
+        + b"0"
+        + b"]" * excessive_depth
+        + b"}"
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript payload exceeds the supported JSON nesting depth",
+    ):
+        _project_chunked_json_array(b"[" + rejected_entry + b"]")
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(b'{"value":1,"value":2}', id="duplicate-object-key"),
+        pytest.param(b'{"value":NaN}', id="nan-constant"),
+        pytest.param(b'{"value":Infinity}', id="infinite-constant"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_chunked_interaction_projector_uses_strict_json_number_and_key_hooks(entry: bytes) -> None:
+    with pytest.raises(MemoryReadError):
+        _project_chunked_json_array(b"[" + entry + b"]")
+
+
+def test_chunked_interaction_projector_integer_limit_is_independent_of_cpython_setting() -> None:
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(0)
+        oversized = b'{"value":' + b"9" * 4301 + b"}"
+        with pytest.raises(
+            MemoryReadError,
+            match="interaction transcript payload contains invalid JSON or a scalar beyond parser bounds",
+        ):
+            _project_chunked_json_array(b"[" + oversized + b"]")
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
 
 
 def test_memory_reader_json_object_has_an_explicit_depth_boundary() -> None:
