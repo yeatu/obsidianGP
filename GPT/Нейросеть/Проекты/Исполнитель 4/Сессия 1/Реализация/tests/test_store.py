@@ -1422,7 +1422,7 @@ def test_v2_network_writer_uses_one_budgeted_snapshot_for_all_exact_reads() -> N
     assert tree_budget.used == len(port.budgeted_calls)
     assert api_budget.used == (
         tree_budget.used
-        + len(delegate.branch_head_reads)
+        + sum(1 for _branch, budget in delegate.branch_head_reads if budget is not None)
         + len(delegate.provenance_reads)
     )
     assert all(item[2] is tree_budget and item[3] is api_budget for item in port.budgeted_calls)
