@@ -645,16 +645,6 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger adapter capabilities could not be captured"
             ) from None
-        if tree_get_budget is not None and budgeted_reader is None and not network_backed:
-            try:
-                # Explicit local adapters may opt into a Tree-only reader when
-                # the caller supplied a Tree budget; otherwise optional network
-                # capability getters are never inspected.
-                budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-            except Exception:
-                raise EventLedgerIndexError(
-                    "bounded EventLedger node-read capability could not be captured"
-                ) from None
         if network_backed and tree_get_budget is None:
             raise EventLedgerIndexError(
                 "network-backed event-ledger reads require linked Tree/API GET budgets"
