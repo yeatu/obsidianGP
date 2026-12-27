@@ -437,11 +437,7 @@ class PersistentBPlusTree:
                 requested_path = self._read_node_path_prefix + digest_hex + ".json"
             tree_get_budget = getattr(self, "_read_tree_get_budget", None)
             if tree_get_budget is not None:
-                bounded_reader = getattr(
-                    self._read_port,
-                    "read_file_streaming_with_budget",
-                    None,
-                )
+                bounded_reader = getattr(self, "_read_budgeted_reader", None)
                 if not callable(bounded_reader):
                     raise CatalogueIndexError(
                         "bounded persisted index reads require read_file_streaming_with_budget()"
@@ -723,10 +719,21 @@ class PersistentBPlusTree:
             raise CatalogueIndexError(
                 "bounded persisted index reads require read_file_streaming_with_budget()"
             )
-        tree._read_tree_get_budget = tree_get_budget
+        if tree_get_budget is not None and not callable(
+            getattr(port, "read_file_streaming_with_budget", None)
+        ):
+            raise CatalogueIndexError(
+                "bounded persisted index reads require read_file_streaming_with_budget()"
+            )
         if request_budget is not None and tree_get_budget is None:
             raise CatalogueIndexError("API request budget requires a Tree GET budget")
+        tree._read_tree_get_budget = tree_get_budget
         tree._read_api_request_budget = request_budget
+        tree._read_budgeted_reader = (
+            getattr(port, "read_file_streaming_with_budget", None)
+            if tree_get_budget is not None
+            else None
+        )
         tree.root = root
         tree._height_metadata_enabled = root.height is not None
         tree._maximum_height_cache = None
