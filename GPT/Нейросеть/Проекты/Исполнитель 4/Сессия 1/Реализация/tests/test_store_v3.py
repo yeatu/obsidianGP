@@ -5707,13 +5707,17 @@ def test_v3_append_captures_budgeted_branch_head_capability_once() -> None:
         def _branch_head_with_budget(self, branch, *, request_budget=None):
             return super().branch_head(branch, request_budget=request_budget)
 
+    # Seed a valid V3 proposal and its four-root/lineage sidecar before
+    # wrapping the adapter. The one-shot adapter invocation below therefore
+    # exercises the existing-lineage reopen path, not bootstrap.
+    assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
+    seeded = MemoryStore(delegate).append_record_v3(
+        **_v3_assignment_args(assignment, "v3-one-shot-branch-head-seed")
+    )
+    assert seeded.sequence == 1
+
     port = OneShotBudgetedBranchHeadPort(delegate)
     store = MemoryStore(port)
-    assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
-
-    first = store.append_record_v3(
-        **_v3_assignment_args(assignment, "v3-one-shot-branch-head-capability")
-    )
     review_time = "2026-12-22T12:15:00Z"
     successor_assignment = _v3_assignment_with_taxonomy(
         taxonomy_sha,
@@ -5727,7 +5731,7 @@ def test_v3_append_captures_budgeted_branch_head_capability_once() -> None:
             "outcome": "confirmed",
         },
     )
-    second = store.append_record_v3(
+    result = store.append_record_v3(
         **_v3_assignment_args(
             successor_assignment,
             "v3-one-shot-lineage-reopen",
@@ -5736,8 +5740,7 @@ def test_v3_append_captures_budgeted_branch_head_capability_once() -> None:
         )
     )
 
-    assert first.sequence == 1
-    assert second.sequence == 2
+    assert result.sequence == 2
     assert port.network_marker_lookups == 1
     assert port.branch_head_capability_lookups == 1
     assert len(port.request_budgets) == 1
