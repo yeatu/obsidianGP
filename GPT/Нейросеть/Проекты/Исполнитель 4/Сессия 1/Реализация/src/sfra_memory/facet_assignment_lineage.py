@@ -344,6 +344,7 @@ class FacetAssignmentLineageIndex:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
         network_backed: bool = False,
+        budgeted_reader: Any | None = None,
     ) -> None:
         trees = (
             assignment_sequences,
@@ -387,9 +388,12 @@ class FacetAssignmentLineageIndex:
         self._new_references = dict(new_references or {})
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
+        if budgeted_reader is not None and not callable(budgeted_reader):
+            raise FacetAssignmentLineageError("budgeted lineage reader capability is invalid")
         self._tree_get_budget = tree_get_budget
         self._request_budget = request_budget
         self._network_backed = network_backed
+        self._budgeted_reader = budgeted_reader
 
     @classmethod
     def create_empty(
@@ -415,6 +419,7 @@ class FacetAssignmentLineageIndex:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
         network_backed: bool = False,
+        capabilities_captured: bool = False,
         budgeted_reader: Any | None = None,
     ) -> "FacetAssignmentLineageIndex":
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -426,25 +431,23 @@ class FacetAssignmentLineageIndex:
             capture_gitdata_capabilities,
         )
 
+        if type(capabilities_captured) is not bool:
+            raise FacetAssignmentLineageError("lineage capability snapshot marker is invalid")
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
-        try:
-            if budgeted_reader is None:
+        if capabilities_captured:
+            if budgeted_reader is not None and not callable(budgeted_reader):
+                raise FacetAssignmentLineageError("captured lineage reader capability is invalid")
+        else:
+            try:
                 inferred_network_backed, budgeted_reader, _budgeted_branch_head = (
                     capture_gitdata_capabilities(port)
                 )
-            else:
-                inferred_network_backed, _captured_reader, _budgeted_branch_head = (
-                    capture_gitdata_capabilities(
-                        port,
-                        read_file_streaming_with_budget=budgeted_reader,
-                    )
-                )
-        except GitDataError:
-            raise FacetAssignmentLineageError(
-                "lineage reader capability markers could not be inspected safely"
-            ) from None
-        network_backed = network_backed or inferred_network_backed
+            except GitDataError:
+                raise FacetAssignmentLineageError(
+                    "lineage reader capability markers could not be inspected safely"
+                ) from None
+            network_backed = network_backed or inferred_network_backed
         if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise FacetAssignmentLineageError("lineage reader Tree GET budget is invalid")
         if request_budget is not None:
@@ -561,6 +564,7 @@ class FacetAssignmentLineageIndex:
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
             network_backed=network_backed,
+            budgeted_reader=budgeted_reader,
         )
 
     @property
@@ -627,11 +631,7 @@ class FacetAssignmentLineageIndex:
             port = self.assignment_sequences._read_port
             if port is None:
                 raise FacetAssignmentLineageError("lineage reference reader is unavailable")
-            budgeted_reader = getattr(
-                self.assignment_sequences,
-                "_read_budgeted_reader",
-                None,
-            )
+            budgeted_reader = self._budgeted_reader
             if self._tree_get_budget is not None:
                 if not callable(budgeted_reader):
                     raise FacetAssignmentLineageError(
