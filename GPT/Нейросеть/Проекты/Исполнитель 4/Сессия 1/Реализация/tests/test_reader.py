@@ -323,6 +323,19 @@ def test_chunked_interaction_projector_preflights_item_count_before_raw_decode(m
         projector.feed(b'[{"nested":{"items":[0,1]}}]')
 
 
+def test_reader_item_preflight_handles_escaped_strings_and_json_whitespace() -> None:
+    entry = (
+        "{\t"
+        r'"text" : "escaped quote: \" and brace } plus slash \\",'
+        "\r\n"
+        r'"items" : [0] }'
+    )
+    assert reader_module._preflight_reader_json_entry_item_edges(
+        entry,
+        maximum_items=3,
+    ) == 3
+
+
 def test_chunked_interaction_projector_integer_limit_is_independent_of_cpython_setting() -> None:
     previous_limit = sys.get_int_max_str_digits()
     try:
