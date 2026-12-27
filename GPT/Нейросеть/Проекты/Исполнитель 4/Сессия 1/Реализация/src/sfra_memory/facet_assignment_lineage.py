@@ -627,7 +627,11 @@ class FacetAssignmentLineageIndex:
             port = self.assignment_sequences._read_port
             if port is None:
                 raise FacetAssignmentLineageError("lineage reference reader is unavailable")
-            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+            budgeted_reader = getattr(
+                self.assignment_sequences,
+                "_read_budgeted_reader",
+                None,
+            )
             if self._tree_get_budget is not None:
                 if not callable(budgeted_reader):
                     raise FacetAssignmentLineageError(
