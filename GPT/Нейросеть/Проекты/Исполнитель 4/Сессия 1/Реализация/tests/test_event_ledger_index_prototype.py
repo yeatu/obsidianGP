@@ -1683,11 +1683,14 @@ def append_candidate_taxonomy_event(
     reviewer: str | None = None,
     reviewed_at: str | None = None,
     actor_id: str = "yeatu",
+    snapshot_raw: bytes | None = None,
 ) -> str:
     from sfra_memory.event_ledger import prepare_event_ledger_commit
 
     pair = load_pair_from_atomic_port(port)
-    snapshot_bytes = canonical_json_bytes(snapshot)
+    snapshot_bytes = canonical_json_bytes(snapshot) if snapshot_raw is None else snapshot_raw
+    if type(snapshot_bytes) is not bytes or not snapshot_bytes:
+        raise ValueError("taxonomy snapshot bytes must be non-empty built-in bytes")
     snapshot_digest = content_digest(snapshot_bytes)
     taxonomy_id = snapshot["taxonomy_id"]
     version = snapshot["version"]
