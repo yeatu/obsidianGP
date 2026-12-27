@@ -5877,6 +5877,7 @@ def test_v3_existing_lineage_reuses_one_shot_network_and_branch_capabilities() -
     assert seeded.sequence == 1
 
     port = _BudgetedCandidatePort(delegate)
+    port.assignment_object_paths.add(seeded.object_path)
     store = MemoryStore(port)
     review_time = "2026-12-22T12:15:00Z"
     reviewed = _v3_assignment_with_taxonomy(
