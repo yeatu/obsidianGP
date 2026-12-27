@@ -1410,6 +1410,13 @@ class MemoryStore:
         finally:
             _CANDIDATE_V3_READ_BUDGET.reset(token)
 
+    def _candidate_v3_read_context(self) -> _CandidateV3ReadBudgetContext | None:
+        """Return the active captured GitData capability snapshot for this exact port."""
+        context = _CANDIDATE_V3_READ_BUDGET.get()
+        if context is None or context.port is not self.port:
+            return None
+        return context
+
     def _candidate_v3_read_budgets(
         self,
     ) -> tuple[GitTreeRequestBudget | None, GitHubGetRequestBudget | None]:
