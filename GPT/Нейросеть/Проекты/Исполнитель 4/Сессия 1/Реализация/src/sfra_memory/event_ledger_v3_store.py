@@ -191,7 +191,13 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
     if raw_head is None:
         _empty_legacy_head(store, head, catalogue)
         try:
-            return EventLedgerV3IndexWriter.empty_for_commit(store.port, head)
+            tree_get_budget, request_budget = store._candidate_v3_read_budgets()
+            return EventLedgerV3IndexWriter.empty_for_commit(
+                store.port,
+                head,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         except EventLedgerV3WriterError as exc:
             raise MemoryStoreError(f"empty candidate v3 EventLedger bootstrap failed: {exc}") from None
 

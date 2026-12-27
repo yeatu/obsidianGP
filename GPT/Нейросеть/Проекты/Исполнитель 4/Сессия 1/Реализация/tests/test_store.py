@@ -48,6 +48,9 @@ HEAD_1 = "0" * 40
 
 
 class FakeGitDataPort:
+    # In-memory fixture: its budget-aware helper does not imply network I/O.
+    network_backed = False
+
     def __init__(self):
         self.head = HEAD_1
         self.snapshots = {

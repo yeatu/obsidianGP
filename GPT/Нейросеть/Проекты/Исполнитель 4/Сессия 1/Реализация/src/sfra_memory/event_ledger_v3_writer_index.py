@@ -67,7 +67,14 @@ class EventLedgerV3IndexWriter:
         self._pair = pair
 
     @classmethod
-    def empty_for_commit(cls, port: Any, commit_sha: str) -> "EventLedgerV3IndexWriter":
+    def empty_for_commit(
+        cls,
+        port: Any,
+        commit_sha: str,
+        *,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
+    ) -> "EventLedgerV3IndexWriter":
         """Create an empty, unpublished v3 index draft pinned to one commit.
 
         The caller must independently prove that the catalogue and legacy event
@@ -76,7 +83,12 @@ class EventLedgerV3IndexWriter:
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise EventLedgerV3WriterError("v3 writer commit SHA is invalid")
         try:
-            pair = empty_event_ledger_pair_for_commit(port, commit_sha)
+            pair = empty_event_ledger_pair_for_commit(
+                port,
+                commit_sha,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         except (EventLedgerIndexError, CatalogueIndexError) as exc:
             raise EventLedgerV3WriterError(f"empty v3 index bootstrap failed: {exc}") from exc
         if pair.event_count != 0 or pair.payload_chunk_count != 0 or pair.root_sha is not None:
