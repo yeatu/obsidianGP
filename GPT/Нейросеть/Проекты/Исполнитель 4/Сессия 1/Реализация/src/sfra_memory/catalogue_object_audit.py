@@ -27,7 +27,6 @@ from .catalogue_index import (
 from .github_gitdata import (
     GitDataError,
     GitHubGetRequestBudget,
-    GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MEMORY_BRANCH,
