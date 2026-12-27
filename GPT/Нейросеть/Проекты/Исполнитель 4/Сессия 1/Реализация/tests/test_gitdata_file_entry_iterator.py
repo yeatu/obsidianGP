@@ -524,8 +524,11 @@ def test_network_backed_gitdata_port_classifier_uses_real_adapter_type() -> None
         def __class__(self):
             return GitHubGitDataPort
 
-    class SyntheticPort:
+    class ExplicitNetworkPort:
         network_backed = True
+
+    class SyntheticPort:
+        pass
 
     class DerivedGitHubPort(GitHubGitDataPort):
         pass
@@ -535,5 +538,6 @@ def test_network_backed_gitdata_port_classifier_uses_real_adapter_type() -> None
 
     assert is_network_backed_gitdata_port(real_port) is True
     assert is_network_backed_gitdata_port(derived_port) is True
+    assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
     assert is_network_backed_gitdata_port(SyntheticPort()) is False
     assert is_network_backed_gitdata_port(ClassSpoofedPort()) is False

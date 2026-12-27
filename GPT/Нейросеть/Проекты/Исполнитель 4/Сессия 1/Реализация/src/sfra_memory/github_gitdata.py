@@ -1614,4 +1614,7 @@ def is_network_backed_gitdata_port(port: Any) -> bool:
     backed by the GitHub HTTP adapter. Synthetic ports remain testable through
     their explicit budgeted read capability.
     """
-    return issubclass(type(port), GitHubGitDataPort)
+    return (
+        issubclass(type(port), GitHubGitDataPort)
+        or getattr(port, "network_backed", False) is True
+    )
