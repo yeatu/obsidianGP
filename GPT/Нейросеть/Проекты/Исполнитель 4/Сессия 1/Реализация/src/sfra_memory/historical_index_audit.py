@@ -48,13 +48,15 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MAX_PENDING_TREE_NODES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
-    GitHubGetRequestBudget,
-    GitHubGitDataPort,
-    GitTreeRequestBudget,
+    capture_gitdata_capabilities,
 )
 
 
@@ -1136,15 +1138,17 @@ def audit_historical_index_nodes(
             "historical GitHub GET limit is outside its configured bound"
         )
 
-    network_backed = issubclass(type(port), GitHubGitDataPort) or any(
-        getattr(port, marker, False) is True
-        for marker in ("network_backed", "is_network_backed")
-    )
+    try:
+        network_backed, budgeted_reader, _budgeted_branch_head = (
+            capture_gitdata_capabilities(port)
+        )
+    except GitDataError:
+        raise HistoricalIndexAuditError(
+            "historical index audit adapter capability snapshot is invalid"
+        ) from None
     has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
     has_blob_reader = callable(getattr(port, "read_blob_entry", None))
-    has_budgeted_reader = callable(
-        getattr(port, "read_file_streaming_with_budget", None)
-    )
+    has_budgeted_reader = callable(budgeted_reader)
     if has_entry_iterator != has_blob_reader:
         raise HistoricalIndexAuditError(
             "historical index audit adapter exposes an incomplete exact Git blob-entry interface"
