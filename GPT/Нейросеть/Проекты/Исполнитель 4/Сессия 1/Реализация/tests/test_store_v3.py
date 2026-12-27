@@ -5675,6 +5675,45 @@ def test_v3_append_shares_one_real_get_budget_across_branch_schema_indexes_and_a
     assert port.api_get_attempts <= 256
 
 
+def test_v3_append_captures_budgeted_branch_head_capability_once() -> None:
+    delegate = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(delegate)
+
+    class OneShotBudgetedBranchHeadPort(_BudgetedCandidatePort):
+        def __init__(self, wrapped):
+            super().__init__(wrapped)
+            self.branch_head_capability_lookups = 0
+            self._captured_branch_head = self._branch_head_with_budget
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_head_capability_lookups += 1
+            if self.branch_head_capability_lookups > 1:
+                raise AssertionError(
+                    "Store must reuse the captured budgeted branch-head capability"
+                )
+            return self._captured_branch_head
+
+        def _branch_head_with_budget(self, branch, *, request_budget=None):
+            return super().branch_head(branch, request_budget=request_budget)
+
+    port = OneShotBudgetedBranchHeadPort(delegate)
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(taxonomy_sha)
+
+    result = store.append_record_v3(
+        **_v3_assignment_args(assignment, "v3-one-shot-branch-head-capability")
+    )
+
+    assert result.sequence == 1
+    assert port.branch_head_capability_lookups == 1
+    assert len(port.request_budgets) == 1
+    assert port.branch_head_budgets == port.request_budgets
+    assert all(item is port.request_budgets[0] for item in port.read_budgets)
+    assert port.tree_budgets
+    assert all(item.parent is port.request_budgets[0] for item in port.tree_budgets)
+
+
 def test_v3_assignment_validation_stops_at_shared_get_budget_without_committing(monkeypatch) -> None:
     import sfra_memory.store as store_module
 
