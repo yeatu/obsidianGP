@@ -1487,14 +1487,18 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
         def read_file(self, commit_sha, path):
             raise AssertionError("budgeted B+ reads must not fall back to unbudgeted reads")
 
-    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+    from sfra_memory.github_gitdata import capture_gitdata_capabilities
 
     port = OneShotCapabilityPort()
     # Reader captures these adapter capabilities once and passes the exact
     # same snapshots into the lazy B+ reader. The constructor must not perform
     # a second caller-controlled attribute lookup.
-    captured_network_backed = is_network_backed_gitdata_port(port)
-    captured_reader = port.read_file_streaming_with_budget
+    (
+        captured_network_backed,
+        captured_reader,
+        captured_branch_head_reader,
+    ) = capture_gitdata_capabilities(port)
+    assert captured_branch_head_reader is None
     api_budget = GitHubGetRequestBudget(limit=10, purpose="test Catalogue API budget")
     tree_budget = GitTreeRequestBudget(
         limit=10,
