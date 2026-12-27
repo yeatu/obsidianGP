@@ -28,12 +28,35 @@ INTERACTION_MEDIA = "application/vnd.sfra.interaction-entries+json"
 class ExactCommitPort:
     def __init__(self, files: dict[str, bytes] | None = None) -> None:
         self.files = dict(files or {})
+        self.schema_reads: list[tuple[str, str]] = []
         self.calls: list[tuple[str, str]] = []
+        self.files.setdefault(
+            "memory/v1/schemas/interaction-record.schema.json",
+            canonical_json_bytes({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "entries": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["entry_id"],
+                            "properties": {
+                                "entry_id": {"type": "string", "minLength": 1}
+                            },
+                        },
+                    }
+                },
+            }),
+        )
 
     def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
         if commit_sha != COMMIT:
             raise AssertionError("Reader escaped its exact commit")
-        self.calls.append((commit_sha, path))
+        if path == "memory/v1/schemas/interaction-record.schema.json":
+            self.schema_reads.append((commit_sha, path))
+        else:
+            self.calls.append((commit_sha, path))
         return self.files.get(path)
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
