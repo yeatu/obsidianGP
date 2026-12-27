@@ -79,6 +79,7 @@ _MAX_CHUNKS = 50_000
 _MAX_INTERACTION_ENTRIES = 50_000
 _MAX_INTERACTION_JSON_ITEMS = 50_000
 _MAX_INTERACTION_JSON_DEPTH = 64
+_MAX_AUDITOR_INTEGER_TOKEN_DIGITS = 4300
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
 # A valid V1 snapshot has at most one taxonomy snapshot per event, plus core-v1,
 # two root files, and the complete fixed schema bundle.
@@ -99,6 +100,18 @@ class MemoryAuditPort(Protocol):
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str: ...
     def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]: ...
+
+
+def _parse_auditor_integer_token(token: str) -> int:
+    """Parse a bounded integer independently of CPython's process-wide digit limit."""
+    digits = token[1:] if token.startswith("-") else token
+    if len(digits) > _MAX_AUDITOR_INTEGER_TOKEN_DIGITS:
+        raise ValueError("stored JSON integer token exceeds the configured digit limit")
+    value = 0
+    for offset in range(0, len(digits), 9):
+        chunk = digits[offset:offset + 9]
+        value = value * (10 ** len(chunk)) + int(chunk)
+    return -value if token.startswith("-") else value
 
 
 class MemoryAuditError(RuntimeError):
@@ -453,6 +466,7 @@ class MemoryAuditor:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
                 object_pairs_hook=cls._reject_duplicate_pairs,
+                parse_int=_parse_auditor_integer_token,
             )
         except MemoryAuditError:
             raise
@@ -746,6 +760,7 @@ class MemoryAuditor:
             )
         decoder = json.JSONDecoder(
             object_pairs_hook=MemoryAuditor._reject_duplicate_pairs,
+            parse_int=_parse_auditor_integer_token,
         )
         position = 1
         text_length = len(text)
