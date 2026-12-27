@@ -56,6 +56,7 @@ from sfra_memory.github_gitdata import (
 from sfra_memory.catalogue_index import (
     CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
+    PersistentBPlusTree,
     build_catalogue_indexes,
     catalogue_index_node_path,
 )
@@ -424,6 +425,7 @@ class FakeGitDataPort:
         self.snapshots: dict[str, dict[str, bytes]] = {}
         self.commit_parents: dict[str, str | None] = {}
         self.read_order: list[tuple[str, str]] = []
+        self.tree_delta_prefixes: list[str] = []
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self.read_order.append((commit_sha, path))
@@ -454,6 +456,7 @@ class FakeGitDataPort:
         request_budget=None,
         max_changed_paths: int = 1024,
     ) -> dict[str, str]:
+        self.tree_delta_prefixes.append(prefix)
         parent_files = self.snapshots[parent_commit_sha]
         child_files = self.snapshots[child_commit_sha]
         changed: dict[str, str] = {}
@@ -596,6 +599,7 @@ def store_catalogue_subject(
     root_bytes_by_family: dict[str, bytes],
     *,
     event_record_bytes: bytes | tuple[bytes, ...] | None = None,
+    event_payload_bytes: bytes | tuple[bytes, ...] | None = None,
     include_empty_lineage: bool = True,
 ) -> None:
     """Materialize a fake immutable commit with exact Catalogue and EventLedger roots.
@@ -638,10 +642,17 @@ def store_catalogue_subject(
             event_sha = content_digest(raw)
             events.append((event["event_id"], event_sha))
             files[event_record_path(event_sha)] = raw
-            payload_raw = (
-                b"synthetic event payload "
-                + str(expected_sequence).encode("ascii")
-            )
+            if type(event_payload_bytes) is bytes:
+                payload_raw = event_payload_bytes
+            elif type(event_payload_bytes) is tuple:
+                if len(event_payload_bytes) != len(event_records):
+                    raise AssertionError("event payload bytes must match the event count")
+                payload_raw = event_payload_bytes[expected_sequence - 1]
+            else:
+                payload_raw = (
+                    b"synthetic event payload "
+                    + str(expected_sequence).encode("ascii")
+                )
             assert content_digest(payload_raw) == event["payload_sha256"]
             files[event_payload_object_path(event["payload_sha256"])] = payload_raw
             previous_event_sha = event_sha
@@ -1614,8 +1625,11 @@ def test_catalogue_path_copy_rejects_overridable_budget_subclasses_before_reads(
     exact_tree_child = GitTreeRequestBudget(
         limit=128,
         purpose="exact child with hostile API parent",
-        parent=api_subclass,
+        parent=GitHubGetRequestBudget(limit=64, purpose="temporary exact API parent"),
     )
+    # Exercise post-construction mutation; constructors correctly reject the
+    # hostile subclass before the reader boundary can inspect it.
+    exact_tree_child.parent = api_subclass
     with pytest.raises(
         CatalogueTrustError,
         match="API budget must be an exact GitHubGetRequestBudget",
@@ -1979,7 +1993,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     )
     with pytest.raises(
         CatalogueTrustError,
-        match="parent audit attestation EventLedger/lineage snapshot is not bound",
+        match="parent audit attestation EventLedger/Lineage snapshot is not bound",
     ):
         build_successor_predicate(
             mismatched_parent_bundle,
@@ -2042,6 +2056,60 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         policy=parent_policy,
         verifier=verifier,
     )
+
+    class UnexpectedVerifier:
+        def verify(self, *_args, **_kwargs):
+            raise AssertionError("sealed parent attestation must be reused without re-verification")
+
+    reused_parent_predicate = build_successor_predicate(
+        None,
+        parent_subject,
+        child_subject,
+        port=port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        audit_profile=child_audit_profile,
+        audit_report=child_audit_report,
+        historical_index_result=child_historical_audit,
+        policy=parent_policy,
+        verifier=UnexpectedVerifier(),
+        verified_parent_attestation=parent_attestation,
+    )
+    assert reused_parent_predicate == successor_predicate
+
+    unsealed_parent = trust_module.VerifiedCatalogueRootAttestation(
+        subject=parent_attestation.subject,
+        predicate=parent_attestation.predicate,
+        bundle_sha256=parent_attestation.bundle_sha256,
+        bootstrap_bundle_sha256=parent_attestation.bootstrap_bundle_sha256,
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="preverified parent attestation is not a sealed exact-subject result",
+    ):
+        build_successor_predicate(
+            None,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=child_audit_profile,
+            audit_report=child_audit_report,
+            historical_index_result=child_historical_audit,
+            policy=parent_policy,
+            verifier=UnexpectedVerifier(),
+            verified_parent_attestation=unsealed_parent,
+        )
+
     successor_bundle = verifier.sign(
         child_subject.current_bytes,
         parent_policy,
@@ -2144,6 +2212,7 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         fanout=3,
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier, port=port)
     child_root, changed = append_pair(
         port, parent_sha, child_sha, parent_root, digest_number(999)
@@ -2447,6 +2516,10 @@ def make_event_ledger_append_delta_fixture(
     port: FakeGitDataPort,
     *,
     prior_event_count: int = 128,
+    child_payload_object_bytes: bytes | None = None,
+    chunk_refs: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
+    chunk_files: dict[str, bytes] | None = None,
+    tamper_child_event_node_bytes: bool = False,
 ):
     parent_sha = "e" * 40
     child_sha = "f" * 40
@@ -2512,6 +2585,7 @@ def make_event_ledger_append_delta_fixture(
         "synthetic-appended-event",
         sequence=prior_event_count + 1,
         previous_event_sha256=parent_event_sha,
+        payload_bytes=child_payload_object_bytes,
     )
     child_event = json.loads(child_event_raw.decode("utf-8"))
     pair = EventLedgerIndexPair.from_root_descriptor(
@@ -2522,21 +2596,47 @@ def make_event_ledger_append_delta_fixture(
     assert pair.append(
         child_event_head["event_id"],
         child_event_head["event_sha256"],
+        chunk_refs=chunk_refs,
     )
     child_root_bytes = pair.root_descriptor()
     child_root_sha = content_digest(child_root_bytes)
     child_root_path = event_ledger_root_path(child_root_sha)
     child_files = dict(parent_files)
+    event_index_created_nodes: dict[str, bytes] = {}
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests):
+        event_index_created_nodes.update(tree.created_nodes)
+    child_event_index_root_digests = {
+        pair.ordered.root.sha256,
+        pair.event_ids.root.sha256,
+        pair.event_digests.root.sha256,
+    }
+    tampered_event_node_path = None
+    tamperable_digests = [
+        digest
+        for digest in event_index_created_nodes
+        if digest not in child_event_index_root_digests
+    ]
+    if tamper_child_event_node_bytes:
+        assert tamperable_digests
+        tampered_event_node_path = event_ledger_node_path(tamperable_digests[0])
     for digest, raw in pair.created_nodes.items():
-        child_files[event_ledger_node_path(digest)] = raw
+        node_path = event_ledger_node_path(digest)
+        child_files[node_path] = (
+            raw + b"\\n"
+            if node_path == tampered_event_node_path
+            else raw
+        )
     child_files[child_root_path] = child_root_bytes
     child_files[event_record_path(child_event_head["event_sha256"])] = child_event_raw
     child_payload_raw = (
-        b"synthetic event payload "
-        + str(child_event["sequence"]).encode("ascii")
+        child_payload_object_bytes
+        if child_payload_object_bytes is not None
+        else b"synthetic event payload " + str(child_event["sequence"]).encode("ascii")
     )
     assert content_digest(child_payload_raw) == child_event["payload_sha256"]
     child_files[event_payload_object_path(child_event["payload_sha256"])] = child_payload_raw
+    if chunk_files is not None:
+        child_files.update(chunk_files)
     child_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
         "event_count": prior_event_count + 1,
         "event_id_key": event_id_key(child_event["event_id"]),
@@ -2558,6 +2658,7 @@ def make_event_ledger_append_delta_fixture(
         "child_event": child_event,
         "child_event_raw": child_event_raw,
         "child_event_sha256": child_event_head["event_sha256"],
+        "tampered_event_node_path": tampered_event_node_path,
     }
 
 
@@ -2666,18 +2767,12 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
         {"knowledge_records": parent_root},
         include_empty_lineage=False,
     )
-    legacy_profile = AuditProfile(
-        required_phases=tuple(
-            phase
-            for phase in SUPPORTED_AUDIT_PHASES
-            if phase != "orphan_assignment_references"
-        )
-    )
+    # A trusted bootstrap must use the complete current audit profile.
+    # The child scenario below is what exercises the legacy no-sidecar case.
     policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
         port=port,
-        profile=legacy_profile,
     )
 
     child_root, _changed = append_pair(
@@ -2729,7 +2824,6 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
     profile, report, historical = make_audit_evidence(
         child_subject,
         port=port,
-        profile=legacy_profile,
     )
 
     with pytest.raises(
@@ -2766,12 +2860,48 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         parent_sha,
         [digest_number(index) for index in range(1, 5)],
     )
+
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "draft",
+        "created_at": "2026-12-20T11:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic exact taxonomy for Lineage successor tests.",
+        "facets": [
+            {
+                "facet_id": "role",
+                "parent_id": None,
+                "label": "Role",
+                "definition": "A synthetic assignment role.",
+                "kind": "classification",
+                "value_type": "string",
+                "values": [],
+                "applies_to": ["entity"],
+                "cardinality": "one",
+            }
+        ],
+    }
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy_pointer = {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "path": taxonomy_path,
+        "sha256": taxonomy_sha,
+        "status": "draft",
+    }
     parent_subject = make_subject(
         parent_sha,
         selected_root=parent_root,
         selected_count=4,
+        taxonomy_override=taxonomy_pointer,
     )
     store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    port.snapshots[parent_sha][taxonomy_path] = taxonomy_raw
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
@@ -2785,10 +2915,42 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         parent_root,
         digest_number(999),
     )
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "assignment_id": "placeholder",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_sha,
+        },
+        "target": {
+            "target_type": "entity",
+            "target_id": "synthetic-target",
+            "content_hash": None,
+            "source_commit_sha": None,
+        },
+        "facet_id": "role",
+        "state": "proposed",
+        "origin": "model",
+        "confidence": 0.9,
+        "created_at": "2026-12-20T12:00:00Z",
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"kind": "synthetic-fixture"}],
+        "review": None,
+        "value": "author",
+    }
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assignment_raw = canonical_json_bytes(assignment)
     child_event_bytes, child_event_head = make_synthetic_event(
         "synthetic-facet-assignment-event",
         record_kind="facet_assignment",
+        sequence=1,
+        payload_bytes=assignment_raw,
     )
+    child_event = json.loads(child_event_bytes.decode("utf-8"))
     child_subject = make_subject(
         child_sha,
         selected_root=child_root,
@@ -2796,21 +2958,23 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         generation=1,
         event_head=child_event_head,
         updated_at="2026-12-20T12:00:00Z",
+        taxonomy_override=taxonomy_pointer,
     )
     store_catalogue_subject(
         port,
         child_subject,
         {"knowledge_records": child_root},
         event_record_bytes=child_event_bytes,
+        event_payload_bytes=assignment_raw,
         include_empty_lineage=False,
     )
 
-    assignment_id = digest_number(91001)
-    assignment_sha = digest_number(91002)
+    assignment_id = assignment["assignment_id"]
+    assignment_sha = child_event["payload_sha256"]
     group_key = facet_assignment_cardinality_group_key(
-        "entity",
-        "synthetic-target",
-        "role",
+        assignment["target"]["target_type"],
+        assignment["target"]["target_id"],
+        assignment["facet_id"],
     )
     lineage = FacetAssignmentLineageIndex.create_empty(
         leaf_capacity=2,
@@ -3095,6 +3259,115 @@ def test_event_ledger_delta_proves_root_split_for_all_event_indexes():
     assert proof["unchanged_sibling_refs"] == 0
 
 
+def test_event_ledger_legacy_root_split_stops_at_the_shared_node_read_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=486,
+    )
+    parent_root = json.loads(fixture["parent_root_bytes"].decode("utf-8"))
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    event_tree_root_names = (
+        "ordered_root",
+        "event_id_index_root",
+        "event_digest_root",
+    )
+    for name in event_tree_root_names:
+        assert parent_root[name].get("height") is None
+        assert child_root[name].get("height") is None
+
+    parent_ordered_node = json.loads(
+        port.snapshots[fixture["parent_sha"]][
+            event_ledger_node_path(parent_root["ordered_root"]["sha256"])
+        ].decode("utf-8")
+    )
+    child_ordered_node = json.loads(
+        port.snapshots[fixture["child_sha"]][
+            event_ledger_node_path(child_root["ordered_root"]["sha256"])
+        ].decode("utf-8")
+    )
+    assert parent_ordered_node["leaf"] is False
+    assert len(parent_ordered_node["children"]) == 3
+    assert child_ordered_node["leaf"] is False
+    assert len(child_ordered_node["children"]) == 2
+
+    event_tree_roots = {
+        parent_root[name]["sha256"] for name in event_tree_root_names
+    } | {
+        child_root[name]["sha256"] for name in event_tree_root_names
+    }
+
+    observed_node_reads = 0
+    original_load = PersistentBPlusTree._load
+
+    def count_event_tree_node_reads(
+        tree: PersistentBPlusTree,
+        ref,
+        *,
+        is_root: bool | None = None,
+    ):
+        nonlocal observed_node_reads
+        tree_root = getattr(tree, "root", None)
+        if (
+            tree_root is not None
+            and tree_root.sha256 in event_tree_roots
+            and ref.sha256 not in tree.nodes
+        ):
+            observed_node_reads += 1
+        return original_load(tree, ref, is_root=is_root)
+
+    monkeypatch.setattr(
+        PersistentBPlusTree,
+        "_load",
+        count_event_tree_node_reads,
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="EventLedger append proof exceeded its B\\+ node-read ceiling",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+    assert observed_node_reads <= trust_module.MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
+
+
+def test_event_ledger_index_delta_rejects_tampered_new_path_copy_node_bytes() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=128,
+        tamper_child_event_node_bytes=True,
+    )
+    assert fixture["tampered_event_node_path"] is not None
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="child EventLedger append node differs from deterministic parent path-copy output",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
 def test_event_ledger_index_delta_rejects_unreferenced_added_node_blob():
     port = FakeGitDataPort()
     fixture = make_event_ledger_append_delta_fixture(port, prior_event_count=32)
@@ -3142,6 +3415,10 @@ def test_event_ledger_index_delta_rejects_a_changed_payload_chunk_root():
     changed_child_sha = content_digest(changed_child_root)
     changed_child_path = event_ledger_root_path(changed_child_sha)
     child_files = port.snapshots[fixture["child_sha"]]
+    # Keep the tampered child descriptor structurally readable so the proof
+    # reaches the intended payload-map mismatch rather than missing B+ nodes.
+    for digest, raw in chunked_pair.created_nodes.items():
+        child_files[event_ledger_node_path(digest)] = raw
     child_files[changed_child_path] = changed_child_root
     child_head = json.loads(child_files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
     child_head["root_path"] = changed_child_path
@@ -3930,7 +4207,9 @@ def test_lineage_append_delta_proves_bounded_four_root_path_copy_and_splits():
 
     assert proof["sha256"].startswith("sha256:")
     assert proof["node_reads"] < 100
-    assert proof["unchanged_sibling_refs"] > 0
+    # The parent is one root leaf with two entries. Splitting it into two
+    # child leaves replaces that whole leaf, so no untouched sibling reference exists.
+    assert proof["unchanged_sibling_refs"] == 0
     assert proof["tree_proofs"]["assignment_event_sequence"]["new_height"] == 1
     assert proof["tree_proofs"]["assignment_id"]["new_height"] == 1
     assert proof["tree_proofs"]["cardinality_group"]["new_height"] == 1
@@ -4042,6 +4321,60 @@ def test_catalogue_path_copy_rejects_budget_pair_without_budgeted_reader_before_
     assert tree_budget.used == 0
 
 
+def test_counting_path_copy_reader_rejects_adapter_removed_after_initialization(
+    monkeypatch,
+) -> None:
+    port = FakeGitDataPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=64,
+        purpose="path-copy adapter mutation regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="path-copy adapter mutation regression",
+        parent=api_budget,
+    )
+
+    def budgeted_reader(
+        _commit_sha: str,
+        _path: str,
+        *,
+        tree_get_budget,
+        request_budget,
+    ) -> bytes:
+        raise AssertionError("adapter is removed before the read")
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        budgeted_reader,
+        raising=False,
+    )
+    reader = trust_module._CountingReadPort(
+        port,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    # Capability may disappear after construction. A budgeted read must fail
+    # closed and must not fall back to ordinary streaming or read_file().
+    monkeypatch.delattr(
+        port,
+        "read_file_streaming_with_budget",
+        raising=False,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="budgeted Catalogue path-copy read requires the exact budget-aware adapter",
+    ):
+        reader.read_file("6" * 40, "memory/v1/events/example.json")
+
+    assert port.read_order == []
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+
+
 def test_exact_commit_reader_rejects_budget_pair_without_budgeted_adapter_before_reads() -> None:
     port = FakeGitDataPort()
     api_budget = GitHubGetRequestBudget(
@@ -4123,59 +4456,6 @@ def test_catalogue_path_copy_rejects_branch_budget_capability_without_file_budge
     assert port.read_order == []
 
 
-def test_counting_path_copy_reader_rejects_adapter_removed_after_initialization(
-    monkeypatch,
-) -> None:
-    port = FakeGitDataPort()
-    api_budget = GitHubGetRequestBudget(
-        limit=64,
-        purpose="path-copy adapter mutation regression",
-    )
-    tree_budget = GitTreeRequestBudget(
-        limit=128,
-        purpose="path-copy adapter mutation regression",
-        parent=api_budget,
-    )
-
-    def budgeted_reader(
-        _commit_sha: str,
-        _path: str,
-        *,
-        tree_get_budget,
-        request_budget,
-    ) -> bytes:
-        raise AssertionError("adapter is removed before the read")
-
-    monkeypatch.setattr(
-        port,
-        "read_file_streaming_with_budget",
-        budgeted_reader,
-        raising=False,
-    )
-    reader = trust_module._CountingReadPort(
-        port,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
-
-    # Capability may disappear after construction. A budgeted read must fail
-    # closed and must not fall back to ordinary streaming or read_file().
-    monkeypatch.delattr(
-        port,
-        "read_file_streaming_with_budget",
-        raising=False,
-    )
-
-    with pytest.raises(
-        CatalogueTrustError,
-        match="budgeted Catalogue path-copy read requires the exact budget-aware adapter",
-    ):
-        reader.read_file("6" * 40, "memory/v1/events/example.json")
-
-    assert port.read_order == []
-    assert api_budget.used == 0
-    assert tree_budget.used == 0
-
 def test_gh_attestation_verifier_rejects_signer_workflow_path_prefix_collision():
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
@@ -4221,6 +4501,7 @@ def test_gh_attestation_verifier_rejects_signer_workflow_path_prefix_collision()
             policy=policy,
         )
 
+
 def test_gh_attestation_verifier_rejects_online_lookup_at_result_ceiling():
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
@@ -4263,6 +4544,7 @@ def test_gh_attestation_verifier_rejects_online_lookup_at_result_ceiling():
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
+
 
 def test_successor_rejects_catalogue_timestamp_not_bound_to_appended_event():
     verifier = FakeAttestationVerifier()
@@ -4337,6 +4619,7 @@ def test_successor_rejects_catalogue_timestamp_not_bound_to_appended_event():
             verifier=verifier,
         )
 
+
 def test_trusted_signer_policy_requires_an_exact_branch_ref() -> None:
     profile, _report, _historical = make_audit_evidence(
         make_subject("7" * 40)
@@ -4356,6 +4639,7 @@ def test_trusted_signer_policy_requires_an_exact_branch_ref() -> None:
             predicate_type=PREDICATE_TYPE,
             audit_profile_sha256=profile.sha256,
         )
+
 
 def test_gh_attestation_verifier_rejects_signer_workflow_ref_prefix_collision() -> None:
     subject = make_subject("7" * 40)
@@ -4401,6 +4685,7 @@ def test_gh_attestation_verifier_rejects_signer_workflow_ref_prefix_collision() 
             policy=policy,
         )
 
+
 def test_gh_attestation_verifier_rejects_wrong_signer_workflow_ref() -> None:
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
@@ -4445,6 +4730,8 @@ def test_gh_attestation_verifier_rejects_wrong_signer_workflow_ref() -> None:
             policy=policy,
         )
 
+
+
 @pytest.mark.parametrize(
     "workflow_path",
     [
@@ -4475,3 +4762,52 @@ def test_trusted_signer_policy_rejects_noncanonical_workflow_paths(
             predicate_type=PREDICATE_TYPE,
             audit_profile_sha256=profile.sha256,
         )
+
+
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_catalogue_trust_malformed_network_markers_require_budgets_before_local_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.streaming_reads: list[tuple[str, str]] = []
+            self.exact_reads: list[tuple[str, str]] = []
+
+        def read_file_streaming(self, commit_sha: str, path: str):
+            self.streaming_reads.append((commit_sha, path))
+            return b"{}"
+
+        def read_file(self, commit_sha: str, path: str):
+            self.exact_reads.append((commit_sha, path))
+            return b"{}"
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        CatalogueTrustError,
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+    ):
+        trust_module._read_exact_commit_file(
+            port,
+            "6" * 40,
+            "memory/v1/events/local.json",
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+    assert port.streaming_reads == []
+    assert port.exact_reads == []
