@@ -1480,7 +1480,9 @@ class CatalogueIndexPair:
             port,
             commit_sha,
             root_bytes,
-            budgeted_reader=None,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+            budgeted_reader=captured_reader,
             network_backed=network_backed,
         )
         ordered = PersistentBPlusTree.from_persisted_root(
