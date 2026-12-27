@@ -1143,6 +1143,9 @@ def test_catalogue_page_charges_snapshot_reads_to_shared_get_budget(
         ):
             self.budgeted_reads.append((commit_sha, path))
             self.request_budget = request_budget
+            # One GET resolves the exact commit tree; the Tree GET itself also
+            # charges the linked API budget through its parent.
+            request_budget.consume()
             tree_get_budget.consume()
             return self.read_file(commit_sha, path)
 
