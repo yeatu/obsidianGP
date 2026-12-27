@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
 from importlib.resources import files as resource_files
 import hashlib
 import json
@@ -1320,6 +1321,132 @@ class AppendResult:
     idempotent_replay: bool
 
 
+@dataclass(slots=True)
+class _CandidateV2ReadBudgetContext:
+    port: Any
+    network_backed: bool
+    budgeted_reader: Any | None
+    branch_head_with_budget: Any | None
+    branch_head_reader: Any
+    streaming_reader: Any | None
+    exact_reader: Any | None
+    request_budget: GitHubGetRequestBudget | None
+    tree_get_budget: GitTreeRequestBudget | None
+
+
+_CANDIDATE_V2_READ_BUDGET: ContextVar[_CandidateV2ReadBudgetContext | None] = ContextVar(
+    "sfra_candidate_v2_read_budget",
+    default=None,
+)
+
+
+def _candidate_v2_read_scope(method: Any) -> Any:
+    """Capture one exact GitData capability set and shared GET budgets per V2 append."""
+    @wraps(method)
+    def wrapped(self: "MemoryStore", *args: Any, **kwargs: Any) -> Any:
+        port = self.port
+        active = _CANDIDATE_V2_READ_BUDGET.get()
+        if active is not None and active.port is port:
+            return method(self, *args, **kwargs)
+
+        try:
+            network_backed, budgeted_reader, branch_head_with_budget = (
+                capture_gitdata_capabilities(port)
+            )
+        except GitDataError:
+            raise MemoryStoreError(
+                "candidate V2 GitData capability snapshot is invalid"
+            ) from None
+
+        streaming_reader = None
+        exact_reader = None
+        if not network_backed:
+            # Explicitly local adapters may optionally provide a bounded reader.
+            # Probe it once, but a broken optional local getter must not force a
+            # local adapter onto a network path.
+            if not callable(budgeted_reader):
+                try:
+                    candidate = getattr(port, "read_file_streaming_with_budget", None)
+                except Exception:
+                    candidate = None
+                budgeted_reader = candidate if callable(candidate) else None
+            if not callable(branch_head_with_budget):
+                try:
+                    candidate = getattr(port, "branch_head_with_budget", None)
+                except Exception:
+                    candidate = None
+                branch_head_with_budget = (
+                    candidate if callable(candidate) else None
+                )
+            try:
+                streaming_reader = getattr(port, "read_file_streaming", None)
+            except Exception:
+                streaming_reader = None
+            try:
+                exact_reader = getattr(port, "read_file", None)
+            except Exception:
+                exact_reader = None
+            if not callable(streaming_reader) and not callable(exact_reader):
+                raise MemoryStoreError(
+                    "candidate V2 local adapter does not expose an exact file reader"
+                )
+        elif not callable(budgeted_reader):
+            # Reject before branch-head, exact-path or schema callbacks.
+            raise MemoryStoreError(
+                "network-backed candidate V2 appends require read_file_streaming_with_budget()"
+            )
+
+        try:
+            branch_head_reader = getattr(port, "branch_head")
+        except Exception:
+            raise MemoryStoreError(
+                "candidate V2 branch-head capability lookup failed"
+            ) from None
+        if not callable(branch_head_reader):
+            raise MemoryStoreError(
+                "candidate V2 adapter does not expose branch_head()"
+            )
+
+        request_budget = None
+        tree_get_budget = None
+        if callable(budgeted_reader):
+            request_budget = GitHubGetRequestBudget(
+                limit=MAX_CATALOGUE_INDEX_API_GETS,
+                purpose="candidate V2 catalogue append",
+            )
+            tree_get_budget = GitTreeRequestBudget(
+                limit=MAX_CATALOGUE_INDEX_TREE_GETS,
+                purpose="candidate V2 catalogue append Tree GETs",
+                parent=request_budget,
+            )
+
+        context = _CandidateV2ReadBudgetContext(
+            port=port,
+            network_backed=network_backed,
+            budgeted_reader=budgeted_reader,
+            branch_head_with_budget=branch_head_with_budget,
+            branch_head_reader=branch_head_reader,
+            streaming_reader=streaming_reader,
+            exact_reader=exact_reader,
+            request_budget=request_budget,
+            tree_get_budget=tree_get_budget,
+        )
+        snapshot = (network_backed, budgeted_reader, branch_head_with_budget)
+        try:
+            with gitdata_capability_context(port, snapshot=snapshot):
+                token = _CANDIDATE_V2_READ_BUDGET.set(context)
+                try:
+                    return method(self, *args, **kwargs)
+                finally:
+                    _CANDIDATE_V2_READ_BUDGET.reset(token)
+        except GitDataError:
+            raise MemoryStoreError(
+                "candidate V2 GitData capability context is invalid"
+            ) from None
+
+    return wrapped
+
+
 class MemoryStore:
     """Validated, content-addressed memory writer with an append-only event chain."""
 
@@ -1431,18 +1558,23 @@ class MemoryStore:
             finally:
                 _CANDIDATE_V3_READ_BUDGET.reset(token)
 
-    def _candidate_v3_read_context(self) -> _CandidateV3ReadBudgetContext | None:
-        """Return the active captured GitData capability snapshot for this exact port."""
+    def _candidate_v3_read_context(
+        self,
+    ) -> _CandidateV3ReadBudgetContext | _CandidateV2ReadBudgetContext | None:
+        """Return the active captured capability snapshot for this exact port."""
         context = _CANDIDATE_V3_READ_BUDGET.get()
-        if context is None or context.port is not self.port:
-            return None
-        return context
+        if context is not None and context.port is self.port:
+            return context
+        v2_context = _CANDIDATE_V2_READ_BUDGET.get()
+        if v2_context is not None and v2_context.port is self.port:
+            return v2_context
+        return None
 
     def _candidate_v3_read_budgets(
         self,
     ) -> tuple[GitTreeRequestBudget | None, GitHubGetRequestBudget | None]:
-        context = _CANDIDATE_V3_READ_BUDGET.get()
-        if context is None or context.port is not self.port:
+        context = self._candidate_v3_read_context()
+        if context is None:
             return None, None
         return context.tree_get_budget, context.request_budget
 
@@ -1488,8 +1620,8 @@ class MemoryStore:
                 )
             return raw
 
-        context = _CANDIDATE_V3_READ_BUDGET.get()
-        if context is not None and context.port is self.port:
+        context = self._candidate_v3_read_context()
+        if isinstance(context, _CandidateV3ReadBudgetContext):
             budgeted_reader = context.budgeted_reader
             if callable(budgeted_reader):
                 if context.tree_get_budget is None or context.request_budget is None:
@@ -1503,9 +1635,9 @@ class MemoryStore:
                         tree_get_budget=context.tree_get_budget,
                         request_budget=context.request_budget,
                     )
-                except GitDataError as exc:
+                except GitDataError:
                     raise MemoryStoreError(
-                        f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
+                        "candidate V3 append exhausted its shared GitHub GET budget"
                     ) from None
                 except Exception:
                     raise MemoryStoreError(
@@ -1516,6 +1648,46 @@ class MemoryStore:
                 raise MemoryStoreError(
                     "network-backed candidate V3 append has no budgeted exact-commit reader"
                 )
+        elif isinstance(context, _CandidateV2ReadBudgetContext):
+            if context.network_backed:
+                if (
+                    not callable(context.budgeted_reader)
+                    or context.tree_get_budget is None
+                    or context.request_budget is None
+                ):
+                    raise MemoryStoreError(
+                        "network-backed candidate V2 exact reads require the shared API/Tree GET budget pair"
+                    )
+                try:
+                    raw = context.budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=context.tree_get_budget,
+                        request_budget=context.request_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate V2 budgeted exact-path read failed"
+                    ) from None
+                return require_exact_bytes(raw)
+            # Local V2 helpers reuse the exact stream/file methods captured by
+            # the outer append scope, not a second property lookup.
+            local_reader = (
+                context.streaming_reader
+                if callable(context.streaming_reader)
+                else context.exact_reader
+            )
+            if not callable(local_reader):
+                raise MemoryStoreError(
+                    "candidate V2 local exact-path reader is unavailable"
+                )
+            try:
+                raw = local_reader(head, path)
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate V2 local exact-path read failed"
+                ) from None
+            return require_exact_bytes(raw)
 
         try:
             streaming_reader = getattr(self.port, "read_file_streaming", None)
@@ -1683,9 +1855,9 @@ class MemoryStore:
                     "facet-assignment lineage root is missing or corrupt"
                 )
             tree_get_budget, request_budget = self._candidate_v3_read_budgets()
-            context = _CANDIDATE_V3_READ_BUDGET.get()
+            context = self._candidate_v3_read_context()
             capability_snapshot: dict[str, Any] = {}
-            if context is not None and context.port is self.port:
+            if context is not None:
                 capability_snapshot = {
                     "capabilities_captured": True,
                     "network_backed": context.network_backed,
@@ -3087,6 +3259,7 @@ class MemoryStore:
         raise BranchConflict("memory branch changed during each bounded write attempt")
 
 
+    @_candidate_v2_read_scope
     def append_record_v2(
         self,
         record: Mapping[str, Any],
@@ -3195,11 +3368,54 @@ class MemoryStore:
             if extra_path != expected_chunk_path:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
+        read_context = _CANDIDATE_V2_READ_BUDGET.get()
+        if read_context is None or read_context.port is not self.port:
+            raise MemoryStoreError("candidate V2 append lost its GitData capability snapshot")
+        index_api_get_budget = read_context.request_budget
+        index_tree_get_budget = read_context.tree_get_budget
+
         def read_exact(head: str, path: str) -> bytes | None:
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-            if callable(streaming_reader):
-                return streaming_reader(head, path)
-            return self.port.read_file(head, path)
+            if read_context.network_backed:
+                if (
+                    not callable(read_context.budgeted_reader)
+                    or read_context.request_budget is None
+                    or read_context.tree_get_budget is None
+                ):
+                    raise MemoryStoreError(
+                        "network-backed candidate V2 exact reads require the shared API/Tree GET budget pair"
+                    )
+                try:
+                    raw = read_context.budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=read_context.tree_get_budget,
+                        request_budget=read_context.request_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate V2 exact-path read exceeded its shared GitHub GET budget"
+                    ) from None
+            else:
+                reader = (
+                    read_context.streaming_reader
+                    if callable(read_context.streaming_reader)
+                    else read_context.exact_reader
+                )
+                if not callable(reader):
+                    raise MemoryStoreError(
+                        "candidate V2 local adapter has no captured exact-path reader"
+                    )
+                try:
+                    raw = reader(head, path)
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate V2 local exact-path read failed"
+                    ) from None
+            if raw is not None and type(raw) is not bytes:
+                raise MemoryStoreError(
+                    "candidate V2 exact-path reader did not return exact bytes"
+                )
+            return raw
 
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
@@ -3317,32 +3533,45 @@ class MemoryStore:
         ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
         schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
 
-        # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
-        # reads. Reuse one pair across both index trees and all fast-forward
-        # retries so one append cannot reset its read ceiling by retrying.
-        if callable(getattr(self.port, "read_file_streaming_with_budget", None)):
-            index_api_get_budget = GitHubGetRequestBudget(
-                limit=MAX_CATALOGUE_INDEX_API_GETS,
-                purpose="candidate v2 catalogue index mutation",
-            )
-            index_tree_get_budget = GitTreeRequestBudget(
-                limit=MAX_CATALOGUE_INDEX_TREE_GETS,
-                purpose="candidate v2 catalogue index mutation",
-                parent=index_api_get_budget,
-            )
-        else:
-            index_api_get_budget = None
-            index_tree_get_budget = None
-
+        # The operation-scoped context above owns one linked API/Tree budget
+        # pair. Its exact reader is reused for every root, payload, lazy B+
+        # node, provenance check and optimistic retry in this append.
         for _attempt in range(self.max_retries):
-            head = (
-                self.port.branch_head(
-                    MEMORY_BRANCH,
-                    request_budget=index_api_get_budget,
-                )
-                if index_api_get_budget is not None
-                else self.port.branch_head(MEMORY_BRANCH)
-            )
+            if index_api_get_budget is not None and callable(
+                read_context.branch_head_with_budget
+            ):
+                try:
+                    head = read_context.branch_head_with_budget(
+                        MEMORY_BRANCH,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate V2 branch head could not be read within its shared GET budget"
+                    ) from None
+            elif index_api_get_budget is not None:
+                try:
+                    head = read_context.branch_head_reader(
+                        MEMORY_BRANCH,
+                        request_budget=index_api_get_budget,
+                    )
+                except TypeError:
+                    if read_context.network_backed:
+                        raise MemoryStoreError(
+                            "network-backed candidate V2 branch_head() must accept request_budget"
+                        ) from None
+                    head = read_context.branch_head_reader(MEMORY_BRANCH)
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate V2 branch head could not be read within its shared GET budget"
+                    ) from None
+            else:
+                try:
+                    head = read_context.branch_head_reader(MEMORY_BRANCH)
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate V2 local branch-head read failed"
+                    ) from None
             self._schema_validate(
                 head,
                 schema_name,
@@ -3574,7 +3803,10 @@ class MemoryStore:
                     self.port,
                     head,
                     root_bytes,
-                    read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
+                    read_path_streaming=(
+                        callable(read_context.streaming_reader)
+                        or callable(read_context.budgeted_reader)
+                    ),
                     tree_get_budget=index_tree_get_budget,
                     request_budget=index_api_get_budget,
                 )

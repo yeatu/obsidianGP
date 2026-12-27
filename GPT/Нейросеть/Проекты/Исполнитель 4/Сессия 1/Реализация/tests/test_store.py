@@ -1335,6 +1335,148 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert port.trusted_commit_publications == 1
 
 
+def test_v2_network_writer_uses_one_budgeted_snapshot_for_all_exact_reads() -> None:
+    delegate = make_v2_fake_port()
+
+    class BudgetedNetworkPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reader_lookups = 0
+            self.branch_reader_lookups = 0
+            self.budgeted_calls = []
+            self.unbudgeted_reads = 0
+            self.unbudgeted_heads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_lookups += 1
+            if self.reader_lookups > 1:
+                raise AssertionError("budgeted exact reader must be captured once")
+
+            def read_exact(
+                commit_sha,
+                path,
+                *,
+                tree_get_budget,
+                request_budget,
+            ):
+                self.budgeted_calls.append(
+                    (commit_sha, path, tree_get_budget, request_budget)
+                )
+                tree_get_budget.consume()
+                return delegate.read_file(commit_sha, path)
+
+            return read_exact
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_reader_lookups += 1
+            if self.branch_reader_lookups > 1:
+                raise AssertionError("budgeted branch-head reader must be captured once")
+
+            def read_head(branch, *, request_budget):
+                return delegate.branch_head(branch, request_budget=request_budget)
+
+            return read_head
+
+        def branch_head(self, *_args, **_kwargs):
+            self.unbudgeted_heads += 1
+            raise AssertionError("network V2 append must use the captured budgeted branch-head reader")
+
+        def read_file_streaming(self, *_args, **_kwargs):
+            self.unbudgeted_reads += 1
+            raise AssertionError("network V2 append must not use an unbudgeted streaming reader")
+
+        def read_file(self, *_args, **_kwargs):
+            self.unbudgeted_reads += 1
+            raise AssertionError("network V2 append must not use an unbudgeted exact reader")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = BudgetedNetworkPort()
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-26-shared-network-read-context",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-20T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.reader_lookups == 1
+    assert port.branch_reader_lookups == 1
+    assert port.unbudgeted_reads == 0
+    assert port.unbudgeted_heads == 0
+    assert port.budgeted_calls
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_calls}
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_calls}
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    tree_budget = next(iter(tree_budgets.values()))
+    api_budget = next(iter(api_budgets.values()))
+    assert tree_budget.parent is api_budget
+    assert tree_budget.used == len(port.budgeted_calls)
+    assert api_budget.used == (
+        tree_budget.used
+        + sum(1 for _branch, budget in delegate.branch_head_reads if budget is not None)
+        + len(delegate.provenance_reads)
+    )
+    assert all(item[2] is tree_budget and item[3] is api_budget for item in port.budgeted_calls)
+
+
+def test_v2_network_writer_rejects_missing_budgeted_exact_reader_before_io() -> None:
+    delegate = make_v2_fake_port()
+
+    class MissingBudgetReaderPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.branch_head_calls = 0
+            self.read_calls = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            return None
+
+        @property
+        def branch_head_with_budget(self):
+            return None
+
+        def branch_head(self, *_args, **_kwargs):
+            self.branch_head_calls += 1
+            return delegate.head
+
+        def read_file(self, *_args, **_kwargs):
+            self.read_calls += 1
+            return None
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = MissingBudgetReaderPort()
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate V2 appends require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-26-network-without-budget-reader",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.branch_head_calls == 0
+    assert port.read_calls == 0
+    assert delegate.commits == 0
+
+
 def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
