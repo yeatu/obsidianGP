@@ -54,6 +54,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
+    MAX_MEMORY_PATH_LENGTH,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -1629,7 +1630,8 @@ class MemoryStore:
             not isinstance(value.get("taxonomy_id"), str)
             or type(value.get("version")) is not int
             or value.get("version") < 1
-            or not isinstance(value.get("path"), str)
+            or type(value.get("path")) is not str
+            or len(value["path"]) > MAX_MEMORY_PATH_LENGTH
             or not value["path"].startswith(f"{MEMORY_ROOT}taxonomy/")
             or any(part in {"", ".", ".."} for part in value["path"].split("/"))
             or value.get("status") not in {"draft", "review", "active", "retired"}
