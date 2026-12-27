@@ -1747,6 +1747,7 @@ def _read_exact_commit_file(
     *,
     tree_get_budget: Any | None,
     request_budget: Any | None,
+    budgeted_reader: Any | None = None,
 ) -> bytes | None:
     _validate_catalogue_transition_budgets(
         port,
@@ -1755,7 +1756,9 @@ def _read_exact_commit_file(
     )
     if type(path) is not str or not path.startswith("memory/v1/") or ".." in path.split("/"):
         raise CatalogueTrustError("exact commit file path is outside memory/v1")
-    budgeted = getattr(port, "read_file_streaming_with_budget", None)
+    budgeted = budgeted_reader
+    if budgeted is None:
+        budgeted = getattr(port, "read_file_streaming_with_budget", None)
     if tree_get_budget is not None or request_budget is not None:
         if not callable(budgeted):
             raise CatalogueTrustError(
@@ -4804,6 +4807,7 @@ def _load_exact_event_ledger_root_snapshot(
     *,
     tree_get_budget: Any | None,
     request_budget: Any | None,
+    budgeted_reader: Any | None = None,
 ) -> tuple[dict[str, Any], bytes, bytes]:
     raw = _read_exact_commit_file(
         port,
@@ -4811,6 +4815,7 @@ def _load_exact_event_ledger_root_snapshot(
         EVENT_LEDGER_HEAD_PATH,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
+        budgeted_reader=budgeted_reader,
     )
     if raw is None:
         raise CatalogueTrustError("successor EventLedger HEAD is missing from an exact commit")
@@ -4871,6 +4876,7 @@ def _load_exact_event_ledger_root_snapshot(
         head["root_path"],
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
+        budgeted_reader=budgeted_reader,
     )
     if type(root_raw) is not bytes or content_digest(root_raw) != root_sha:
         raise CatalogueTrustError("exact EventLedger root descriptor is missing or corrupt")
@@ -4893,6 +4899,7 @@ def _load_exact_lineage_root_snapshot(
     *,
     tree_get_budget: Any | None,
     request_budget: Any | None,
+    budgeted_reader: Any | None = None,
 ) -> tuple[
     dict[str, Any] | None,
     bytes | None,
@@ -4906,6 +4913,7 @@ def _load_exact_lineage_root_snapshot(
         FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
+        budgeted_reader=budgeted_reader,
     )
     if raw is None:
         return None, None, None, {
@@ -4930,6 +4938,7 @@ def _load_exact_lineage_root_snapshot(
         head["lineage_root_path"],
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
+        budgeted_reader=budgeted_reader,
     )
     if (
         type(root_raw) is not bytes
@@ -5050,6 +5059,7 @@ def read_exact_catalogue_sidecar_snapshot(
     *,
     tree_get_budget: Any | None = None,
     request_budget: Any | None = None,
+    budgeted_reader: Any | None = None,
 ) -> tuple[bytes, bytes, bytes | None, bytes | None]:
     """Read and bind EventLedger/Lineage sidecar roots before any lazy node read.
 
@@ -5089,6 +5099,7 @@ def read_exact_catalogue_sidecar_snapshot(
         commit_sha,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
+        budgeted_reader=budgeted_reader,
     )
     if (
         content_digest(event_head_raw) != expected_event_head
@@ -5111,6 +5122,7 @@ def read_exact_catalogue_sidecar_snapshot(
         event_head,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
+        budgeted_reader=budgeted_reader,
     )
     observed_lineage_head = (
         None if lineage_head_raw is None else content_digest(lineage_head_raw)
