@@ -22,6 +22,11 @@ from .catalogue_index import (
     catalogue_index_node_path,
     MAX_PAGE_ENTRIES,
 )
+from .catalogue_trust import (
+    ExactCatalogueSubject,
+    read_exact_catalogue_sidecar_snapshot,
+    validate_verified_catalogue_root_attestation,
+)
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     _validated_event_record,
@@ -1291,6 +1296,12 @@ class GitDataPort(Protocol):
         expected_parent_sha: str | None = None,
         request_budget: Any | None = None,
     ) -> bool: ...
+    def verify_catalogue_root_attestation(
+        self,
+        subject: ExactCatalogueSubject,
+        *,
+        request_budget: Any | None = None,
+    ) -> Any | None: ...
     def commit_files(
         self,
         updates: Mapping[str, bytes],
@@ -1433,7 +1444,44 @@ class MemoryStore:
                 "budgeted candidate V3 ports must accept request_budget for branch_head()"
             ) from None
 
-    def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
+    def _read_exact_candidate_file(
+        self,
+        head: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+        budgeted_reader: Any | None = None,
+    ) -> bytes | None:
+        if (tree_get_budget is None) != (request_budget is None):
+            raise MemoryStoreError(
+                "exact candidate reads require a linked API/Tree GET budget pair"
+            )
+        if tree_get_budget is not None:
+            exact_reader = budgeted_reader
+            if exact_reader is None:
+                try:
+                    _network_backed, exact_reader, _branch_head = capture_gitdata_capabilities(self.port)
+                except GitDataError:
+                    raise MemoryStoreError(
+                        "candidate exact read could not capture GitData capabilities"
+                    ) from None
+            if not callable(exact_reader):
+                raise MemoryStoreError(
+                    "network-backed candidate reads require read_file_streaming_with_budget()"
+                )
+            try:
+                return exact_reader(
+                    head,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+            except GitDataError:
+                raise MemoryStoreError(
+                    "candidate exact-commit read exhausted its shared GitHub GET budget"
+                ) from None
+
         context = _CANDIDATE_V3_READ_BUDGET.get()
         if context is not None and context.port is self.port:
             budgeted_reader = context.budgeted_reader
@@ -1478,6 +1526,10 @@ class MemoryStore:
         self,
         head: str,
         event_pair: EventLedgerIndexPair,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+        budgeted_reader: Any | None = None,
     ) -> bool:
         """Validate a bounded legacy EventLedger prefix and detect any assignment marker."""
         event_count = event_pair.event_count
@@ -1502,7 +1554,13 @@ class MemoryStore:
                     f"candidate historical EventLedger page {start} is invalid: {exc}"
                 ) from None
             for sequence, digest in page_entries:
-                raw = self._read_exact_candidate_file(head, event_record_path(digest))
+                raw = self._read_exact_candidate_file(
+                    head,
+                    event_record_path(digest),
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
+                )
                 if (
                     type(raw) is not bytes
                     or content_digest(raw) != digest
@@ -1550,11 +1608,57 @@ class MemoryStore:
         event_pair: EventLedgerIndexPair,
         *,
         incoming_record_kind: str,
+        pinned_sidecar_snapshot: tuple[bytes, bytes, bytes | None, bytes | None] | None = None,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+        budgeted_reader: Any | None = None,
+        network_backed: bool | None = None,
     ) -> FacetAssignmentLineageIndex | None:
         """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
-        raw_head = self._read_exact_candidate_file(
-            head,
-            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        context = _CANDIDATE_V3_READ_BUDGET.get()
+        if context is not None and context.port is self.port:
+            if tree_get_budget is None:
+                tree_get_budget = context.tree_get_budget
+            if request_budget is None:
+                request_budget = context.request_budget
+            if budgeted_reader is None:
+                budgeted_reader = context.budgeted_reader
+            if network_backed is None:
+                network_backed = context.network_backed
+        if network_backed is None:
+            try:
+                network_backed, captured_reader, _captured_branch_head = (
+                    capture_gitdata_capabilities(
+                        self.port,
+                        read_file_streaming_with_budget=budgeted_reader
+                        if budgeted_reader is not None
+                        else None,
+                    )
+                )
+            except GitDataError:
+                raise MemoryStoreError(
+                    "candidate lineage could not capture GitData capabilities"
+                ) from None
+            if budgeted_reader is None:
+                budgeted_reader = captured_reader
+        if network_backed and (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or not callable(budgeted_reader)
+        ):
+            raise MemoryStoreError(
+                "network-backed candidate lineage requires one shared API/Tree GET budget pair and budgeted exact reads"
+            )
+        raw_head = (
+            pinned_sidecar_snapshot[2]
+            if pinned_sidecar_snapshot is not None
+            else self._read_exact_candidate_file(
+                head,
+                FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
+            )
         )
         if raw_head is None:
             if incoming_record_kind != "facet_assignment":
@@ -1580,9 +1684,16 @@ class MemoryStore:
                 expected_event_count=event_pair.event_count,
                 expected_event_ledger_root_sha256=event_pair.root_sha,
             )
-            root_bytes = self._read_exact_candidate_file(
-                head,
-                sidecar_head["lineage_root_path"],
+            root_bytes = (
+                pinned_sidecar_snapshot[3]
+                if pinned_sidecar_snapshot is not None
+                else self._read_exact_candidate_file(
+                    head,
+                    sidecar_head["lineage_root_path"],
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
+                )
             )
             if (
                 type(root_bytes) is not bytes
@@ -1591,18 +1702,6 @@ class MemoryStore:
                 raise FacetAssignmentLineageError(
                     "facet-assignment lineage root is missing or corrupt"
                 )
-            tree_get_budget, request_budget = self._candidate_v3_read_budgets()
-            context = _CANDIDATE_V3_READ_BUDGET.get()
-            budgeted_reader = (
-                context.budgeted_reader
-                if context is not None and context.port is self.port
-                else None
-            )
-            network_backed = (
-                context.network_backed
-                if context is not None and context.port is self.port
-                else False
-            )
             index = FacetAssignmentLineageIndex.from_root_descriptor(
                 self.port,
                 head,
