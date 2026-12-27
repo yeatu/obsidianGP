@@ -222,6 +222,7 @@ class FakeGitDataPort:
         require_trusted_memory_commit=False,
         request_budget=None,
         tree_get_budget=None,
+        remove_paths=(),
     ):
         assert branch == BRANCH
         if expected_head != self.head:
@@ -234,6 +235,8 @@ class FakeGitDataPort:
             if request_budget is not None:
                 request_budget.consume()
         current = dict(self.snapshots[self.head])
+        for path in remove_paths:
+            current.pop(path, None)
         current.update(updates)
         self.snapshots[next_sha] = current
         self.head = next_sha
