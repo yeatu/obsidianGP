@@ -8,6 +8,7 @@ from contextvars import ContextVar
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import time
@@ -24,6 +25,30 @@ from urllib.request import Request, urlopen
 def _safe_isinstance(value: Any, expected_type: type) -> bool:
     """Check caller-controlled values without reading their __class__ attribute."""
     return issubclass(type(value), expected_type)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("GitHub response JSON contains duplicate object keys")
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_json_constant(token: str) -> None:
+    raise ValueError(
+        f"GitHub response JSON contains a non-standard numeric constant: {token}"
+    )
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            "GitHub response JSON contains a non-finite floating-point number"
+        )
+    return value
 
 
 MEMORY_BRANCH = "sfra-memory"
@@ -411,9 +436,16 @@ class GitHubGitDataPort:
         if not raw and method == "DELETE":
             return {}
         try:
-            value = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise GitDataError("GitHub returned an invalid JSON response") from None
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_non_finite_json_constant,
+                parse_float=_parse_finite_json_float,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise GitDataError(
+                "GitHub returned an invalid JSON response or exceeded parser bounds"
+            ) from None
         if not isinstance(value, dict):
             raise GitDataError("GitHub returned an unexpected response shape")
         return value
@@ -460,9 +492,16 @@ class GitHubGitDataPort:
         except (URLError, TimeoutError, OSError):
             raise GitDataError("GitHub GraphQL request failed or timed out") from None
         try:
-            value = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise GitDataError("GitHub returned an invalid GraphQL response") from None
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_non_finite_json_constant,
+                parse_float=_parse_finite_json_float,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise GitDataError(
+                "GitHub returned an invalid GraphQL response or exceeded parser bounds"
+            ) from None
         if not _safe_isinstance(value, dict):
             raise GitDataError("GitHub returned an unexpected GraphQL response shape")
         errors = value.get("errors")
