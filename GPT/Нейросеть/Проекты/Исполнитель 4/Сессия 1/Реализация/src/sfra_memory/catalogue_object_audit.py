@@ -25,12 +25,14 @@ from .catalogue_index import (
     SHA256_REF_RE,
 )
 from .github_gitdata import (
+    GitDataError,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
+    _validated_budget_parent_chain,
 )
 
 
@@ -303,34 +305,43 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError("catalogue object audit network-backed flag must be boolean")
     network_backed = (
         network_backed
-        or isinstance(port, GitHubGitDataPort)
+        or issubclass(type(port), GitHubGitDataPort)
         or getattr(port, "network_backed", False) is True
         or getattr(port, "is_network_backed", False) is True
     )
-    if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+    if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
         raise CatalogueObjectAuditError("catalogue object audit Tree GET budget is invalid")
-    if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+    if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
         raise CatalogueObjectAuditError("catalogue object audit GitHub GET budget is invalid")
+
+    budget_chain = []
+    if tree_get_budget is not None:
+        try:
+            budget_chain = _validated_budget_parent_chain(
+                tree_get_budget,
+                allow_tree_budgets=True,
+            )
+        except GitDataError:
+            raise CatalogueObjectAuditError(
+                "catalogue object audit budget ancestry is invalid"
+            ) from None
+    api_ancestors = [
+        budget for budget in budget_chain
+        if type(budget) is GitHubGetRequestBudget
+    ]
     if request_budget is not None:
         if not network_backed or tree_get_budget is None:
             raise CatalogueObjectAuditError(
                 "GitHub GET request budget requires a network-backed audit and Tree GET budget"
             )
-        ancestor = tree_get_budget.parent
-        while ancestor is not None and ancestor is not request_budget:
-            ancestor = ancestor.parent
-        if ancestor is None:
+        if not any(budget is request_budget for budget in api_ancestors):
             raise CatalogueObjectAuditError(
                 "Tree GET and GitHub GET budgets must share the same parent chain"
             )
-    elif tree_get_budget is not None:
-        ancestor = tree_get_budget.parent
-        while ancestor is not None and not isinstance(ancestor, GitHubGetRequestBudget):
-            ancestor = ancestor.parent
-        if ancestor is not None:
-            raise CatalogueObjectAuditError(
-                "request_budget is required when the Tree GET budget has a GitHub GET budget ancestor"
-            )
+    elif api_ancestors:
+        raise CatalogueObjectAuditError(
+            "request_budget is required when the Tree GET budget has a GitHub GET budget ancestor"
+        )
     if type(phase_position) is not int or not 0 <= phase_position < (1 << 63):
         raise CatalogueObjectAuditError("catalogue object audit phase position is outside the bounded range")
     if max_phase_items_per_invocation is not None and (
