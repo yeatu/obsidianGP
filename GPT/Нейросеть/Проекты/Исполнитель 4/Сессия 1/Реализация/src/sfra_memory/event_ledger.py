@@ -233,15 +233,30 @@ def _reject_event_ledger_json_constant(token: str) -> None:
     raise ValueError(f"{token} is not a JSON number")
 
 
-def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
-    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
+def _reject_duplicate_event_ledger_pairs(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
 
+
+def _loads_bounded_event_ledger_json(text: str) -> Any:
+    """Decode persisted EventLedger JSON using stable depth and number limits."""
+    _preflight_event_ledger_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_event_ledger_pairs,
+        parse_int=_parse_event_ledger_integer,
+        parse_float=_parse_event_ledger_float,
+        parse_constant=_reject_event_ledger_json_constant,
+    )
+
+
+def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
         raise EventLedgerIndexError(
             f"{label} is not exact, non-empty, bounded built-in bytes"
@@ -249,14 +264,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
 
     try:
         text = raw.decode("utf-8", errors="strict")
-        _preflight_event_ledger_json_depth(text)
-        value = json.loads(
-            text,
-            object_pairs_hook=reject_duplicate_keys,
-            parse_int=_parse_event_ledger_integer,
-            parse_float=_parse_event_ledger_float,
-            parse_constant=_reject_event_ledger_json_constant,
-        )
+        value = _loads_bounded_event_ledger_json(text)
         if type(value) is not dict:
             raise ValueError("root JSON value must be an object")
         canonical = canonical_json_bytes(value)
@@ -1195,9 +1203,9 @@ def _prepare_payload_chunk_refs(
 
     if transcript_bytes is not None:
         try:
-            entries = json.loads(bytes(transcript_bytes).decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise EventLedgerIndexError("chunked interaction transcript is not valid UTF-8 JSON") from None
+            entries = _loads_bounded_event_ledger_json(bytes(transcript_bytes).decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, TypeError, ValueError, OverflowError):
+            raise EventLedgerIndexError("chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds") from None
         if (
             not isinstance(entries, list)
             or any(not isinstance(item, dict) for item in entries)
@@ -2987,17 +2995,8 @@ def audit_event_ledger_stream(
                 f"required {record_kind} schema is missing or oversized"
             )
         try:
-            def reject_duplicate_schema_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                result: dict[str, Any] = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError("duplicate JSON key")
-                    result[key] = value
-                return result
-
-            schema = json.loads(
-                schema_bytes.decode("utf-8", errors="strict"),
-                object_pairs_hook=reject_duplicate_schema_keys,
+            schema = _loads_bounded_event_ledger_json(
+                schema_bytes.decode("utf-8", errors="strict")
             )
             if not isinstance(schema, dict):
                 raise ValueError("schema must be a JSON object")
@@ -3052,7 +3051,7 @@ def audit_event_ledger_stream(
                     "facet-assignment schema is missing or oversized"
                 )
             try:
-                assignment_schema = json.loads(
+                assignment_schema = _loads_bounded_event_ledger_json(
                     schema_bytes.decode("utf-8", errors="strict")
                 )
                 if not isinstance(assignment_schema, dict):
@@ -3557,7 +3556,7 @@ def audit_event_ledger_stream(
                                 "facet-assignment schema is missing or oversized"
                             )
                         if facet_assignment_schema_validator is None:
-                            schema_object = json.loads(
+                            schema_object = _loads_bounded_event_ledger_json(
                                 assignment_schema.decode("utf-8", errors="strict")
                             )
                             if not isinstance(schema_object, dict):
@@ -3587,7 +3586,7 @@ def audit_event_ledger_stream(
                         )
                     except EventLedgerStreamAuditError:
                         raise
-                    except (EventLedgerIndexError, SchemaError, ValidationError, FacetValidationError, TypeError, ValueError) as exc:
+                    except (EventLedgerIndexError, SchemaError, ValidationError, FacetValidationError, TypeError, ValueError, RecursionError, OverflowError) as exc:
                         raise EventLedgerStreamAuditError(
                             f"facet-assignment event {sequence} failed schema/taxonomy validation: {type(exc).__name__}"
                         ) from exc

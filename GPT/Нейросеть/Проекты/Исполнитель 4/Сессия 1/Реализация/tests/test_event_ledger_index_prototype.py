@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 import tracemalloc
 from types import SimpleNamespace
 
@@ -7823,3 +7824,46 @@ def test_event_ledger_empty_local_bootstrap_skips_optional_budget_getter() -> No
         pair.event_digests,
         pair.payload_chunks,
     ))
+
+
+def test_event_ledger_strict_json_parser_enforces_stable_depth_limit() -> None:
+    too_deep = b'{"value":' + b"[" * 64 + b"0" + b"]" * 64 + b"}"
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="synthetic event is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        event_ledger_module._strict_json_object(too_deep, "synthetic event")
+
+    at_limit = b'{"value":' + b"[" * 63 + b"0" + b"]" * 63 + b"}"
+    parsed = event_ledger_module._strict_json_object(at_limit, "synthetic event")
+    assert type(parsed) is dict
+
+
+def test_event_ledger_integer_token_limit_ignores_process_global_digit_setting() -> None:
+    getter = getattr(sys, "get_int_max_str_digits", None)
+    setter = getattr(sys, "set_int_max_str_digits", None)
+    if not callable(getter) or not callable(setter):
+        pytest.skip("this Python runtime does not expose the integer digit setting")
+
+    previous_limit = getter()
+    setter(0)
+    try:
+        oversized = b'{"value":' + b"9" * 4_301 + b"}"
+        with pytest.raises(
+            EventLedgerIndexError,
+            match="synthetic event is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+        ):
+            event_ledger_module._strict_json_object(oversized, "synthetic event")
+
+        boundary = b'{"value":' + b"9" * 4_300 + b"}"
+        parsed = event_ledger_module._strict_json_object(boundary, "synthetic event")
+        assert len(str(parsed["value"])) == 4_300
+    finally:
+        setter(previous_limit)
+
+
+def test_event_ledger_shared_json_loader_rejects_excess_depth_for_array_roots() -> None:
+    too_deep = "[" * 65 + "0" + "]" * 65
+    with pytest.raises(ValueError, match="nesting limit"):
+        event_ledger_module._loads_bounded_event_ledger_json(too_deep)
+
