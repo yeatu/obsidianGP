@@ -2513,6 +2513,7 @@ def audit_event_ledger_stream(
                 tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
                 request_budget=api_request_budget,
                 network_backed=network_backed,
+                capabilities_captured=True,
                 budgeted_reader=budgeted_exact_read,
             )
             if lineage.assignment_id_count > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
