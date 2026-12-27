@@ -2959,8 +2959,6 @@ def test_persisted_bplus_tree_snapshots_budgeted_reader_before_all_node_loads() 
     assert api_budget.used == tree_budget.used
 
 
-@pytest.mark.parametrize("capability", ("iter_file_entries", "read_blob_entry"))
-
 def test_persisted_btree_falls_back_when_optional_local_streaming_reader_raises() -> None:
     source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
     digest = source.root.sha256.split(":", 1)[1]
