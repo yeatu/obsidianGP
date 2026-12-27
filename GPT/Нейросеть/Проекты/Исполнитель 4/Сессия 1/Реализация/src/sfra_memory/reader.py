@@ -36,13 +36,27 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES, MAX_MEMORY_PATH_LENGTH
+from .github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+    MAX_MEMORY_PATH_LENGTH,
+)
 from .store import GitDataPort
 from .entity_registry import (
     EntityRegistryValidationError,
     alias_candidates,
     build_entity_registry,
 )
+
+def _safe_isinstance(value: Any, expected_type: type) -> bool:
+    """Check caller inputs without consulting hostile __class__ attributes."""
+    return issubclass(type(value), expected_type)
+
 
 def _builtin_reader_text(
     value: Any,
@@ -54,7 +68,7 @@ def _builtin_reader_text(
     """Normalize caller strings without invoking subclass hooks or copying oversized input."""
     if value is None and optional:
         return None
-    if not isinstance(value, str):
+    if not _safe_isinstance(value, str):
         raise ValueError(f"{label} must be a string")
     if str.__len__(value) > maximum_length:
         raise ValueError(f"{label} exceeds the configured length limit")
@@ -74,6 +88,8 @@ _MAX_READER_JSON_DEPTH = 64
 _MAX_READER_INTERACTION_ENTRIES = 50_000
 _MAX_READER_JSON_ITEMS = 50_000
 _MAX_READER_INTEGER_TOKEN_DIGITS = 4300
+MAX_CATALOGUE_PAGE_TREE_GETS = 1_024
+MAX_CATALOGUE_PAGE_API_GETS = 4_096
 _ARTIFACT_KINDS = frozenset({
     "e1_index_snapshot",
     "e2_search_index",
@@ -679,14 +695,47 @@ class MemoryReader:
             raise MemoryReadError(f"{label} must be a JSON object")
         return value
 
-    def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one blob at an exact commit without requiring a commit-wide path index."""
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
-        raw = (
-            streaming_reader(commit_sha, path)
-            if callable(streaming_reader)
-            else self.port.read_file(commit_sha, path)
-        )
+    def _read_exact_file(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes | None:
+        """Read one exact-commit blob, optionally charging a shared page budget."""
+        if tree_get_budget is not None or request_budget is not None:
+            if tree_get_budget is None or request_budget is None:
+                raise MemoryReadError(
+                    "bounded exact-path reads require both page budgets"
+                )
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            if not callable(budgeted_reader):
+                raise MemoryReadError(
+                    "bounded exact-path reads require read_file_streaming_with_budget()"
+                )
+            try:
+                raw = budgeted_reader(
+                    commit_sha,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+            except GitDataError:
+                raise MemoryReadError(
+                    "bounded exact-path memory read failed"
+                ) from None
+        else:
+            streaming_reader = getattr(self.port, "read_file_streaming", None)
+            raw = (
+                streaming_reader(commit_sha, path)
+                if callable(streaming_reader)
+                else self.port.read_file(commit_sha, path)
+            )
         if raw is not None and type(raw) is not bytes:
             raise MemoryReadError(
                 "exact-commit memory reader returned non-exact bytes"
@@ -904,16 +953,37 @@ class MemoryReader:
         commit_sha: str | None = None,
         *,
         allow_v2: bool = False,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> tuple[str, dict[str, Any]]:
         # Only None means "use the current branch head". An explicitly supplied
         # falsey value (notably an empty SHA) must fail closed instead of silently
         # switching the read to a different snapshot.
-        head = (
-            self.port.branch_head(MEMORY_BRANCH)
-            if commit_sha is None
-            else commit_sha
-        )
-        if not isinstance(head, str):
+        if commit_sha is None and request_budget is not None:
+            budgeted_branch_head = getattr(
+                self.port,
+                "branch_head_with_budget",
+                None,
+            )
+            if callable(budgeted_branch_head):
+                head = budgeted_branch_head(
+                    MEMORY_BRANCH,
+                    request_budget=request_budget,
+                )
+            elif _safe_isinstance(self.port, GitHubGitDataPort):
+                head = self.port.branch_head(
+                    MEMORY_BRANCH,
+                    request_budget=request_budget,
+                )
+            else:
+                raise MemoryReadError(
+                    "bounded page reads require a budget-aware branch-head capability"
+                )
+        elif commit_sha is None:
+            head = self.port.branch_head(MEMORY_BRANCH)
+        else:
+            head = commit_sha
+        if not _safe_isinstance(head, str):
             raise MemoryReadError("memory commit identity is invalid")
         # A Git commit identity is exactly 40 hexadecimal characters. Check
         # the caller-owned string before making a builtin copy so an oversized
@@ -925,7 +995,12 @@ class MemoryReader:
         head = str.__str__(head)
         if not _GIT_SHA_RE.fullmatch(head):
             raise MemoryReadError("memory commit identity is invalid")
-        raw = self._read_exact_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+        raw = self._read_exact_file(
+            head,
+            f"{MEMORY_ROOT}catalogue/current.json",
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         if raw is None:
             raise MemoryReadError("memory catalogue is missing at the requested commit")
         catalogue = self._json_object(raw, "memory catalogue")
@@ -970,14 +1045,67 @@ class MemoryReader:
             "facet_assignments": _MAX_FACET_ASSIGNMENTS,
             "computation_artifacts": _MAX_COMPUTATION_ARTIFACTS,
         }
-        if not isinstance(family, str) or family not in families:
+        try:
+            family = _builtin_reader_text(
+                family,
+                "catalogue page family",
+                maximum_length=64,
+            )
+            cursor = _builtin_reader_text(
+                cursor,
+                "catalogue page cursor",
+                maximum_length=512,
+                optional=True,
+            )
+        except ValueError:
+            raise MemoryReadError(
+                "catalogue page family or cursor is invalid"
+            ) from None
+        if family not in families:
             raise MemoryReadError("catalogue page family is unsupported")
         if type(limit) is not int or not 1 <= limit <= MAX_PAGE_ENTRIES:
             raise MemoryReadError(f"catalogue page limit must be between 1 and {MAX_PAGE_ENTRIES}")
-        if cursor is not None and (not isinstance(cursor, str) or not cursor):
+        if cursor == "":
             raise MemoryReadError("catalogue page cursor is invalid")
 
-        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        budgeted_reader = getattr(
+            self.port,
+            "read_file_streaming_with_budget",
+            None,
+        )
+        network_backed = _safe_isinstance(self.port, GitHubGitDataPort)
+        if not network_backed:
+            network_backed = (
+                getattr(self.port, "network_backed", False) is True
+                or getattr(self.port, "is_network_backed", False) is True
+            )
+        if network_backed and not callable(budgeted_reader):
+            raise MemoryReadError(
+                "network-backed Catalogue pages require read_file_streaming_with_budget()"
+            )
+        tree_get_budget = None
+        request_budget = None
+        if callable(budgeted_reader):
+            request_budget = GitHubGetRequestBudget(
+                limit=MAX_CATALOGUE_PAGE_API_GETS,
+                purpose="Catalogue page GitHub GETs",
+            )
+            tree_get_budget = GitTreeRequestBudget(
+                limit=MAX_CATALOGUE_PAGE_TREE_GETS,
+                purpose="Catalogue page exact-path Tree GETs",
+                parent=request_budget,
+            )
+        try:
+            head, catalogue = self._snapshot(
+                commit_sha,
+                allow_v2=True,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+        except GitDataError:
+            raise MemoryReadError(
+                "catalogue page failed snapshot or bounded GET budget checks"
+            ) from None
         catalogue_format = catalogue["format"]
         if catalogue_format == "sfra.memory.catalogue.v1":
             references = catalogue.get(family)
@@ -1027,11 +1155,22 @@ class MemoryReader:
                 )
             ):
                 raise MemoryReadError("v2 catalogue family root identity/path/count is invalid")
-            root_bytes = self._read_exact_file(head, root_path)
+            root_bytes = self._read_exact_file(
+                head,
+                root_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
             if root_bytes is None or content_digest(root_bytes) != root_digest:
                 raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
             try:
-                index_reader = PersistentCatalogueIndexReader(self.port, head, root_bytes)
+                index_reader = PersistentCatalogueIndexReader(
+                    self.port,
+                    head,
+                    root_bytes,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
                 if index_reader.record_count != count:
                     raise MemoryReadError("v2 catalogue family root count differs from its pointer")
                 if cursor is None:
