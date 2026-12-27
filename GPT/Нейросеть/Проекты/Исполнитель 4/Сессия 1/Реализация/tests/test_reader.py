@@ -197,11 +197,11 @@ def _project_chunked_json_array(
 def test_chunked_interaction_projector_enforces_depth_boundary_and_ignores_strings() -> None:
     maximum_array_depth = 61  # entries array depth 1, entry depth 2, nested arrays through depth 63
     accepted_entry = (
-        b'{"value":'
+        b'{"text":"[[[[ brackets and } braces stay inside this string ]]]]","value":'
         + b"[" * maximum_array_depth
         + b"0"
         + b"]" * maximum_array_depth
-        + b',"text":"[[[[ brackets and } braces stay inside this string ]]]]"}'
+        + b"}"
     )
     projected = _project_chunked_json_array(b"[" + accepted_entry + b"]")
     assert len(projected) == 1
