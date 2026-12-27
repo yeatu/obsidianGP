@@ -2937,7 +2937,6 @@ class MemoryStore:
                 head,
                 schema_name,
                 supplied,
-                validate_facet_semantics=(record_kind != "facet_assignment"),
             )
             for extra_path, extra_payload in extra_objects.items():
                 observed_extra = self.port.read_file(head, extra_path)
