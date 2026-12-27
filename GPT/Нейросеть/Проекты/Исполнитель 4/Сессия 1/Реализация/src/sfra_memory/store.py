@@ -3137,7 +3137,40 @@ class MemoryStore:
             if extra_path != expected_chunk_path:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
+        try:
+            network_backed, budgeted_reader, _budgeted_branch_head = (
+                capture_gitdata_capabilities(self.port)
+            )
+        except GitDataError:
+            raise MemoryStoreError(
+                "v2 Store could not capture GitData network capabilities"
+            ) from None
+        if network_backed and not callable(budgeted_reader):
+            raise MemoryStoreError(
+                "network-backed v2 Store reads require read_file_streaming_with_budget()"
+            )
+
         def read_exact(head: str, path: str) -> bytes | None:
+            if callable(budgeted_reader):
+                if index_tree_get_budget is None or index_api_get_budget is None:
+                    raise MemoryStoreError(
+                        "budgeted v2 Store reads lost their shared API/Tree GET budget pair"
+                    )
+                try:
+                    return budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                    )
+                except GitDataError:
+                    raise MemoryStoreError(
+                        "v2 Store exact-commit read exhausted its shared GitHub GET budget"
+                    ) from None
+            if network_backed:
+                raise MemoryStoreError(
+                    "network-backed v2 Store refused an unbudgeted exact-commit read"
+                )
             streaming_reader = getattr(self.port, "read_file_streaming", None)
             if callable(streaming_reader):
                 return streaming_reader(head, path)
