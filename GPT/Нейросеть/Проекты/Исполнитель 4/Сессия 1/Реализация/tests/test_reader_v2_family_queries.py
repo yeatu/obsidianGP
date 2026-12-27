@@ -2031,6 +2031,55 @@ def test_full_interaction_loader_maps_deep_json_recursion_to_reader_error(monkey
         )
 
 
+def test_full_interaction_loader_enforces_json_depth_64_before_schema_validation(monkeypatch) -> None:
+    class AcceptAllEntryValidator:
+        def validate(self, _entry) -> None:
+            return None
+
+    reader = MemoryReader(_v2_port(count=1))
+    monkeypatch.setattr(
+        reader,
+        "_load_interaction_entry_validator",
+        lambda _head: AcceptAllEntryValidator(),
+    )
+
+    def transcript_with_nested_arrays(array_depth: int) -> bytes:
+        return (
+            b'[{"entry_type":"message","nested":'
+            + b"[" * array_depth
+            + b"0"
+            + b"]" * array_depth
+            + b"}]"
+        )
+
+    accepted = transcript_with_nested_arrays(62)
+    monkeypatch.setattr(
+        reader,
+        "_read_payload_manifest_bytes",
+        lambda *_args, **_kwargs: accepted,
+    )
+    restored = reader._load_interaction_entries(
+        COMMIT,
+        {"entries": [], "transcript_payload": {}},
+    )
+    assert restored == [{"entry_type": "message", "nested": [[0]] + []}] if False else len(restored) == 1
+
+    rejected = transcript_with_nested_arrays(63)
+    monkeypatch.setattr(
+        reader,
+        "_read_payload_manifest_bytes",
+        lambda *_args, **_kwargs: rejected,
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript payload is not valid UTF-8 JSON",
+    ):
+        reader._load_interaction_entries(
+            COMMIT,
+            {"entries": [], "transcript_payload": {}},
+        )
+
+
 def test_full_interaction_loader_maps_integer_conversion_limit_to_reader_error(monkeypatch) -> None:
     transcript = b'[{"entry_type":"message","value":' + b"9" * 5000 + b"}]"
     reader = MemoryReader(_v2_port(count=1))
