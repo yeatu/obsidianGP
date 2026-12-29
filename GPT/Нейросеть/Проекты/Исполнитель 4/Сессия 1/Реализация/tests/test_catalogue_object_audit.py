@@ -19,6 +19,7 @@ from sfra_memory.catalogue_object_audit import (
     CATALOGUE_FAMILIES,
     OBJECT_DIRECTORY_PREFIX,
     CatalogueObjectAuditError,
+    _strict_json_object,
     _iter_object_file_readers,
     _validate_object_directory_path,
     audit_catalogue_object_files,

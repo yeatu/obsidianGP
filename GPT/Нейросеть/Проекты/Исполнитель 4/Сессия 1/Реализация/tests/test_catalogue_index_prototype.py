@@ -7,6 +7,7 @@ import sys
 
 import pytest
 
+from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
