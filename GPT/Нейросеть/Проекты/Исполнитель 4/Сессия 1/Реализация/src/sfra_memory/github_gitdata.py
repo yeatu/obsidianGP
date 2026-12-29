@@ -1668,6 +1668,7 @@ def capture_gitdata_capabilities(
     *,
     read_file_streaming_with_budget: Any = _GITDATA_CAPABILITY_UNSET,
     branch_head_with_budget: Any = _GITDATA_CAPABILITY_UNSET,
+    captured_inventory_capabilities: dict[str, Any] | None = None,
 ) -> tuple[bool, Any | None, Any | None]:
     """Capture network classification and budgeted readers once per invocation.
 
@@ -1776,6 +1777,7 @@ def capture_gitdata_capabilities(
     # Otherwise a persisted B+ reader could silently use an unmetered local
     # read_file() fallback while the same adapter exposes REST tree/blob APIs.
     inventory_capability = False
+    inventory_candidates: dict[str, Any] = {}
     try:
         for name in ("iter_file_entries", "read_blob_entry"):
             candidate = getattr(port, name, None)
@@ -1783,6 +1785,7 @@ def capture_gitdata_capabilities(
                 raise GitDataError(
                     "GitData adapter blob-entry capability is invalid"
                 )
+            inventory_candidates[name] = candidate
             inventory_capability = inventory_capability or callable(candidate)
     except GitDataError:
         raise
@@ -1797,6 +1800,11 @@ def capture_gitdata_capabilities(
         or callable(budgeted_branch_head)
         or inventory_capability
     )
+    if captured_inventory_capabilities is not None:
+        if type(captured_inventory_capabilities) is not dict:
+            raise GitDataError("captured blob-entry capability output must be a plain dictionary")
+        captured_inventory_capabilities.clear()
+        captured_inventory_capabilities.update(inventory_candidates)
     return network_backed, budgeted_reader, budgeted_branch_head
 
 

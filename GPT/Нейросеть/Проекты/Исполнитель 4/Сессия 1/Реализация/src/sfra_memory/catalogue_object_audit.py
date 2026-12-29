@@ -422,9 +422,13 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
     if type(network_backed) is not bool:
         raise CatalogueObjectAuditError("catalogue object audit network-backed flag must be boolean")
+    captured_inventory: dict[str, Any] = {}
     try:
         inferred_network_backed, budgeted_reader, _budgeted_branch_head = (
-            capture_gitdata_capabilities(port)
+            capture_gitdata_capabilities(
+                port,
+                captured_inventory_capabilities=captured_inventory,
+            )
         )
     except GitDataError:
         raise CatalogueObjectAuditError(
@@ -498,16 +502,22 @@ def audit_catalogue_object_files(
         )
 
     capability_lookup_failed = False
-    try:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-    except Exception:
-        capability_lookup_failed = True
-        entry_iterator = None
-    try:
-        blob_reader = getattr(port, "read_blob_entry", None)
-    except Exception:
-        capability_lookup_failed = True
-        blob_reader = None
+    if inferred_network_backed:
+        # Reuse the network inventory callables captured with classification;
+        # do not query one-shot adapter properties a second time.
+        entry_iterator = captured_inventory.get("iter_file_entries")
+        blob_reader = captured_inventory.get("read_blob_entry")
+    else:
+        try:
+            entry_iterator = getattr(port, "iter_file_entries", None)
+        except Exception:
+            capability_lookup_failed = True
+            entry_iterator = None
+        try:
+            blob_reader = getattr(port, "read_blob_entry", None)
+        except Exception:
+            capability_lookup_failed = True
+            blob_reader = None
     entry_iterator = entry_iterator if callable(entry_iterator) else None
     blob_reader = blob_reader if callable(blob_reader) else None
     if network_backed and capability_lookup_failed:

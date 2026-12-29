@@ -1143,16 +1143,28 @@ def audit_historical_index_nodes(
             "historical GitHub GET limit is outside its configured bound"
         )
 
+    captured_inventory: dict[str, Any] = {}
     try:
         network_backed, budgeted_reader, _budgeted_branch_head = (
-            capture_gitdata_capabilities(port)
+            capture_gitdata_capabilities(
+                port,
+                captured_inventory_capabilities=captured_inventory,
+            )
         )
     except GitDataError:
         raise HistoricalIndexAuditError(
             "historical index audit adapter capability snapshot is invalid"
         ) from None
-    entry_iterator = getattr(port, "iter_file_entries", None)
-    blob_reader = getattr(port, "read_blob_entry", None)
+    if network_backed:
+        # Network-backed inventory properties were already read exactly once
+        # while classifying the adapter. Reuse those captured callables.
+        entry_iterator = captured_inventory.get("iter_file_entries")
+        blob_reader = captured_inventory.get("read_blob_entry")
+    else:
+        # Explicit-local adapters intentionally skip network-only capability
+        # capture, but may still provide a local immutable blob inventory.
+        entry_iterator = getattr(port, "iter_file_entries", None)
+        blob_reader = getattr(port, "read_blob_entry", None)
     has_entry_iterator = callable(entry_iterator)
     has_blob_reader = callable(blob_reader)
     has_budgeted_reader = callable(budgeted_reader)
