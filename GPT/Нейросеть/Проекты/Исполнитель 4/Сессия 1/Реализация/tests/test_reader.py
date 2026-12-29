@@ -1039,6 +1039,138 @@ def _reader_port_with_chunked_interaction_entry(entry):
     return port
 
 
+def test_network_reader_shares_one_get_budget_across_object_schema_and_payload_reads(monkeypatch):
+    entry = {
+        "entry_id": "bounded-read",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "all reads share one invocation budget",
+    }
+    port = _reader_port_with_chunked_interaction_entry(entry)
+    port.network_backed = True
+    observed_reads = []
+    observed_budgets = []
+    branch_budgets = []
+
+    def branch_head_with_budget(branch=BRANCH, *, request_budget):
+        branch_budgets.append(request_budget)
+        request_budget.consume()
+        return port.branch_head(branch)
+
+    def read_file_streaming_with_budget(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        observed_reads.append((commit_sha, path))
+        observed_budgets.append((tree_get_budget, request_budget))
+        request_budget.consume()
+        tree_get_budget.consume()
+        return port.read_file(commit_sha, path)
+
+    port.branch_head_with_budget = branch_head_with_budget
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+    monkeypatch.setattr(reader_module, "MAX_CATALOGUE_PAGE_API_GETS", 64)
+
+    catalogue = json.loads(port.files[CATALOGUE])
+    interaction_sha = catalogue["interaction_records"][0]
+    interaction_path = f"memory/v1/objects/sha256/{interaction_sha.split(':', 1)[1]}.json"
+    chunk_path = next(path for path in port.files if "/chunks/" in path)
+
+    result = MemoryReader(port).load_interaction_transcript(interaction_sha)
+
+    assert result == [entry]
+    assert {path for _commit, path in observed_reads} == {
+        CATALOGUE,
+        interaction_path,
+        "memory/v1/schemas/interaction-record.schema.json",
+        chunk_path,
+    }
+    assert len({id(tree) for tree, _api in observed_budgets}) == 1
+    assert len({id(api) for _tree, api in observed_budgets}) == 1
+    assert len(branch_budgets) == 1
+    assert branch_budgets[0] is observed_budgets[0][1]
+    tree_budget, api_budget = observed_budgets[0]
+    assert tree_budget.parent is api_budget
+    assert tree_budget.used == len(observed_reads)
+    assert api_budget.used == 1 + (2 * len(observed_reads))
+
+
+def test_network_reader_hydration_fails_closed_without_budgeted_reader_before_io():
+    port = ReaderPort(sample_record())
+    port.network_backed = True
+    branch_calls = []
+
+    def branch_head(branch=BRANCH):
+        branch_calls.append(branch)
+        return HEAD
+
+    def read_file(commit_sha, path):
+        raise AssertionError("unbudgeted network-backed exact reads must not run")
+
+    port.branch_head = branch_head
+    port.read_file = read_file
+
+    with pytest.raises(
+        MemoryReadError,
+        match="network-backed MemoryReader operations require read_file_streaming_with_budget",
+    ):
+        MemoryReader(port).load_interaction_transcript("sha256:" + "a" * 64)
+
+    assert branch_calls == []
+
+
+def test_network_reader_hydration_stops_at_one_shared_api_budget(monkeypatch):
+    entry = {
+        "entry_id": "budget-exhaustion",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "budget must be shared",
+    }
+    port = _reader_port_with_chunked_interaction_entry(entry)
+    port.network_backed = True
+    observed_reads = []
+    observed_api_budgets = []
+
+    def branch_head_with_budget(branch=BRANCH, *, request_budget):
+        observed_api_budgets.append(request_budget)
+        request_budget.consume()
+        return port.branch_head(branch)
+
+    def read_file_streaming_with_budget(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        observed_reads.append(path)
+        observed_api_budgets.append(request_budget)
+        request_budget.consume()
+        tree_get_budget.consume()
+        return port.read_file(commit_sha, path)
+
+    port.branch_head_with_budget = branch_head_with_budget
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+    monkeypatch.setattr(reader_module, "MAX_CATALOGUE_PAGE_API_GETS", 4)
+
+    catalogue = json.loads(port.files[CATALOGUE])
+    interaction_sha = catalogue["interaction_records"][0]
+
+    with pytest.raises(
+        MemoryReadError,
+        match="shared GitHub GET/Tree GET budget",
+    ):
+        MemoryReader(port).load_interaction_transcript(interaction_sha)
+
+    assert observed_reads[0] == CATALOGUE
+    assert len(observed_reads) == 2
+    assert len({id(budget) for budget in observed_api_budgets}) == 1
+    assert observed_api_budgets[0].used == 4
+
+
 def test_reader_rejects_inline_interaction_entry_outside_exact_commit_schema():
     record = sample_record()
     record["entries"][0]["unexpected"] = "not in the persisted entry schema"
