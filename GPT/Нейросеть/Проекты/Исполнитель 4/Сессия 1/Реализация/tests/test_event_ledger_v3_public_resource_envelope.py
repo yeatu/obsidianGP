@@ -29,9 +29,6 @@ PINNED_EVENT_ID = "public-auditor-resource-envelope"
 
 
 class StreamingPublicAuditPort:
-    # This is an in-memory exact-snapshot adapter; Tree-only budgets are intentional.
-    network_backed = False
-
     """Exact-commit synthetic port whose inventory working set is constant-sized.
 
     The immutable snapshot and its sorted path tuple are built before tracing
@@ -39,6 +36,9 @@ class StreamingPublicAuditPort:
     never materializes a per-prefix path list. Exact reads are in-memory, so
     they consume no synthetic Git Tree GET budget units.
     """
+
+    # This is an in-memory exact-snapshot adapter; Tree-only budgets are intentional.
+    network_backed = False
 
     __slots__ = (
         "_commit_sha",
