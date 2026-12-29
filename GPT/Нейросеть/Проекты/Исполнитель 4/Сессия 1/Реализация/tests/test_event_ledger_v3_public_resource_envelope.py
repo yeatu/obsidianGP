@@ -29,6 +29,9 @@ PINNED_EVENT_ID = "public-auditor-resource-envelope"
 
 
 class StreamingPublicAuditPort:
+    # This is an in-memory exact-snapshot adapter; Tree-only budgets are intentional.
+    network_backed = False
+
     """Exact-commit synthetic port whose inventory working set is constant-sized.
 
     The immutable snapshot and its sorted path tuple are built before tracing
