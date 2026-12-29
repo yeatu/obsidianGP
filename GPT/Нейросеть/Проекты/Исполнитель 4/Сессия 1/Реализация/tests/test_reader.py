@@ -5,6 +5,7 @@ import pytest
 
 import sfra_memory.reader as reader_module
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.event_ledger import EVENT_LEDGER_HEAD_PATH, event_ledger_root_path
 from sfra_memory.catalogue_index import (
     PersistentCatalogueIndexReader,
     build_catalogue_indexes,
@@ -1171,6 +1172,83 @@ def test_network_reader_hydration_stops_at_one_shared_api_budget(monkeypatch):
     assert observed_api_budgets[0].used == 4
 
 
+def test_network_reader_binds_payload_index_root_and_lazy_reads_to_operation_budget(monkeypatch):
+    port = ReaderPort(sample_record())
+    port.network_backed = True
+    reads = []
+    opened = []
+    api_budgets = []
+    tree_budgets = []
+    root_bytes = canonical_json_bytes({"event_count": 1})
+    root_sha = content_digest(root_bytes)
+    event_head = {
+        "event_count": 1,
+        "event_id_key": "sha256:" + "2" * 64,
+        "event_sha256": "sha256:" + "3" * 64,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": None,
+        "root_path": event_ledger_root_path(root_sha),
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": 1,
+    }
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(event_head)
+    port.files[event_head["root_path"]] = root_bytes
+
+    def read_file_streaming_with_budget(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        reads.append(path)
+        api_budgets.append(request_budget)
+        tree_budgets.append(tree_get_budget)
+        request_budget.consume()
+        tree_get_budget.consume()
+        return port.read_file(commit_sha, path)
+
+    def open_root(
+        observed_port,
+        commit_sha,
+        observed_root_bytes,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+        budgeted_reader=None,
+    ):
+        opened.append((observed_port, commit_sha, observed_root_bytes, tree_get_budget, request_budget, budgeted_reader))
+        return object()
+
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+    monkeypatch.setattr(
+        reader_module.EventLedgerPayloadChunkIndex,
+        "from_root_descriptor",
+        staticmethod(open_root),
+    )
+
+    reader = MemoryReader(port)
+    reader._snapshot_meta[HEAD] = ("sfra.memory.catalogue.v2", 1)
+    with reader_module._memory_reader_read_scope(reader) as context:
+        result = reader._load_payload_chunk_index(HEAD)
+
+    assert result is reader._payload_index_cache[(HEAD, event_head["root_sha256"])]
+    assert reads == [EVENT_LEDGER_HEAD_PATH, event_head["root_path"]]
+    assert len({id(budget) for budget in api_budgets}) == 1
+    assert len({id(budget) for budget in tree_budgets}) == 1
+    assert api_budgets[0] is context.request_budget
+    assert tree_budgets[0] is context.tree_get_budget
+    assert opened == [(
+        port,
+        HEAD,
+        root_bytes,
+        context.tree_get_budget,
+        context.request_budget,
+        read_file_streaming_with_budget,
+    )]
+
+
 def test_reader_rejects_inline_interaction_entry_outside_exact_commit_schema():
     record = sample_record()
     record["entries"][0]["unexpected"] = "not in the persisted entry schema"
@@ -1588,7 +1666,7 @@ def test_network_backed_catalogue_page_reader_rejects_missing_budget_capability_
 
     with pytest.raises(
         MemoryReadError,
-        match="network-backed Catalogue pages require read_file_streaming_with_budget",
+        match="network-backed MemoryReader operations require read_file_streaming_with_budget",
     ):
         MemoryReader(port).read_catalogue_page(
             "interaction_records",
