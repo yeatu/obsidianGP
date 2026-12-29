@@ -21,6 +21,7 @@ from .canonical import CanonicalizationError, canonical_json_bytes, content_dige
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
+    PersistentCatalogueIndexReader,
     catalogue_index_node_path,
     MAX_PAGE_ENTRIES,
 )
@@ -3925,7 +3926,10 @@ class MemoryStore:
             if not isinstance(indexes, Mapping) or set(indexes) != family_names:
                 raise MemoryStoreError("v2 catalogue index roots are missing or malformed")
 
-            root_pairs: dict[str, CatalogueIndexPair] = {}
+            # Parse and validate the four exact root descriptors without loading
+            # any B+ node. Height-aware roots must pass parent provenance,
+            # exact-root attestation and sidecar binding before the first node GET.
+            root_descriptors_by_family: dict[str, PersistentCatalogueIndexReader] = {}
             root_bytes_by_family: dict[str, bytes] = {}
             root_counts_by_family: dict[str, int] = {}
             root_pointers: dict[str, Mapping[str, Any]] = {}
@@ -3963,14 +3967,10 @@ class MemoryStore:
                         f"v2 catalogue index root for {family_name} is missing or corrupt"
                     )
                 try:
-                    family_pair = CatalogueIndexPair.from_root_descriptor(
+                    family_reader = PersistentCatalogueIndexReader(
                         self.port,
                         head,
                         family_root_bytes,
-                        read_path_streaming=(
-                            callable(read_context.streaming_reader)
-                            or callable(read_context.budgeted_reader)
-                        ),
                         tree_get_budget=index_tree_get_budget,
                         request_budget=index_api_get_budget,
                         budgeted_reader=budgeted_reader,
@@ -3980,25 +3980,24 @@ class MemoryStore:
                     raise MemoryStoreError(
                         f"v2 catalogue index root for {family_name} failed exact descriptor validation"
                     ) from None
-                if family_pair.ordered.root.count != root_count_value:
+                if family_reader.record_count != root_count_value:
                     raise MemoryStoreError(
                         f"v2 catalogue root pointer count for {family_name} is inconsistent"
                     )
-                root_pairs[family_name] = family_pair
+                root_descriptors_by_family[family_name] = family_reader
                 root_bytes_by_family[family_name] = family_root_bytes
                 root_counts_by_family[family_name] = root_count_value
                 root_pointers[family_name] = pointer_value
 
             family_height_modes = {
-                pair.ordered._height_metadata_enabled
-                for pair in root_pairs.values()
+                reader.height_metadata_enabled
+                for reader in root_descriptors_by_family.values()
             }
             if len(family_height_modes) != 1:
                 raise MemoryStoreError(
                     "v2 catalogue cannot mix legacy and V3 family root formats"
                 )
 
-            index_pair = root_pairs[catalogue_key]
             root_bytes = root_bytes_by_family[catalogue_key]
             root_count = root_counts_by_family[catalogue_key]
             pointer = root_pointers[catalogue_key]
@@ -4009,7 +4008,7 @@ class MemoryStore:
                 bytes | None,
                 bytes | None,
             ] | None = None
-            if index_pair.ordered._height_metadata_enabled:
+            if root_descriptors_by_family[catalogue_key].height_metadata_enabled:
                 verify_commit = getattr(
                     self.port,
                     "verify_trusted_memory_commit",
@@ -4078,6 +4077,37 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "V3 EventLedger/Lineage sidecar bytes do not match the exact-root audit attestation"
                     ) from None
+
+            # Only after the exact-root trust gate succeeds may height-aware
+            # Catalogue roots trigger B+ node reads. Legacy v2 roots pass through
+            # this same point without an attestation requirement.
+            root_pairs: dict[str, CatalogueIndexPair] = {}
+            for family_name in sorted(family_names):
+                try:
+                    family_pair = CatalogueIndexPair.from_root_descriptor(
+                        self.port,
+                        head,
+                        root_bytes_by_family[family_name],
+                        read_path_streaming=(
+                            callable(read_context.streaming_reader)
+                            or callable(read_context.budgeted_reader)
+                        ),
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                        budgeted_reader=budgeted_reader,
+                        network_backed=network_backed,
+                    )
+                except CatalogueIndexError:
+                    raise MemoryStoreError(
+                        f"v2 catalogue index root for {family_name} failed exact node validation"
+                    ) from None
+                if family_pair.ordered.root.count != root_counts_by_family[family_name]:
+                    raise MemoryStoreError(
+                        f"v2 catalogue root pointer count for {family_name} is inconsistent"
+                    )
+                root_pairs[family_name] = family_pair
+
+            index_pair = root_pairs[catalogue_key]
 
             event_ledger_head_raw = (
                 pinned_sidecar_snapshot[0]
