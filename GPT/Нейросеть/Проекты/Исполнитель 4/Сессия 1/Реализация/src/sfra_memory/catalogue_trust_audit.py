@@ -113,6 +113,33 @@ def _read_exact_catalogue_current(
     network_backed = capabilities[1]
     budgeted_reader = capabilities[2]
     supplied_budget = tree_get_budget is not None or request_budget is not None
+    if (
+        not network_backed
+        and not callable(budgeted_reader)
+        and not callable(capabilities[4])
+        and not callable(capabilities[5])
+    ):
+        # Explicit-local adapters intentionally skip optional network capability
+        # discovery. A Tree-only local adapter is still allowed to satisfy this
+        # exact bootstrap read with its own bounded reader and a standalone Tree
+        # budget, but only when no unbudgeted streaming/exact reader exists.
+        try:
+            local_tree_reader = getattr(
+                port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                "local exact Catalogue Tree reader capability could not be captured"
+            ) from None
+        if local_tree_reader is not None and not callable(local_tree_reader):
+            raise CatalogueTrustError(
+                "local exact Catalogue Tree reader capability is invalid"
+            )
+        if callable(local_tree_reader):
+            budgeted_reader = local_tree_reader
+    supplied_budget = tree_get_budget is not None or request_budget is not None
 
     if supplied_budget:
         if network_backed:
