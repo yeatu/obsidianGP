@@ -26,6 +26,10 @@ from test_event_ledger_v3_payload_index import COMMIT_SHA, make_v3_snapshot
 
 
 class ExactInventoryPort:
+    # This fixture is an in-memory exact-snapshot adapter, not a network port.
+    # Blob-entry methods alone intentionally classify unmarked adapters as network-backed.
+    network_backed = False
+
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)
         self.read_calls: list[tuple[str, str]] = []
