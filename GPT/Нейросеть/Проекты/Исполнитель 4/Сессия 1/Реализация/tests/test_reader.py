@@ -1249,6 +1249,79 @@ def test_network_reader_binds_payload_index_root_and_lazy_reads_to_operation_bud
     )]
 
 
+def test_cached_payload_index_rebinds_to_each_public_read_budget(monkeypatch):
+    port = ReaderPort(sample_record())
+    port.network_backed = True
+    root_bytes = canonical_json_bytes({"event_count": 1})
+    root_sha = content_digest(root_bytes)
+    event_head = {
+        "event_count": 1,
+        "event_id_key": "sha256:" + "2" * 64,
+        "event_sha256": "sha256:" + "3" * 64,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": None,
+        "root_path": event_ledger_root_path(root_sha),
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": 1,
+    }
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(event_head)
+    port.files[event_head["root_path"]] = root_bytes
+
+    def read_file_streaming_with_budget(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        request_budget.consume()
+        tree_get_budget.consume()
+        return port.read_file(commit_sha, path)
+
+    class CachedIndex:
+        def __init__(self):
+            self.bindings = []
+
+        def bind_tree_get_budget(
+            self,
+            tree_get_budget,
+            *,
+            request_budget=None,
+            budgeted_reader=None,
+        ):
+            self.bindings.append((tree_get_budget, request_budget, budgeted_reader))
+
+    cached_index = CachedIndex()
+
+    def open_root(*_args, **_kwargs):
+        return cached_index
+
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+    monkeypatch.setattr(
+        reader_module.EventLedgerPayloadChunkIndex,
+        "from_root_descriptor",
+        staticmethod(open_root),
+    )
+
+    reader = MemoryReader(port)
+    reader._snapshot_meta[HEAD] = ("sfra.memory.catalogue.v2", 1)
+    with reader_module._memory_reader_read_scope(reader) as first_context:
+        assert reader._load_payload_chunk_index(HEAD) is cached_index
+
+    with reader_module._memory_reader_read_scope(reader) as second_context:
+        assert reader._load_payload_chunk_index(HEAD) is cached_index
+
+    assert first_context.request_budget is not second_context.request_budget
+    assert first_context.tree_get_budget is not second_context.tree_get_budget
+    assert len(cached_index.bindings) == 1
+    assert cached_index.bindings[0] == (
+        second_context.tree_get_budget,
+        second_context.request_budget,
+        read_file_streaming_with_budget,
+    )
+
+
 def test_reader_rejects_inline_interaction_entry_outside_exact_commit_schema():
     record = sample_record()
     record["entries"][0]["unexpected"] = "not in the persisted entry schema"
