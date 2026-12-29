@@ -1182,6 +1182,7 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
         *,
         tree_get_budget=None,
         request_budget=None,
+        budgeted_reader=None,
     ):
         pair, payload_index = original_open(
             port_arg,
