@@ -980,6 +980,30 @@ class MemoryReader:
         cache_key = (commit_sha, root_digest)
         cached = self._payload_index_cache.get(cache_key)
         if cached is not None:
+            read_context = _MEMORY_READER_READ_CONTEXT.get()
+            if (
+                read_context is not None
+                and read_context.port is self.port
+                and read_context.network_backed
+            ):
+                if (
+                    read_context.tree_get_budget is None
+                    or read_context.request_budget is None
+                    or not callable(read_context.budgeted_reader)
+                ):
+                    raise MemoryReadError(
+                        "cached EventLedger payload index has no active shared GET budget"
+                    )
+                try:
+                    cached.bind_tree_get_budget(
+                        read_context.tree_get_budget,
+                        request_budget=read_context.request_budget,
+                        budgeted_reader=read_context.budgeted_reader,
+                    )
+                except Exception:
+                    raise MemoryReadError(
+                        "cached EventLedger payload index could not bind the active shared GET budget"
+                    ) from None
             return cached
 
         root_bytes = self._read_exact_file(commit_sha, head["root_path"])
