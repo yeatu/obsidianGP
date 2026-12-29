@@ -5453,6 +5453,9 @@ def empty_event_ledger_pair_for_commit(
     )
     pair.commit_sha = commit_sha
     pair.root_sha = None
+    # The pair snapshots its path mode in __init__; bind it again after all
+    # four in-memory trees are configured for exact-commit streaming reads.
+    pair._read_path_streaming = True
     for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
         tree._read_port = port
         tree._read_commit_sha = commit_sha
@@ -5463,4 +5466,9 @@ def empty_event_ledger_pair_for_commit(
         tree._read_api_request_budget = request_budget
         tree._read_budgeted_reader = budgeted_reader
         tree._read_network_backed = network_backed
+        tree._read_budget_snapshot = (
+            (tree_get_budget, request_budget, budgeted_reader)
+            if tree_get_budget is not None
+            else None
+        )
     return pair
