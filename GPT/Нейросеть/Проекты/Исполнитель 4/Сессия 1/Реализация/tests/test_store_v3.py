@@ -32,7 +32,7 @@ from sfra_memory.payload_chunk_manifest import (
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
 from sfra_memory.store import MemoryStore, MemoryStoreError, MemorySchemaError
-from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
+from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitBlobEntry, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
 from sfra_memory.event_ledger_v3_store import (
@@ -306,7 +306,7 @@ def _candidate_port(port=None):
             raw = candidate.read_file(commit_sha, path)
             if raw is None:
                 raise KeyError(path)
-            yield SimpleNamespace(
+            yield GitBlobEntry(
                 commit_sha=commit_sha,
                 path=path,
                 blob_sha=git_blob_sha(raw),
