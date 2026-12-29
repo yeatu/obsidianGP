@@ -248,21 +248,16 @@ def _memory_reader_read_scope(reader: Any) -> Iterator[_MemoryReaderReadContext]
         request_budget=request_budget,
         tree_get_budget=tree_get_budget,
     )
-    try:
-        with gitdata_capability_context(
-            reader.port,
-            snapshot=(network_backed, budgeted_reader, branch_head_with_budget),
-            inventory_snapshot=inventory_capabilities,
-        ):
-            token = _MEMORY_READER_READ_CONTEXT.set(context)
-            try:
-                yield context
-            finally:
-                _MEMORY_READER_READ_CONTEXT.reset(token)
-    except GitDataError:
-        raise MemoryReadError(
-            "MemoryReader GitData capability context is invalid"
-        ) from None
+    with gitdata_capability_context(
+        reader.port,
+        snapshot=(network_backed, budgeted_reader, branch_head_with_budget),
+        inventory_snapshot=inventory_capabilities,
+    ):
+        token = _MEMORY_READER_READ_CONTEXT.set(context)
+        try:
+            yield context
+        finally:
+            _MEMORY_READER_READ_CONTEXT.reset(token)
 
 
 def _budget_memory_reader_operation(method: Any) -> Any:
