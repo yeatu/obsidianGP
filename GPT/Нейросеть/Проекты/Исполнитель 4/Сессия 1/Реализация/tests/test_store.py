@@ -1335,6 +1335,136 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert port.trusted_commit_publications == 1
 
 
+def test_v1_store_snapshots_local_branch_read_and_commit_capabilities_once() -> None:
+    delegate = FakeGitDataPort()
+
+    class OneShotLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.branch_getter_reads = 0
+            self.file_getter_reads = 0
+            self.commit_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.read_paths: list[tuple[str, str]] = []
+
+        @property
+        def branch_head(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise RuntimeError("local branch-head descriptor was resolved twice")
+            return delegate.branch_head
+
+        @property
+        def read_file(self):
+            self.file_getter_reads += 1
+            if self.file_getter_reads > 1:
+                raise RuntimeError("local exact-path descriptor was resolved twice")
+
+            def tracked_read(commit_sha: str, exact_path: str):
+                self.read_paths.append((commit_sha, exact_path))
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked_read
+
+        @property
+        def commit_files(self):
+            self.commit_getter_reads += 1
+            if self.commit_getter_reads > 1:
+                raise RuntimeError("local commit descriptor was resolved twice")
+            return delegate.commit_files
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise RuntimeError("local streaming descriptor was resolved twice")
+            return None
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotLocalPort()
+    result = MemoryStore(port).append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-local-capability-snapshot",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:20:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.branch_getter_reads == 1
+    assert port.file_getter_reads == 1
+    assert port.commit_getter_reads == 1
+    assert port.streaming_getter_reads == 1
+    assert len(port.read_paths) > 1
+    assert delegate.commits == 1
+
+
+def test_v1_writer_explicit_network_marker_wins_over_local_marker() -> None:
+    class ContradictoryNetworkPort(_BudgetedNetworkFakeGitDataPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.network_backed = False
+            self.is_network_backed = True
+
+    port = ContradictoryNetworkPort()
+    result = MemoryStore(port).append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-conflicting-network-markers",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:13:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+    assert port.budgeted_branch_head_reads
+    assert port.budgeted_reads
+
+
+@pytest.mark.parametrize(
+    ("marker_name", "marker_value"),
+    [
+        ("network_backed", 1),
+        ("network_backed", "true"),
+        ("is_network_backed", 1),
+    ],
+)
+def test_authoritative_v1_writer_rejects_malformed_network_markers_before_local_io(
+    marker_name: str,
+    marker_value: object,
+) -> None:
+    port = make_v2_fake_port()
+    setattr(port, marker_name, marker_value)
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="V1 MemoryStore GitData capability snapshot is invalid",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-malformed-network-marker",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-29T00:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_branch_head_reads == []
+    assert port.budgeted_reads == []
+
+
+
 def test_v2_network_writer_uses_one_budgeted_snapshot_for_all_exact_reads() -> None:
     delegate = make_v2_fake_port()
 

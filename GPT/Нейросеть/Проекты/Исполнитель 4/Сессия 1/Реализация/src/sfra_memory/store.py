@@ -1396,6 +1396,74 @@ class _BudgetedMemoryStorePort:
             ) from None
 
 
+class _ValidatedLocalMemoryStorePort:
+    """Snapshot direct V1 readers and validate every returned immutable blob."""
+
+    network_backed = False
+
+    def __init__(self, port: GitDataPort) -> None:
+        self._port = port
+        self._branch_head_reader = self._capture_required_reader("branch_head")
+        self._read_file_reader = self._capture_required_reader("read_file")
+        self._commit_files_writer = self._capture_required_reader("commit_files")
+        self._streaming_reader = self._capture_optional_reader("read_file_streaming")
+
+    def _capture_required_reader(self, name: str) -> Any:
+        try:
+            capability = getattr(self._port, name, None)
+        except Exception:
+            raise MemoryStoreError(
+                f"local GitData adapter capability lookup failed: {name}"
+            ) from None
+        if not callable(capability):
+            raise MemoryStoreError(
+                f"local GitData adapter does not expose a callable {name}()"
+            )
+        return capability
+
+    def _capture_optional_reader(self, name: str) -> Any | None:
+        try:
+            capability = getattr(self._port, name, None)
+        except Exception:
+            return None
+        return capability if callable(capability) else None
+
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        try:
+            return self._branch_head_reader(branch)
+        except Exception:
+            raise MemoryStoreError(
+                "local GitData adapter branch-head read failed"
+            ) from None
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        try:
+            raw = self._read_file_reader(commit_sha, path)
+        except Exception:
+            raise MemoryStoreError(
+                "local GitData adapter exact-path read failed"
+            ) from None
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryStoreError(
+                "V1 memory exact-path read did not return exact built-in bytes"
+            )
+        return raw
+
+    @property
+    def read_file_streaming(self) -> Any | None:
+        return self._streaming_reader
+
+    def commit_files(self, updates: Mapping[str, bytes], **kwargs: Any) -> str:
+        try:
+            return self._commit_files_writer(updates, **kwargs)
+        except BranchConflict:
+            raise
+        except Exception:
+            raise MemoryStoreError("local GitData adapter commit failed") from None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._port, name)
+
 def _budget_v1_memory_store_operation(method: Any) -> Any:
     """Give each outer V1 write one budget; nested helpers and retries share it."""
 
@@ -1412,7 +1480,15 @@ def _budget_v1_memory_store_operation(method: Any) -> Any:
                 "V1 MemoryStore GitData capability snapshot is invalid"
             ) from None
         if not network_backed:
-            return method(self, *args, **kwargs)
+            # Snapshot local branch/read/commit descriptors once per outer write.
+            # Optional streaming lookup is captured by the wrapper and is never
+            # re-resolved by nested helpers or optimistic retries.
+            bounded_port = _ValidatedLocalMemoryStorePort(self._base_port)
+            token = self._operation_port.set(bounded_port)
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._operation_port.reset(token)
         if not callable(exact_reader):
             raise MemoryStoreError(
                 "network-backed V1 writes require a budget-aware exact-path reader"
