@@ -16,9 +16,12 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import build_catalogue_indexes
 from sfra_memory.catalogue_trust import (
     CATALOGUE_FAMILIES,
+    MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
+    PREDICATE_TYPE,
     TRUST_REQUIRED_AUDIT_PHASES,
     CatalogueTrustError,
     ExactCatalogueSubject,
+    TrustedSignerPolicy,
 )
 from sfra_memory.event_ledger import EventLedgerStreamAuditResult
 from sfra_memory.historical_index_audit import HistoricalIndexAuditResult
@@ -28,6 +31,7 @@ import sfra_memory.catalogue_trust_audit as trust_audit
 COMMIT_SHA = "a" * 40
 PARENT_COMMIT_SHA = "b" * 40
 CHILD_COMMIT_SHA = "c" * 40
+INSERTED_DIGEST = content_digest(b"synthetic trust-audit inserted digest")
 
 
 def _current_bytes() -> bytes:
@@ -447,7 +451,7 @@ def _successor_policy() -> TrustedSignerPolicy:
         repository_id="1366399016",
         repository_owner_id="80479754",
         signer_workflow=(
-            "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+            "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml@refs/heads/main"
         ),
         signer_digest="a" * 40,
         predicate_type=PREDICATE_TYPE,

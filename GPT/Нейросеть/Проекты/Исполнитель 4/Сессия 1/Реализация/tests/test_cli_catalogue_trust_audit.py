@@ -53,7 +53,8 @@ def test_audit_catalogue_bootstrap_cli_writes_content_free_exact_commit_evidence
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     monkeypatch.setattr(
-        trust_audit.build_exact_catalogue_bootstrap_audit_evidence,
+        trust_audit,
+        "build_exact_catalogue_bootstrap_audit_evidence",
         build,
     )
 
@@ -103,7 +104,8 @@ def test_audit_catalogue_bootstrap_cli_rejects_existing_output_before_github_rea
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", unexpected)
     monkeypatch.setattr(
-        trust_audit.build_exact_catalogue_bootstrap_audit_evidence,
+        trust_audit,
+        "build_exact_catalogue_bootstrap_audit_evidence",
         unexpected,
     )
 
@@ -133,7 +135,8 @@ def test_audit_catalogue_bootstrap_cli_rejects_symlink_output_directory_before_a
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", unexpected)
     monkeypatch.setattr(
-        trust_audit.build_exact_catalogue_bootstrap_audit_evidence,
+        trust_audit,
+        "build_exact_catalogue_bootstrap_audit_evidence",
         unexpected,
     )
 
@@ -200,7 +203,8 @@ def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_during_file
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     monkeypatch.setattr(
-        trust_audit.build_exact_catalogue_bootstrap_audit_evidence,
+        trust_audit,
+        "build_exact_catalogue_bootstrap_audit_evidence",
         lambda *_args, **_kwargs: _evidence(),
     )
 
@@ -279,7 +283,8 @@ def test_audit_catalogue_successor_cli_rejects_output_directory_swap_during_file
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     monkeypatch.setattr(cli, "GhAttestationVerifier", FakeVerifier)
     monkeypatch.setattr(
-        trust_audit.build_exact_catalogue_successor_audit_evidence,
+        trust_audit,
+        "build_exact_catalogue_successor_audit_evidence",
         lambda *_args, **_kwargs: evidence,
     )
 
@@ -355,7 +360,8 @@ def test_audit_catalogue_successor_cli_writes_read_only_exact_child_evidence(
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     monkeypatch.setattr(cli, "GhAttestationVerifier", FakeVerifier)
     monkeypatch.setattr(
-        trust_audit.build_exact_catalogue_successor_audit_evidence,
+        trust_audit,
+        "build_exact_catalogue_successor_audit_evidence",
         build,
     )
 
@@ -427,7 +433,8 @@ def test_audit_catalogue_successor_cli_requires_pinned_policy_before_github_read
     monkeypatch.setattr(cli, "GitHubGitDataPort", unexpected)
     monkeypatch.setattr(cli, "GhAttestationVerifier", unexpected)
     monkeypatch.setattr(
-        trust_audit.build_exact_catalogue_successor_audit_evidence,
+        trust_audit,
+        "build_exact_catalogue_successor_audit_evidence",
         unexpected,
     )
 
