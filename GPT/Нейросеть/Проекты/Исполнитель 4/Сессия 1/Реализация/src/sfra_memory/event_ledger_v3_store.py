@@ -155,6 +155,41 @@ def _validate_catalogue(catalogue: dict[str, Any]) -> None:
         ) from None
 
 
+def _is_empty_legacy_event_head(store: Any, head: str) -> bool:
+    """Verify that the exact current snapshot still contains an empty V1 HEAD."""
+    from .store import MemoryStoreError
+
+    raw = _read_exact(store, head, _LEGACY_HEAD_PATH)
+    if type(raw) is not bytes:
+        return False
+    try:
+        legacy = _parse_object(store, raw, "legacy event head")
+    except MemoryStoreError:
+        # Missing, malformed, duplicate-key or non-canonical legacy bytes are
+        # never interpreted as an empty history.
+        return False
+    return (
+        isinstance(legacy, Mapping)
+        and set(legacy) == {
+            "event_id",
+            "event_sha256",
+            "format",
+            "previous_event_sha256",
+            "schema_version",
+            "sequence",
+        }
+        and legacy.get("format") == "sfra.memory.event-head.v1"
+        and type(legacy.get("schema_version")) is int
+        and legacy.get("schema_version") == 1
+        and type(legacy.get("sequence")) is int
+        and legacy.get("sequence") == 0
+        and legacy.get("event_id") is None
+        and legacy.get("event_sha256") is None
+        and legacy.get("previous_event_sha256") is None
+        and canonical_json_bytes(legacy) == raw
+    )
+
+
 def _empty_legacy_head(
     store: Any,
     head: str,
@@ -1033,6 +1068,14 @@ def append_record_v3(
         ):
             raise MemoryStoreError("candidate v3 writer requires an exact canonical v2 catalogue")
         _validate_catalogue(catalogue)
+
+        # V3 must never take over a non-empty legacy V1 event history. Recheck
+        # the same exact pinned commit on every append, not only at bootstrap:
+        # a later V1 history must not be silently ignored once V3 HEAD exists.
+        if not _is_empty_legacy_event_head(store, head):
+            raise MemoryStoreError(
+                "candidate v3 EventLedger append requires the exact pinned legacy V1 event head to remain empty"
+            )
 
         family_indexes = catalogue.get("catalogue_indexes")
         if not isinstance(family_indexes, Mapping) or set(family_indexes) != _FAMILY_NAMES:

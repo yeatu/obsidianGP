@@ -35,6 +35,7 @@ from sfra_memory.store import MemoryStore, MemoryStoreError, MemorySchemaError
 from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitBlobEntry, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
+import sfra_memory.event_ledger_v3_store as v3_store_module
 from sfra_memory.event_ledger_v3_store import (
     _CanonicalInteractionEntriesError,
     _CanonicalInteractionEntriesProjector,
@@ -6256,3 +6257,59 @@ def test_v3_event_ledger_parse_object_rejects_noncanonical_json() -> None:
         b'{"value":1}',
         "candidate V3 object",
     ) == {"value": 1}
+
+
+@pytest.mark.parametrize("legacy_mutation", ["nonempty", "duplicate_key"])
+def test_v3_writer_rejects_legacy_history_after_v3_bootstrap_without_commit(
+    legacy_mutation: str,
+) -> None:
+    port = _candidate_port()
+    store = MemoryStore(port)
+    record, chunks = _chunked_interaction()
+
+    first = store.append_record_v3(
+        **_append_args("store-v3-legacy-history-first", record, chunks)
+    )
+    assert first.sequence == 1
+    snapshot = port.snapshots[first.commit_sha]
+    legacy_path = v3_store_module._LEGACY_HEAD_PATH
+    legacy_raw = snapshot[legacy_path]
+
+    # The V1 HEAD is a separate legacy file and must remain pinned empty for
+    # every V3 append, including after a valid V3 EventLedger HEAD exists.
+    if legacy_mutation == "nonempty":
+        legacy = json.loads(legacy_raw)
+        legacy.update({
+            "sequence": 1,
+            "event_id": "preexisting-v1-event",
+            "event_sha256": "sha256:" + ("a" * 64),
+        })
+        snapshot[legacy_path] = canonical_json_bytes(legacy)
+    else:
+        assert b'"sequence":0' in legacy_raw
+        snapshot[legacy_path] = legacy_raw.replace(
+            b'"sequence":0',
+            b'"sequence":1,"sequence":0',
+            1,
+        )
+
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+    next_record, next_chunks = _chunked_interaction()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 EventLedger append requires the exact pinned legacy V1 event head to remain empty",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                "store-v3-legacy-history-second",
+                next_record,
+                next_chunks,
+            )
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
