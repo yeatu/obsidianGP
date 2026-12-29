@@ -7,10 +7,13 @@ import heapq
 import json
 import math
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, wraps
 from importlib.resources import files
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
@@ -46,6 +49,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     MAX_MEMORY_PATH_LENGTH,
     capture_gitdata_capabilities,
+    gitdata_capability_context,
 )
 from .store import GitDataPort
 from .entity_registry import (
@@ -178,6 +182,103 @@ def _loads_reader_json(text: str) -> Any:
 
 class MemoryReadError(RuntimeError):
     """A durable memory object is missing or fails integrity checks."""
+
+
+@dataclass(frozen=True, slots=True)
+class _MemoryReaderReadContext:
+    """One exact adapter snapshot and linked API/Tree GET budget per public read."""
+
+    port: Any
+    network_backed: bool
+    budgeted_reader: Any | None
+    branch_head_with_budget: Any | None
+    request_budget: GitHubGetRequestBudget | None
+    tree_get_budget: GitTreeRequestBudget | None
+
+
+_MEMORY_READER_READ_CONTEXT: ContextVar[_MemoryReaderReadContext | None] = ContextVar(
+    "sfra_memory_reader_read_context",
+    default=None,
+)
+
+
+@contextmanager
+def _memory_reader_read_scope(reader: Any) -> Iterator[_MemoryReaderReadContext]:
+    """Reuse one bounded GitData snapshot across every nested read and payload part."""
+    active = _MEMORY_READER_READ_CONTEXT.get()
+    if active is not None and active.port is reader.port:
+        yield active
+        return
+
+    inventory_capabilities: dict[str, Any] = {}
+    try:
+        network_backed, budgeted_reader, branch_head_with_budget = (
+            capture_gitdata_capabilities(
+                reader.port,
+                captured_inventory_capabilities=inventory_capabilities,
+            )
+        )
+    except GitDataError:
+        raise MemoryReadError(
+            "MemoryReader GitData capabilities could not be captured safely"
+        ) from None
+    if network_backed and not callable(budgeted_reader):
+        raise MemoryReadError(
+            "network-backed MemoryReader operations require read_file_streaming_with_budget()"
+        )
+
+    request_budget = None
+    tree_get_budget = None
+    if callable(budgeted_reader):
+        request_budget = GitHubGetRequestBudget(
+            limit=MAX_CATALOGUE_PAGE_API_GETS,
+            purpose="MemoryReader operation GitHub GETs",
+        )
+        tree_get_budget = GitTreeRequestBudget(
+            limit=MAX_CATALOGUE_PAGE_TREE_GETS,
+            purpose="MemoryReader operation exact-path Tree GETs",
+            parent=request_budget,
+        )
+
+    context = _MemoryReaderReadContext(
+        port=reader.port,
+        network_backed=network_backed,
+        budgeted_reader=budgeted_reader,
+        branch_head_with_budget=branch_head_with_budget,
+        request_budget=request_budget,
+        tree_get_budget=tree_get_budget,
+    )
+    try:
+        with gitdata_capability_context(
+            reader.port,
+            snapshot=(network_backed, budgeted_reader, branch_head_with_budget),
+            inventory_snapshot=inventory_capabilities,
+        ):
+            token = _MEMORY_READER_READ_CONTEXT.set(context)
+            try:
+                yield context
+            finally:
+                _MEMORY_READER_READ_CONTEXT.reset(token)
+    except GitDataError:
+        raise MemoryReadError(
+            "MemoryReader GitData capability context is invalid"
+        ) from None
+
+
+def _budget_memory_reader_operation(method: Any) -> Any:
+    """Give each public Reader operation one shared, finite read budget."""
+
+    @wraps(method)
+    def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            with _memory_reader_read_scope(self):
+                return method(self, *args, **kwargs)
+        except GitDataError:
+            raise MemoryReadError(
+                "MemoryReader operation exceeded its shared GitHub GET/Tree GET budget"
+            ) from None
+
+    return wrapped
 
 
 def _reader_count_json_items(
@@ -707,7 +808,38 @@ class MemoryReader:
         budgeted_reader: Any = _READER_CAPABILITY_UNSET,
         network_backed: Any = _READER_CAPABILITY_UNSET,
     ) -> bytes | None:
-        """Read one exact-commit blob, optionally charging a shared page budget."""
+        """Read one exact-commit blob, charging the active operation budget when present."""
+        context = _MEMORY_READER_READ_CONTEXT.get()
+        if context is not None and context.port is self.port:
+            if tree_get_budget is not None and tree_get_budget is not context.tree_get_budget:
+                raise MemoryReadError("exact-path read attempted to replace the active Tree GET budget")
+            if request_budget is not None and request_budget is not context.request_budget:
+                raise MemoryReadError("exact-path read attempted to replace the active GitHub GET budget")
+            if budgeted_reader is not _READER_CAPABILITY_UNSET and budgeted_reader is not context.budgeted_reader:
+                raise MemoryReadError("exact-path read attempted to replace the captured reader capability")
+            if network_backed is not _READER_CAPABILITY_UNSET and network_backed is not context.network_backed:
+                raise MemoryReadError("exact-path read attempted to replace the captured network classification")
+            tree_get_budget = context.tree_get_budget
+            request_budget = context.request_budget
+            budgeted_reader = context.budgeted_reader
+            network_backed = context.network_backed
+        elif (
+            tree_get_budget is None
+            and request_budget is None
+            and network_backed is _READER_CAPABILITY_UNSET
+        ):
+            try:
+                detected_network, _detected_reader, _detected_branch = (
+                    capture_gitdata_capabilities(self.port)
+                )
+            except GitDataError:
+                raise MemoryReadError(
+                    "exact-path reader network classification could not be captured"
+                ) from None
+            if detected_network:
+                raise MemoryReadError(
+                    "network-backed exact reads require a scoped shared API/Tree GET budget"
+                )
         if network_backed is not _READER_CAPABILITY_UNSET:
             if type(network_backed) is not bool:
                 raise MemoryReadError(
@@ -860,11 +992,20 @@ class MemoryReader:
         root = self._json_object(root_bytes, "EventLedger root descriptor")
         if canonical_json_bytes(root) != root_bytes or root.get("event_count") != event_count:
             raise MemoryReadError("EventLedger root is non-canonical or disagrees with HEAD event_count")
+        read_context = _MEMORY_READER_READ_CONTEXT.get()
+        index_budget_kwargs: dict[str, Any] = {}
+        if read_context is not None and read_context.port is self.port:
+            index_budget_kwargs = {
+                "tree_get_budget": read_context.tree_get_budget,
+                "request_budget": read_context.request_budget,
+                "budgeted_reader": read_context.budgeted_reader,
+            }
         try:
             index = EventLedgerPayloadChunkIndex.from_root_descriptor(
                 self.port,
                 commit_sha,
                 root_bytes,
+                **index_budget_kwargs,
             )
         except EventLedgerPayloadIndexError as exc:
             raise MemoryReadError(f"EventLedger payload-chunk index is invalid: {exc}") from None
@@ -930,9 +1071,9 @@ class MemoryReader:
                     if on_chunk is not None else None
                 ),
             )
-        except PayloadChunkManifestError:
+        except (PayloadChunkManifestError, EventLedgerPayloadIndexError, GitDataError):
             raise MemoryReadError(
-                f"{namespace} payload manifest or chunk integrity verification failed"
+                f"{namespace} payload manifest or chunk integrity verification failed or exceeded its bounded GET budget"
             ) from None
 
     def _read_payload_manifest_bytes(
@@ -980,6 +1121,27 @@ class MemoryReader:
         branch_head_with_budget: Any = _READER_CAPABILITY_UNSET,
         network_backed: Any = _READER_CAPABILITY_UNSET,
     ) -> tuple[str, dict[str, Any]]:
+        # Reuse the public operation's captured capabilities and shared budgets.
+        # Nested helpers must never start fresh budgets or fall back to unmetered
+        # exact-path reads on the same invocation.
+        context = _MEMORY_READER_READ_CONTEXT.get()
+        if context is not None and context.port is self.port:
+            if tree_get_budget is not None and tree_get_budget is not context.tree_get_budget:
+                raise MemoryReadError("Catalogue snapshot attempted to replace the active Tree GET budget")
+            if request_budget is not None and request_budget is not context.request_budget:
+                raise MemoryReadError("Catalogue snapshot attempted to replace the active GitHub GET budget")
+            if budgeted_reader is not _READER_CAPABILITY_UNSET and budgeted_reader is not context.budgeted_reader:
+                raise MemoryReadError("Catalogue snapshot attempted to replace the captured reader capability")
+            if branch_head_with_budget is not _READER_CAPABILITY_UNSET and branch_head_with_budget is not context.branch_head_with_budget:
+                raise MemoryReadError("Catalogue snapshot attempted to replace the captured branch-head capability")
+            if network_backed is not _READER_CAPABILITY_UNSET and network_backed is not context.network_backed:
+                raise MemoryReadError("Catalogue snapshot attempted to replace the captured network classification")
+            tree_get_budget = context.tree_get_budget
+            request_budget = context.request_budget
+            budgeted_reader = context.budgeted_reader
+            branch_head_with_budget = context.branch_head_with_budget
+            network_backed = context.network_backed
+
         # Only None means "use the current branch head". An explicitly supplied
         # falsey value (notably an empty SHA) must fail closed instead of silently
         # switching the read to a different snapshot.
@@ -1068,6 +1230,7 @@ class MemoryReader:
             raise MemoryReadError("v2 catalogue requires the bounded page API; legacy full-list reads are disabled")
         raise MemoryReadError("memory catalogue format/version is unsupported or inconsistent")
 
+    @_budget_memory_reader_operation
     def read_catalogue_page(
         self,
         family: str,
@@ -1112,46 +1275,17 @@ class MemoryReader:
         if cursor == "":
             raise MemoryReadError("catalogue page cursor is invalid")
 
-        try:
-            # Capture network classification and both budget-aware readers once.
-            network_backed, budgeted_reader, branch_head_with_budget = (
-                capture_gitdata_capabilities(self.port)
-            )
-        except GitDataError as exc:
-            detail = str(exc)
-            if detail == "GitData adapter network marker is invalid":
-                raise MemoryReadError(
-                    "Catalogue page adapter network marker is invalid"
-                ) from None
-            if detail in {
-                "GitData adapter network marker lookup failed",
-                "GitData adapter budget capability lookup failed",
-            }:
-                raise MemoryReadError(
-                    "Catalogue page adapter capabilities could not be captured"
-                ) from None
-            raise MemoryReadError(
-                "Catalogue page adapter network classification failed"
-            ) from None
-        except Exception:
-            raise MemoryReadError(
-                "Catalogue page adapter capabilities could not be captured"
-            ) from None
+        read_context = _MEMORY_READER_READ_CONTEXT.get()
+        if read_context is None or read_context.port is not self.port:
+            raise MemoryReadError("Catalogue page lost its captured Reader operation context")
+        network_backed = read_context.network_backed
+        budgeted_reader = read_context.budgeted_reader
+        branch_head_with_budget = read_context.branch_head_with_budget
+        tree_get_budget = read_context.tree_get_budget
+        request_budget = read_context.request_budget
         if network_backed and not callable(budgeted_reader):
             raise MemoryReadError(
                 "network-backed Catalogue pages require read_file_streaming_with_budget()"
-            )
-        tree_get_budget = None
-        request_budget = None
-        if callable(budgeted_reader):
-            request_budget = GitHubGetRequestBudget(
-                limit=MAX_CATALOGUE_PAGE_API_GETS,
-                purpose="Catalogue page GitHub GETs",
-            )
-            tree_get_budget = GitTreeRequestBudget(
-                limit=MAX_CATALOGUE_PAGE_TREE_GETS,
-                purpose="Catalogue page exact-path Tree GETs",
-                parent=request_budget,
             )
         try:
             head, catalogue = self._snapshot(
@@ -1161,6 +1295,7 @@ class MemoryReader:
                 request_budget=request_budget,
                 budgeted_reader=budgeted_reader,
                 branch_head_with_budget=branch_head_with_budget,
+                network_backed=network_backed,
             )
         except GitDataError:
             raise MemoryReadError(
@@ -1621,6 +1756,7 @@ class MemoryReader:
             raise MemoryReadError("current facet taxonomy failed structural validation") from None
         return taxonomy
 
+    @_budget_memory_reader_operation
     def get_taxonomy_snapshot(
         self,
         *,
@@ -1776,6 +1912,7 @@ class MemoryReader:
             result.append({"object_sha256": digest, "record": assignment})
         return result[-limit:] if limit is not None else result
 
+    @_budget_memory_reader_operation
     def list_knowledge_records(
         self,
         *,
@@ -2343,6 +2480,7 @@ class MemoryReader:
             "item_by_record_id": item_by_record_id,
         }
 
+    @_budget_memory_reader_operation
     def list_entity_registry(self, *, commit_sha: str | None = None) -> dict[str, Any]:
         """Return the latest entity revisions and link counts from one exact memory snapshot."""
         snapshot = self._entity_registry_snapshot(commit_sha)
@@ -2367,6 +2505,7 @@ class MemoryReader:
             "entities": entities,
         }
 
+    @_budget_memory_reader_operation
     def resolve_entity(
         self,
         identifier: str,
@@ -2458,6 +2597,7 @@ class MemoryReader:
             "candidates": candidates,
         }
 
+    @_budget_memory_reader_operation
     def list_entity_relations(
         self,
         entity_id: str | None = None,
@@ -2534,6 +2674,7 @@ class MemoryReader:
             "relations": edges,
         }
 
+    @_budget_memory_reader_operation
     def query_knowledge_records(
         self,
         required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
@@ -2604,6 +2745,7 @@ class MemoryReader:
             "total_matches": len(selected),
         }
     
+    @_budget_memory_reader_operation
     def list_interactions(
         self,
         *,
@@ -2748,6 +2890,7 @@ class MemoryReader:
         return selected[-limit:] if limit is not None else selected
 
 
+    @_budget_memory_reader_operation
     def query_interactions(
         self,
         required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
@@ -2994,6 +3137,7 @@ class MemoryReader:
         projector.finish()
         return decisions
 
+    @_budget_memory_reader_operation
     def load_interaction_transcript(
         self,
         interaction_sha256: str,
@@ -3034,6 +3178,7 @@ class MemoryReader:
             self._validate_interaction_record_schema(head, record)
         return self._load_interaction_entries(head, record)
 
+    @_budget_memory_reader_operation
     def restore_session(
         self,
         session_id: str,
@@ -3098,6 +3243,7 @@ class MemoryReader:
             "include_transcript": include_transcript,
         }
 
+    @_budget_memory_reader_operation
     def build_recent_context(
         self,
         *,
@@ -3177,6 +3323,7 @@ class MemoryReader:
             "includes_transcripts": include_transcripts,
         }
 
+    @_budget_memory_reader_operation
     def list_artifacts(self, *, commit_sha: str | None = None) -> list[dict[str, Any]]:
         """List v1 artifacts; candidate-v2 callers use the bounded query API."""
         head, catalogue = self._snapshot(commit_sha)
@@ -3191,6 +3338,7 @@ class MemoryReader:
             result.append({"object_sha256": digest, "record": record})
         return result
 
+    @_budget_memory_reader_operation
     def query_artifacts(
         self,
         *,
@@ -3538,6 +3686,7 @@ class MemoryReader:
                 raise MemoryReadError("computation artifact facet query is invalid") from None
 
         return _sort_candidates_newest(candidates)[:limit]
+    @_budget_memory_reader_operation
     def query_memory_records(
         self,
         required_facets: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
@@ -3715,6 +3864,7 @@ class MemoryReader:
         }
 
 
+    @_budget_memory_reader_operation
     def load_artifact_payload(
         self,
         artifact_sha256: str,
