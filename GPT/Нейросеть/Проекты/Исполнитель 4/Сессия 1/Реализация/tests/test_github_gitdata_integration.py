@@ -33,6 +33,8 @@ from sfra_memory.github_gitdata import (
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
     GitHubGitDataPort,
+    capture_gitdata_capabilities,
+    gitdata_capability_context,
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
@@ -2723,4 +2725,55 @@ def test_gitdata_capability_snapshot_classifies_unmarked_tree_and_blob_readers_f
     assert local_network is False
     assert local_reader is None
     assert local_branch is None
+
+
+def test_gitdata_context_reuses_blob_inventory_capabilities_once() -> None:
+    class OneShotNetworkPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.inventory_getter_reads = {"iter_file_entries": 0, "read_blob_entry": 0}
+            self.iter_reader = lambda *_args, **_kwargs: iter(())
+            self.blob_reader = lambda *_args, **_kwargs: b""
+
+        @property
+        def read_file_streaming_with_budget(self):
+            return lambda *_args, **_kwargs: None
+
+        @property
+        def iter_file_entries(self):
+            self.inventory_getter_reads["iter_file_entries"] += 1
+            if self.inventory_getter_reads["iter_file_entries"] > 1:
+                raise RuntimeError("iter_file_entries was captured more than once")
+            return self.iter_reader
+
+        @property
+        def read_blob_entry(self):
+            self.inventory_getter_reads["read_blob_entry"] += 1
+            if self.inventory_getter_reads["read_blob_entry"] > 1:
+                raise RuntimeError("read_blob_entry was captured more than once")
+            return self.blob_reader
+
+    port = OneShotNetworkPort()
+    with gitdata_capability_context(port) as snapshot:
+        first: dict[str, object] = {}
+        second: dict[str, object] = {}
+        assert capture_gitdata_capabilities(
+            port,
+            captured_inventory_capabilities=first,
+        ) == snapshot
+        assert capture_gitdata_capabilities(
+            port,
+            captured_inventory_capabilities=second,
+        ) == snapshot
+
+    assert first == second
+    assert first == {
+        "iter_file_entries": port.iter_reader,
+        "read_blob_entry": port.blob_reader,
+    }
+    assert port.inventory_getter_reads == {
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+    }
 
