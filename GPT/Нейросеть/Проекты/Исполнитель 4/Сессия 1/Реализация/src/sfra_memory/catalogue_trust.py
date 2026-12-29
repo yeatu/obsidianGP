@@ -2927,7 +2927,18 @@ def _verify_event_ledger_index_append_delta(
         "child_commit_sha": child_sha,
         "child_event_sha256": event_sha,
         "child_event_root_sha256": content_digest(child_root_bytes),
-        "event_index_tree_proofs": tree_proofs,
+        "event_index_tree_proofs": {
+            name: {
+                "added_node_candidates": proof["added_node_candidates"],
+                "new_count": proof["new_count"],
+                "new_root_sha256": proof["new_root_sha256"],
+                "node_reads": proof["node_reads"],
+                "old_count": proof["old_count"],
+                "old_root_sha256": proof["old_root_sha256"],
+                "unchanged_sibling_refs": proof["unchanged_sibling_refs"],
+            }
+            for name, proof in sorted(tree_proofs.items())
+        },
         "parent_commit_sha": parent_sha,
         "parent_event_root_sha256": content_digest(parent_root_bytes),
         "payload_chunk_root_sha256": new_pair.payload_chunks.root.sha256,
