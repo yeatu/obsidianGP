@@ -605,13 +605,18 @@ class EventLedgerIndexPair:
             )
         if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
+        captured_inventory_capabilities: dict[str, Any] = {}
         try:
             if budgeted_reader is None:
-                capability_snapshot = capture_gitdata_capabilities(port)
+                capability_snapshot = capture_gitdata_capabilities(
+                    port,
+                    captured_inventory_capabilities=captured_inventory_capabilities,
+                )
             else:
                 capability_snapshot = capture_gitdata_capabilities(
                     port,
                     read_file_streaming_with_budget=budgeted_reader,
+                    captured_inventory_capabilities=captured_inventory_capabilities,
                 )
             network_backed, captured_reader, captured_branch_head = capability_snapshot
             if budgeted_reader is None and captured_reader is not None:
@@ -751,7 +756,11 @@ class EventLedgerIndexPair:
         )
         leaf_capacity = root["leaf_capacity"]
         fanout = root["fanout"]
-        with gitdata_capability_context(port, snapshot=capability_snapshot):
+        with gitdata_capability_context(
+            port,
+            snapshot=capability_snapshot,
+            inventory_snapshot=captured_inventory_capabilities,
+        ):
             try:
                 ordered = PersistentBPlusTree.from_persisted_root(
                     "ordered",
@@ -2253,14 +2262,30 @@ def audit_event_ledger_stream(
         capture_gitdata_capabilities,
     )
 
+    captured_inventory_capabilities: dict[str, Any] = {}
     try:
         network_backed, budgeted_exact_read, _budgeted_branch_head = (
-            capture_gitdata_capabilities(port)
+            capture_gitdata_capabilities(
+                port,
+                captured_inventory_capabilities=captured_inventory_capabilities,
+            )
         )
     except GitDataError:
         raise EventLedgerStreamAuditError(
             "EventLedger adapter network capability snapshot is invalid"
         ) from None
+
+    def inventory_capability(name: str) -> Any | None:
+        if name in captured_inventory_capabilities:
+            return captured_inventory_capabilities[name]
+        if network_backed:
+            return None
+        try:
+            candidate = getattr(port, name, None)
+        except Exception:
+            candidate = None
+        captured_inventory_capabilities[name] = candidate
+        return candidate
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     api_request_budget = (
@@ -2282,8 +2307,8 @@ def audit_event_ledger_stream(
     if network_backed and (
         scan_orphan_event_records or scan_orphan_taxonomy_snapshots
     ):
-        has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
-        has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+        has_entry_iterator = callable(inventory_capability("iter_file_entries"))
+        has_blob_reader = callable(inventory_capability("read_blob_entry"))
         if has_entry_iterator != has_blob_reader or not has_entry_iterator:
             # Event-record/taxonomy scans do not hydrate file blobs, but the
             # network adapter still must expose the complete immutable-entry
@@ -2293,8 +2318,8 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
     if network_backed and scan_catalogue_objects:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-        blob_reader = getattr(port, "read_blob_entry", None)
+        entry_iterator = inventory_capability("iter_file_entries")
+        blob_reader = inventory_capability("read_blob_entry")
         has_entry_iterator = callable(entry_iterator)
         has_blob_reader = callable(blob_reader)
         if has_entry_iterator != has_blob_reader:
@@ -2310,8 +2335,8 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
     if network_backed and scan_orphan_facet_assignment_references:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-        blob_reader = getattr(port, "read_blob_entry", None)
+        entry_iterator = inventory_capability("iter_file_entries")
+        blob_reader = inventory_capability("read_blob_entry")
         has_entry_iterator = callable(entry_iterator)
         has_blob_reader = callable(blob_reader)
         if has_entry_iterator != has_blob_reader:
@@ -2329,8 +2354,8 @@ def audit_event_ledger_stream(
             )
 
     if network_backed and scan_orphan_payload_chunks:
-        has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
-        has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+        has_entry_iterator = callable(inventory_capability("iter_file_entries"))
+        has_blob_reader = callable(inventory_capability("read_blob_entry"))
         if has_entry_iterator != has_blob_reader or not has_entry_iterator:
             # V2 and v3 physical chunk walks must use immutable blob entries.
             # A path-only network fallback would re-resolve each chunk without
@@ -2523,7 +2548,11 @@ def audit_event_ledger_stream(
         # capability property inside either persisted-index factory.
         capability_snapshot = (False, budgeted_exact_read, _budgeted_branch_head)
         try:
-            with gitdata_capability_context(port, snapshot=capability_snapshot):
+            with gitdata_capability_context(
+                port,
+                snapshot=capability_snapshot,
+                inventory_snapshot=captured_inventory_capabilities,
+            ):
                 pair, payload_index = _open_event_ledger_audit_indexes(
                     port,
                     commit_sha,
@@ -2620,7 +2649,7 @@ def audit_event_ledger_stream(
         directory walk is charged to the invocation budget. Legacy path-only
         adapters remain supported for local synthetic fixtures.
         """
-        entry_iterator = getattr(port, "iter_file_entries", None)
+        entry_iterator = inventory_capability("iter_file_entries")
         if callable(entry_iterator):
             tree_get_budget = payload_tree_get_budget or bootstrap_tree_get_budget
             # Exact payload reads during event replay and the later physical
@@ -4268,8 +4297,8 @@ def audit_event_ledger_stream(
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
     if scan_orphan_facet_assignment_references:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-        blob_reader = getattr(port, "read_blob_entry", None)
+        entry_iterator = inventory_capability("iter_file_entries")
+        blob_reader = inventory_capability("read_blob_entry")
         has_entry_iterator = callable(entry_iterator)
         has_blob_reader = callable(blob_reader)
         if has_entry_iterator != has_blob_reader:
@@ -4867,8 +4896,8 @@ def audit_event_ledger_stream(
                 f"{max_items_per_invocation}"
             )
 
-        iter_file_entries = getattr(port, "iter_file_entries", None)
-        read_blob_entry = getattr(port, "read_blob_entry", None)
+        iter_file_entries = inventory_capability("iter_file_entries")
+        read_blob_entry = inventory_capability("read_blob_entry")
         has_file_entries = callable(iter_file_entries)
         has_blob_reader = callable(read_blob_entry)
         if has_file_entries != has_blob_reader:

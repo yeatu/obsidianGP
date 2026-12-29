@@ -1975,6 +1975,9 @@ _GITDATA_CAPABILITY_UNSET = object()
 _GITDATA_CAPABILITY_CONTEXT: ContextVar[
     tuple[Any, tuple[bool, Any | None, Any | None]] | None
 ] = ContextVar("sfra_gitdata_capability_context", default=None)
+_GITDATA_INVENTORY_CAPABILITY_CONTEXT: ContextVar[
+    tuple[Any, dict[str, Any]] | None
+] = ContextVar("sfra_gitdata_inventory_capability_context", default=None)
 
 
 def capture_gitdata_capabilities(
@@ -2034,6 +2037,41 @@ def capture_gitdata_capabilities(
             raise GitDataError(
                 "GitData adapter budgeted branch-head capability is invalid"
             )
+        if captured_inventory_capabilities is not None:
+            if type(captured_inventory_capabilities) is not dict:
+                raise GitDataError(
+                    "captured blob-entry capability output must be a plain dictionary"
+                )
+            cached_inventory = _GITDATA_INVENTORY_CAPABILITY_CONTEXT.get()
+            inventory_candidates = (
+                cached_inventory[1]
+                if cached_inventory is not None and cached_inventory[0] is port
+                else {}
+            )
+            if captured_network and not {
+                "iter_file_entries",
+                "read_blob_entry",
+            }.issubset(inventory_candidates):
+                inventory_candidates = {}
+                try:
+                    for name in ("iter_file_entries", "read_blob_entry"):
+                        candidate = getattr(port, name, None)
+                        if candidate is not None and not callable(candidate):
+                            raise GitDataError(
+                                "GitData adapter blob-entry capability is invalid"
+                            )
+                        inventory_candidates[name] = candidate
+                except GitDataError:
+                    raise
+                except Exception:
+                    raise GitDataError(
+                        "GitData adapter blob-entry capability lookup failed"
+                    ) from None
+                _GITDATA_INVENTORY_CAPABILITY_CONTEXT.set(
+                    (port, inventory_candidates)
+                )
+            captured_inventory_capabilities.clear()
+            captured_inventory_capabilities.update(inventory_candidates)
         return captured_network, budgeted_reader, budgeted_branch_head
 
     concrete_github_adapter = issubclass(type(port), GitHubGitDataPort)
@@ -2129,6 +2167,7 @@ def gitdata_capability_context(
     port: Any,
     *,
     snapshot: tuple[bool, Any | None, Any | None] | None = None,
+    inventory_snapshot: dict[str, Any] | None = None,
 ) -> Iterator[tuple[bool, Any | None, Any | None]]:
     """Reuse one captured adapter capability set across nested audit components."""
     if snapshot is not None and (
@@ -2139,6 +2178,17 @@ def gitdata_capability_context(
         or (snapshot[2] is not None and not callable(snapshot[2]))
     ):
         raise GitDataError("GitData adapter capability snapshot is invalid")
+    if inventory_snapshot is not None:
+        if type(inventory_snapshot) is not dict or set(inventory_snapshot) - {
+            "iter_file_entries",
+            "read_blob_entry",
+        }:
+            raise GitDataError("GitData inventory capability snapshot is invalid")
+        if any(
+            value is not None and not callable(value)
+            for value in inventory_snapshot.values()
+        ):
+            raise GitDataError("GitData inventory capability snapshot is invalid")
 
     active = _GITDATA_CAPABILITY_CONTEXT.get()
     if active is not None and active[0] is port:
@@ -2165,13 +2215,23 @@ def gitdata_capability_context(
             "GitData adapter capability snapshot differs from the active invocation"
         )
 
+    captured_inventory: dict[str, Any] = (
+        dict(inventory_snapshot) if inventory_snapshot is not None else {}
+    )
     if snapshot is None:
-        snapshot = capture_gitdata_capabilities(port)
+        snapshot = capture_gitdata_capabilities(
+            port,
+            captured_inventory_capabilities=captured_inventory,
+        )
+    inventory_token = _GITDATA_INVENTORY_CAPABILITY_CONTEXT.set(
+        (port, captured_inventory)
+    )
     token = _GITDATA_CAPABILITY_CONTEXT.set((port, snapshot))
     try:
         yield snapshot
     finally:
         _GITDATA_CAPABILITY_CONTEXT.reset(token)
+        _GITDATA_INVENTORY_CAPABILITY_CONTEXT.reset(inventory_token)
 
 
 def capture_gitdata_local_readers(

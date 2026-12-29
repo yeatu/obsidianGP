@@ -1568,9 +1568,13 @@ def _candidate_v2_read_scope(method: Any) -> Any:
         if active is not None and active.port is port:
             return method(self, *args, **kwargs)
 
+        captured_inventory_capabilities: dict[str, Any] = {}
         try:
             network_backed, budgeted_reader, branch_head_with_budget = (
-                capture_gitdata_capabilities(port)
+                capture_gitdata_capabilities(
+                    port,
+                    captured_inventory_capabilities=captured_inventory_capabilities,
+                )
             )
         except GitDataError:
             raise MemoryStoreError(
@@ -1652,7 +1656,11 @@ def _candidate_v2_read_scope(method: Any) -> Any:
         )
         snapshot = (network_backed, budgeted_reader, branch_head_with_budget)
         try:
-            with gitdata_capability_context(port, snapshot=snapshot):
+            with gitdata_capability_context(
+                port,
+                snapshot=snapshot,
+                inventory_snapshot=captured_inventory_capabilities,
+            ):
                 token = _CANDIDATE_V2_READ_BUDGET.set(context)
                 try:
                     return method(self, *args, **kwargs)
@@ -1755,9 +1763,13 @@ class MemoryStore:
     def _candidate_v3_read_budget(self) -> Iterator[_CandidateV3ReadBudgetContext | None]:
         """Install one shared GET/Tree budget for one candidate V3 append call."""
         port = self.port
+        captured_inventory_capabilities: dict[str, Any] = {}
         try:
             network_backed, budgeted_reader, branch_head_with_budget = (
-                capture_gitdata_capabilities(port)
+                capture_gitdata_capabilities(
+                    port,
+                    captured_inventory_capabilities=captured_inventory_capabilities,
+                )
             )
         except GitDataError:
             raise MemoryStoreError(
@@ -1793,6 +1805,7 @@ class MemoryStore:
         with gitdata_capability_context(
             port,
             snapshot=(network_backed, budgeted_reader, branch_head_with_budget),
+            inventory_snapshot=captured_inventory_capabilities,
         ):
             token = _CANDIDATE_V3_READ_BUDGET.set(context)
             try:
