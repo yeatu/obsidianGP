@@ -756,6 +756,49 @@ def test_knowledge_facet_query_supports_descendant_facets():
         == "Person detail notes"
     )
 
+def test_list_facet_assignments_uses_one_budgeted_network_read_scope() -> None:
+    port = _facet_reader_port()
+    port.network_backed = True
+    observed_reads = []
+    observed_api_budgets = []
+    observed_tree_budgets = []
+    branch_budgets = []
+
+    def branch_head_with_budget(branch="sfra-memory", *, request_budget):
+        branch_budgets.append(request_budget)
+        request_budget.consume()
+        return port.branch_head(branch)
+
+    def read_file_streaming_with_budget(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        observed_reads.append((commit_sha, path))
+        observed_api_budgets.append(request_budget)
+        observed_tree_budgets.append(tree_get_budget)
+        request_budget.consume()
+        tree_get_budget.consume()
+        return port.read_file(commit_sha, path)
+
+    port.branch_head_with_budget = branch_head_with_budget
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+
+    assignments = MemoryReader(port).list_facet_assignments()
+
+    assert len(assignments) == 3
+    assert len(observed_reads) >= 5
+    assert len(branch_budgets) == 1
+    assert len({id(budget) for budget in observed_api_budgets}) == 1
+    assert len({id(budget) for budget in observed_tree_budgets}) == 1
+    assert branch_budgets[0] is observed_api_budgets[0]
+    assert observed_tree_budgets[0].parent is observed_api_budgets[0]
+    assert observed_tree_budgets[0].used == len(observed_reads)
+    assert observed_api_budgets[0].used == 1 + (2 * len(observed_reads))
+
+
 def test_knowledge_reader_fails_closed_on_assignment_target_mismatch():
     from sfra_memory.canonical import canonical_json_bytes, content_digest
 

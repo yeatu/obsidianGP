@@ -1890,6 +1890,7 @@ class MemoryReader:
         candidates.discard(None)
         return target_id in candidates
 
+    @_budget_memory_reader_operation
     def list_facet_assignments(
         self,
         *,
