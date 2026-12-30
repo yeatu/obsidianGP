@@ -559,7 +559,16 @@ def make_synthetic_event(
         "previous_event_sha256": previous_event_sha256,
         "schema_version": 1,
         "sequence": sequence,
-        "target": {"target_id": "synthetic-target", "target_type": "interaction"},
+        "target": (
+            {
+                "target_id": json.loads(payload_bytes.decode("utf-8")).get(
+                    "assignment_id", "synthetic-target"
+                ) if payload_bytes is not None else "synthetic-target",
+                "target_type": "facet_assignment",
+            }
+            if record_kind == "facet_assignment"
+            else {"target_id": "synthetic-target", "target_type": "interaction"}
+        ),
     }
     raw = canonical_json_bytes(event)
     return raw, {
@@ -575,6 +584,7 @@ def store_catalogue_subject(
     root_bytes_by_family: dict[str, bytes],
     *,
     event_record_bytes: bytes | tuple[bytes, ...] | None = None,
+    event_payload_object_bytes: bytes | None = None,
     include_empty_lineage: bool = True,
 ) -> None:
     """Materialize a fake immutable commit with exact Catalogue and EventLedger roots.
@@ -618,7 +628,10 @@ def store_catalogue_subject(
             events.append((event["event_id"], event_sha))
             files[event_record_path(event_sha)] = raw
             payload_raw = (
-                b"synthetic event payload "
+                event_payload_object_bytes
+                if event_payload_object_bytes is not None
+                and expected_sequence == generation
+                else b"synthetic event payload "
                 + str(expected_sequence).encode("ascii")
             )
             assert content_digest(payload_raw) == event["payload_sha256"]
@@ -2707,18 +2720,10 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
         {"knowledge_records": parent_root},
         include_empty_lineage=False,
     )
-    legacy_profile = AuditProfile(
-        required_phases=tuple(
-            phase
-            for phase in SUPPORTED_AUDIT_PHASES
-            if phase != "orphan_assignment_references"
-        )
-    )
     policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
         port=port,
-        profile=legacy_profile,
     )
 
     child_root, _changed = append_pair(
@@ -2770,7 +2775,6 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
     profile, report, historical = make_audit_evidence(
         child_subject,
         port=port,
-        profile=legacy_profile,
     )
 
     with pytest.raises(
@@ -2807,12 +2811,47 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         parent_sha,
         [digest_number(index) for index in range(1, 5)],
     )
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "draft",
+        "created_at": "2026-12-20T11:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic exact taxonomy for Lineage path-copy tests.",
+        "facets": [
+            {
+                "facet_id": "role",
+                "parent_id": None,
+                "label": "Role",
+                "definition": "A synthetic assignment role.",
+                "kind": "classification",
+                "value_type": "string",
+                "values": [],
+                "applies_to": ["entity"],
+                "cardinality": "one",
+            }
+        ],
+    }
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy_pointer = {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "path": taxonomy_path,
+        "sha256": taxonomy_sha,
+        "status": "draft",
+    }
     parent_subject = make_subject(
         parent_sha,
         selected_root=parent_root,
         selected_count=4,
+        taxonomy_override=taxonomy_pointer,
     )
     store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    port.snapshots[parent_sha][taxonomy_path] = taxonomy_raw
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
@@ -2826,9 +2865,44 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         parent_root,
         digest_number(999),
     )
+    assignment_record = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "assignment_id": "placeholder",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_sha,
+        },
+        "target": {
+            "target_type": "entity",
+            "target_id": "synthetic-target",
+            "content_hash": None,
+            "source_commit_sha": None,
+        },
+        "facet_id": "role",
+        "state": "proposed",
+        "origin": "model",
+        "confidence": 0.9,
+        "created_at": "2026-12-20T12:00:00Z",
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"kind": "synthetic-fixture"}],
+        "review": None,
+        "value": "author",
+    }
+    assignment_record["assignment_id"] = logical_record_id(
+        assignment_record,
+        "assignment_id",
+    )
+    assignment_payload_bytes = canonical_json_bytes(assignment_record)
+    assignment_id = assignment_record["assignment_id"]
+    assignment_sha = content_digest(assignment_payload_bytes)
     child_event_bytes, child_event_head = make_synthetic_event(
         "synthetic-facet-assignment-event",
         record_kind="facet_assignment",
+        payload_bytes=assignment_payload_bytes,
     )
     child_subject = make_subject(
         child_sha,
@@ -2837,17 +2911,16 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         generation=1,
         event_head=child_event_head,
         updated_at="2026-12-20T12:00:00Z",
+        taxonomy_override=taxonomy_pointer,
     )
     store_catalogue_subject(
         port,
         child_subject,
         {"knowledge_records": child_root},
         event_record_bytes=child_event_bytes,
+        event_payload_object_bytes=assignment_payload_bytes,
         include_empty_lineage=False,
     )
-
-    assignment_id = digest_number(91001)
-    assignment_sha = digest_number(91002)
     group_key = facet_assignment_cardinality_group_key(
         "entity",
         "synthetic-target",
