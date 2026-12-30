@@ -2156,6 +2156,10 @@ def test_public_v2_payload_inventory_charges_blob_get_to_shared_api_budget() -> 
     class BudgetedNetworkPort:
         network_backed = True
 
+        @property
+        def iter_paths(self):
+            raise AssertionError("network payload scans must not resolve the unused path-only fallback")
+
         def __init__(self, inner):
             self.inner = inner
             self.request_budgets = []
@@ -2273,6 +2277,10 @@ def test_public_v3_audit_threads_one_api_budget_through_map_descriptors_and_blob
     class BudgetedNetworkPort:
         network_backed = True
 
+        @property
+        def iter_paths(self):
+            raise AssertionError("network facet scans must not resolve the unused path-only fallback")
+
         def __init__(self, wrapped):
             self.wrapped = wrapped
             self.request_budgets = []
@@ -2329,6 +2337,7 @@ def test_public_v3_audit_threads_one_api_budget_through_map_descriptors_and_blob
         appended.commit_sha,
         page_size=1,
         scan_orphan_payload_chunks=True,
+        scan_orphan_facet_assignment_references=True,
         max_api_gets=256,
     )
 
