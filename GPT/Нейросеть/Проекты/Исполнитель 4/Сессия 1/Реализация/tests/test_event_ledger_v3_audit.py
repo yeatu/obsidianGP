@@ -1063,7 +1063,7 @@ def test_public_v3_auditor_does_not_resolve_local_reader_descriptors_on_network_
 
     assert report.complete is True
     assert port.budgeted_reads
-    assert port.budgeted_reads[0] == "memory/v1/ledger/HEAD.json"
+    assert port.budgeted_reads[0] == event_ledger_module.EVENT_LEDGER_HEAD_PATH
 
 
 @pytest.mark.parametrize(

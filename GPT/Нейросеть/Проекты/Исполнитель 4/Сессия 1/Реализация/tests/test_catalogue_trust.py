@@ -5057,5 +5057,7 @@ def test_catalogue_trust_never_resolves_local_readers_for_network_adapters() -> 
     assert observed == b"{}"
     assert port.budgeted_reader_lookups == 1
     assert port.budgeted_reads == [(commit_sha, expected_path)]
-    assert request_budget.used == 1
+    # One exact-path lookup charges one Tree GET plus its commit-tree GET
+    # to the shared API parent. The Tree budget itself advances once.
+    assert request_budget.used == 2
     assert tree_get_budget.used == 1
