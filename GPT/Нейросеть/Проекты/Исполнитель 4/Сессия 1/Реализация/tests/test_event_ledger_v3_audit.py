@@ -1038,8 +1038,28 @@ def test_public_v3_auditor_does_not_resolve_local_reader_descriptors_on_network_
         def read_file(self):
             raise AssertionError("network audits must not resolve the local exact reader")
 
+        @property
+        def iter_paths(self):
+            raise AssertionError("network audits must not resolve the local path-only fallback")
+
         def __getattr__(self, name):
             return getattr(self.wrapped, name)
+
+        def iter_file_entries(
+            self,
+            commit_sha: str,
+            prefix: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            request_budget.consume()
+            yield from self.wrapped.iter_file_entries(commit_sha, prefix)
+
+        def read_blob_entry(self, entry, *, request_budget):
+            request_budget.consume()
+            return self.wrapped.read_blob_entry(entry)
 
         def read_file_streaming_with_budget(
             self,
@@ -1059,11 +1079,14 @@ def test_public_v3_auditor_does_not_resolve_local_reader_descriptors_on_network_
         port,
         result.commit_sha,
         page_size=1,
+        scan_orphan_facet_assignment_references=True,
+        scan_orphan_payload_chunks=True,
     )
 
     assert report.complete is True
     assert port.budgeted_reads
     assert port.budgeted_reads[0] == event_ledger_module.EVENT_LEDGER_HEAD_PATH
+    assert report.payload_chunk_file_count == len(_chunks)
 
 
 @pytest.mark.parametrize(
