@@ -2181,6 +2181,7 @@ def capture_gitdata_capabilities(
 
     concrete_github_adapter = issubclass(type(port), GitHubGitDataPort)
     marker_values: list[object] = []
+    malformed_network_marker = False
     if not concrete_github_adapter:
         for name in ("network_backed", "is_network_backed"):
             try:
@@ -2190,15 +2191,17 @@ def capture_gitdata_capabilities(
                     "GitData adapter network marker lookup failed"
                 ) from None
             if value is not None and type(value) is not bool:
-                raise GitDataError("GitData adapter network marker is invalid")
+                malformed_network_marker = True
             marker_values.append(value)
 
         if any(value is True for value in marker_values):
             known_network_backed = True
         else:
             known_network_backed = False
-        explicitly_local = not known_network_backed and any(
-            value is False for value in marker_values
+        explicitly_local = (
+            not malformed_network_marker
+            and not known_network_backed
+            and any(value is False for value in marker_values)
         )
         if explicitly_local:
             return False, None, None
@@ -2248,6 +2251,10 @@ def capture_gitdata_capabilities(
             raise GitDataError("captured blob-entry capability output must be a plain dictionary")
         captured_inventory_capabilities.clear()
         captured_inventory_capabilities.update(inventory_candidates)
+    if malformed_network_marker:
+        # Capability descriptors have been captured exactly once, but invalid
+        # marker values never authorize a local or network read path.
+        raise GitDataError("GitData adapter network marker is invalid")
     return network_backed, budgeted_reader, budgeted_branch_head
 
 

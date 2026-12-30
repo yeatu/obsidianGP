@@ -220,7 +220,10 @@ def _memory_reader_read_scope(reader: Any) -> Iterator[_MemoryReaderReadContext]
             )
         )
     except GitDataError as exc:
-        if "network marker is invalid" in str(exc):
+        if (
+            "network marker is invalid" in str(exc)
+            or "network marker lookup failed" in str(exc)
+        ):
             raise MemoryReadError(
                 "Catalogue page adapter network marker is invalid"
             ) from None
