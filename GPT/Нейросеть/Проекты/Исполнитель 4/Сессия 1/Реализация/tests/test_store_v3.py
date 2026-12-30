@@ -876,6 +876,7 @@ def test_v3_store_bootstraps_and_commits_object_chunks_descriptors_and_four_root
     assert result.sequence == 1
     assert result.idempotent_replay is False
     assert len(port.snapshots) == 2
+    assert port.trusted_commit_publications == 1
     snapshot = port.snapshots[result.commit_sha]
     assert result.object_path in snapshot
     assert result.object_path == (
@@ -974,6 +975,9 @@ def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict
             expected_head,
             message,
             branch=BRANCH,
+            require_trusted_memory_commit=False,
+            request_budget=None,
+            tree_get_budget=None,
             remove_paths=(),
         ):
             self.commit_expected_heads.append(expected_head)
@@ -991,6 +995,10 @@ def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict
                 expected_head=expected_head,
                 message=message,
                 branch=branch,
+                require_trusted_memory_commit=require_trusted_memory_commit,
+                request_budget=request_budget,
+                tree_get_budget=tree_get_budget,
+                remove_paths=remove_paths,
             )
 
     port = _candidate_port(AdvanceHeadOncePort())
@@ -1002,6 +1010,7 @@ def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict
     assert result.sequence == 1
     assert len(port.snapshots) == 3
     assert port.commit_expected_heads == [HEAD_1, "0" * 39 + "1"]
+    assert port.trusted_commit_publications == 1
     assert "memory/v1/synthetic-tests/race-marker.txt" in port.snapshots[result.commit_sha]
     assert json.loads(port.snapshots[result.commit_sha][EVENT_LEDGER_HEAD_PATH])["event_count"] == 1
 

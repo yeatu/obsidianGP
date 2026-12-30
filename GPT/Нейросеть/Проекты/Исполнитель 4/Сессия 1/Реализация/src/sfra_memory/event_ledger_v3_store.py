@@ -1548,6 +1548,11 @@ def append_record_v3(
                 expected_head=head,
                 message=f"SFRA memory v3: {record_kind} {computed_id}",
                 branch=MEMORY_BRANCH,
+                # Even a transparent wrapper around GitHubGitDataPort must
+                # preserve the trusted-writer gate. GitHub adapters additionally
+                # require an invocation GET budget and signed Actions provenance;
+                # this candidate deliberately supplies neither for live writes.
+                require_trusted_memory_commit=True,
             )
         except BranchConflict:
             # Discard every mutable in-memory tree and the full plan. The next
