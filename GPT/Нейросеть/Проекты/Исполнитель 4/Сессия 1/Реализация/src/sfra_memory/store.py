@@ -4096,6 +4096,7 @@ class MemoryStore:
                         request_budget=index_api_get_budget,
                         budgeted_reader=budgeted_reader,
                         network_backed=network_backed,
+                        branch_head_with_budget=read_context.branch_head_with_budget,
                     )
                 except CatalogueIndexError:
                     raise MemoryStoreError(

@@ -1709,12 +1709,17 @@ class CatalogueIndexPair:
         request_budget: Any | None = None,
         budgeted_reader: Any | None = None,
         network_backed: Any = _NETWORK_CLASSIFICATION_UNSET,
+        branch_head_with_budget: Any | None = None,
     ) -> "CatalogueIndexPair":
         """Open a lazy append view over a persisted immutable pair of roots."""
         if type(read_path_streaming) is not bool:
             raise CatalogueIndexError("streaming-read flag must be boolean")
         captured_reader = budgeted_reader
-        captured_branch_head = None
+        captured_branch_head = branch_head_with_budget
+        if captured_branch_head is not None and not callable(captured_branch_head):
+            raise CatalogueIndexError(
+                "catalogue pair budgeted branch-head capability is invalid"
+            )
         if network_backed is _NETWORK_CLASSIFICATION_UNSET:
             try:
                 if captured_reader is None:

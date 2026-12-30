@@ -475,6 +475,7 @@ def _catalogue_index(
             pair_kwargs = {
                 "budgeted_reader": read_context.budgeted_reader,
                 "network_backed": read_context.network_backed,
+                "branch_head_with_budget": read_context.branch_head_with_budget,
             }
         pair = CatalogueIndexPair.from_root_descriptor(
             store.port,

@@ -424,7 +424,7 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError("catalogue object audit network-backed flag must be boolean")
     captured_inventory: dict[str, Any] = {}
     try:
-        inferred_network_backed, budgeted_reader, _budgeted_branch_head = (
+        inferred_network_backed, budgeted_reader, budgeted_branch_head = (
             capture_gitdata_capabilities(
                 port,
                 captured_inventory_capabilities=captured_inventory,
@@ -638,6 +638,9 @@ def audit_catalogue_object_files(
                 request_budget=(request_budget if network_backed else None),
                 budgeted_reader=(budgeted_reader if network_backed else None),
                 network_backed=network_backed,
+                branch_head_with_budget=(
+                    budgeted_branch_head if network_backed else None
+                ),
             )
         except CatalogueIndexError as exc:
             raise CatalogueObjectAuditError(
