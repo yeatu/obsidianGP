@@ -1570,11 +1570,7 @@ class _CountingReadPort:
         else:
             if self.network_backed:
                 raise CatalogueTrustError(
-                    "network-backed Catalogue path-copy reads require shared API and Tree GET budgets"
-                )
-            if self.network_backed:
-                raise CatalogueTrustError(
-                    "network-backed Catalogue path-copy reads require shared API and Tree GET budgets"
+                    "network-backed Catalogue path-copy reads require shared API/Tree GET budgets and a captured budgeted reader"
                 )
             if callable(self.streaming_reader):
                 value = self.streaming_reader(commit_sha, path)
