@@ -799,6 +799,61 @@ def test_list_facet_assignments_uses_one_budgeted_network_read_scope() -> None:
     assert observed_api_budgets[0].used == 1 + (2 * len(observed_reads))
 
 
+def test_memory_reader_resolves_branch_head_with_shared_api_budget() -> None:
+    port = _facet_reader_port()
+    port.network_backed = True
+    expected_sha = port.branch_head(BRANCH)
+    branch_budgets = []
+
+    def branch_head_with_budget(branch=BRANCH, *, request_budget):
+        branch_budgets.append(request_budget)
+        request_budget.consume()
+        return port.branch_head(branch)
+
+    def read_file_streaming_with_budget(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        raise AssertionError("branch-only resolution must not read file content")
+
+    port.branch_head_with_budget = branch_head_with_budget
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+
+    assert MemoryReader(port).resolve_commit_sha() == expected_sha
+    assert len(branch_budgets) == 1
+    assert branch_budgets[0].used == 1
+
+
+def test_memory_reader_does_not_read_branch_head_for_explicit_commit_sha() -> None:
+    port = _facet_reader_port()
+    port.network_backed = True
+    branch_calls = []
+
+    def branch_head_with_budget(branch=BRANCH, *, request_budget):
+        branch_calls.append(branch)
+        request_budget.consume()
+        return port.branch_head(branch)
+
+    def read_file_streaming_with_budget(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        raise AssertionError("explicit commit resolution must not read file content")
+
+    port.branch_head_with_budget = branch_head_with_budget
+    port.read_file_streaming_with_budget = read_file_streaming_with_budget
+
+    requested_sha = "a" * 40
+    assert MemoryReader(port).resolve_commit_sha(requested_sha) == requested_sha
+    assert branch_calls == []
+
+
 def test_knowledge_reader_fails_closed_on_assignment_target_mismatch():
     from sfra_memory.canonical import canonical_json_bytes, content_digest
 
