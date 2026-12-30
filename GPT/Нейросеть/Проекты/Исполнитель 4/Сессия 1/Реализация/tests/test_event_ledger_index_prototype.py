@@ -8633,9 +8633,13 @@ def test_event_ledger_network_bootstrap_requires_linked_budgets_before_io() -> N
     class NetworkPort:
         network_backed = True
 
-        def read_file(self, _commit_sha: str, _path: str) -> bytes | None:
-            callbacks.append("read_file")
-            return None
+        @property
+        def read_file(self):
+            raise AssertionError("network bootstrap must not resolve the local exact reader")
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("network bootstrap must not resolve the local streaming reader")
 
     with pytest.raises(
         EventLedgerIndexError,
@@ -8658,13 +8662,13 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     class NetworkPort:
         network_backed = True
 
-        def read_file(self, _commit_sha: str, _path: str) -> bytes | None:
-            unbudgeted_calls.append("read_file")
-            raise AssertionError("network bootstrap must not use unbudgeted sidecar reads")
+        @property
+        def read_file(self):
+            raise AssertionError("network bootstrap must not resolve the local exact reader")
 
-        def read_file_streaming(self, _commit_sha: str, _path: str) -> bytes | None:
-            unbudgeted_calls.append("read_file_streaming")
-            raise AssertionError("network bootstrap must not use unbudgeted sidecar reads")
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("network bootstrap must not resolve the local streaming reader")
 
         def read_file_streaming_with_budget(
             self,
