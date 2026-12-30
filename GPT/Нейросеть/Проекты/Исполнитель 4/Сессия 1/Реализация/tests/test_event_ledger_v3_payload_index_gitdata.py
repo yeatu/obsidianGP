@@ -299,9 +299,14 @@ def test_descriptor_inventory_walk_charges_all_256_shard_tree_gets(monkeypatch) 
         api_url="https://api.github.com",
         timeout=1.0,
     )
+    api_budget = GitHubGetRequestBudget(
+        limit=1024,
+        purpose="synthetic all-shards descriptor API budget",
+    )
     budget = GitTreeRequestBudget(
         limit=263,
         purpose="synthetic all-shards descriptor inventory",
+        parent=api_budget,
     )
 
     entries = list(
@@ -309,6 +314,7 @@ def test_descriptor_inventory_walk_charges_all_256_shard_tree_gets(monkeypatch) 
             COMMIT_SHA,
             "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
             tree_get_budget=budget,
+            request_budget=api_budget,
         )
     )
 
@@ -339,9 +345,14 @@ def test_namespace_exact_path_child_budgets_are_independent_and_compose_parent(m
         api_url="https://api.github.com",
         timeout=1.0,
     )
+    api_budget = GitHubGetRequestBudget(
+        4096,
+        purpose="synthetic v3 invocation API budget",
+    )
     invocation_budget = GitTreeRequestBudget(
         4096,
         purpose="synthetic v3 invocation",
+        parent=api_budget,
     )
     interaction_budget = invocation_budget.child(
         262,
@@ -363,6 +374,7 @@ def test_namespace_exact_path_child_budgets_are_independent_and_compose_parent(m
                     COMMIT_SHA,
                     path,
                     tree_get_budget=child_budget,
+                    request_budget=api_budget,
                 )
             except GitDataError:
                 return
