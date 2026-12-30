@@ -3442,13 +3442,17 @@ def test_catalogue_tree_group_validation_reuses_each_captured_reader_snapshot() 
         def __init__(self) -> None:
             self.reader_getter_reads = 0
             self.read_paths: list[str] = []
+            # Bound-method objects are recreated on every attribute access.
+            # Capture one stable callable so the two roots can prove they share
+            # exactly the same adapter reader snapshot.
+            self._captured_budgeted_reader = self._read_file_streaming_with_budget
 
         @property
         def read_file_streaming_with_budget(self):
             self.reader_getter_reads += 1
             if self.reader_getter_reads > 2:
                 raise RuntimeError("captured budgeted reader was resolved again")
-            return self._read_file_streaming_with_budget
+            return self._captured_budgeted_reader
 
         def _read_file_streaming_with_budget(
             self,

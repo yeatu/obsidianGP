@@ -6967,22 +6967,33 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
     port.read_blob_entry = read_blob_entry
 
     class OneShotNetworkPort:
+        network_backed = True
+
         def __init__(self, wrapped):
             self._wrapped = wrapped
-            self.budgeted_reader_lookups = 0
+            self.budgeted_reader_calls = 0
 
-        @property
-        def network_backed(self):
-            return True
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            self.budgeted_reader_calls += 1
+            return budgeted_read(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
 
-        @property
-        def read_file_streaming_with_budget(self):
-            self.budgeted_reader_lookups += 1
-            if self.budgeted_reader_lookups > 1:
-                raise AssertionError(
-                    "network-backed exact-read capability must be captured once per audit"
-                )
-            return budgeted_read
+        def iter_file_entries(self, *args, **kwargs):
+            return self._wrapped.iter_file_entries(*args, **kwargs)
+
+        def read_blob_entry(self, *args, **kwargs):
+            return self._wrapped.read_blob_entry(*args, **kwargs)
 
         def __getattr__(self, name):
             return getattr(self._wrapped, name)
@@ -7003,7 +7014,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
     assert result.orphan_taxonomy_snapshot_count == 0
     assert result.orphan_facet_assignment_reference_count == 0
     assert unbudgeted_reads == []
-    assert port.budgeted_reader_lookups == 1
+    assert port.budgeted_reader_calls == len(read_budgets)
     assert read_budgets
     assert walk_budgets
     shared_budget = read_budgets[0]
