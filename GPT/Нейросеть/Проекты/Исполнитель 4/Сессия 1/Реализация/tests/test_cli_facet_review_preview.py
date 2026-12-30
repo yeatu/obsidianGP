@@ -84,7 +84,10 @@ def _install(monkeypatch, *, taxonomy=None, items=None):
 
     class FakeReader:
         def __init__(self, _port):
-            pass
+            self._port = _port
+
+        def resolve_commit_sha(self, requested_sha=None):
+            return requested_sha if requested_sha is not None else self._port.branch_head("sfra-memory")
 
         def get_taxonomy_snapshot(self, *, commit_sha):
             observed["taxonomy_commit"] = commit_sha
