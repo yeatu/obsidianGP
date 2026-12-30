@@ -5560,18 +5560,27 @@ def empty_event_ledger_pair_for_commit(
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerIndexError("event-ledger bootstrap commit SHA is invalid")
     try:
-        exact_reader = getattr(port, "read_file", None)
-        streaming_reader = getattr(port, "read_file_streaming", None)
-    except Exception:
-        raise EventLedgerIndexError("event-ledger bootstrap exact-path reader could not be captured") from None
-    if not callable(exact_reader) and not callable(streaming_reader):
-        raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
-    try:
         network_backed, budgeted_reader, _ = capture_gitdata_capabilities(port)
     except GitDataError:
         raise EventLedgerIndexError(
             "event-ledger bootstrap adapter capabilities could not be captured"
         ) from None
+    try:
+        streaming_reader, exact_reader = capture_gitdata_local_readers(
+            port,
+            network_backed=network_backed,
+            read_path_streaming=True,
+        )
+    except GitDataError:
+        raise EventLedgerIndexError(
+            "event-ledger bootstrap local reader capabilities could not be captured"
+        ) from None
+    if (
+        not network_backed
+        and not callable(exact_reader)
+        and not callable(streaming_reader)
+    ):
+        raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
     if tree_get_budget is not None and budgeted_reader is None and not network_backed:
         try:
             # Explicit local adapters may opt into a Tree-only reader only when
