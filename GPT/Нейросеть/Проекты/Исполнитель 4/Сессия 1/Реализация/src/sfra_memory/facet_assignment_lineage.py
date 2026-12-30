@@ -1019,8 +1019,8 @@ class FacetAssignmentLineageIndex:
         return reference
 
     def read_reference(self, reference_sha256: str) -> FacetAssignmentLineageReference:
-        """
-        self._validate_snapshot_binding()Resolve one content-addressed reference at this draft or pinned commit."""
+        """Resolve one content-addressed reference at this draft or pinned commit."""
+        self._validate_snapshot_binding()
         return self._read_reference(reference_sha256)
 
     def get_assignment_reference(

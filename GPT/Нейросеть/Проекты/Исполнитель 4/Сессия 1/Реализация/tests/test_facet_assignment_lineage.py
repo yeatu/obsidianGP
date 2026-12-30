@@ -218,6 +218,32 @@ def test_empty_sidecar_round_trips_through_exact_commit_reader() -> None:
     assert reopened.root_descriptor() == root_bytes
 
 
+def test_read_reference_rejects_replaced_tree_before_any_port_read() -> None:
+    class CountingMemoryPort(MemoryPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[str] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.calls.append(path)
+            return super().read_file(commit_sha, path)
+
+    port = CountingMemoryPort()
+    index = make_index()
+    root_bytes, _root_sha = persist(index, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(port, COMMIT, root_bytes)
+    port.calls.clear()
+    reopened.assignment_ids = object()  # type: ignore[assignment]
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="lineage requires exact built-in B\\+ tree instances",
+    ):
+        reopened.read_reference(sha(b"untrusted reference"))
+
+    assert port.calls == []
+
+
 def test_append_and_lookup_assignment_event_and_reference_blob() -> None:
     index = make_index()
     assignment_id = sha(b"assignment-id-1")
