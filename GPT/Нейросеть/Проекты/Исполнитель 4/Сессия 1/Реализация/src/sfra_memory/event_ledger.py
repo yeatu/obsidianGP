@@ -611,13 +611,9 @@ class EventLedgerIndexPair:
                 "event-ledger sidecar reader snapshot mode is invalid"
             )
         if detached:
-            if (
-                self.root_sha is not None
-                or self.event_count != 0
-                or self.payload_chunk_count != 0
-            ):
+            if self.root_sha is not None:
                 raise EventLedgerIndexError(
-                    "detached EventLedger sidecar reader is valid only for an empty bootstrap"
+                    "detached EventLedger sidecar reader is valid only before its root is persisted"
                 )
             for tree in (
                 self.ordered,
