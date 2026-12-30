@@ -2914,6 +2914,19 @@ def test_github_gitdata_port_rejects_non_finite_or_non_positive_timeout(timeout)
             timeout=timeout,
         )
 
+def test_github_gitdata_port_rejects_hostile_float_subclass_before_conversion() -> None:
+    class HostileFloat(float):
+        def __float__(self):
+            raise AssertionError("caller-defined __float__ must not run")
+
+    with pytest.raises(ValueError, match="timeout must be a finite positive number"):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "test-token",
+            timeout=HostileFloat(1.0),
+        )
+
+
 def test_network_budgeted_path_read_requires_api_parent_before_http(monkeypatch):
     import sfra_memory.github_gitdata as module
 

@@ -392,15 +392,13 @@ class GitHubGitDataPort:
             raise ValueError("a GitHub token is required")
         if not isinstance(api_url, str) or not api_url.startswith("https://"):
             raise ValueError("api_url must use HTTPS")
+        if type(timeout) not in {int, float}:
+            raise ValueError("timeout must be a finite positive number")
         try:
             normalized_timeout = float(timeout)
         except (TypeError, ValueError, OverflowError):
             raise ValueError("timeout must be a finite positive number") from None
-        if (
-            type(timeout) not in {int, float}
-            or not math.isfinite(normalized_timeout)
-            or normalized_timeout <= 0
-        ):
+        if not math.isfinite(normalized_timeout) or normalized_timeout <= 0:
             raise ValueError("timeout must be a finite positive number")
         self.repository = repository
         self._token = token
@@ -2104,6 +2102,22 @@ def _capture_gitdata_inventory_capabilities(
                 "GitData adapter blob-entry capability lookup failed"
             ) from None
         if static_candidate is missing:
+            # A dynamic fallback can advertise network-only capabilities
+            # without a statically visible attribute. Detect the hook itself
+            # without invoking it; never let an unmetered local read become a
+            # fallback for a possibly network-backed adapter.
+            try:
+                dynamic_getter = inspect.getattr_static(
+                    type(port),
+                    "__getattr__",
+                    missing,
+                )
+            except Exception:
+                raise GitDataError(
+                    "GitData adapter blob-entry capability lookup failed"
+                ) from None
+            if dynamic_getter is not missing:
+                advertised = True
             candidate = None
         else:
             try:

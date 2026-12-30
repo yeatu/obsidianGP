@@ -1301,6 +1301,7 @@ def test_bplus_item_iterator_can_clear_each_node_without_changing_default_cache_
     # A hand-assembled persisted tree must carry the same captured reader
     # snapshot that from_persisted_root would otherwise pin for this invocation.
     tree._read_exact_reader = port.read_file
+    tree._read_network_backed = False
     tree.nodes.clear()
     tree.refs.clear()
 
@@ -3119,7 +3120,7 @@ def test_persisted_tree_captures_unmarked_network_budget_capability_once() -> No
     port = OneShotNetworkPort(source_port.files)
     with pytest.raises(
         CatalogueIndexError,
-        match="network-backed persisted index reads require linked Tree/API GET budgets",
+        match="network-backed Catalogue pairs require linked API/Tree GET budgets",
     ):
         PersistentBPlusTree.from_persisted_root(
             "ordered",
