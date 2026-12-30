@@ -213,6 +213,20 @@ def _registry_port(records, assignments=(), *, bad_object_digest=False):
     taxonomy_bytes = canonical_json_bytes(taxonomy)
     taxonomy_sha = content_digest(taxonomy_bytes)
     port.files[TAXONOMY_PATH] = taxonomy_bytes
+    # MemoryReader validates every hydrated knowledge object against the
+    # immutable schema at the same commit. Keep the synthetic registry fixture
+    # self-contained rather than accidentally testing a missing-schema failure.
+    port.files["memory/v1/schemas/knowledge-record.schema.json"] = canonical_json_bytes({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["format", "schema_version", "record_id"],
+        "properties": {
+            "format": {"const": "sfra.knowledge-record.v1"},
+            "schema_version": {"const": 1},
+            "record_id": {"type": "string", "minLength": 1},
+        },
+        "additionalProperties": True,
+    })
     port.files[CATALOGUE_PATH] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
