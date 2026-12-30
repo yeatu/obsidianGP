@@ -190,7 +190,7 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("v3 payload index must not build a global tree path index"),
+        lambda _sha, **_kwargs: pytest.fail("v3 payload index must not build a global tree path index"),
     )
 
     # The fake exposes only exact commit/tree/blob endpoints; any ref lookup
