@@ -2854,3 +2854,15 @@ def test_gitdata_tree_budget_accepts_nested_tree_chain_with_exact_api_ancestor(m
     assert invocation_tree_budget.used == 1
     assert nested_tree_budget.used == 1
 
+@pytest.mark.parametrize(
+    "timeout",
+    [0, -1, True, "1", float("nan"), float("inf"), float("-inf")],
+)
+def test_github_gitdata_port_rejects_non_finite_or_non_positive_timeout(timeout) -> None:
+    with pytest.raises(ValueError, match="timeout must be a finite positive number"):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "test-token",
+            timeout=timeout,
+        )
+
