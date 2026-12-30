@@ -609,8 +609,13 @@ def test_gitdata_rejects_untrusted_memory_commit_provenance(monkeypatch, overrid
     fake = FakeGitHubApi()
     fake.commits[fake.branch_head].update(override)
     port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
 
-    assert port.verify_trusted_memory_commit(fake.branch_head) is False
+    assert port.verify_trusted_memory_commit(
+        fake.branch_head,
+        request_budget=budget,
+    ) is False
+    assert budget.used == 1
 
 
 def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monkeypatch):
