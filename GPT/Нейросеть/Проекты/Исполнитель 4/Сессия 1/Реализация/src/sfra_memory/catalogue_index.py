@@ -2225,8 +2225,14 @@ class PersistentCatalogueIndexReader:
             raise CatalogueIndexError("catalogue page API GET budget is invalid")
         if (tree_get_budget is None) != (request_budget is None):
             raise CatalogueIndexError("catalogue page requires a linked API/Tree GET budget pair")
-        if tree_get_budget is not None and tree_get_budget.parent is not request_budget:
-            raise CatalogueIndexError("catalogue page Tree GET budget is not linked to its API budget")
+        if tree_get_budget is not None:
+            try:
+                from .github_gitdata import _validate_tree_request_budget_chain
+                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+            except ValueError:
+                raise CatalogueIndexError(
+                    "catalogue page Tree GET budget is not linked to its API budget"
+                ) from None
         if network_backed is _NETWORK_CLASSIFICATION_UNSET or budgeted_reader is _NETWORK_CLASSIFICATION_UNSET:
             try:
                 if budgeted_reader is _NETWORK_CLASSIFICATION_UNSET:
@@ -2410,12 +2416,14 @@ class PersistentCatalogueIndexReader:
                     "network-backed Catalogue pages require linked API/Tree GET budgets and budgeted exact reads"
                 )
             return
-        if (
-            type(tree_budget) is not GitTreeRequestBudget
-            or type(request_budget) is not GitHubGetRequestBudget
-            or tree_budget.parent is not request_budget
-            or not callable(self._budgeted_reader)
-        ):
+        try:
+            from .github_gitdata import _validate_tree_request_budget_chain
+            _validate_tree_request_budget_chain(tree_budget, request_budget)
+        except ValueError:
+            raise CatalogueIndexError(
+                "persistent Catalogue reader lost its exact linked API/Tree GET budget pair"
+            ) from None
+        if not callable(self._budgeted_reader):
             raise CatalogueIndexError(
                 "persistent Catalogue reader lost its exact linked API/Tree GET budget pair"
             )

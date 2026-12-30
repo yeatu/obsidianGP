@@ -1465,22 +1465,18 @@ def prepare_event_ledger_commit(
                     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
                 )
             else:
-                if (
-                    type(tree_get_budget) is not GitTreeRequestBudget
-                    or not callable(budgeted_reader)
-                    or (
-                        request_budget is not None
-                        and tree_get_budget.parent is not request_budget
+                try:
+                    from .github_gitdata import _validate_tree_request_budget_chain
+                    _validate_tree_request_budget_chain(
+                        tree_get_budget,
+                        request_budget,
+                        require_api_budget=network_backed,
                     )
-                    or (
-                        request_budget is None
-                        and tree_get_budget.parent is not None
-                    )
-                    or (
-                        network_backed
-                        and request_budget is None
-                    )
-                ):
+                except ValueError:
+                    raise EventLedgerIndexError(
+                        "EventLedger sidecar read requires an exact bounded Tree budget and linked API budget for network adapters"
+                    ) from None
+                if not callable(budgeted_reader):
                     raise EventLedgerIndexError(
                         "EventLedger sidecar read requires an exact bounded Tree budget and linked API budget for network adapters"
                     )

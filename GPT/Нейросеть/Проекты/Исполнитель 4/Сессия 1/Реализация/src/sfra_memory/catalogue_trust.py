@@ -1501,12 +1501,14 @@ def _validate_catalogue_transition_budgets(
             )
         return network_backed, budgeted_reader
 
-    if (
-        type(request_budget) is not GitHubGetRequestBudget
-        or type(tree_get_budget) is not GitTreeRequestBudget
-        or tree_get_budget.parent is not request_budget
-        or not callable(budgeted_reader)
-    ):
+    try:
+        from .github_gitdata import _validate_tree_request_budget_chain
+        _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+    except ValueError:
+        raise CatalogueTrustError(
+            "budgeted Catalogue transitions require an exact linked API/Tree pair and captured budgeted reader"
+        ) from None
+    if not callable(budgeted_reader):
         raise CatalogueTrustError(
             "budgeted Catalogue transitions require an exact linked API/Tree pair and captured budgeted reader"
         )

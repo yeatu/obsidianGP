@@ -151,8 +151,8 @@ class GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget limit must be a positive integer")
         if type(self.used) is not int or not 0 <= self.used <= self.limit:
             raise ValueError("GitHub GET request budget usage is invalid")
-        if not isinstance(self.purpose, str) or not self.purpose.strip():
-            raise ValueError("GitHub GET request budget purpose must be non-empty")
+        if type(self.purpose) is not str or not self.purpose.strip():
+            raise ValueError("GitHub GET request budget purpose must be a non-empty exact string")
         if self.parent is not None and type(self.parent) is not GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget parent must be another API budget")
 
@@ -187,8 +187,8 @@ class GitTreeRequestBudget:
             raise ValueError("Git tree request budget limit must be a positive integer")
         if type(self.used) is not int or not 0 <= self.used <= self.limit:
             raise ValueError("Git tree request budget usage is invalid")
-        if not isinstance(self.purpose, str) or not self.purpose.strip():
-            raise ValueError("Git tree request budget purpose must be non-empty")
+        if type(self.purpose) is not str or not self.purpose.strip():
+            raise ValueError("Git tree request budget purpose must be a non-empty exact string")
         if self.parent is not None and type(self.parent) not in (GitTreeRequestBudget, GitHubGetRequestBudget):
             raise ValueError("Git tree request budget parent must be another request budget")
 
@@ -240,8 +240,26 @@ def _validated_budget_parent_chain(
         if current_type is GitTreeRequestBudget:
             if not allow_tree_budgets or api_budget_seen:
                 raise GitDataError("request budget parent chain contains an invalid budget type")
+            if (
+                type(current.limit) is not int
+                or current.limit < 1
+                or type(current.used) is not int
+                or not 0 <= current.used <= current.limit
+                or type(current.purpose) is not str
+                or not current.purpose.strip()
+            ):
+                raise GitDataError("Git tree request budget state is invalid")
         elif current_type is GitHubGetRequestBudget:
             api_budget_seen = True
+            if (
+                type(current.limit) is not int
+                or current.limit < 1
+                or type(current.used) is not int
+                or not 0 <= current.used <= current.limit
+                or type(current.purpose) is not str
+                or not current.purpose.strip()
+            ):
+                raise GitDataError("GitHub GET request budget state is invalid")
         else:
             raise GitDataError("request budget parent chain contains an invalid budget type")
 
@@ -256,6 +274,50 @@ def _validated_budget_parent_chain(
         current = current.parent
 
     return chain
+
+
+def _validate_tree_request_budget_chain(
+    tree_get_budget: GitTreeRequestBudget,
+    request_budget: GitHubGetRequestBudget | None,
+    *,
+    require_api_budget: bool = True,
+) -> None:
+    """Validate a Tree budget's exact ancestry and the invocation API binding."""
+    if type(tree_get_budget) is not GitTreeRequestBudget:
+        raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
+    try:
+        chain = _validated_budget_parent_chain(
+            tree_get_budget,
+            allow_tree_budgets=True,
+        )
+    except GitDataError as exc:
+        raise ValueError(str(exc)) from None
+
+    api_ancestors = [
+        budget for budget in chain
+        if type(budget) is GitHubGetRequestBudget
+    ]
+    if request_budget is None:
+        if api_ancestors and require_api_budget:
+            raise ValueError(
+                "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+            )
+        return
+
+    if type(request_budget) is not GitHubGetRequestBudget:
+        raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+    try:
+        _validated_budget_parent_chain(
+            request_budget,
+            allow_tree_budgets=False,
+        )
+    except GitDataError as exc:
+        raise ValueError(str(exc)) from None
+    if not any(ancestor is request_budget for ancestor in api_ancestors):
+        raise ValueError(
+            "tree and GitHub GET budgets must share the same parent chain"
+        )
+
 
 
 # Preserve the older private name for the existing v2 namespace scanner/tests.

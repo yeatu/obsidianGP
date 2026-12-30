@@ -2777,3 +2777,80 @@ def test_gitdata_context_reuses_blob_inventory_capabilities_once() -> None:
         "read_blob_entry": 1,
     }
 
+
+@pytest.mark.parametrize(
+    ("target_kind", "field", "invalid_value"),
+    [
+        ("api", "limit", 0),
+        ("api", "used", -1),
+        ("api", "purpose", 7),
+        ("tree", "limit", True),
+        ("tree", "used", -1),
+        ("tree", "purpose", " "),
+    ],
+)
+def test_gitdata_budget_consume_rejects_mutated_ancestor_state_atomically(
+    target_kind,
+    field,
+    invalid_value,
+) -> None:
+    import sfra_memory.github_gitdata as module
+
+    api_budget = module.GitHubGetRequestBudget(limit=8)
+    invocation_tree_budget = module.GitTreeRequestBudget(
+        limit=6,
+        parent=api_budget,
+    )
+    child_tree_budget = invocation_tree_budget.child(
+        limit=4,
+        purpose="nested audit walk",
+    )
+    target = api_budget if target_kind == "api" else invocation_tree_budget
+    object.__setattr__(target, field, invalid_value)
+    before = (
+        api_budget.used,
+        invocation_tree_budget.used,
+        child_tree_budget.used,
+    )
+
+    with pytest.raises(GitDataError, match="budget state is invalid"):
+        child_tree_budget.consume()
+
+    assert (
+        api_budget.used,
+        invocation_tree_budget.used,
+        child_tree_budget.used,
+    ) == before
+
+
+def test_gitdata_tree_budget_accepts_nested_tree_chain_with_exact_api_ancestor(monkeypatch) -> None:
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = module.GitHubGetRequestBudget(limit=8)
+    invocation_tree_budget = module.GitTreeRequestBudget(
+        limit=6,
+        parent=api_budget,
+    )
+    nested_tree_budget = invocation_tree_budget.child(
+        limit=4,
+        purpose="nested audit walk",
+    )
+    response = port._request(
+        "GET",
+        f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+        tree_get_budget=nested_tree_budget,
+        request_budget=api_budget,
+    )
+    assert response["tree"] == []
+    assert api_budget.used == 1
+    assert invocation_tree_budget.used == 1
+    assert nested_tree_budget.used == 1
+
