@@ -1061,3 +1061,31 @@ def test_commit_tree_path_comparison_rejects_overlong_composed_paths(monkeypatch
             request_budget=api_budget,
         )
 
+
+def test_file_entry_iterator_validates_path_and_commit_before_missing_budget_pair():
+    port = object.__new__(GitHubGitDataPort)
+
+    with pytest.raises(ValueError, match="safe memory/v1 prefix"):
+        list(port.iter_file_entries(COMMIT_SHA, "../outside"))
+
+    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+        list(port.iter_file_entries("not-a-commit-sha", PREFIX))
+
+
+def test_file_entry_reader_validates_descriptor_before_missing_api_budget(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    forged = GitBlobEntry(
+        commit_sha=COMMIT_SHA,
+        path=PREFIX + "forged.bin",
+        blob_sha=fake.outside_sha,
+        size=len(fake.outside_bytes),
+    )
+
+    with pytest.raises(ValueError, match="not issued by this adapter"):
+        port.read_blob_entry(forged)
+
+    assert not any(
+        call[0] == "GET" and "/git/blobs/" in call[1]
+        for call in fake.calls
+    )

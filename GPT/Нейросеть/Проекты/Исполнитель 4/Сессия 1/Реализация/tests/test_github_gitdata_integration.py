@@ -1238,11 +1238,7 @@ def test_gitdata_rejects_nested_tree_budget_without_api_budget_before_http(
             parent=api_budget,
         )
 
-    expected_error = (
-        "network-backed GitHubGitDataPort prefix traversal requires an exact linked API/Tree GET budget pair"
-        if operation == "prefix_iterator"
-        else "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
-    )
+    expected_error = "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
     with pytest.raises(ValueError, match=expected_error):
         if operation == "prefix_iterator":
             list(

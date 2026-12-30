@@ -1215,10 +1215,28 @@ class GitHubGitDataPort:
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> Iterator[GitBlobEntry]:
         """Yield exact-commit blob identities under one linked API/Tree GET budget pair."""
+        # Validate caller data before reporting a missing budget pair.
+        if type(prefix) is not str:
+            raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
+        if len(prefix) > MAX_MEMORY_PATH_LENGTH + 1:
+            raise ValueError("memory path prefix exceeds the configured path length limit")
+        if (
+            not prefix.startswith(MEMORY_ROOT)
+            or prefix.startswith("/")
+            or prefix.endswith("//")
+            or "\\" in prefix
+            or "\x00" in prefix
+            or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
+        ):
+            raise ValueError("path iteration is restricted to a safe memory/v1 prefix")
+        if type(commit_sha) is not str or not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
         if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if tree_get_budget is not None:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
         if tree_get_budget is None or request_budget is None:
             raise ValueError(
                 "network-backed GitHubGitDataPort prefix traversal requires an exact linked API/Tree GET budget pair"
@@ -1404,13 +1422,8 @@ class GitHubGitDataPort:
         the exact commit tree. The returned bytes are checked against that Git
         object SHA and, when present, the tree entry's declared size.
         """
-        if request_budget is None:
-            raise ValueError(
-                "network-backed GitHubGitDataPort blob reads require an exact API GET budget"
-            )
-        if type(request_budget) is not GitHubGetRequestBudget:
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be a GitHubGetRequestBudget")
-        _validated_budget_parent_chain(request_budget, allow_tree_budgets=False)
         if type(entry) is not GitBlobEntry:
             raise TypeError("entry must be a GitBlobEntry returned by iter_file_entries")
         if type(entry.commit_sha) is not str or not _SHA_RE.fullmatch(entry.commit_sha):
@@ -1433,15 +1446,16 @@ class GitHubGitDataPort:
             expected_signature,
         ):
             raise ValueError("blob entry descriptor was not issued by this adapter for these exact fields")
-
-        blob = (
-            self._request("GET", f"{self._repo_api}/git/blobs/{entry.blob_sha}")
-            if request_budget is None
-            else self._request(
-                "GET",
-                f"{self._repo_api}/git/blobs/{entry.blob_sha}",
-                request_budget=request_budget,
+        if request_budget is None:
+            raise ValueError(
+                "network-backed GitHubGitDataPort blob reads require an exact API GET budget"
             )
+        _validated_budget_parent_chain(request_budget, allow_tree_budgets=False)
+
+        blob = self._request(
+            "GET",
+            f"{self._repo_api}/git/blobs/{entry.blob_sha}",
+            request_budget=request_budget,
         )
         if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
             raise GitDataError("GitHub blob is not base64 encoded")
