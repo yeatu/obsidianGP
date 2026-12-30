@@ -407,7 +407,6 @@ def test_tree_get_retry_that_exceeds_budget_is_rejected_before_network_io(monkey
             "GET",
             f"/repos/{REPOSITORY}/git/trees/{'b' * 40}",
             tree_get_budget=budget,
-            request_budget=api_budget,
         )
 
     assert len(attempts) == 1
