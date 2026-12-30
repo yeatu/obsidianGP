@@ -8266,6 +8266,28 @@ def test_event_ledger_prepare_revalidates_mutated_tree_snapshot_before_port_read
         pair.page(0, 1)
     assert port.calls == []
 
+@pytest.mark.parametrize("property_name", ["event_count", "payload_chunk_count", "created_nodes"])
+def test_event_ledger_public_snapshot_properties_reject_replaced_tree_before_reads(
+    property_name: str,
+) -> None:
+    source_pair, descriptor = build_event_ledger_indexes(
+        [(synthetic_id(1), event_sha(1))],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    pair = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    port.calls.clear()
+    pair.event_ids = object()  # type: ignore[assignment]
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event ledger requires exact built-in B\\+ tree instances",
+    ):
+        getattr(pair, property_name)
+
+    assert port.calls == []
+
     with pytest.raises(
         EventLedgerIndexError,
         match="one exact shared memory snapshot",

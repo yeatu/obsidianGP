@@ -935,10 +935,12 @@ class EventLedgerIndexPair:
 
     @property
     def event_count(self) -> int:
+        self._validate_snapshot_binding()
         return self.ordered.root.count
 
     @property
     def payload_chunk_count(self) -> int:
+        self._validate_snapshot_binding()
         return self.payload_chunks.root.count
 
     def verify_payload_chunk(self, namespace: str, digest: str) -> None:
@@ -950,6 +952,7 @@ class EventLedgerIndexPair:
     @property
     def created_nodes(self) -> dict[str, bytes]:
         """Return only newly created nodes reachable from the four current roots."""
+        self._validate_snapshot_binding()
         result: dict[str, bytes] = {}
         for tree in (self.ordered, self.event_ids, self.event_digests, self.payload_chunks):
             pending = [tree.root.sha256]
