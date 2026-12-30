@@ -8540,6 +8540,97 @@ def test_event_ledger_constructor_requires_exact_linked_api_tree_budget_pair() -
         )
 
 
+def test_event_ledger_root_loader_accepts_nested_tree_budget_with_exact_api_ancestor() -> None:
+    source_pair, descriptor = build_event_ledger_indexes(
+        [(synthetic_id(1), event_sha(1)), (synthetic_id(2), event_sha(2))]
+    )
+    api_budget = GitHubGetRequestBudget(256)
+    invocation_tree_budget = GitTreeRequestBudget(128, parent=api_budget)
+    namespace_tree_budget = invocation_tree_budget.child(
+        64,
+        purpose="synthetic EventLedger root namespace reads",
+    )
+    exact_path_tree_budget = namespace_tree_budget.child(
+        32,
+        purpose="synthetic EventLedger exact root reads",
+    )
+
+    class BudgetedLocalLedgerPort(LedgerPort):
+        network_backed = False
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ) -> bytes | None:
+            assert tree_get_budget is exact_path_tree_budget
+            assert request_budget is api_budget
+            return self.read_file(commit_sha, exact_path)
+
+    port = BudgetedLocalLedgerPort(persist_all_nodes(source_pair))
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+        tree_get_budget=exact_path_tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert loaded.commit_sha == "a" * 40
+    assert loaded.event_count == 2
+    assert loaded.validate() == 2
+    assert loaded.page(0, 2) == [
+        (1, event_sha(1)),
+        (2, event_sha(2)),
+    ]
+    assert port.calls
+    assert all(call[0] == "a" * 40 for call in port.calls)
+    assert exact_path_tree_budget.used == 0
+    assert namespace_tree_budget.used == 0
+    assert invocation_tree_budget.used == 0
+    assert api_budget.used == 0
+
+
+def test_event_ledger_root_loader_rejects_mutated_tree_budget_cycle_before_node_reads() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    tree_budget = GitTreeRequestBudget(50)
+    # Simulate hostile post-construction mutation while keeping the captured
+    # parent state internally consistent, so cycle detection is exercised.
+    object.__setattr__(tree_budget, "parent", tree_budget)
+    object.__setattr__(tree_budget, "_initial_parent", tree_budget)
+
+    class BudgetedLocalLedgerPort(LedgerPort):
+        network_backed = False
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ) -> bytes | None:
+            return self.read_file(commit_sha, exact_path)
+
+    port = BudgetedLocalLedgerPort(persist_all_nodes(source_pair))
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event-ledger Tree budget parent chain is invalid",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+            tree_get_budget=tree_budget,
+            request_budget=None,
+        )
+
+    assert port.calls == []
+
+
 def test_event_ledger_network_reader_requires_budgets_even_when_all_trees_agree() -> None:
     pair, _descriptor = build_event_ledger_indexes([])
     port = LedgerPort({})
