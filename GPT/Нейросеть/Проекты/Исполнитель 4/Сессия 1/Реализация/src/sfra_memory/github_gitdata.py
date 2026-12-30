@@ -1476,27 +1476,45 @@ class GitHubGitDataPort:
         tree_get_budget: GitTreeRequestBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> tuple[str, ...]:
-        """List paths below an exact commit with one linked API/Tree GET budget pair."""
-        if type(prefix) is not str or len(prefix) > MAX_MEMORY_PATH_LENGTH + 1:
-            raise ValueError("path listing prefix is invalid or too long")
+        """List regular files below a fixed memory/v1 prefix at an exact commit."""
+        if type(prefix) is not str:
+            raise ValueError("path listing is restricted to a safe memory/v1 prefix")
+        if len(prefix) > MAX_MEMORY_PATH_LENGTH + 1:
+            raise ValueError("memory path listing prefix exceeds the configured path length limit")
         if (
-            not prefix.startswith(MEMORY_ROOT) or prefix.startswith("/")
-            or "\\" in prefix or "\x00" in prefix
+            not prefix.startswith(MEMORY_ROOT)
+            or prefix.startswith("/")
+            or "\\" in prefix
+            or "\x00" in prefix
             or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
         ):
             raise ValueError("path listing is restricted to a safe memory/v1 prefix")
-        normalized = prefix if prefix.endswith("/") else prefix + "/"
-        if len(normalized) > MAX_MEMORY_PATH_LENGTH:
+        normalized_prefix = prefix if prefix.endswith("/") else prefix + "/"
+        if len(normalized_prefix) > MAX_MEMORY_PATH_LENGTH:
             raise ValueError("memory path listing prefix exceeds the configured path length limit")
         if type(tree_get_budget) is not GitTreeRequestBudget or type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("path listing requires an exact linked Tree/API GET budget pair")
         _validate_tree_request_budget_chain(tree_get_budget, request_budget)
-        return tuple(sorted(self.iter_paths(
+        index = self._tree_index(
             commit_sha,
-            prefix,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
-        )))
+        )
+        paths: list[str] = []
+        for path, entry in index.items():
+            if type(path) is not str:
+                raise GitDataError("memory tree contains an invalid path entry")
+            if len(path) > MAX_MEMORY_PATH_LENGTH:
+                raise GitDataError("memory tree path exceeds the configured path length limit")
+            if not path.startswith(normalized_prefix):
+                continue
+            if entry.get("type") == "tree" and entry.get("mode") == "040000":
+                continue
+            if entry.get("type") != "blob" or entry.get("mode") != "100644":
+                raise GitDataError("memory tree contains a non-regular file entry")
+            paths.append(path)
+        return tuple(sorted(paths))
+
 
     def read_file(
         self,
@@ -1506,16 +1524,36 @@ class GitHubGitDataPort:
         tree_get_budget: GitTreeRequestBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
-        """Read one regular memory blob at a pinned commit with explicit GET budgets."""
         self._validate_memory_path(path)
         if type(tree_get_budget) is not GitTreeRequestBudget or type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("file reads require an exact linked Tree/API GET budget pair")
-        return self.read_file_streaming_with_budget(
+        _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        entry = self._tree_index(
             commit_sha,
-            path,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+        ).get(path)
+        if entry is None:
+            return None
+        if entry.get("type") != "blob" or entry.get("mode") != "100644":
+            raise GitDataError("requested memory path is not a regular file blob")
+        blob_sha = entry.get("sha")
+        if not isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
+            raise GitDataError("GitHub returned an invalid blob identity")
+        blob = self._request(
+            "GET",
+            f"{self._repo_api}/git/blobs/{blob_sha}",
+            request_budget=request_budget,
         )
+        if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
+            raise GitDataError("GitHub blob is not base64 encoded")
+        try:
+            content = base64.b64decode(blob["content"], validate=False)
+        except (ValueError, TypeError):
+            raise GitDataError("GitHub returned an invalid blob payload") from None
+        if len(content) > MAX_BLOB_BYTES:
+            raise GitDataError("memory object exceeds the configured blob size limit")
+        return content
 
     def read_file_streaming(
         self,
