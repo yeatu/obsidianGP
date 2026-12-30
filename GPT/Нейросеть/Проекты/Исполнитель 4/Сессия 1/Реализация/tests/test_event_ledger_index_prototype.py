@@ -255,6 +255,47 @@ def test_event_ledger_public_read_rejects_cleared_persisted_ports() -> None:
 
 
 
+
+
+def test_empty_event_ledger_bootstrap_rejects_mutated_budget_ancestor_before_reader() -> None:
+    api_budget = GitHubGetRequestBudget(8)
+    tree_budget = GitTreeRequestBudget(5, parent=api_budget)
+    object.__setattr__(api_budget, "used", -1)
+    reader_calls: list[tuple[str, str]] = []
+
+    class NetworkPort:
+        network_backed = True
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            raise AssertionError("network bootstrap must not use unbudgeted reads")
+
+        def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+            raise AssertionError("network bootstrap must not use unbudgeted reads")
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            reader_calls.append((commit_sha, path))
+            return None
+
+    with pytest.raises(EventLedgerIndexError, match="bootstrap Tree GET budget chain is invalid"):
+        event_ledger_module.empty_event_ledger_pair_for_commit(
+            NetworkPort(),
+            "a" * 40,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert reader_calls == []
+    assert tree_budget.used == 0
+    assert api_budget.used == -1
+
+
 def test_empty_event_ledger_pair_preserves_one_shot_local_reader_snapshot() -> None:
     class OneShotLocalPort(LedgerPort):
         network_backed = False

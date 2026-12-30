@@ -33,6 +33,7 @@ from .github_gitdata import (
     capture_gitdata_local_readers,
     gitdata_capability_context,
     is_network_backed_gitdata_port,
+    _validated_budget_parent_chain,
 )
 
 SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -105,20 +106,22 @@ def _api_budget_ancestor(
         return None
     if type(tree_get_budget) is not GitTreeRequestBudget:
         raise CatalogueIndexError("tree_get_budget must be an exact GitTreeRequestBudget")
-    ancestor = tree_get_budget.parent
-    visited: set[int] = set()
-    for _depth in range(64):
-        if type(ancestor) is GitTreeRequestBudget:
-            identity = id(ancestor)
-            if identity in visited:
-                raise CatalogueIndexError("Tree GET budget parent chain contains a cycle")
-            visited.add(identity)
-            ancestor = ancestor.parent
-            continue
-        if ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
-            raise CatalogueIndexError("Tree GET budget has an invalid parent chain")
-        return ancestor
-    raise CatalogueIndexError("Tree GET budget parent chain exceeds its depth limit")
+    try:
+        chain = _validated_budget_parent_chain(
+            tree_get_budget,
+            allow_tree_budgets=True,
+        )
+    except GitDataError:
+        raise CatalogueIndexError(
+            "Tree GET budget parent chain is invalid"
+        ) from None
+    return next(
+        (
+            budget for budget in chain
+            if type(budget) is GitHubGetRequestBudget
+        ),
+        None,
+    )
 
 
 def _validate_tree_group_snapshot_binding(

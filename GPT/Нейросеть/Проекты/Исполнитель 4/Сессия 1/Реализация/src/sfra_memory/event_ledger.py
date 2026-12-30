@@ -84,6 +84,7 @@ from .github_gitdata import (
     capture_gitdata_local_readers,
     gitdata_capability_context,
     is_network_backed_gitdata_port,
+    _validated_budget_parent_chain,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -5576,22 +5577,22 @@ def empty_event_ledger_pair_for_commit(
             raise EventLedgerIndexError(
                 "event-ledger bootstrap requires an exact bounded Tree GET reader"
             )
-        api_ancestor = tree_get_budget.parent
-        visited: set[int] = set()
-        while type(api_ancestor) is GitTreeRequestBudget:
-            if id(api_ancestor) in visited:
-                raise EventLedgerIndexError(
-                    "event-ledger bootstrap Tree GET budget parent chain contains a cycle"
-                )
-            visited.add(id(api_ancestor))
-            api_ancestor = api_ancestor.parent
-        if (
-            api_ancestor is not None
-            and type(api_ancestor) is not GitHubGetRequestBudget
-        ):
-            raise EventLedgerIndexError(
-                "event-ledger bootstrap Tree GET budget has an invalid parent chain"
+        try:
+            budget_chain = _validated_budget_parent_chain(
+                tree_get_budget,
+                allow_tree_budgets=True,
             )
+        except GitDataError:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap Tree GET budget chain is invalid"
+            ) from None
+        api_ancestor = next(
+            (
+                budget for budget in budget_chain
+                if type(budget) is GitHubGetRequestBudget
+            ),
+            None,
+        )
         if request_budget is not None and (
             type(request_budget) is not GitHubGetRequestBudget
             or api_ancestor is not request_budget
