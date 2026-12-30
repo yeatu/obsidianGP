@@ -141,6 +141,19 @@ def make_port(monkeypatch, fake: FakeGitHubApi) -> GitHubGitDataPort:
     )
 
 
+def make_linked_budgets():
+    api_budget = GitHubGetRequestBudget(
+        limit=256,
+        purpose="synthetic file-entry API GET budget",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=256,
+        purpose="synthetic file-entry Tree GET budget",
+        parent=api_budget,
+    )
+    return api_budget, tree_budget
+
+
 
 @pytest.mark.parametrize(
     ("include_marker", "marker_value"),
@@ -327,8 +340,14 @@ def test_file_entry_iterator_rejects_budget_subclasses_before_requests(monkeypat
 def test_file_entry_iterator_yields_exact_commit_blob_identity_and_avoids_path_reresolution(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
+    api_budget, tree_budget = make_linked_budgets()
 
-    entries = list(port.iter_file_entries(COMMIT_SHA, PREFIX))
+    entries = list(port.iter_file_entries(
+        COMMIT_SHA,
+        PREFIX,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    ))
 
     assert len(entries) == 2
     assert all(isinstance(entry, GitBlobEntry) for entry in entries)
@@ -352,8 +371,8 @@ def test_file_entry_iterator_yields_exact_commit_blob_identity_and_avoids_path_r
     assert len(tree_reads_after_inventory) == 8
     assert all(call[2] != "recursive=1" for call in tree_reads_after_inventory)
 
-    assert port.read_blob_entry(first) == fake.first_bytes
-    assert port.read_blob_entry(second) == fake.second_bytes
+    assert port.read_blob_entry(first, request_budget=api_budget) == fake.first_bytes
+    assert port.read_blob_entry(second, request_budget=api_budget) == fake.second_bytes
 
     tree_reads_after_blob_fetch = [
         call for call in fake.calls if call[0] == "GET" and "/git/trees/" in call[1]
@@ -381,7 +400,13 @@ def test_iter_paths_remains_a_compatible_projection_of_file_entries(monkeypatch)
 def test_file_entry_reader_rejects_forged_or_modified_descriptors(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    entry = next(port.iter_file_entries(COMMIT_SHA, PREFIX))
+    api_budget, tree_budget = make_linked_budgets()
+    entry = next(port.iter_file_entries(
+        COMMIT_SHA,
+        PREFIX,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    ))
 
     forged = GitBlobEntry(
         commit_sha=COMMIT_SHA,
@@ -390,19 +415,19 @@ def test_file_entry_reader_rejects_forged_or_modified_descriptors(monkeypatch):
         size=len(fake.outside_bytes),
     )
     with pytest.raises(ValueError, match="not issued by this adapter"):
-        port.read_blob_entry(forged)
+        port.read_blob_entry(forged, request_budget=api_budget)
 
     modified_path = replace(entry, path=PREFIX + "different-path.bin")
     with pytest.raises(ValueError, match="not issued by this adapter"):
-        port.read_blob_entry(modified_path)
+        port.read_blob_entry(modified_path, request_budget=api_budget)
 
     modified_sha = replace(entry, blob_sha=fake.outside_sha, size=len(fake.outside_bytes))
     with pytest.raises(ValueError, match="not issued by this adapter"):
-        port.read_blob_entry(modified_sha)
+        port.read_blob_entry(modified_sha, request_budget=api_budget)
 
     other_port = make_port(monkeypatch, fake)
     with pytest.raises(ValueError, match="not issued by this adapter"):
-        other_port.read_blob_entry(entry)
+        other_port.read_blob_entry(entry, request_budget=api_budget)
 
     assert not any(
         call[0] == "GET" and call[1].endswith(f"/git/blobs/{fake.outside_sha}")
@@ -413,22 +438,34 @@ def test_file_entry_reader_rejects_forged_or_modified_descriptors(monkeypatch):
 def test_file_entry_rejects_blob_content_that_does_not_match_git_object_sha(monkeypatch):
     fake = FakeGitHubApi(corrupt_blob=True)
     port = make_port(monkeypatch, fake)
-    entry = next(port.iter_file_entries(COMMIT_SHA, PREFIX))
+    api_budget, tree_budget = make_linked_budgets()
+    entry = next(port.iter_file_entries(
+        COMMIT_SHA,
+        PREFIX,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    ))
 
     with pytest.raises(GitDataError, match="does not match its immutable Git blob SHA"):
-        port.read_blob_entry(entry)
+        port.read_blob_entry(entry, request_budget=api_budget)
 
 
 def test_file_entry_rejects_tree_entry_size_mismatch(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    entry = next(port.iter_file_entries(COMMIT_SHA, PREFIX))
+    api_budget, tree_budget = make_linked_budgets()
+    entry = next(port.iter_file_entries(
+        COMMIT_SHA,
+        PREFIX,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    ))
     # Keep the adapter-issued descriptor intact; simulate a corrupt/inconsistent
     # GitHub blob response whose bytes do not match the size recorded in the tree.
     fake.blobs[entry.blob_sha] = fake.blobs[entry.blob_sha] + b"!"
 
     with pytest.raises(GitDataError, match="size differs from its exact-commit tree entry"):
-        port.read_blob_entry(entry)
+        port.read_blob_entry(entry, request_budget=api_budget)
 
 
 def test_gitdata_paths_reject_str_subclasses_before_caller_hooks():
@@ -449,10 +486,13 @@ def test_gitdata_paths_reject_str_subclasses_before_caller_hooks():
         GitHubGitDataPort._validate_memory_path(HostileString("memory/v1/objects/test.json"))
 
     port = object.__new__(GitHubGitDataPort)
+    api_budget, tree_budget = make_linked_budgets()
     with pytest.raises(ValueError, match="safe memory/v1 prefix"):
         list(port.iter_file_entries(
             COMMIT_SHA,
             HostileString("memory/v1/objects/"),
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
         ))
     with pytest.raises(ValueError, match="safe memory/v1 prefix"):
         port.list_paths(COMMIT_SHA, HostileString("memory/v1/objects/"))
@@ -494,8 +534,14 @@ def test_file_entry_iterator_rejects_overlong_prefix_before_api_calls():
     port = object.__new__(GitHubGitDataPort)
     prefix = "memory/v1/" + ("x" * (MAX_MEMORY_PATH_LENGTH + 1))
 
+    api_budget, tree_budget = make_linked_budgets()
     with pytest.raises(ValueError, match="path prefix exceeds the configured path length limit"):
-        list(port.iter_file_entries(COMMIT_SHA, prefix))
+        list(port.iter_file_entries(
+            COMMIT_SHA,
+            prefix,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        ))
 
 
 def test_legacy_recursive_tree_index_rejects_overlong_path_before_caching(monkeypatch):
@@ -577,6 +623,7 @@ def test_legacy_truncated_tree_bounds_composed_path_before_concatenation(monkeyp
 def test_file_entry_iterator_rejects_overlong_path_before_blob_hydration(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
+    api_budget, tree_budget = make_linked_budgets()
     shard_prefix = PREFIX + "aa/"
     long_name = "x" * (MAX_MEMORY_PATH_LENGTH - len(shard_prefix) + 1)
     fake.trees[SHARD_A_TREE_SHA] = [{
@@ -588,7 +635,12 @@ def test_file_entry_iterator_rejects_overlong_path_before_blob_hydration(monkeyp
     }]
 
     with pytest.raises(GitDataError, match="path length limit"):
-        list(port.iter_file_entries(COMMIT_SHA, PREFIX))
+        list(port.iter_file_entries(
+            COMMIT_SHA,
+            PREFIX,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        ))
 
     assert not any(
         call[0] == "GET" and "/git/blobs/" in call[1]
@@ -599,15 +651,27 @@ def test_file_entry_iterator_rejects_overlong_path_before_blob_hydration(monkeyp
 def test_file_entry_iterator_rejects_symlink_modes(monkeypatch):
     fake = FakeGitHubApi(symlink_mode=True)
     port = make_port(monkeypatch, fake)
+    api_budget, tree_budget = make_linked_budgets()
 
     with pytest.raises(GitDataError, match="non-regular file entry"):
-        list(port.iter_file_entries(COMMIT_SHA, PREFIX))
+        list(port.iter_file_entries(
+            COMMIT_SHA,
+            PREFIX,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        ))
 
 
 def test_file_entry_reader_rejects_an_unpinned_or_malformed_descriptor(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    entry = next(port.iter_file_entries(COMMIT_SHA, PREFIX))
+    api_budget, tree_budget = make_linked_budgets()
+    entry = next(port.iter_file_entries(
+        COMMIT_SHA,
+        PREFIX,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    ))
 
     class ClassSpoofedEntry:
         @property
@@ -619,16 +683,16 @@ def test_file_entry_reader_rejects_an_unpinned_or_malformed_descriptor(monkeypat
             raise AssertionError("untrusted descriptor attributes must not be read")
 
     with pytest.raises(TypeError, match="GitBlobEntry"):
-        port.read_blob_entry(ClassSpoofedEntry())
+        port.read_blob_entry(ClassSpoofedEntry(), request_budget=api_budget)
 
     with pytest.raises(ValueError, match="commit SHA is invalid"):
-        port.read_blob_entry(replace(entry, commit_sha="not-a-sha"))
+        port.read_blob_entry(replace(entry, commit_sha="not-a-sha"), request_budget=api_budget)
 
     with pytest.raises(ValueError, match="blob SHA is invalid"):
-        port.read_blob_entry(replace(entry, blob_sha="not-a-sha"))
+        port.read_blob_entry(replace(entry, blob_sha="not-a-sha"), request_budget=api_budget)
 
     with pytest.raises(TypeError, match="GitBlobEntry"):
-        port.read_blob_entry("memory/v1/interactions/chunks/sha256/aa/file.bin")
+        port.read_blob_entry("memory/v1/interactions/chunks/sha256/aa/file.bin", request_budget=api_budget)
 
 
 
