@@ -62,18 +62,18 @@ class EventLedgerV3PayloadInventoryResult:
 
 
 def _iter_inventory_entries(
-    port: Any,
+    entry_iterator: Callable[..., Any],
     commit_sha: str,
     prefix: str,
     *,
     tree_get_budget: GitTreeRequestBudget,
     request_budget: Any | None = None,
 ):
-    """Enumerate blob identities only through the budget-aware exact-commit API."""
+    """Enumerate blob identities through one captured exact-commit capability."""
     entry_kwargs = {"tree_get_budget": tree_get_budget}
     if request_budget is not None:
         entry_kwargs["request_budget"] = request_budget
-    for entry in port.iter_file_entries(commit_sha, prefix, **entry_kwargs):
+    for entry in entry_iterator(commit_sha, prefix, **entry_kwargs):
         entry_commit = getattr(entry, "commit_sha", None)
         path = getattr(entry, "path", None)
         size = getattr(entry, "size", None)
@@ -89,7 +89,7 @@ def _iter_inventory_entries(
 
 
 def _read_inventory_blob(
-    port: Any,
+    blob_reader: Callable[..., Any],
     entry: Any,
     declared_size: int | None,
     *,
@@ -101,9 +101,9 @@ def _read_inventory_blob(
     if declared_size is not None and declared_size > maximum_bytes:
         raise EventLedgerV3PayloadInventoryError(f"{label} blob entry exceeds its byte limit")
     if request_budget is None:
-        raw = port.read_blob_entry(entry)
+        raw = blob_reader(entry)
     else:
-        raw = port.read_blob_entry(entry, request_budget=request_budget)
+        raw = blob_reader(entry, request_budget=request_budget)
     if (
         not isinstance(raw, bytes)
         or not raw
@@ -222,6 +222,10 @@ def audit_event_ledger_v3_payload_locations(
     namespace_tree_get_budgets: Mapping[str, GitTreeRequestBudget] | None = None,
     descriptor_tree_get_budget: GitTreeRequestBudget | None = None,
     request_budget: Any | None = None,
+    network_backed: bool | None = None,
+    iter_file_entries: Callable[..., Any] | None = None,
+    read_blob_entry: Callable[..., Any] | None = None,
+    budgeted_reader: Callable[..., Any] | None = None,
     phase_position: int = 0,
     max_phase_items_per_invocation: int | None = None,
     ensure_next_batch_capacity: Callable[[int], None] | None = None,
@@ -346,13 +350,58 @@ def audit_event_ledger_v3_payload_locations(
             "resumable v3 payload inventory requires a next-batch budget guard"
         )
 
-    if not callable(getattr(port, "iter_file_entries", None)) or not callable(
-        getattr(port, "read_blob_entry", None)
-    ):
+    captured_inventory: dict[str, Any] = {}
+    captured_budgeted_reader = None
+    if network_backed is None:
+        # Direct callers classify before consulting adapter-owned inventory
+        # attributes. Network descriptors are captured statically by GitData;
+        # explicit-local adapters may use local methods captured once below.
+        from .github_gitdata import GitDataError, capture_gitdata_capabilities
+
+        try:
+            network_backed, captured_budgeted_reader, _ = capture_gitdata_capabilities(
+                port,
+                captured_inventory_capabilities=captured_inventory,
+            )
+        except GitDataError:
+            raise EventLedgerV3PayloadInventoryError(
+                "v3 payload inventory adapter capabilities could not be captured safely"
+            ) from None
+    if type(network_backed) is not bool:
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory network classification is invalid"
+        )
+    if network_backed:
+        if iter_file_entries is None:
+            iter_file_entries = captured_inventory.get("iter_file_entries")
+        if read_blob_entry is None:
+            read_blob_entry = captured_inventory.get("read_blob_entry")
+        if budgeted_reader is None:
+            budgeted_reader = captured_budgeted_reader
+    else:
+        try:
+            if iter_file_entries is None:
+                iter_file_entries = getattr(port, "iter_file_entries", None)
+            if read_blob_entry is None:
+                read_blob_entry = getattr(port, "read_blob_entry", None)
+        except Exception:
+            raise EventLedgerV3PayloadInventoryError(
+                "local v3 payload inventory capabilities could not be captured"
+            ) from None
+
+    if not callable(iter_file_entries) or not callable(read_blob_entry):
         raise EventLedgerV3PayloadInventoryError(
             "bounded v3 payload inventory requires iter_file_entries() and read_blob_entry()"
         )
-    if not callable(getattr(port, "read_file_streaming_with_budget", None)):
+    if budgeted_reader is None:
+        # Prefer the exact reader captured when the payload index was opened.
+        budgeted_reader = getattr(payload_index, "_budgeted_reader", None)
+    if budgeted_reader is None and not network_backed:
+        try:
+            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        except Exception:
+            budgeted_reader = None
+    if not callable(budgeted_reader):
         raise EventLedgerV3PayloadInventoryError(
             "bounded v3 payload inventory requires read_file_streaming_with_budget()"
         )
@@ -360,6 +409,7 @@ def audit_event_ledger_v3_payload_locations(
         payload_index.bind_tree_get_budget(
             tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
     except Exception as exc:
         raise EventLedgerV3PayloadInventoryError(
@@ -408,7 +458,7 @@ def audit_event_ledger_v3_payload_locations(
         nonlocal blob_entry_read_count
         blob_entry_read_count += 1
         return _read_inventory_blob(
-            port,
+            read_blob_entry,
             entry,
             declared_size,
             maximum_bytes=maximum_bytes,
@@ -473,7 +523,7 @@ def audit_event_ledger_v3_payload_locations(
                 descriptor_prefix = PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
                 descriptor_shard_counts = [0] * 256
                 for entry, path, declared_size in _iter_inventory_entries(
-                    port,
+                    iter_file_entries,
                     commit_sha,
                     descriptor_prefix,
                     tree_get_budget=descriptor_tree_get_budget,
@@ -557,7 +607,7 @@ def audit_event_ledger_v3_payload_locations(
                     chunk_prefix = f"memory/v1/{namespace}/chunks/"
                     shard_counts = [0] * 256
                     for entry, path, declared_size in _iter_inventory_entries(
-                        port,
+                        iter_file_entries,
                         commit_sha,
                         chunk_prefix,
                         tree_get_budget=namespace_tree_get_budgets[namespace],

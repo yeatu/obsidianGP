@@ -592,3 +592,45 @@ def test_v3_inventory_rejects_map_reference_bound_above_shared_audit_ceiling():
     # hydration; the caller cannot widen the audit profile's hard ceiling.
     assert port.entry_scans == []
     assert port.blob_reads == []
+
+
+def test_v3_inventory_reuses_captured_network_capabilities_for_all_prefixes_and_blobs():
+    source_port, index, entries, chunks, _root_bytes = _inventory_fixture()
+    budget = GitTreeRequestBudget(
+        4096,
+        purpose="network v3 inventory captured-capability regression",
+    )
+
+    class NetworkBackedPort:
+        network_backed = True
+
+        @property
+        def iter_file_entries(self):
+            raise AssertionError("inventory must reuse the captured blob-entry iterator")
+
+        @property
+        def read_blob_entry(self):
+            raise AssertionError("inventory must reuse the captured blob reader")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("inventory must reuse the captured budgeted exact reader")
+
+    result = audit_event_ledger_v3_payload_locations(
+        NetworkBackedPort(),
+        COMMIT_SHA,
+        index,
+        tree_get_budget=budget,
+        iter_file_entries=source_port.iter_file_entries,
+        read_blob_entry=source_port.read_blob_entry,
+        budgeted_reader=source_port.read_file_streaming_with_budget,
+        network_backed=True,
+    )
+
+    assert result.complete is True
+    assert result.location_reference_count == len(entries)
+    assert result.location_descriptor_file_count == len(entries)
+    assert result.payload_chunk_file_count == len(chunks)
+    assert result.blob_entry_reads == len(entries) + len(chunks)
+    assert result.tree_get_attempts == budget.used
+    assert budget.used >= 3
