@@ -1982,7 +1982,7 @@ def test_catalogue_page_normalizes_network_marker_descriptor_failure_before_io()
     port = HostileMarkerPort(sample_record())
     with pytest.raises(
         MemoryReadError,
-        match="Catalogue page adapter capabilities could not be captured",
+        match="Catalogue page adapter network marker is invalid",
     ) as caught:
         MemoryReader(port).read_catalogue_page("knowledge_records", limit=10)
 
