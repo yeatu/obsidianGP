@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import heapq
+import inspect
 import json
 import math
 import re
@@ -263,12 +264,21 @@ def _memory_reader_read_scope(reader: Any) -> Iterator[_MemoryReaderReadContext]
 def _budget_memory_reader_operation(method: Any) -> Any:
     """Give each public Reader operation one shared, finite read budget."""
 
+    signature = inspect.signature(method)
+
     @wraps(method)
     def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # Preserve Python's public call contract before touching the adapter.
+        # Invalid arguments must fail without opening a GitData read scope.
+        signature.bind(self, *args, **kwargs)
         try:
             with _memory_reader_read_scope(self):
                 return method(self, *args, **kwargs)
-        except GitDataError:
+        except GitDataError as exc:
+            if "network marker is invalid" in str(exc):
+                raise MemoryReadError(
+                    "Catalogue page adapter network marker is invalid"
+                ) from None
             raise MemoryReadError(
                 "MemoryReader operation exceeded its shared GitHub GET/Tree GET budget"
             ) from None
@@ -1409,7 +1419,7 @@ class MemoryReader:
                     next_cursor = page["next_cursor"]
             except (CatalogueIndexError, GitDataError):
                 raise MemoryReadError(
-                    "v2 catalogue page failed index integrity, cursor validation or bounded GET budget checks"
+                    "v2 catalogue page failed index integrity or cursor validation (or bounded GET budget checks)"
                 ) from None
             if any(not isinstance(item, tuple) or len(item) != 2 for item in items):
                 raise MemoryReadError("v2 catalogue page returned malformed sequence entries")

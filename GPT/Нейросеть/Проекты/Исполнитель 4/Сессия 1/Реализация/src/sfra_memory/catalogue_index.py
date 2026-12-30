@@ -660,6 +660,10 @@ class PersistentBPlusTree:
             else:
                 requested_path = self._read_node_path_prefix + digest_hex + ".json"
             tree_get_budget = getattr(self, "_read_tree_get_budget", None)
+            if self._read_network_backed and tree_get_budget is None:
+                raise CatalogueIndexError(
+                    "network-backed persisted index reads require linked Tree/API GET budgets"
+                )
             if tree_get_budget is not None:
                 bounded_reader = getattr(self, "_read_budgeted_reader", None)
                 if not callable(bounded_reader):

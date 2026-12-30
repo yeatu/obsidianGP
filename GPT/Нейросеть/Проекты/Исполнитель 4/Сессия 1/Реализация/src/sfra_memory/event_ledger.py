@@ -1406,6 +1406,14 @@ def prepare_event_ledger_commit(
                     "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
                 )
     if facet_assignment_lineage is not None:
+        if type(facet_assignment_lineage) is not FacetAssignmentLineageIndex:
+            raise EventLedgerIndexError(
+                "facet-assignment lineage must be an exact built-in index"
+            )
+        try:
+            facet_assignment_lineage._validate_snapshot_binding()
+        except FacetAssignmentLineageError as exc:
+            raise EventLedgerIndexError(str(exc)) from None
         if (
             facet_assignment_lineage.commit_sha is not None
             and facet_assignment_lineage.commit_sha != expected_head_sha

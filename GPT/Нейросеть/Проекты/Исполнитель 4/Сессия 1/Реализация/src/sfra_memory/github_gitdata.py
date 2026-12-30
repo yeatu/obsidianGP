@@ -657,7 +657,7 @@ class GitHubGitDataPort:
             tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}")
             if tree.get("truncated") is not False:
                 raise GitDataError(
-                    "GitHub returned an incomplete or invalid memory subtree"
+                    "memory subtree response was truncated or GitHub returned an incomplete or invalid memory subtree"
                 )
             entries = tree.get("tree")
             if not isinstance(entries, list):
@@ -776,7 +776,7 @@ class GitHubGitDataPort:
             )
         if tree.get("truncated") is not False:
             raise GitDataError(
-                "GitHub returned an incomplete or invalid memory subtree"
+                "memory subtree response was truncated or GitHub returned an incomplete or invalid memory subtree"
             )
         entries = tree.get("tree")
         if not isinstance(entries, list):
