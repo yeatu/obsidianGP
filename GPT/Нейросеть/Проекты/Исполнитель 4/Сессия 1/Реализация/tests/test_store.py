@@ -1644,6 +1644,7 @@ def test_v2_network_writer_uses_one_budgeted_snapshot_for_all_exact_reads() -> N
     delegate = make_v2_fake_port()
 
     class BudgetedNetworkPort:
+        candidate_v2_write_enabled = True
         network_backed = True
 
         def __init__(self) -> None:
@@ -1738,6 +1739,7 @@ def test_v2_network_writer_reuses_budget_context_for_lineage_sidecar_reads() -> 
     taxonomy_sha = seed_auditable_candidate_assignment_environment(delegate)
 
     class BudgetedNetworkPort:
+        candidate_v2_write_enabled = True
         network_backed = True
 
         def __init__(self) -> None:
@@ -1871,6 +1873,7 @@ def test_v2_network_writer_rejects_missing_budgeted_exact_reader_before_io() -> 
     delegate = make_v2_fake_port()
 
     class MissingBudgetReaderPort:
+        candidate_v2_write_enabled = True
         network_backed = True
 
         def __init__(self) -> None:

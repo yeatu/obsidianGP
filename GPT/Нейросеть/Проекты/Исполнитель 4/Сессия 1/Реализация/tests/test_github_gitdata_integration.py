@@ -38,7 +38,7 @@ from sfra_memory.github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
-from sfra_memory.store import MemoryStore
+from sfra_memory.store import MemoryStore, MemoryStoreError
 from sfra_memory.reader import MemoryReadError, MemoryReader
 
 
@@ -318,6 +318,28 @@ def make_port(monkeypatch, fake):
         api_url="https://api.github.com",
         timeout=1.0,
     )
+
+
+def test_v2_store_rejects_unmarked_github_adapter_before_any_api_io(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate V2 writes are synthetic-only.*candidate_v2_write_enabled=True",
+    ):
+        MemoryStore(port).append_record_v2(
+            {},
+            record_kind="interaction_record",
+            event_id="unmarked-github-v2-write",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at="2026-12-30T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert fake.calls == []
+    assert fake.refs[MEMORY_BRANCH] == fake.branch_head
 
 
 @pytest.mark.parametrize(
@@ -1848,6 +1870,8 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
 def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
+    # Isolated FakeGitHubApi transport only; never use this opt-in live.
+    port.candidate_v2_write_enabled = True
     base_head = port.branch_head()
 
     families = (
@@ -2045,6 +2069,8 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
 def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_without_global_tree_index(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
+    # Isolated FakeGitHubApi transport only; never use this opt-in live.
+    port.candidate_v2_write_enabled = True
 
     # Bootstrap an empty candidate catalogue/EventLedger v2 plus the canonical
     # sfra.core v1 draft. All following reads must be exact-path streaming reads.

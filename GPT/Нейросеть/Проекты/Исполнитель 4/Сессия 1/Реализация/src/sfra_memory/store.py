@@ -9,6 +9,7 @@ from functools import wraps
 from datetime import datetime
 from importlib.resources import files as resource_files
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -67,6 +68,7 @@ from .github_gitdata import (
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
     MAX_MEMORY_PATH_LENGTH,
+    GitHubGitDataPort,
     capture_gitdata_capabilities,
     gitdata_capability_context,
 )
@@ -1561,7 +1563,12 @@ _CANDIDATE_V2_READ_BUDGET: ContextVar[_CandidateV2ReadBudgetContext | None] = Co
 
 
 def _candidate_v2_read_scope(method: Any) -> Any:
-    """Capture one exact GitData capability set and shared GET budgets per V2 append."""
+    """Capture one exact capability set for the synthetic-only V2 append path.
+
+    Network-backed adapters require an exact static synthetic opt-in. The
+    configured production GitHub adapter is disabled by default; this
+    candidate path must never write live sfra-memory state.
+    """
     @wraps(method)
     def wrapped(self: "MemoryStore", *args: Any, **kwargs: Any) -> Any:
         port = self.port
@@ -1581,6 +1588,25 @@ def _candidate_v2_read_scope(method: Any) -> Any:
             raise MemoryStoreError(
                 "candidate V2 GitData capability snapshot is invalid"
             ) from None
+
+        # Candidate V2 is synthetic-only. Require an exact bool discovered
+        # without running an arbitrary descriptor getter. This closes both
+        # direct production GitHub adapters and unmarked network proxies
+        # before branch-head or exact-file I/O.
+        if network_backed or issubclass(type(port), GitHubGitDataPort):
+            try:
+                synthetic_opt_in = inspect.getattr_static(
+                    port,
+                    "candidate_v2_write_enabled",
+                    False,
+                )
+            except Exception:
+                synthetic_opt_in = False
+            if type(synthetic_opt_in) is not bool or synthetic_opt_in is not True:
+                raise MemoryStoreError(
+                    "candidate V2 writes are synthetic-only; network-backed adapters "
+                    "require candidate_v2_write_enabled=True"
+                )
 
         streaming_reader = None
         exact_reader = None
@@ -3542,13 +3568,15 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
-        """Append one supported record to a candidate v2 catalogue atomically.
+        """Append one supported record to a synthetic candidate v2 catalogue atomically.
 
         Knowledge, Interaction, Computation Artifact and facet-assignment
         records are supported. Entity/Relation knowledge records additionally
         validate the existing Entity Registry through bounded exact-commit
         catalogue pages. Candidate facet assignments use taxonomy checks and
-        a bounded lineage sidecar. The live v1 Store/Auditor path is unchanged.
+        a bounded lineage sidecar. Network-backed adapters require the
+        explicit synthetic-only opt-in enforced by _candidate_v2_read_scope;
+        this method does not activate or authorize live sfra-memory writes.
         """
         if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact", "facet_assignment"}:
             raise ValueError(
