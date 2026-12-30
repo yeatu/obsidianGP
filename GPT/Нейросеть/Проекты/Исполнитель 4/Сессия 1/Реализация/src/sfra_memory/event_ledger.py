@@ -4968,15 +4968,19 @@ def audit_event_ledger_stream(
                 f"{max_items_per_invocation}-item invocation ceiling"
             )
 
+        # Capture local inventory readers here as well. The complete mapping
+        # (including explicit None values) is handed to the inventory helper so
+        # it cannot mistake an absent captured getter for permission to look it up again.
+        inventory_capability("iter_file_entries")
+        inventory_capability("read_blob_entry")
         try:
             inventory_result = audit_event_ledger_v3_payload_locations(
                 port,
                 commit_sha,
                 payload_index,
                 max_map_references=MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
+                captured_inventory_capabilities=captured_inventory_capabilities,
                 network_backed=network_backed,
-                iter_file_entries=inventory_capability("iter_file_entries"),
-                read_blob_entry=inventory_capability("read_blob_entry"),
                 budgeted_reader=budgeted_exact_read,
                 tree_get_budget=payload_tree_get_budget,
                 request_budget=api_request_budget,
