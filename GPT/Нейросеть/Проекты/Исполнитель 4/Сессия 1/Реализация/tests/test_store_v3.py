@@ -5754,6 +5754,11 @@ class _BudgetedCandidatePort:
     """In-memory candidate port that counts simulated GitHub GET attempts."""
 
     def __init__(self, delegate):
+        # The wrapper deliberately advertises network-style read capabilities,
+        # but all writes still land in the in-memory delegate. Make the
+        # synthetic-only writer opt-in explicit on this exact adapter rather
+        # than relying on __getattr__, which inspect.getattr_static bypasses.
+        self.candidate_v3_write_enabled = True
         self.delegate = delegate
         self.request_budgets = []
         self.tree_budgets = []
