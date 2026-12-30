@@ -985,6 +985,7 @@ class FacetAssignmentLineageIndex:
         assignment_id: str,
     ) -> FacetAssignmentLineageReference:
         """Resolve one event through sequence and logical-ID roots at the pinned commit."""
+        self._validate_snapshot_binding()
         _require_positive_sequence(sequence)
         _require_sha256(event_sha256, "event digest")
         _require_sha256(assignment_sha256, "assignment digest")

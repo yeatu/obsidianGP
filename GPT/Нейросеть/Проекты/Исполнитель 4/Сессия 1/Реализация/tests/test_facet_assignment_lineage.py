@@ -244,6 +244,47 @@ def test_read_reference_rejects_replaced_tree_before_any_port_read() -> None:
     assert port.calls == []
 
 
+def test_verify_assignment_event_rejects_replaced_tree_before_any_port_read() -> None:
+    class CountingMemoryPort(MemoryPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[str] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.calls.append(path)
+            return super().read_file(commit_sha, path)
+
+    port = CountingMemoryPort()
+    index = make_index()
+    expected_event_sha = sha(b"lineage-verify-event-1")
+    expected_assignment_sha = sha(b"lineage-verify-assignment-1")
+    expected_assignment_id = sha(b"lineage-verify-assignment-id-1")
+    for sequence in range(1, 13):
+        index.append_assignment_event(
+            sequence=sequence,
+            event_sha256=sha(f"lineage-event-{sequence}".encode("ascii")),
+            assignment_sha256=sha(f"lineage-assignment-{sequence}".encode("ascii")),
+            assignment_id=sha(f"lineage-assignment-id-{sequence}".encode("ascii")),
+        )
+    root_bytes, _root_sha = persist(index, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(port, COMMIT, root_bytes)
+    port.calls.clear()
+    reopened.assignment_ids = object()  # type: ignore[assignment]
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="lineage requires exact built-in B\\+ tree instances",
+    ):
+        reopened.verify_assignment_event(
+            sequence=1,
+            event_sha256=expected_event_sha,
+            assignment_sha256=expected_assignment_sha,
+            assignment_id=expected_assignment_id,
+        )
+
+    assert port.calls == []
+
+
 def test_append_and_lookup_assignment_event_and_reference_blob() -> None:
     index = make_index()
     assignment_id = sha(b"assignment-id-1")
