@@ -2047,3 +2047,191 @@ def test_reader_rejects_noncanonical_whitespace_in_memory_catalogue() -> None:
         match="memory catalogue is not canonical JSON",
     ):
         MemoryReader(port).list_interactions()
+
+
+def test_memory_reader_snapshots_explicit_local_readers_once() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class OneShotLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.branch_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise AssertionError("local streaming reader descriptor was resolved twice")
+            return self._read_file_streaming
+
+        def _read_file_streaming(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return delegate.read_file(commit_sha, path)
+
+        @property
+        def branch_head(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise AssertionError("local branch-head descriptor was resolved twice")
+            return self._branch_head
+
+        def _branch_head(self, branch: str = BRANCH) -> str:
+            return delegate.branch_head(branch)
+
+    port = OneShotLocalPort()
+    reader = MemoryReader(port)
+
+    first = reader.restore_session("session-restored")
+    second = reader.restore_session("session-restored")
+
+    assert first["records"][0]["entries"][0]["content"].startswith("We decided")
+    assert second["records"][0]["entries"][0]["content"].startswith("We decided")
+    assert port.streaming_getter_reads == 1
+    assert port.branch_getter_reads == 1
+    assert len(port.read_calls) >= 4
+
+def test_memory_reader_local_reader_falls_back_when_streaming_descriptor_raises() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class LocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.branch_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise AssertionError("local exact reader descriptor was resolved twice")
+            return self._read_file
+
+        def _read_file(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return delegate.read_file(commit_sha, path)
+
+        @property
+        def branch_head(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise AssertionError("local branch-head descriptor was resolved twice")
+            return self._branch_head
+
+        def _branch_head(self, branch: str = BRANCH) -> str:
+            return delegate.branch_head(branch)
+
+    port = LocalPortWithUnavailableStreamingReader()
+    reader = MemoryReader(port)
+    restored = reader.restore_session("session-restored")
+
+    assert restored["records"][0]["entries"][0]["content"].startswith("We decided")
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.branch_getter_reads == 1
+    assert len(port.read_calls) >= 2
+
+
+def test_memory_reader_exact_commit_does_not_resolve_local_branch_head() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class ExactCommitOnlyLocalPort:
+        network_backed = False
+
+        @property
+        def branch_head(self):
+            raise AssertionError("an exact commit read must not resolve branch_head")
+
+        @property
+        def read_file_streaming(self):
+            return self._read_file_streaming
+
+        def _read_file_streaming(self, commit_sha: str, path: str):
+            return delegate.read_file(commit_sha, path)
+
+    reader = MemoryReader(ExactCommitOnlyLocalPort())
+    head, catalogue = reader._snapshot(HEAD)
+
+    assert head == HEAD
+    assert catalogue["branch"] == BRANCH
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_reader_rejects_malformed_network_markers_before_local_io(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.local_branch_head_reads = 0
+            self.local_file_reads = 0
+
+        def branch_head(self, branch=BRANCH):
+            self.local_branch_head_reads += 1
+            return HEAD
+
+        def read_file(self, commit_sha, path):
+            self.local_file_reads += 1
+            return None
+
+    port = InvalidMarkerPort()
+    reader = MemoryReader(port)
+
+    with pytest.raises(MemoryReadError, match="budget-aware branch-head reader"):
+        reader._snapshot()
+
+    assert reader._network_backed is True
+    assert port.local_branch_head_reads == 0
+    assert port.local_file_reads == 0
+
+
+
+
+def test_reader_normalizes_deep_packaged_catalogue_schema_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import reader as reader_module
+
+    class DeepSchemaResource:
+        def joinpath(self, *_parts: str):
+            return self
+
+        def read_bytes(self) -> bytes:
+            return b"[" * 2_000 + b"0" + b"]" * 2_000
+
+    monkeypatch.setattr(
+        reader_module,
+        "files",
+        lambda _package: DeepSchemaResource(),
+    )
+    reader_module._catalogue_v2_validator.cache_clear()
+    try:
+        with pytest.raises(
+            MemoryReadError,
+            match="packaged v2 catalogue schema is missing or invalid",
+        ):
+            reader_module._catalogue_v2_validator()
+    finally:
+        reader_module._catalogue_v2_validator.cache_clear()
