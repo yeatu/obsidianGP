@@ -160,14 +160,24 @@ class CatalogueTrustError(RuntimeError):
 
 def _capture_catalogue_trust_capabilities(port: Any) -> tuple[Any, ...]:
     """Capture adapter-owned descriptors once, only when a proof begins reading."""
-    from .github_gitdata import GitDataError, capture_gitdata_capabilities
+    from .github_gitdata import (
+        GitDataError,
+        capture_gitdata_capabilities,
+        capture_gitdata_local_readers,
+    )
 
     try:
         network_backed, budgeted_reader, branch_head_reader = (
             capture_gitdata_capabilities(port)
         )
-        streaming_reader = getattr(port, "read_file_streaming", None)
-        exact_reader = getattr(port, "read_file", None)
+        # Local readers are compatibility fallbacks only. Do not resolve
+        # their descriptors for a network-backed adapter: all network reads
+        # must flow through the captured, invocation-budgeted reader.
+        streaming_reader, exact_reader = capture_gitdata_local_readers(
+            port,
+            network_backed=network_backed,
+            read_path_streaming=True,
+        )
         tree_comparer = getattr(port, "compare_commit_tree_paths", None)
         trusted_commit_verifier = getattr(port, "verify_trusted_memory_commit", None)
     except GitDataError:
