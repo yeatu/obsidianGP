@@ -1544,12 +1544,16 @@ class _CountingReadPort:
         tree_get_budget: Any | None,
         request_budget: Any | None,
     ) -> None:
-        network_backed, budgeted_reader = _validate_catalogue_transition_budgets(
-            port,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        snapshot = _current_catalogue_trust_capabilities(port)
+        # Keep capability classification and snapshot capture in the same
+        # invocation context. Direct callers as well as the public proof wrapper
+        # must resolve every adapter capability exactly once.
+        with _catalogue_trust_read_context(port):
+            network_backed, budgeted_reader = _validate_catalogue_transition_budgets(
+                port,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            snapshot = _current_catalogue_trust_capabilities(port)
         self.port = port
         self.network_backed = network_backed
         self.budgeted_reader = budgeted_reader
@@ -1595,6 +1599,24 @@ class _CountingReadPort:
         return value
 
     def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file(commit_sha, path)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: Any,
+        request_budget: Any,
+    ) -> bytes | None:
+        if (
+            tree_get_budget is not self.tree_get_budget
+            or request_budget is not self.request_budget
+            or not callable(self.budgeted_reader)
+        ):
+            raise CatalogueTrustError(
+                "Catalogue path-copy proxy received a different API/Tree budget snapshot"
+            )
         return self.read_file(commit_sha, path)
 
 
@@ -1680,8 +1702,29 @@ def _verify_catalogue_pair_path_copy_impl(
         request_budget=request_budget,
     )
     try:
-        old_reader = PersistentCatalogueIndexReader(counter, parent_sha, parent_root_bytes)
-        new_reader = PersistentCatalogueIndexReader(counter, child_sha, child_root_bytes)
+        reader_budgeted = (
+            counter.read_file_streaming_with_budget
+            if tree_get_budget is not None
+            else None
+        )
+        reader_budget_kwargs = {
+            "tree_get_budget": tree_get_budget,
+            "request_budget": request_budget,
+            "budgeted_reader": reader_budgeted,
+            "network_backed": counter.network_backed,
+        }
+        old_reader = PersistentCatalogueIndexReader(
+            counter,
+            parent_sha,
+            parent_root_bytes,
+            **reader_budget_kwargs,
+        )
+        new_reader = PersistentCatalogueIndexReader(
+            counter,
+            child_sha,
+            child_root_bytes,
+            **reader_budget_kwargs,
+        )
         if not old_reader.height_metadata_enabled or not new_reader.height_metadata_enabled:
             raise CatalogueTrustError("bounded path-copy proof requires V3 authenticated-height roots")
         if (
