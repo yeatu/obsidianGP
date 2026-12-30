@@ -623,11 +623,18 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
     fixture = populated_fixture()
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    initial_head = port.branch_head()
+    initial_head = port.branch_head(request_budget=GitHubGetRequestBudget(
+        limit=4096,
+        purpose="synthetic historical audit setup branch head",
+    ))
     exact_commit = port.commit_files(
         fixture.files,
         expected_head=initial_head,
         message="Synthetic historical B+ root and node inventory",
+        request_budget=GitHubGetRequestBudget(
+            limit=20_000,
+            purpose="synthetic historical audit fixture commit",
+        ),
     )
     assert fake.branch_head == exact_commit
 
@@ -640,7 +647,7 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("historical B+ audit must use exact Git blob entries"),
+        lambda _sha, **_kwargs: pytest.fail("historical B+ audit must use exact Git blob entries"),
     )
 
     tree_budgets = []
@@ -720,8 +727,15 @@ def test_historical_audit_enforces_one_shared_total_github_get_cap(monkeypatch) 
     port = make_port(monkeypatch, fake)
     exact_commit = port.commit_files(
         fixture.files,
-        expected_head=port.branch_head(),
+        expected_head=port.branch_head(request_budget=GitHubGetRequestBudget(
+        limit=4096,
+        purpose="synthetic historical audit setup branch head",
+    )),
         message="Synthetic historical B+ total GitHub GET budget exhaustion",
+        request_budget=GitHubGetRequestBudget(
+            limit=20_000,
+            purpose="synthetic historical audit fixture commit",
+        ),
     )
     port._tree_cache.clear()
     port._tree_entry_cache.clear()
@@ -730,7 +744,7 @@ def test_historical_audit_enforces_one_shared_total_github_get_cap(monkeypatch) 
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("historical B+ audit must not build a recursive tree index"),
+        lambda _sha, **_kwargs: pytest.fail("historical B+ audit must not build a recursive tree index"),
     )
     call_start = len(fake.calls)
 
@@ -759,8 +773,15 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
     port = make_port(monkeypatch, fake)
     exact_commit = port.commit_files(
         fixture.files,
-        expected_head=port.branch_head(),
+        expected_head=port.branch_head(request_budget=GitHubGetRequestBudget(
+        limit=4096,
+        purpose="synthetic historical audit setup branch head",
+    )),
         message="Synthetic historical B+ shared Tree GET budget exhaustion",
+        request_budget=GitHubGetRequestBudget(
+            limit=20_000,
+            purpose="synthetic historical audit fixture commit",
+        ),
     )
     port._tree_cache.clear()
     # iter_file_entries() has a separate bounded direct-tree cache; clear it too
@@ -770,7 +791,7 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("historical B+ audit must not build a recursive tree index"),
+        lambda _sha, **_kwargs: pytest.fail("historical B+ audit must not build a recursive tree index"),
     )
     call_start = len(fake.calls)
 
@@ -796,8 +817,15 @@ def test_historical_audit_reuses_invocation_budgets_and_reports_only_its_delta(m
     port = make_port(monkeypatch, fake)
     exact_commit = port.commit_files(
         fixture.files,
-        expected_head=port.branch_head(),
+        expected_head=port.branch_head(request_budget=GitHubGetRequestBudget(
+        limit=4096,
+        purpose="synthetic historical audit setup branch head",
+    )),
         message="Synthetic historical audit shared invocation budgets",
+        request_budget=GitHubGetRequestBudget(
+            limit=20_000,
+            purpose="synthetic historical audit fixture commit",
+        ),
     )
     port._tree_cache.clear()
     port._tree_entry_cache.clear()
