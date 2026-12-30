@@ -2840,6 +2840,46 @@ def test_persistent_catalogue_reader_rejects_unbudgeted_network_node_read_before
     assert port.calls == []
 
 
+def test_persistent_catalogue_reader_revalidates_budget_snapshot_before_node_reads() -> None:
+    _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(20)
+    api_budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
+    reads: list[str] = []
+
+    def budgeted_reader(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget,
+    ) -> bytes | None:
+        reads.append(exact_path)
+        request_budget.consume()
+        tree_get_budget.consume()
+        return port.read_file(exact_commit, exact_path)
+
+    reader = PersistentCatalogueIndexReader(
+        port,
+        "a" * 40,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+        budgeted_reader=budgeted_reader,
+        network_backed=True,
+    )
+    reader._request_budget = GitHubGetRequestBudget(limit=64)
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="persistent Catalogue reader exact-commit/budget snapshot was replaced",
+    ):
+        reader.page(0, 1)
+
+    assert reads == []
+    assert port.calls == []
+
+
+
 
 
 @pytest.mark.parametrize("capability", ("iter_file_entries", "read_blob_entry"))

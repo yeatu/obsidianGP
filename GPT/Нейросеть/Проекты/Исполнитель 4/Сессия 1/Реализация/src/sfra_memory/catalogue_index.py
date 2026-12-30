@@ -2353,6 +2353,73 @@ class PersistentCatalogueIndexReader:
             if (self.membership_root.minimum, self.membership_root.maximum) != ("", ""):
                 raise CatalogueIndexError("empty membership root range is invalid")
 
+        self._read_snapshot = (
+            self.port,
+            self.commit_sha,
+            self._tree_get_budget,
+            self._request_budget,
+            self._budgeted_reader,
+            self._network_backed,
+            self.root_bytes,
+            self.root_sha,
+            self.fanout,
+            self.leaf_capacity,
+            self.max_page_entries,
+            self.record_count,
+            self.height_metadata_enabled,
+            self.ordered_root,
+            self.membership_root,
+        )
+
+    def _validate_read_snapshot(self) -> None:
+        snapshot = getattr(self, "_read_snapshot", None)
+        current = (
+            self.port,
+            self.commit_sha,
+            self._tree_get_budget,
+            self._request_budget,
+            self._budgeted_reader,
+            self._network_backed,
+            self.root_bytes,
+            self.root_sha,
+            self.fanout,
+            self.leaf_capacity,
+            self.max_page_entries,
+            self.record_count,
+            self.height_metadata_enabled,
+            self.ordered_root,
+            self.membership_root,
+        )
+        if (
+            type(snapshot) is not tuple
+            or len(snapshot) != len(current)
+            or any(value is not expected for value, expected in zip(current, snapshot))
+        ):
+            raise CatalogueIndexError(
+                "persistent Catalogue reader exact-commit/budget snapshot was replaced"
+            )
+        tree_budget = self._tree_get_budget
+        request_budget = self._request_budget
+        if tree_budget is None:
+            if request_budget is not None or self._budgeted_reader is not None:
+                raise CatalogueIndexError(
+                    "persistent Catalogue reader requires a linked API/Tree GET budget pair"
+                )
+            if self._network_backed:
+                raise CatalogueIndexError(
+                    "network-backed Catalogue pages require linked API/Tree GET budgets and budgeted exact reads"
+                )
+            return
+        if (
+            type(tree_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_budget.parent is not request_budget
+            or not callable(self._budgeted_reader)
+        ):
+            raise CatalogueIndexError(
+                "persistent Catalogue reader lost its exact linked API/Tree GET budget pair"
+            )
+
     @staticmethod
     def _parse_ref(value: Any, label: str) -> NodeRef:
         if not _safe_isinstance(value, dict) or set(value) not in (
@@ -2384,6 +2451,7 @@ class PersistentCatalogueIndexReader:
         return ref
 
     def _read_node(self, ref: NodeRef, kind: str, *, is_root: bool = False) -> dict[str, Any]:
+        self._validate_read_snapshot()
         if kind not in {"ordered", "membership"}:
             raise CatalogueIndexError("requested catalogue index kind is invalid")
         if kind == "ordered" and (
@@ -2606,6 +2674,7 @@ class PersistentCatalogueIndexReader:
 
     def page(self, start: int, limit: int) -> list[tuple[int, str]]:
         """Read at most limit ordered references from this exact commit."""
+        self._validate_read_snapshot()
         if (
             type(start) is not int
             or start < 0
@@ -2652,6 +2721,7 @@ class PersistentCatalogueIndexReader:
                 return
     def contains(self, digest: str) -> bool:
         """Check membership by following one root-to-leaf path at the pinned commit."""
+        self._validate_read_snapshot()
         digest = _validate_ref(digest)
         ref = self.membership_root
         is_root = True
@@ -2674,12 +2744,14 @@ class PersistentCatalogueIndexReader:
             depth += 1
     def cursor(self, next_sequence: int) -> str:
         """Create a continuation token pinned to this exact commit and root descriptor."""
+        self._validate_read_snapshot()
         if type(next_sequence) is not int or not 0 <= next_sequence <= self.record_count:
             raise CatalogueIndexError("cursor sequence is outside the catalogue record count")
         return encode_cursor(self.commit_sha, self.root_sha, next_sequence)
 
     def page_from_cursor(self, token: str, limit: int) -> dict[str, Any]:
         """Read one page and return a cursor for the same exact memory snapshot."""
+        self._validate_read_snapshot()
         start = decode_cursor(
             token,
             expected_commit_sha=self.commit_sha,
