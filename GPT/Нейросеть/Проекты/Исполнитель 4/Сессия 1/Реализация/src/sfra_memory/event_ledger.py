@@ -108,6 +108,7 @@ from .catalogue_index import (
     _api_budget_ancestor,
     _normalize_commit_sha,
     _validate_tree_group_snapshot_binding,
+    _NETWORK_CLASSIFICATION_UNSET,
     decode_cursor,
     encode_cursor,
 )
@@ -575,6 +576,84 @@ class EventLedgerIndexPair:
         self._sidecar_read_exact_reader = getattr(
             ordered, "_read_exact_reader", None
         )
+        self._sidecar_reader_detached = False
+        self._capture_sidecar_reader_snapshot()
+
+    def _sidecar_reader_values(self) -> tuple[Any, ...]:
+        return (
+            self._sidecar_read_port,
+            self._sidecar_read_tree_get_budget,
+            self._sidecar_read_request_budget,
+            self._sidecar_read_budgeted_reader,
+            self._sidecar_read_network_backed,
+            self._sidecar_read_streaming_reader,
+            self._sidecar_read_exact_reader,
+        )
+
+    def _capture_sidecar_reader_snapshot(self) -> None:
+        self._sidecar_read_snapshot = self._sidecar_reader_values()
+
+    def _validate_sidecar_reader_snapshot(self) -> None:
+        current = self._sidecar_reader_values()
+        captured = getattr(self, "_sidecar_read_snapshot", None)
+        if (
+            type(captured) is not tuple
+            or len(captured) != len(current)
+            or any(value is not expected for value, expected in zip(current, captured))
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger sidecar reader capability snapshot was replaced"
+            )
+
+        detached = getattr(self, "_sidecar_reader_detached", False)
+        if type(detached) is not bool:
+            raise EventLedgerIndexError(
+                "event-ledger sidecar reader snapshot mode is invalid"
+            )
+        if detached:
+            if (
+                self.root_sha is not None
+                or self.event_count != 0
+                or self.payload_chunk_count != 0
+            ):
+                raise EventLedgerIndexError(
+                    "detached EventLedger sidecar reader is valid only for an empty bootstrap"
+                )
+            for tree in (
+                self.ordered,
+                self.event_ids,
+                self.event_digests,
+                self.payload_chunks,
+            ):
+                marker = getattr(tree, "_read_network_backed", _NETWORK_CLASSIFICATION_UNSET)
+                if (
+                    getattr(tree, "_read_port", None) is not None
+                    or getattr(tree, "_read_commit_sha", None) is not None
+                    or getattr(tree, "_read_tree_get_budget", None) is not None
+                    or getattr(tree, "_read_api_request_budget", None) is not None
+                    or getattr(tree, "_read_budgeted_reader", None) is not None
+                    or getattr(tree, "_read_streaming_reader", None) is not None
+                    or getattr(tree, "_read_exact_reader", None) is not None
+                    or (marker is not False and marker is not _NETWORK_CLASSIFICATION_UNSET)
+                ):
+                    raise EventLedgerIndexError(
+                        "empty EventLedger bootstrap indexes must remain detached from sidecar reads"
+                    )
+        else:
+            ordered = self.ordered
+            expected = (
+                getattr(ordered, "_read_port", None),
+                getattr(ordered, "_read_tree_get_budget", None),
+                getattr(ordered, "_read_api_request_budget", None),
+                getattr(ordered, "_read_budgeted_reader", None),
+                getattr(ordered, "_read_network_backed", _NETWORK_CLASSIFICATION_UNSET),
+                getattr(ordered, "_read_streaming_reader", None),
+                getattr(ordered, "_read_exact_reader", None),
+            )
+            if any(value is not source for value, source in zip(captured, expected)):
+                raise EventLedgerIndexError(
+                    "event-ledger sidecar reader is not bound to the exact persisted index snapshot"
+                )
 
     def _validate_snapshot_binding(self) -> None:
         trees = (self.ordered, self.event_ids, self.event_digests, self.payload_chunks)
@@ -597,6 +676,7 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger indexes are not pinned to one exact shared memory snapshot"
             ) from None
+        self._validate_sidecar_reader_snapshot()
 
     @classmethod
     def from_root_descriptor(
@@ -5544,4 +5624,6 @@ def empty_event_ledger_pair_for_commit(
     pair._sidecar_read_network_backed = network_backed
     pair._sidecar_read_streaming_reader = streaming_reader if not network_backed else None
     pair._sidecar_read_exact_reader = exact_reader if not network_backed else None
+    pair._sidecar_reader_detached = True
+    pair._capture_sidecar_reader_snapshot()
     return pair

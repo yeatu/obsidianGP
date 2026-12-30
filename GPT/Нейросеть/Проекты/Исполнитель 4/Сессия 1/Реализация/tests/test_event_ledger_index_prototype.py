@@ -190,6 +190,38 @@ def test_event_ledger_constructor_rejects_split_invocation_budgets() -> None:
         )
 
 
+def test_prepare_event_ledger_commit_rejects_replaced_sidecar_reader_before_io() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    port = LedgerPort(persist_all_nodes(source_pair))
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+    )
+    foreign_port = LedgerPort({})
+    pair._sidecar_read_exact_reader = foreign_port.read_file
+    payload = event_payload(1)
+    event_bytes = event_record(
+        synthetic_id(1),
+        1,
+        content_digest(payload),
+        None,
+    )
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="sidecar reader capability snapshot was replaced",
+    ):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha="a" * 40,
+            event_bytes=event_bytes,
+            payload_object_bytes=payload,
+        )
+
+    assert foreign_port.calls == []
+
+
 def test_event_ledger_public_read_rejects_replaced_tree_object() -> None:
     pair, _descriptor = build_event_ledger_indexes([])
     pair.event_ids = object()
