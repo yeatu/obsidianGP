@@ -4989,3 +4989,73 @@ def test_gitdata_tree_delta_rejects_invalid_budget_ancestry_before_network_io(
         )
 
     assert requests == []
+
+def test_catalogue_trust_never_resolves_local_readers_for_network_adapters() -> None:
+    wrapped = FakeGitDataPort()
+    commit_sha = "6" * 40
+    expected_path = "memory/v1/events/example.json"
+    wrapped.snapshots[commit_sha] = {expected_path: b"{}"}
+
+    class NetworkBackedTrustPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.budgeted_reads: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("network trust reads must not resolve the local streaming reader")
+
+        @property
+        def read_file(self):
+            raise AssertionError("network trust reads must not resolve the local exact reader")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            if self.budgeted_reader_lookups > 1:
+                raise AssertionError("trust must capture its budgeted reader once")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            current_commit: str,
+            current_path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            self.budgeted_reads.append((current_commit, current_path))
+            tree_get_budget.consume()
+            request_budget.consume()
+            return wrapped.read_file(current_commit, current_path)
+
+        def __getattr__(self, name: str):
+            return getattr(wrapped, name)
+
+    port = NetworkBackedTrustPort()
+    request_budget = GitHubGetRequestBudget(
+        limit=16,
+        purpose="network Catalogue trust reader snapshot regression",
+    )
+    tree_get_budget = GitTreeRequestBudget(
+        limit=16,
+        purpose="network Catalogue trust Tree reader snapshot regression",
+        parent=request_budget,
+    )
+
+    with trust_module._catalogue_trust_read_context(port):
+        observed = trust_module._read_exact_commit_file(
+            port,
+            commit_sha,
+            expected_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+
+    assert observed == b"{}"
+    assert port.budgeted_reader_lookups == 1
+    assert port.budgeted_reads == [(commit_sha, expected_path)]
+    assert request_budget.used == 1
+    assert tree_get_budget.used == 1
