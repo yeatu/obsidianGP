@@ -2751,6 +2751,53 @@ def test_gitdata_capability_snapshot_classifies_unmarked_tree_and_blob_readers_f
     assert local_branch is None
 
 
+@pytest.mark.parametrize("marker_name", ["network_backed", "is_network_backed"])
+def test_gitdata_capability_snapshot_rejects_descriptor_backed_local_markers(
+    marker_name: str,
+) -> None:
+    from sfra_memory.github_gitdata import capture_gitdata_capabilities
+
+    class DescriptorLocalNetworkPort:
+        marker_reads = 0
+
+        def __getattribute__(self, name):
+            return object.__getattribute__(self, name)
+
+        def __init__(self) -> None:
+            self.local_reads = 0
+
+        @property
+        def network_backed(self):
+            if marker_name != "network_backed":
+                raise AttributeError("network_backed")
+            self.marker_reads += 1
+            return False
+
+        @property
+        def is_network_backed(self):
+            if marker_name != "is_network_backed":
+                raise AttributeError("is_network_backed")
+            self.marker_reads += 1
+            return False
+
+        def iter_file_entries(self, *_args, **_kwargs):
+            raise AssertionError("classification must not enumerate network entries")
+
+        def read_blob_entry(self, *_args, **_kwargs):
+            raise AssertionError("classification must not hydrate network blobs")
+
+        def read_file(self, *_args, **_kwargs):
+            self.local_reads += 1
+            return b"local fallback"
+
+    port = DescriptorLocalNetworkPort()
+    with pytest.raises(GitDataError, match="network marker is invalid"):
+        capture_gitdata_capabilities(port)
+
+    assert port.marker_reads == 0
+    assert port.local_reads == 0
+
+
 def test_gitdata_context_reuses_blob_inventory_capabilities_once() -> None:
     class OneShotNetworkPort:
         network_backed = True

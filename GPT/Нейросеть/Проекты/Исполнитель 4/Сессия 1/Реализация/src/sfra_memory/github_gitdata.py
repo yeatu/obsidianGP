@@ -2255,9 +2255,33 @@ def capture_gitdata_capabilities(
         if dynamic_attribute_hooks:
             known_network_backed = True
         else:
+            missing_marker = object()
             for name in ("network_backed", "is_network_backed"):
                 try:
-                    value = getattr(port, name, None)
+                    class_candidate = inspect.getattr_static(
+                        type(port),
+                        name,
+                        missing_marker,
+                    )
+                    if class_candidate is not missing_marker:
+                        descriptor_getter = inspect.getattr_static(
+                            type(class_candidate),
+                            "__get__",
+                            missing_marker,
+                        )
+                    else:
+                        descriptor_getter = missing_marker
+                    if descriptor_getter is not missing_marker:
+                        # Never execute caller-defined marker descriptors. A
+                        # property returning False is not a trusted local opt-out.
+                        malformed_network_marker = True
+                        value = class_candidate
+                    else:
+                        value = inspect.getattr_static(
+                            port,
+                            name,
+                            None,
+                        )
                 except Exception:
                     raise GitDataError(
                         "GitData adapter network marker lookup failed"
