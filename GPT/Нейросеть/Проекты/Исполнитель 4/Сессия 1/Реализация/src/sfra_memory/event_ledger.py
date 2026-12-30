@@ -1322,6 +1322,18 @@ def prepare_event_ledger_commit(
         raise EventLedgerIndexError("expected event-ledger commit SHA is invalid")
     if pair.commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
+    pair._validate_snapshot_binding()
+    if facet_assignment_lineage is not None:
+        if type(facet_assignment_lineage) is not FacetAssignmentLineageIndex:
+            raise EventLedgerIndexError(
+                "facet-assignment lineage must be an exact built-in index"
+            )
+        try:
+            facet_assignment_lineage._validate_snapshot_binding()
+        except FacetAssignmentLineageError:
+            raise EventLedgerIndexError(
+                "lineage indexes are not pinned to one exact shared memory snapshot"
+            ) from None
     if facet_assignment_lineage is None:
         exact_port = getattr(pair, "_sidecar_read_port", None)
         if exact_port is None:
@@ -1406,14 +1418,6 @@ def prepare_event_ledger_commit(
                     "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
                 )
     if facet_assignment_lineage is not None:
-        if type(facet_assignment_lineage) is not FacetAssignmentLineageIndex:
-            raise EventLedgerIndexError(
-                "facet-assignment lineage must be an exact built-in index"
-            )
-        try:
-            facet_assignment_lineage._validate_snapshot_binding()
-        except FacetAssignmentLineageError as exc:
-            raise EventLedgerIndexError(str(exc)) from None
         if (
             facet_assignment_lineage.commit_sha is not None
             and facet_assignment_lineage.commit_sha != expected_head_sha
@@ -3686,6 +3690,8 @@ def audit_event_ledger_stream(
                             )
                             if not isinstance(schema_object, dict):
                                 raise ValueError("facet-assignment schema must be an object")
+                            if canonical_json_bytes(schema_object) != assignment_schema:
+                                raise ValueError("facet-assignment schema bytes are not canonical JSON")
                             if canonical_json_bytes(schema_object) != assignment_schema:
                                 raise ValueError("facet-assignment schema bytes are not canonical JSON")
                             Draft202012Validator.check_schema(schema_object)

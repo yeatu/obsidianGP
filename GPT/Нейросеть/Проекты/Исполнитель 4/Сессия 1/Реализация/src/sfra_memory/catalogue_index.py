@@ -359,7 +359,7 @@ class PersistentBPlusTree:
         self._read_tree_get_budget: Any | None = None
         self._read_api_request_budget: Any | None = None
         self._read_budgeted_reader: Any | None = None
-        self._read_network_backed = False
+        self._read_network_backed = _NETWORK_CLASSIFICATION_UNSET
         self._read_budget_snapshot: tuple[Any, Any | None, Any] | None = None
         self._read_streaming_reader: Any | None = None
         self._read_exact_reader: Any | None = None

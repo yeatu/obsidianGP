@@ -1290,7 +1290,7 @@ def test_event_ledger_audit_leaves_external_historical_phase_incomplete() -> Non
     assert report["phase_coverage"]["incomplete"] == [
         "historical_node_reachability",
     ]
-    assert report["phase_coverage"]["unrequested"] == []
+    assert report["phase_coverage"]["not_requested"] == []
 
 
 def test_streaming_event_audit_enforces_exact_commit_interaction_schema() -> None:
@@ -8311,7 +8311,7 @@ def test_event_ledger_public_read_rejects_noncanonical_shared_path_mode() -> Non
     port = LedgerPort(persist_all_nodes(source_pair))
     pair = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
     for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-        tree._read_path_streaming = True
+        tree._read_path_streaming = False
     port.calls.clear()
 
     with pytest.raises(
