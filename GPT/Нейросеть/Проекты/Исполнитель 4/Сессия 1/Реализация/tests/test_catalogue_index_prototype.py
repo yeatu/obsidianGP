@@ -1298,6 +1298,9 @@ def test_bplus_item_iterator_can_clear_each_node_without_changing_default_cache_
     tree._read_commit_sha = "a" * 40
     tree._read_node_path_prefix = INDEX_NODE_PATH_PREFIX
     tree._read_node_path_sharded = True
+    # A hand-assembled persisted tree must carry the same captured reader
+    # snapshot that from_persisted_root would otherwise pin for this invocation.
+    tree._read_exact_reader = port.read_file
     tree.nodes.clear()
     tree.refs.clear()
 
@@ -3204,7 +3207,7 @@ def test_catalogue_root_loader_rejects_network_port_before_node_reads_without_bu
         ),
         (
             "missing_api",
-            "network-backed persisted index reads require linked Tree/API GET budgets",
+            "network-backed Catalogue pairs require linked API/Tree GET budgets",
         ),
     ],
 )
@@ -3241,7 +3244,7 @@ def test_persisted_bplus_rejects_unlinked_or_overridable_budgets_before_root_rea
         )
         # Construct a valid budget first, then simulate hostile post-init
         # mutation so the persisted factory can reject the exact API type.
-        object.__setattr__(tree_budget, "_parent", api_budget)
+        object.__setattr__(tree_budget, "parent", api_budget)
     elif budget_factory == "missing_api":
         api_budget = None
         tree_budget = GitTreeRequestBudget(limit=64)

@@ -425,6 +425,7 @@ class FakeGitDataPort:
         self.snapshots: dict[str, dict[str, bytes]] = {}
         self.commit_parents: dict[str, str | None] = {}
         self.read_order: list[tuple[str, str]] = []
+        self.tree_delta_prefixes: list[str] = []
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self.read_order.append((commit_sha, path))
@@ -455,6 +456,9 @@ class FakeGitDataPort:
         request_budget=None,
         max_changed_paths: int = 1024,
     ) -> dict[str, str]:
+        self.tree_delta_prefixes.append(prefix)
+        if tree_get_budget is not None:
+            tree_get_budget.consume()
         parent_files = self.snapshots[parent_commit_sha]
         child_files = self.snapshots[child_commit_sha]
         changed: dict[str, str] = {}

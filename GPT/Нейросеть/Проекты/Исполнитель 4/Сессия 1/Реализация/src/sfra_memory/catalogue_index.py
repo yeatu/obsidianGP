@@ -31,6 +31,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     capture_gitdata_capabilities,
     capture_gitdata_local_readers,
+    gitdata_capability_context,
     is_network_backed_gitdata_port,
 )
 
@@ -1706,14 +1707,15 @@ class CatalogueIndexPair:
         if type(read_path_streaming) is not bool:
             raise CatalogueIndexError("streaming-read flag must be boolean")
         captured_reader = budgeted_reader
+        captured_branch_head = None
         if network_backed is _NETWORK_CLASSIFICATION_UNSET:
             try:
                 if captured_reader is None:
-                    network_backed, captured_reader, _branch_head_reader = (
+                    network_backed, captured_reader, captured_branch_head = (
                         capture_gitdata_capabilities(port)
                     )
                 else:
-                    network_backed, _captured_reader, _branch_head_reader = (
+                    network_backed, _captured_reader, captured_branch_head = (
                         capture_gitdata_capabilities(
                             port,
                             read_file_streaming_with_budget=captured_reader,
@@ -1768,36 +1770,40 @@ class CatalogueIndexPair:
             budgeted_reader=captured_reader,
             network_backed=network_backed,
         )
-        ordered = PersistentBPlusTree.from_persisted_root(
-            "ordered",
-            reader.ordered_root,
-            leaf_capacity=reader.leaf_capacity,
-            fanout=reader.fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=INDEX_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=read_path_streaming,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-            budgeted_reader=captured_reader,
-            local_reader_snapshot=local_reader_snapshot,
-        )
-        membership = PersistentBPlusTree.from_persisted_root(
-            "membership",
-            reader.membership_root,
-            leaf_capacity=reader.leaf_capacity,
-            fanout=reader.fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=INDEX_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=read_path_streaming,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-            budgeted_reader=captured_reader,
-            local_reader_snapshot=local_reader_snapshot,
-        )
+        with gitdata_capability_context(
+            port,
+            snapshot=(network_backed, captured_reader, captured_branch_head),
+        ):
+            ordered = PersistentBPlusTree.from_persisted_root(
+                "ordered",
+                reader.ordered_root,
+                leaf_capacity=reader.leaf_capacity,
+                fanout=reader.fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=INDEX_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=read_path_streaming,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                budgeted_reader=captured_reader,
+                local_reader_snapshot=local_reader_snapshot,
+            )
+            membership = PersistentBPlusTree.from_persisted_root(
+                "membership",
+                reader.membership_root,
+                leaf_capacity=reader.leaf_capacity,
+                fanout=reader.fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=INDEX_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=read_path_streaming,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                budgeted_reader=captured_reader,
+                local_reader_snapshot=local_reader_snapshot,
+            )
         return cls(ordered, membership)
 
     @property
