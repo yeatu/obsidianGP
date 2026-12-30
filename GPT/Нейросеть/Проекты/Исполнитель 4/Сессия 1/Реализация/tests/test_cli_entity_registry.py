@@ -37,7 +37,10 @@ def test_list_entities_cli_pins_commit_filters_and_omits_aliases(monkeypatch, ca
 
     class FakeReader:
         def __init__(self, _port):
-            pass
+            self._port = _port
+
+        def resolve_commit_sha(self, requested_sha=None):
+            return requested_sha if requested_sha is not None else self._port.branch_head("sfra-memory")
 
         def list_entity_registry(self, *, commit_sha):
             observed["commit_sha"] = commit_sha
@@ -90,7 +93,10 @@ def test_resolve_entity_cli_preserves_ambiguity_and_exact_commit(monkeypatch, ca
 
     class FakeReader:
         def __init__(self, _port):
-            pass
+            self._port = _port
+
+        def resolve_commit_sha(self, requested_sha=None):
+            return requested_sha if requested_sha is not None else self._port.branch_head("sfra-memory")
 
         def resolve_entity(self, identifier, **kwargs):
             observed["identifier"] = identifier
@@ -165,7 +171,10 @@ def test_query_relations_cli_pins_commit_and_omits_qualifiers(monkeypatch, capsy
 
     class FakeReader:
         def __init__(self, _port):
-            pass
+            self._port = _port
+
+        def resolve_commit_sha(self, requested_sha=None):
+            return requested_sha if requested_sha is not None else self._port.branch_head("sfra-memory")
 
         def list_entity_relations(self, entity_id, **kwargs):
             observed["entity_id"] = entity_id
