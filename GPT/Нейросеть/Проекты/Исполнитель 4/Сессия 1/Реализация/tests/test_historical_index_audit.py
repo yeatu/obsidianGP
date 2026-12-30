@@ -104,7 +104,7 @@ class BudgetedBlobEntryPort:
 
     @staticmethod
     def _git_blob_sha(raw: bytes) -> str:
-        header = b"blob " + str(len(raw)).encode("ascii") + b"\\x00"
+        header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
         return hashlib.sha1(header + raw).hexdigest()
 
     def iter_file_entries(
