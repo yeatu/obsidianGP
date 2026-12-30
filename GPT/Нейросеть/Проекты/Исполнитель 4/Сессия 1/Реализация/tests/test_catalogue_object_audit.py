@@ -1153,14 +1153,34 @@ def test_catalogue_object_audit_rejects_budget_subclasses_before_parent_access(
         def parent(self):
             raise AssertionError("hostile API budget parent must not be accessed")
 
+    def hostile_tree_budget():
+        # Bypass dataclass initializers so the hostile getter is installed
+        # without being invoked during normal parent validation.
+        value = object.__new__(HostileTreeBudget)
+        GitTreeRequestBudget.limit.__set__(value, 10)
+        GitTreeRequestBudget.used.__set__(value, 0)
+        GitTreeRequestBudget.purpose.__set__(value, "hostile Tree budget")
+        GitTreeRequestBudget.parent.__set__(value, None)
+        return value
+
+    def hostile_api_budget():
+        value = object.__new__(HostileApiBudget)
+        value.__dict__.update({
+            "limit": 10,
+            "used": 0,
+            "purpose": "hostile API budget",
+            "parent": None,
+        })
+        return value
+
     port = populated_fixture()
     tree_budget = (
-        HostileTreeBudget(10, purpose="hostile Tree budget")
+        hostile_tree_budget()
         if budget_kind == "tree"
         else GitTreeRequestBudget(10, purpose="ordinary Tree budget")
     )
     api_budget = (
-        HostileApiBudget(10, purpose="hostile API budget")
+        hostile_api_budget()
         if budget_kind == "api"
         else GitHubGetRequestBudget(10, purpose="ordinary API budget")
     )
