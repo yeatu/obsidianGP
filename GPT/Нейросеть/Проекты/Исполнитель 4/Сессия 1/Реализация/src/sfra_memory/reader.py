@@ -224,7 +224,8 @@ def _memory_reader_read_scope(reader: Any) -> Iterator[_MemoryReaderReadContext]
         ) from None
     if network_backed and not callable(budgeted_reader):
         raise MemoryReadError(
-            "network-backed MemoryReader operations require read_file_streaming_with_budget()"
+            "network-backed MemoryReader operations require read_file_streaming_with_budget(); "
+            "network-backed Catalogue pages require the same bounded capability"
         )
 
     request_budget = None
