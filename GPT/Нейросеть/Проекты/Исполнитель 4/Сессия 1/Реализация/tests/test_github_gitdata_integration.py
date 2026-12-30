@@ -482,7 +482,11 @@ def test_gitdata_response_parser_rejects_ambiguous_and_over_limit_json(
         if transport == "graphql":
             port._graphql_request("query Synthetic { viewer { login } }", {})
         else:
-            port._request("GET", "/synthetic/parser-bound")
+            port._request(
+                "GET",
+                "/synthetic/parser-bound",
+                request_budget=GitHubGetRequestBudget(limit=1),
+            )
 
 
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
@@ -491,7 +495,7 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("commit read-back must use direct exact-path reads"),
+        lambda _sha, **_kwargs: pytest.fail("commit read-back must use direct exact-path reads"),
     )
     original_head = fake.branch_head
     first = b'{"format":"sfra.memory.object.v1","value":"one"}'
@@ -639,6 +643,36 @@ def test_gitdata_legacy_commit_preflights_readback_budgets_before_ref_update(mon
         method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
         for method, route, *_ in fake.calls
     )
+
+
+def test_public_gitdata_get_entrypoints_fail_closed_without_budgets(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    initial_calls = len(fake.calls)
+
+    with pytest.raises(GitDataError, match="every GitHub GET requires an exact API request budget"):
+        port._request(
+            "get",
+            "/repos/yeatu/obsidianGP/git/commits/" + "a" * 40,
+        )
+    with pytest.raises(ValueError, match="exact API GET budget"):
+        port.branch_head()
+    with pytest.raises(ValueError, match="exact linked Tree/API GET budget pair"):
+        port.read_file(fake.branch_head, "memory/v1/ledger/HEAD.json")
+    with pytest.raises(ValueError, match="exact linked Tree/API GET budget pair"):
+        port.read_file_streaming(fake.branch_head, "memory/v1/ledger/HEAD.json")
+    with pytest.raises(ValueError, match="exact linked Tree/API GET budget pair"):
+        port.list_paths(fake.branch_head, "memory/v1/")
+    with pytest.raises(GitDataError, match="linked Tree/API"):
+        list(port.iter_file_entries(fake.branch_head, "memory/v1/"))
+    with pytest.raises(ValueError, match="invocation API GET budget"):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=fake.branch_head,
+            message="must reject unbudgeted commit",
+        )
+
+    assert len(fake.calls) == initial_calls
 
 
 def test_gitdata_branch_head_consumes_shared_get_budget(monkeypatch):
@@ -1557,7 +1591,7 @@ def test_gitdata_iter_paths_walks_only_requested_prefix_without_full_index(monke
     }
     calls = []
     monkeypatch.setattr(port, "_commit_tree_sha", lambda sha: root_sha if sha == commit_sha else pytest.fail("wrong commit"))
-    monkeypatch.setattr(port, "_tree_index", lambda _sha: pytest.fail("full path index must not be constructed"))
+    monkeypatch.setattr(port, "_tree_index", lambda _sha, **_kwargs: pytest.fail("full path index must not be constructed"))
 
     def request(method, route, payload=None, **kwargs):
         assert method == "GET"
@@ -1602,7 +1636,7 @@ def test_gitdata_iter_paths_has_no_global_250k_path_ceiling(monkeypatch):
             for item in range(3)
         ]
     monkeypatch.setattr(module, "MAX_TREE_ENTRIES", 3)
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha, **_kwargs: root_sha)
 
     def request(method, route, payload=None, **kwargs):
         assert method == "GET"
@@ -1621,7 +1655,7 @@ def test_gitdata_iter_paths_rejects_truncated_single_subtrees(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     root_sha = "a" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha, **_kwargs: root_sha)
 
     def request(method, route, payload=None, **kwargs):
         assert method == "GET"
@@ -1644,7 +1678,7 @@ def test_gitdata_iter_paths_rejects_symlink_or_unusual_modes(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     root_sha = "a" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha, **_kwargs: root_sha)
 
     def request(method, route, payload=None, **kwargs):
         assert method == "GET"
@@ -1673,7 +1707,7 @@ def test_gitdata_iter_paths_bounds_pending_subtree_frontier(monkeypatch):
     port = make_port(monkeypatch, fake)
     root_sha = "a" * 40
     monkeypatch.setattr(module, "MAX_PENDING_TREE_NODES", 1)
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha, **_kwargs: root_sha)
 
     responses = {
         root_sha: [_tree_entry("memory", "tree", "b" * 40)],
@@ -1700,7 +1734,7 @@ def test_gitdata_iter_paths_returns_empty_for_missing_prefix_without_full_index(
     port = make_port(monkeypatch, fake)
     root_sha = "a" * 40
     memory_sha = "b" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha, **_kwargs: root_sha)
     calls = []
 
     def request(method, route, payload=None, **kwargs):
@@ -1715,7 +1749,7 @@ def test_gitdata_iter_paths_returns_empty_for_missing_prefix_without_full_index(
         raise AssertionError(route)
 
     monkeypatch.setattr(port, "_request", request)
-    monkeypatch.setattr(port, "_tree_index", lambda _sha: pytest.fail("full path index must not be constructed"))
+    monkeypatch.setattr(port, "_tree_index", lambda _sha, **_kwargs: pytest.fail("full path index must not be constructed"))
 
     assert list(budgeted_iter_paths(port, fake.branch_head, "memory/v1/missing/")) == []
     assert calls == [root_sha, memory_sha]
