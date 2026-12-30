@@ -1103,7 +1103,7 @@ def test_gitdata_prefix_iterator_rejects_incomplete_api_budget_before_http(monke
 
     with pytest.raises(
         ValueError,
-        match="request_budget requires tree_get_budget for exact prefix traversal",
+        match="network-backed GitHubGitDataPort prefix traversal requires an exact linked API/Tree GET budget pair",
     ):
         list(
             port.iter_file_entries(
@@ -1240,7 +1240,7 @@ def test_gitdata_rejects_nested_tree_budget_without_api_budget_before_http(
 
     with pytest.raises(
         ValueError,
-        match="request_budget is required when tree_get_budget has a GitHub GET budget ancestor",
+        match="network-backed GitHubGitDataPort prefix traversal requires an exact linked API/Tree GET budget pair",
     ):
         if operation == "prefix_iterator":
             list(
