@@ -6379,3 +6379,63 @@ def test_v3_writer_rejects_legacy_history_after_v3_bootstrap_without_commit(
     assert port.head == before_head
     assert len(port.snapshots) == before_snapshot_count
     assert port.commits == before_commit_count
+
+@pytest.mark.parametrize(
+    ("network_backed", "is_network_backed"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v3_append_rejects_malformed_network_markers_before_any_io(
+    network_backed,
+    is_network_backed,
+) -> None:
+    from test_store import _append_args
+    from sfra_memory.store import MemoryStore, MemoryStoreError
+
+    wrapped = _candidate_port()
+    calls = {"branch_head": 0, "file_read": 0, "commit": 0}
+
+    class InvalidMarkerPort:
+        # Keep the explicit synthetic fixture opt-in. Malformed network
+        # markers must still force the fail-closed network classification.
+        candidate_v3_write_enabled = True
+
+        def __init__(self) -> None:
+            self.network_backed = network_backed
+            self.is_network_backed = is_network_backed
+
+        def __getattr__(self, name):
+            if name == "read_file_streaming_with_budget":
+                # A malformed marker must never be treated as local merely
+                # because the wrapper has no budgeted network reader.
+                raise AttributeError(name)
+            target = getattr(wrapped, name)
+            if name in {"branch_head", "branch_head_with_budget"}:
+                def counted(*args, **kwargs):
+                    calls["branch_head"] += 1
+                    return target(*args, **kwargs)
+                return counted
+            if name in {"read_file", "read_file_streaming"}:
+                def counted(*args, **kwargs):
+                    calls["file_read"] += 1
+                    return target(*args, **kwargs)
+                return counted
+            if name in {"commit_files", "commit_files_with_budget"}:
+                def counted(*args, **kwargs):
+                    calls["commit"] += 1
+                    return target(*args, **kwargs)
+                return counted
+            return target
+
+    record, chunks = _chunked_interaction()
+    port = InvalidMarkerPort()
+
+    with pytest.raises(MemoryStoreError):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-invalid-network-marker", record, chunks)
+        )
+
+    assert calls == {"branch_head": 0, "file_read": 0, "commit": 0}
