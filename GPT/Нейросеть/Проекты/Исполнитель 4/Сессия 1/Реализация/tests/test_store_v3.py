@@ -6392,7 +6392,6 @@ def test_v3_append_rejects_malformed_network_markers_before_any_io(
     network_backed,
     is_network_backed,
 ) -> None:
-    from test_store import _append_args
     from sfra_memory.store import MemoryStore, MemoryStoreError
 
     wrapped = _candidate_port()
