@@ -621,8 +621,10 @@ def test_v3_inventory_reuses_captured_network_capabilities_for_all_prefixes_and_
         COMMIT_SHA,
         index,
         tree_get_budget=budget,
-        iter_file_entries=source_port.iter_file_entries,
-        read_blob_entry=source_port.read_blob_entry,
+        captured_inventory_capabilities={
+            "iter_file_entries": source_port.iter_file_entries,
+            "read_blob_entry": source_port.read_blob_entry,
+        },
         budgeted_reader=source_port.read_file_streaming_with_budget,
         network_backed=True,
     )
