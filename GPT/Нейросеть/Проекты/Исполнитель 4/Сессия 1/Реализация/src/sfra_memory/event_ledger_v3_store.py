@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import codecs
+import inspect
 import json
 import re
 from importlib.resources import files as resource_files
@@ -936,9 +937,24 @@ def append_record_v3(
         _prepare_bounded_record_payload,
     )
 
+    concrete_github_adapter = issubclass(type(store.port), GitHubGitDataPort)
+    synthetic_opt_in: Any = False
+    if not concrete_github_adapter:
+        try:
+            # Match the V2 boundary: only a concrete builtin bool is an
+            # explicit synthetic capability. Never invoke a property or
+            # arbitrary descriptor before deciding whether a write is allowed.
+            synthetic_opt_in = inspect.getattr_static(
+                store.port,
+                "candidate_v3_write_enabled",
+                False,
+            )
+        except Exception:
+            synthetic_opt_in = False
     if (
-        issubclass(type(store.port), GitHubGitDataPort)
-        or getattr(store.port, "candidate_v3_write_enabled", False) is not True
+        concrete_github_adapter
+        or type(synthetic_opt_in) is not bool
+        or synthetic_opt_in is not True
     ):
         raise MemoryStoreError(
             "candidate v3 Store writes are disabled for GitHubGitDataPort and for ports without "
