@@ -112,7 +112,10 @@ def test_facet_review_queue_pins_commit_and_redacts_source_and_evidence(monkeypa
 
     class FakeReader:
         def __init__(self, _port):
-            pass
+            self._port = _port
+
+        def resolve_commit_sha(self, requested_sha=None):
+            return requested_sha if requested_sha is not None else self._port.branch_head("sfra-memory")
 
         def get_taxonomy_snapshot(self, *, commit_sha):
             observed["taxonomy_commit"] = commit_sha
@@ -190,7 +193,10 @@ def test_facet_review_queue_supports_state_and_facet_filters(monkeypatch, capsys
 
     class FakeReader:
         def __init__(self, _port):
-            pass
+            self._port = _port
+
+        def resolve_commit_sha(self, requested_sha=None):
+            return requested_sha if requested_sha is not None else self._port.branch_head("sfra-memory")
 
         def get_taxonomy_snapshot(self, *, commit_sha):
             return {"memory_commit_sha": commit_sha, "taxonomy": _taxonomy()}
