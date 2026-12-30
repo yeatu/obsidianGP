@@ -5066,10 +5066,14 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
         use_blob_entries = has_file_entries and has_blob_reader
+        if network_backed and not use_blob_entries:
+            raise EventLedgerStreamAuditError(
+                "network-backed payload-chunk scan requires iter_file_entries() and read_blob_entry() together"
+            )
         iter_paths = None
         if not use_blob_entries:
-            # Do not resolve the legacy path-only descriptor when the exact
-            # captured blob-entry API is selected for this invocation.
+            # The path-only compatibility reader is local-only. Network-backed
+            # scans must use the exact-commit blob-entry pair above.
             iter_paths = getattr(port, "iter_paths", None)
             if not callable(iter_paths):
                 raise EventLedgerStreamAuditError(
