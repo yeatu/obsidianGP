@@ -5830,15 +5830,17 @@ def test_v3_append_shares_one_real_get_budget_across_branch_schema_indexes_and_a
 
     review_time = "2026-12-22T12:15:00Z"
     successor_assignment = dict(assignment)
+    # The fixture deliberately keeps sfra.core in draft; the valid reviewed
+    # successor for this lineage/budget test is therefore a rejection.
     successor_assignment.update({
-        "state": "confirmed",
+        "state": "rejected",
         "origin": "reviewer",
         "created_at": review_time,
         "supersedes": assignment["assignment_id"],
         "review": {
             "reviewer": "owner",
             "reviewed_at": review_time,
-            "outcome": "confirmed",
+            "outcome": "rejected",
         },
     })
     successor_assignment["assignment_id"] = logical_record_id(
@@ -5892,14 +5894,14 @@ def test_v3_existing_lineage_reuses_one_shot_network_and_branch_capabilities() -
     review_time = "2026-12-22T12:15:00Z"
     reviewed = _v3_assignment_with_taxonomy(
         taxonomy_sha,
-        state="confirmed",
+        state="rejected",
         origin="reviewer",
         created_at=review_time,
         supersedes=proposal["assignment_id"],
         review={
             "reviewer": "owner",
             "reviewed_at": review_time,
-            "outcome": "confirmed",
+            "outcome": "rejected",
         },
     )
     result = store.append_record_v3(
