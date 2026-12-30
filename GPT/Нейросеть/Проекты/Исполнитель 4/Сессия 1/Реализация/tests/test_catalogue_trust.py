@@ -2994,7 +2994,9 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
     )
 
     assert verified.predicate["attestation_kind"] == "path_copy"
-    assert verified.predicate["event_head_sha256"] == content_digest(child_event_head_raw)
+    assert verified.predicate["event_head_sha256"] == content_digest(
+        child_files[EVENT_LEDGER_HEAD_PATH]
+    )
     assert verified.predicate["event_root_sha256"] == child_event_head_raw["root_sha256"]
     assert verified.predicate["facet_assignment_lineage_head_sha256"] == content_digest(
         lineage_head_raw
