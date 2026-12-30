@@ -2701,15 +2701,20 @@ def _verify_event_ledger_index_append_delta(
             + len(new_payload_tree.nodes) - len(new_payload_tree.created_nodes)
         )
 
-    if current_payload_tree_node_reads() > remaining_payload_node_reads:
+    # Seed a monotonic counter with the root/path nodes already fetched while
+    # opening the two immutable snapshots. Do not derive the counter from the
+    # live cache after this point: _maximum_height() deliberately evicts fetched
+    # nodes after a complete legacy-tree scan, but those HTTP reads still count.
+    payload_tree_node_reads_used = current_payload_tree_node_reads()
+    if payload_tree_node_reads_used > remaining_payload_node_reads:
         raise CatalogueTrustError(
             "successor payload map proof exceeded its shared B+ node-read ceiling"
         )
 
     # Guard the actual lazy-load boundary rather than checking only after all
     # manifest lookups and insertions. This also covers a legacy root split's
-    # maximum-height scan, which otherwise could read thousands of nodes before
-    # the post-hoc proof count ran.
+    # maximum-height scan and any path re-reads after its bounded scan evicts
+    # fetched nodes from the in-memory cache.
     for payload_tree in (old_payload_tree, new_payload_tree):
         original_load = payload_tree._load
 
@@ -2720,13 +2725,15 @@ def _verify_event_ledger_index_append_delta(
             _tree: Any = payload_tree,
             _load: Any = original_load,
         ) -> dict[str, Any]:
-            if (
-                ref.sha256 not in _tree.nodes
-                and current_payload_tree_node_reads() >= remaining_payload_node_reads
-            ):
-                raise CatalogueTrustError(
-                    "successor payload map proof exceeded its shared B+ node-read ceiling"
-                )
+            nonlocal payload_tree_node_reads_used
+            if ref.sha256 not in _tree.nodes:
+                if payload_tree_node_reads_used >= remaining_payload_node_reads:
+                    raise CatalogueTrustError(
+                        "successor payload map proof exceeded its shared B+ node-read ceiling"
+                    )
+                # Count the uncached load attempt before delegating. This remains
+                # monotonic even if _load() later evicts its fetched-node cache.
+                payload_tree_node_reads_used += 1
             return _load(ref, is_root=is_root)
 
         # These two opened trees are private to this proof invocation. Replacing
