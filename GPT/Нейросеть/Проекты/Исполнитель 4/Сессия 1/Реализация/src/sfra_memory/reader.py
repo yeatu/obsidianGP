@@ -785,6 +785,61 @@ class MemoryReader:
         self._computation_artifact_validator_cache: dict[str, Draft202012Validator] = {}
         self._knowledge_record_validator_cache: dict[str, Draft202012Validator] = {}
 
+    @_budget_memory_reader_operation
+    def resolve_commit_sha(self, requested_sha: str | None = None) -> str:
+        """Resolve one exact Memory commit, charging branch-head lookup to the API budget."""
+        if requested_sha is not None:
+            if (
+                type(requested_sha) is not str
+                or len(requested_sha) != 40
+                or any(character not in "0123456789abcdef" for character in requested_sha)
+            ):
+                raise MemoryReadError(
+                    "sfra-memory commit SHA must be 40 lowercase hexadecimal characters"
+                )
+            return requested_sha
+
+        context = _MEMORY_READER_READ_CONTEXT.get()
+        if context is None or context.port is not self.port:
+            raise MemoryReadError("memory branch-head lookup has no active budgeted read scope")
+
+        if context.network_backed:
+            branch_head_reader = context.branch_head_with_budget
+            if not callable(branch_head_reader):
+                raise MemoryReadError(
+                    "network-backed MemoryReader requires a budget-aware branch-head reader"
+                )
+            try:
+                memory_commit_sha = branch_head_reader(
+                    MEMORY_BRANCH,
+                    request_budget=context.request_budget,
+                )
+            except Exception:
+                raise MemoryReadError(
+                    "memory branch-head read failed or exceeded its shared GitHub GET budget"
+                ) from None
+        else:
+            try:
+                branch_head_reader = getattr(self.port, "branch_head", None)
+            except Exception:
+                raise MemoryReadError("memory branch-head capability lookup failed") from None
+            if not callable(branch_head_reader):
+                raise MemoryReadError("MemoryReader port does not expose branch_head()")
+            try:
+                memory_commit_sha = branch_head_reader(MEMORY_BRANCH)
+            except Exception:
+                raise MemoryReadError("memory branch-head read failed") from None
+
+        if (
+            type(memory_commit_sha) is not str
+            or len(memory_commit_sha) != 40
+            or any(character not in "0123456789abcdef" for character in memory_commit_sha)
+        ):
+            raise MemoryReadError(
+                "sfra-memory branch head is not a 40-character lowercase Git SHA"
+            )
+        return memory_commit_sha
+
     def _remember_snapshot(self, head: str, catalogue: Mapping[str, Any]) -> None:
         catalogue_format = catalogue.get("format")
         generation = catalogue.get("generation", 0)
