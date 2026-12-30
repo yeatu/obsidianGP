@@ -46,6 +46,7 @@ from sfra_memory.capture import (
 )
 from sfra_memory.github_gitdata import BranchConflict
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
+from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
 from sfra_memory.write_request import process_write_request
@@ -243,7 +244,7 @@ class FakeGitDataPort:
         if self.catalogue_root_attestation_mode == "wrong_event_root":
             event_root_sha256 = "sha256:" + "e" * 64
 
-        lineage_head_raw = snapshot.get("memory/v1/facet-assignment-lineage/HEAD.json")
+        lineage_head_raw = snapshot.get(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
         if lineage_head_raw is None:
             lineage_head_sha256 = None
             lineage_root_sha256 = {
