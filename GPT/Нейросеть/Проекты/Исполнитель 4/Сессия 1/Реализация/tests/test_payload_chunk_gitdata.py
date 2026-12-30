@@ -162,7 +162,7 @@ def test_chunk_shard_inventory_uses_bounded_tree_walk_and_reads_blobs_by_sha(mon
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("payload chunk inventory must not build a global path index"),
+        lambda _sha, **_kwargs: pytest.fail("payload chunk inventory must not build a global path index"),
     )
 
     observed: dict[str, list] = {}
@@ -232,7 +232,7 @@ def test_payload_namespace_inventory_fails_before_the_263rd_tree_get(monkeypatch
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("payload chunk inventory must not build a global path index"),
+        lambda _sha, **_kwargs: pytest.fail("payload chunk inventory must not build a global path index"),
     )
 
     prefix = "memory/v1/interactions/chunks/"
@@ -301,7 +301,7 @@ def test_one_shard_git_tree_enforces_the_20000_file_boundary(
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("payload chunk inventory must not build a global path index"),
+        lambda _sha, **_kwargs: pytest.fail("payload chunk inventory must not build a global path index"),
     )
 
     prefix = f"memory/v1/{namespace}/chunks/sha256/"
@@ -364,12 +364,12 @@ def test_tree_get_budget_counts_each_retry_attempt_before_urlopen(monkeypatch) -
         api_url="https://api.github.com",
         timeout=1.0,
     )
-    budget = _TreeGetBudget(limit=2)
-
+    api_budget, budget = make_linked_budgets(tree_limit=2)
     result = port._request(
         "GET",
         f"/repos/{REPOSITORY}/git/trees/{'a' * 40}",
         tree_get_budget=budget,
+        request_budget=api_budget,
     )
 
     assert result == {"tree": []}
@@ -400,13 +400,13 @@ def test_tree_get_retry_that_exceeds_budget_is_rejected_before_network_io(monkey
         api_url="https://api.github.com",
         timeout=1.0,
     )
-    budget = _TreeGetBudget(limit=1)
-
+    api_budget, budget = make_linked_budgets(tree_limit=1)
     with pytest.raises(GitDataError, match="1-request non-recursive Git tree GET budget"):
         port._request(
             "GET",
             f"/repos/{REPOSITORY}/git/trees/{'b' * 40}",
             tree_get_budget=budget,
+            request_budget=api_budget,
         )
 
     assert len(attempts) == 1
@@ -429,7 +429,7 @@ def test_cached_tree_entry_consumes_no_namespace_get_budget(monkeypatch) -> None
     },)
     port._tree_entry_cache[tree_sha] = (entries, 64)
     port._tree_entry_cache_bytes = 64
-    budget = _TreeGetBudget(limit=1)
+    api_budget, budget = make_linked_budgets(tree_limit=1)
     calls: list[str] = []
 
     def unexpected_urlopen(request, timeout):
@@ -444,6 +444,7 @@ def test_cached_tree_entry_consumes_no_namespace_get_budget(monkeypatch) -> None
     result = port._tree_entries(
         tree_sha,
         tree_get_budget=budget,
+        request_budget=api_budget,
     )
 
     assert result == list(entries)
@@ -492,7 +493,12 @@ def test_payload_namespace_tree_budget_counts_retry_attempts_and_ignores_warm_ca
 
     # The first actual tree GET receives a retryable 503; the retry consumes
     # the second slot and succeeds. Both attempts share the same traversal budget.
-    entries = port._tree_entries(tree_sha, tree_get_budget=budget)
+    api_budget, budget = make_linked_budgets(tree_limit=2)
+    entries = port._tree_entries(
+        tree_sha,
+        tree_get_budget=budget,
+        request_budget=api_budget,
+    )
     assert len(entries) == 1
     assert budget.used == 2
     assert attempts == 2
@@ -503,7 +509,11 @@ def test_payload_namespace_tree_budget_counts_retry_attempts_and_ignores_warm_ca
 
     # The immutable tree is now warm in the entry cache. Re-reading it must
     # not consume another network-attempt slot.
-    cached_entries = port._tree_entries(tree_sha, tree_get_budget=budget)
+    cached_entries = port._tree_entries(
+        tree_sha,
+        tree_get_budget=budget,
+        request_budget=api_budget,
+    )
     assert cached_entries == entries
     assert budget.used == 2
     assert attempts == 2
