@@ -1158,6 +1158,9 @@ def test_v3_store_does_not_dispatch_spoofable_port_class_attribute() -> None:
             return getattr(self._wrapped, name)
 
     port = HostileClassProxy(candidate)
+    # Static opt-in is explicit on the proxy; its delegated __class__ hook is
+    # still never inspected by the writer.
+    port.candidate_v3_write_enabled = True
     record, chunks = _chunked_interaction()
     result = MemoryStore(port).append_record_v3(
         **_append_args("store-v3-hostile-class-proxy", record, chunks)
@@ -1166,6 +1169,53 @@ def test_v3_store_does_not_dispatch_spoofable_port_class_attribute() -> None:
     assert result.sequence == 1
     assert result.commit_sha == candidate.head
     assert len(candidate.snapshots) == 2
+
+
+def test_v3_store_rejects_descriptor_backed_synthetic_opt_in_before_adapter_io() -> None:
+    class DescriptorOptInNetworkPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.opt_in_gets = 0
+            self.branch_head_reads = 0
+            self.exact_reads = 0
+
+        @property
+        def candidate_v3_write_enabled(self):
+            self.opt_in_gets += 1
+            return True
+
+        def branch_head_with_budget(self, _branch, *, request_budget):
+            self.branch_head_reads += 1
+            request_budget.consume()
+            return HEAD_1
+
+        def read_file_streaming_with_budget(
+            self,
+            _commit_sha,
+            _path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.exact_reads += 1
+            tree_get_budget.consume()
+            return None
+
+    port = DescriptorOptInNetworkPort()
+    record, chunks = _chunked_interaction()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 Store writes are disabled.*explicit synthetic candidate capability",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-descriptor-opt-in-rejected", record, chunks)
+        )
+
+    assert port.opt_in_gets == 0
+    assert port.branch_head_reads == 0
+    assert port.exact_reads == 0
 
 
 def test_v3_store_rejects_new_flat_chunk_paths():
