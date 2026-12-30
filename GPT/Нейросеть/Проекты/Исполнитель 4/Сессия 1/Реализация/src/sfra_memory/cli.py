@@ -889,16 +889,9 @@ def _artifact_query_metadata(item: dict) -> dict:
     }
 
 
-def _resolve_memory_commit(port: GitHubGitDataPort, requested_sha: str | None) -> str:
-    """Validate a caller-pinned commit or resolve one branch head exactly once."""
-    memory_commit_sha = requested_sha if requested_sha is not None else port.branch_head("sfra-memory")
-    if (
-        not isinstance(memory_commit_sha, str)
-        or len(memory_commit_sha) != 40
-        or any(ch not in "0123456789abcdef" for ch in memory_commit_sha)
-    ):
-        raise MemoryReadError("sfra-memory commit SHA must be 40 lowercase hexadecimal characters")
-    return memory_commit_sha
+def _resolve_memory_commit(reader: MemoryReader, requested_sha: str | None) -> str:
+    """Resolve the pinned commit through MemoryReader's bounded GitData scope."""
+    return reader.resolve_commit_sha(requested_sha)
 
 
 def _query_artifacts(args: argparse.Namespace) -> int:
@@ -927,8 +920,8 @@ def _query_artifacts(args: argparse.Namespace) -> int:
 
     try:
         port = GitHubGitDataPort(args.repository, token)
-        memory_commit_sha = _resolve_memory_commit(port, args.commit_sha)
         reader = MemoryReader(port)
+        memory_commit_sha = _resolve_memory_commit(reader, args.commit_sha)
         matches = reader.query_artifacts(
             artifact_kind=args.artifact_kind,
             source_commit_sha=args.source_commit_sha,
@@ -1071,8 +1064,8 @@ def _query_knowledge(args: argparse.Namespace) -> int:
 
     try:
         port = GitHubGitDataPort(args.repository, token)
-        memory_commit_sha = _resolve_memory_commit(port, args.commit_sha)
         reader = MemoryReader(port)
+        memory_commit_sha = _resolve_memory_commit(reader, args.commit_sha)
         result = reader.query_knowledge_records(
             required_facets=required_facets,
             mode=args.mode,
@@ -1274,8 +1267,9 @@ def _pinned_memory_reader(args: argparse.Namespace):
         return None, None, 2
     try:
         port = GitHubGitDataPort(args.repository, token)
-        memory_commit_sha = _resolve_memory_commit(port, getattr(args, "commit_sha", None))
-        return MemoryReader(port), memory_commit_sha, None
+        reader = MemoryReader(port)
+        memory_commit_sha = _resolve_memory_commit(reader, getattr(args, "commit_sha", None))
+        return reader, memory_commit_sha, None
     except Exception:
         print("SFRA_MEMORY_READ_FAILED", file=sys.stderr)
         return None, None, 1
