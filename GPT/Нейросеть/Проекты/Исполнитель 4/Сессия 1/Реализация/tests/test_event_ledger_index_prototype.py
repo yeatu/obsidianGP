@@ -34,6 +34,7 @@ from sfra_memory.catalogue_index import (
 from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECTORY_PREFIX
 from sfra_memory.github_gitdata import (
     BranchConflict,
+    GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MEMORY_BRANCH,

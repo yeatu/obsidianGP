@@ -11,6 +11,7 @@ from sfra_memory.catalogue_trust import (
     AUDITOR_PROTOCOL_VERSION,
     PREDICATE_FORMAT,
     TRUST_REQUIRED_AUDIT_PHASES,
+    MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
     ExactCatalogueSubject,
     VerifiedCatalogueRootAttestation,
     _VERIFIED_ROOT_ATTESTATION_SEAL,
@@ -181,6 +182,7 @@ class FakeGitDataPort:
         self.index_node_reads = []
         self.read_paths = []
         self.index_node_reads_before_attestation = []
+        self._index_node_reads_at_last_attestation = 0
         self.root_descriptors_before_attestation = []
         self.read_paths_before_attestation = []
         self.after_catalogue_attestation = None
@@ -211,7 +213,11 @@ class FakeGitDataPort:
         request_budget=None,
     ):
         self.catalogue_root_attestation_reads.append((subject, request_budget))
-        self.index_node_reads_before_attestation.append(len(self.index_node_reads))
+        current_node_reads = len(self.index_node_reads)
+        self.index_node_reads_before_attestation.append(
+            current_node_reads - self._index_node_reads_at_last_attestation
+        )
+        self._index_node_reads_at_last_attestation = current_node_reads
         self.root_descriptors_before_attestation.append(
             sum(path.startswith("memory/v1/catalogue/index-roots/") for path in self.read_paths)
         )

@@ -108,6 +108,14 @@ class HistoricalIndexAuditResult:
     tree_get_attempts: int
     api_get_attempts: int
 
+    @property
+    def complete(self) -> bool:
+        """A returned result is complete only when every inventoried node is reachable."""
+        return (
+            self.orphan_node_count == 0
+            and self.node_file_count == self.reachable_node_count
+        )
+
 
 def _strict_json_object(raw: object, label: str) -> dict[str, Any]:
     if type(raw) is not bytes or len(raw) > MAX_BLOB_BYTES:

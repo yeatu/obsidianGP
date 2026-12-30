@@ -553,6 +553,16 @@ class EventLedgerIndexPair:
         self.commit_sha = commit_sha
         self.root_sha = root_sha
         self._read_path_streaming = ordered._read_path_streaming
+        # The companion Lineage HEAD is a sidecar read, not a B+ node read.
+        # Keep its exact-commit reader and budgets on the pair itself so an
+        # in-memory bootstrap never makes its four trees appear remotely backed.
+        self._sidecar_read_port = None
+        self._sidecar_read_tree_get_budget = None
+        self._sidecar_read_request_budget = None
+        self._sidecar_read_budgeted_reader = None
+        self._sidecar_read_network_backed = None
+        self._sidecar_read_streaming_reader = None
+        self._sidecar_read_exact_reader = None
 
     def _validate_snapshot_binding(self) -> None:
         trees = (self.ordered, self.event_ids, self.event_digests, self.payload_chunks)
@@ -1301,17 +1311,27 @@ def prepare_event_ledger_commit(
     if pair.commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
     if facet_assignment_lineage is None:
-        exact_port = getattr(pair.ordered, "_read_port", None)
+        exact_port = getattr(pair, "_sidecar_read_port", None)
+        if exact_port is None:
+            exact_port = getattr(pair.ordered, "_read_port", None)
         if exact_port is not None:
-            tree_get_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
-            request_budget = getattr(pair.ordered, "_read_api_request_budget", None)
-            budgeted_reader = getattr(pair.ordered, "_read_budgeted_reader", None)
-            try:
-                network_backed = is_network_backed_gitdata_port(exact_port)
-            except Exception:
-                raise EventLedgerIndexError(
-                    "EventLedger sidecar adapter network classification failed"
-                ) from None
+            tree_get_budget = getattr(pair, "_sidecar_read_tree_get_budget", None)
+            request_budget = getattr(pair, "_sidecar_read_request_budget", None)
+            budgeted_reader = getattr(pair, "_sidecar_read_budgeted_reader", None)
+            if getattr(pair, "_sidecar_read_port", None) is None:
+                tree_get_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
+                request_budget = getattr(pair.ordered, "_read_api_request_budget", None)
+                budgeted_reader = getattr(pair.ordered, "_read_budgeted_reader", None)
+            captured_network = getattr(pair, "_sidecar_read_network_backed", None)
+            if type(captured_network) is bool:
+                network_backed = captured_network
+            else:
+                try:
+                    network_backed = is_network_backed_gitdata_port(exact_port)
+                except Exception:
+                    raise EventLedgerIndexError(
+                        "EventLedger sidecar adapter network classification failed"
+                    ) from None
 
             if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
                 raise EventLedgerIndexError(
@@ -1326,7 +1346,11 @@ def prepare_event_ledger_commit(
                     raise EventLedgerIndexError(
                         "network-backed EventLedger sidecar reads require linked API/Tree GET budgets"
                     )
-                sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+                sidecar_reader = getattr(pair, "_sidecar_read_streaming_reader", None)
+                if not callable(sidecar_reader):
+                    sidecar_reader = getattr(pair, "_sidecar_read_exact_reader", None)
+                if not callable(sidecar_reader):
+                    sidecar_reader = getattr(exact_port, "read_file_streaming", None)
                 if not callable(sidecar_reader):
                     sidecar_reader = getattr(exact_port, "read_file", None)
                 if not callable(sidecar_reader):
@@ -5412,7 +5436,12 @@ def empty_event_ledger_pair_for_commit(
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerIndexError("event-ledger bootstrap commit SHA is invalid")
-    if not callable(getattr(port, "read_file", None)):
+    try:
+        exact_reader = getattr(port, "read_file", None)
+        streaming_reader = getattr(port, "read_file_streaming", None)
+    except Exception:
+        raise EventLedgerIndexError("event-ledger bootstrap exact-path reader could not be captured") from None
+    if not callable(exact_reader) and not callable(streaming_reader):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
     try:
         network_backed, budgeted_reader, _ = capture_gitdata_capabilities(port)
@@ -5482,22 +5511,11 @@ def empty_event_ledger_pair_for_commit(
     )
     pair.commit_sha = commit_sha
     pair.root_sha = None
-    # The pair snapshots its path mode in __init__; bind it again after all
-    # four in-memory trees are configured for exact-commit streaming reads.
-    pair._read_path_streaming = True
-    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-        tree._read_port = port
-        tree._read_commit_sha = commit_sha
-        tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
-        tree._read_node_path_sharded = True
-        tree._read_path_streaming = True
-        tree._read_tree_get_budget = tree_get_budget
-        tree._read_api_request_budget = request_budget
-        tree._read_budgeted_reader = budgeted_reader
-        tree._read_network_backed = network_backed
-        tree._read_budget_snapshot = (
-            (tree_get_budget, request_budget, budgeted_reader)
-            if tree_get_budget is not None
-            else None
-        )
+    pair._sidecar_read_port = port
+    pair._sidecar_read_tree_get_budget = tree_get_budget
+    pair._sidecar_read_request_budget = request_budget
+    pair._sidecar_read_budgeted_reader = budgeted_reader
+    pair._sidecar_read_network_backed = network_backed
+    pair._sidecar_read_streaming_reader = streaming_reader if not network_backed else None
+    pair._sidecar_read_exact_reader = exact_reader if not network_backed else None
     return pair
