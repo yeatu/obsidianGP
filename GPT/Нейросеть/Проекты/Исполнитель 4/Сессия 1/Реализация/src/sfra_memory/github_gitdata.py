@@ -825,10 +825,19 @@ class GitHubGitDataPort:
         tree_sha: str,
         *,
         tree_get_budget: _TreeGetBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> list[dict[str, Any]]:
         """Read and validate one complete non-recursive tree response."""
         if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("Git tree identity is invalid")
+        if tree_get_budget is None:
+            if request_budget is not None:
+                raise GitDataError("request_budget requires tree_get_budget for Git tree reads")
+        else:
+            try:
+                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+            except ValueError as exc:
+                raise GitDataError(str(exc)) from None
         cached = self._tree_entry_cache.get(tree_sha)
         if cached is not None:
             self._tree_entry_cache.move_to_end(tree_sha)
@@ -843,6 +852,7 @@ class GitHubGitDataPort:
                 "GET",
                 tree_route,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
         if tree.get("truncated") is not False:
             raise GitDataError(
@@ -998,6 +1008,7 @@ class GitHubGitDataPort:
                 entries = self._tree_entries(
                     current_tree_sha,
                     tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
                 )
                 match = next(
                     (item for item in entries if item.get("path") == part),
@@ -1045,12 +1056,20 @@ class GitHubGitDataPort:
                 raise GitDataError("tree-diff traversal exceeded its compared-directory bound")
 
             old_entries = (
-                self._tree_entries(old_tree_sha, tree_get_budget=tree_get_budget)
+                self._tree_entries(
+                    old_tree_sha,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
                 if old_tree_sha is not None
                 else []
             )
             new_entries = (
-                self._tree_entries(new_tree_sha, tree_get_budget=tree_get_budget)
+                self._tree_entries(
+                    new_tree_sha,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
                 if new_tree_sha is not None
                 else []
             )
@@ -1238,6 +1257,7 @@ class GitHubGitDataPort:
             return self._tree_entries(
                 tree_sha,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
         tree_sha = (
@@ -1498,6 +1518,7 @@ class GitHubGitDataPort:
             entries = self._tree_entries(
                 tree_sha,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             entry = next((item for item in entries if item["path"] == name), None)
             if entry is None:
@@ -1606,6 +1627,7 @@ class GitHubGitDataPort:
             entries = self._tree_entries(
                 tree_sha,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             matched: dict[str, dict[str, Any]] = {}
             for entry in entries:
