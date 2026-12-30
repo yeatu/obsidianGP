@@ -145,6 +145,10 @@ class GitHubGetRequestBudget:
     used: int = 0
     purpose: str = "GitHub REST API"
     parent: "GitHubGetRequestBudget | None" = field(default=None, repr=False, compare=False)
+    _initial_limit: int = field(init=False, repr=False, compare=False)
+    _initial_purpose: str = field(init=False, repr=False, compare=False)
+    _initial_parent: Any = field(init=False, repr=False, compare=False)
+    _last_used: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.limit) is not int or self.limit < 1:
@@ -155,6 +159,10 @@ class GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget purpose must be a non-empty exact string")
         if self.parent is not None and type(self.parent) is not GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget parent must be another API budget")
+        object.__setattr__(self, "_initial_limit", self.limit)
+        object.__setattr__(self, "_initial_purpose", self.purpose)
+        object.__setattr__(self, "_initial_parent", self.parent)
+        object.__setattr__(self, "_last_used", self.used)
 
     def consume(self) -> None:
         chain = _validated_budget_parent_chain(self, allow_tree_budgets=False)
@@ -166,6 +174,7 @@ class GitHubGetRequestBudget:
                 )
         for budget in chain:
             budget.used += 1
+            object.__setattr__(budget, "_last_used", budget.used)
 
 
 @dataclass(slots=True)
@@ -181,6 +190,10 @@ class GitTreeRequestBudget:
     used: int = 0
     purpose: str = "payload inventory"
     parent: "GitTreeRequestBudget | GitHubGetRequestBudget | None" = field(default=None, repr=False, compare=False)
+    _initial_limit: int = field(init=False, repr=False, compare=False)
+    _initial_purpose: str = field(init=False, repr=False, compare=False)
+    _initial_parent: Any = field(init=False, repr=False, compare=False)
+    _last_used: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.limit) is not int or self.limit < 1:
@@ -191,6 +204,10 @@ class GitTreeRequestBudget:
             raise ValueError("Git tree request budget purpose must be a non-empty exact string")
         if self.parent is not None and type(self.parent) not in (GitTreeRequestBudget, GitHubGetRequestBudget):
             raise ValueError("Git tree request budget parent must be another request budget")
+        object.__setattr__(self, "_initial_limit", self.limit)
+        object.__setattr__(self, "_initial_purpose", self.purpose)
+        object.__setattr__(self, "_initial_parent", self.parent)
+        object.__setattr__(self, "_last_used", self.used)
 
     def child(self, limit: int, *, purpose: str) -> "GitTreeRequestBudget":
         """Create a per-walk ceiling that also consumes this invocation budget."""
@@ -219,6 +236,7 @@ class GitTreeRequestBudget:
                 )
         for budget in chain:
             budget.used += 1
+            object.__setattr__(budget, "_last_used", budget.used)
 
 
 _MAX_REQUEST_BUDGET_CHAIN_DEPTH = 64
@@ -247,6 +265,10 @@ def _validated_budget_parent_chain(
                 or not 0 <= current.used <= current.limit
                 or type(current.purpose) is not str
                 or not current.purpose.strip()
+                or current.limit != current._initial_limit
+                or current.purpose != current._initial_purpose
+                or current.parent is not current._initial_parent
+                or current.used < current._last_used
             ):
                 raise GitDataError("Git tree request budget state is invalid")
         elif current_type is GitHubGetRequestBudget:
@@ -258,10 +280,18 @@ def _validated_budget_parent_chain(
                 or not 0 <= current.used <= current.limit
                 or type(current.purpose) is not str
                 or not current.purpose.strip()
+                or current.limit != current._initial_limit
+                or current.purpose != current._initial_purpose
+                or current.parent is not current._initial_parent
+                or current.used < current._last_used
             ):
                 raise GitDataError("GitHub GET request budget state is invalid")
         else:
             raise GitDataError("request budget parent chain contains an invalid budget type")
+
+        # Remember any externally increased counter as consumed; allowing a
+        # reset later would let a mutable caller bypass the shared ceiling.
+        object.__setattr__(current, "_last_used", current.used)
 
         identity = id(current)
         if identity in visited:

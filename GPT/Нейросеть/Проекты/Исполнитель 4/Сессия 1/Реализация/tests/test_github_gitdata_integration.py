@@ -2787,6 +2787,12 @@ def test_gitdata_context_reuses_blob_inventory_capabilities_once() -> None:
         ("tree", "limit", True),
         ("tree", "used", -1),
         ("tree", "purpose", " "),
+        ("api", "limit", 80),
+        ("api", "used", 0),
+        ("api", "purpose", "changed but non-empty"),
+        ("tree", "limit", 60),
+        ("tree", "used", 0),
+        ("tree", "purpose", "changed but non-empty"),
     ],
 )
 def test_gitdata_budget_consume_rejects_mutated_ancestor_state_atomically(
@@ -2805,6 +2811,9 @@ def test_gitdata_budget_consume_rejects_mutated_ancestor_state_atomically(
         limit=4,
         purpose="nested audit walk",
     )
+    # Establish a consumed high-water mark so valid-looking counter resets
+    # are rejected just like malformed budget state.
+    child_tree_budget.consume()
     target = api_budget if target_kind == "api" else invocation_tree_budget
     object.__setattr__(target, field, invalid_value)
     before = (
@@ -2821,6 +2830,21 @@ def test_gitdata_budget_consume_rejects_mutated_ancestor_state_atomically(
         invocation_tree_budget.used,
         child_tree_budget.used,
     ) == before
+
+
+def test_gitdata_budget_consume_rejects_replaced_valid_parent_before_any_increment() -> None:
+    api_budget = GitHubGetRequestBudget(limit=20)
+    invocation_tree_budget = GitTreeRequestBudget(limit=1, parent=api_budget)
+    child_tree_budget = invocation_tree_budget.child(limit=8, purpose="nested audit walk")
+    child_tree_budget.consume()
+    replacement_tree_budget = GitTreeRequestBudget(limit=100, parent=api_budget)
+    object.__setattr__(invocation_tree_budget, "parent", replacement_tree_budget)
+    before = (api_budget.used, invocation_tree_budget.used, child_tree_budget.used, replacement_tree_budget.used)
+
+    with pytest.raises(GitDataError, match="Git tree request budget state is invalid"):
+        child_tree_budget.consume()
+
+    assert (api_budget.used, invocation_tree_budget.used, child_tree_budget.used, replacement_tree_budget.used) == before
 
 
 def test_gitdata_tree_budget_accepts_nested_tree_chain_with_exact_api_ancestor(monkeypatch) -> None:
