@@ -1018,6 +1018,54 @@ def test_public_v3_auditor_rejects_network_adapter_without_budgeted_reader_befor
     assert port.read_attempts == []
 
 
+def test_public_v3_auditor_does_not_resolve_local_reader_descriptors_on_network_port() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class NetworkBackedPort:
+        network_backed = True
+
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.budgeted_reads: list[str] = []
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("network audits must not resolve the local streaming reader")
+
+        @property
+        def read_file(self):
+            raise AssertionError("network audits must not resolve the local exact reader")
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ) -> bytes | None:
+            self.budgeted_reads.append(path)
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.wrapped.read_file_streaming(commit_sha, path)
+
+    port = NetworkBackedPort(delegate)
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+    )
+
+    assert report.complete is True
+    assert port.budgeted_reads
+    assert port.budgeted_reads[0] == "memory/v1/ledger/HEAD.json"
+
+
 @pytest.mark.parametrize(
     "blocked_path_fragment",
     [
