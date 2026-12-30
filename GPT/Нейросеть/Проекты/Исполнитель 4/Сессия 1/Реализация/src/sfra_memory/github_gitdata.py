@@ -455,10 +455,15 @@ class GitHubGitDataPort:
         tree_get_budget: _TreeGetBudget | None = None,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> dict[str, Any]:
+        if type(method) is not str:
+            raise GitDataError("GitHub request method must be a plain string")
+        method = method.upper()
+        if type(route) is not str:
+            raise GitDataError("GitHub request route must be a plain string")
         if method == "GET":
             if type(request_budget) is not GitHubGetRequestBudget:
                 raise GitDataError("every GitHub GET requires an exact API request budget")
-            if "/git/trees/" in route:
+            if "/git/trees/" in route.casefold():
                 if type(tree_get_budget) is not GitTreeRequestBudget:
                     raise GitDataError("every Git tree GET requires an exact linked Tree/API budget pair")
                 try:
@@ -479,7 +484,7 @@ class GitHubGitDataPort:
         raw: bytes | None = None
         for attempt in range(attempts):
             if tree_get_budget is not None:
-                if method != "GET" or "/git/trees/" not in route:
+                if method != "GET" or "/git/trees/" not in route.casefold():
                     raise GitDataError("tree GET budget was attached to a non-tree request")
                 # Tree requests consume their local ceiling and parent API budget.
                 tree_get_budget.consume()
