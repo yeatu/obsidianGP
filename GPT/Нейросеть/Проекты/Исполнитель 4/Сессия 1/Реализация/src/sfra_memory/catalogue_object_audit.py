@@ -602,6 +602,9 @@ def audit_catalogue_object_files(
     pairs: dict[str, CatalogueIndexPair] = {}
     family_counts: dict[str, int] = {}
     streaming_reads = callable(streaming_reader) or callable(budgeted_reader)
+    local_reader_snapshot = (
+        None if network_backed else (streaming_reader, exact_reader)
+    )
     for family in CATALOGUE_FAMILIES:
         pointer = indexes.get(family)
         if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
@@ -641,6 +644,7 @@ def audit_catalogue_object_files(
                 branch_head_with_budget=(
                     budgeted_branch_head if network_backed else None
                 ),
+                local_reader_snapshot=local_reader_snapshot,
             )
         except CatalogueIndexError as exc:
             raise CatalogueObjectAuditError(

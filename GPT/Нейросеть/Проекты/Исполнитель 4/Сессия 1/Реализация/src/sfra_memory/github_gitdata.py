@@ -6,6 +6,7 @@ import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
+import inspect
 import hmac
 import json
 import math
@@ -2040,6 +2041,62 @@ _GITDATA_INVENTORY_CAPABILITY_CONTEXT: ContextVar[
 ] = ContextVar("sfra_gitdata_inventory_capability_context", default=None)
 
 
+def _capture_gitdata_inventory_capabilities(
+    port: Any,
+) -> tuple[dict[str, Any], bool]:
+    """Capture inventory APIs without executing arbitrary descriptors.
+
+    Plain methods and ordinary callable attributes are captured once. Data and
+    non-data descriptors are treated as advertised-but-unavailable: their
+    getter is not executed during classification, and a network inventory
+    later fails closed unless the complete callable pair was safely captured.
+    """
+    capabilities: dict[str, Any] = {}
+    advertised = False
+    missing = object()
+    for name in ("iter_file_entries", "read_blob_entry"):
+        try:
+            static_candidate = inspect.getattr_static(port, name, missing)
+        except Exception:
+            raise GitDataError(
+                "GitData adapter blob-entry capability lookup failed"
+            ) from None
+        if static_candidate is missing:
+            candidate = None
+        else:
+            try:
+                descriptor_getter = inspect.getattr_static(
+                    type(static_candidate),
+                    "__get__",
+                    missing,
+                )
+            except Exception:
+                raise GitDataError(
+                    "GitData adapter blob-entry capability lookup failed"
+                ) from None
+            is_descriptor = descriptor_getter is not missing
+            if is_descriptor and not inspect.isroutine(static_candidate):
+                # Property, cached-property or custom descriptor. Presence is
+                # enough to classify an unmarked adapter as network-backed,
+                # but invoking arbitrary getter code here is not safe.
+                candidate = None
+                advertised = True
+            else:
+                try:
+                    candidate = getattr(port, name, None)
+                except Exception:
+                    raise GitDataError(
+                        "GitData adapter blob-entry capability lookup failed"
+                    ) from None
+                if candidate is not None and not callable(candidate):
+                    raise GitDataError(
+                        "GitData adapter blob-entry capability is invalid"
+                    )
+                advertised = advertised or is_descriptor or callable(candidate)
+        capabilities[name] = candidate
+    return capabilities, advertised
+
+
 def capture_gitdata_capabilities(
     port: Any,
     *,
@@ -2112,21 +2169,9 @@ def capture_gitdata_capabilities(
                 "iter_file_entries",
                 "read_blob_entry",
             }.issubset(inventory_candidates):
-                inventory_candidates = {}
-                try:
-                    for name in ("iter_file_entries", "read_blob_entry"):
-                        candidate = getattr(port, name, None)
-                        if candidate is not None and not callable(candidate):
-                            raise GitDataError(
-                                "GitData adapter blob-entry capability is invalid"
-                            )
-                        inventory_candidates[name] = candidate
-                except GitDataError:
-                    raise
-                except Exception:
-                    raise GitDataError(
-                        "GitData adapter blob-entry capability lookup failed"
-                    ) from None
+                inventory_candidates, _inventory_advertised = (
+                    _capture_gitdata_inventory_capabilities(port)
+                )
                 _GITDATA_INVENTORY_CAPABILITY_CONTEXT.set(
                     (port, inventory_candidates)
                 )
@@ -2188,23 +2233,9 @@ def capture_gitdata_capabilities(
     # Unmarked blob-entry APIs are also evidence of network-backed access.
     # Otherwise a persisted B+ reader could silently use an unmetered local
     # read_file() fallback while the same adapter exposes REST tree/blob APIs.
-    inventory_capability = False
-    inventory_candidates: dict[str, Any] = {}
-    try:
-        for name in ("iter_file_entries", "read_blob_entry"):
-            candidate = getattr(port, name, None)
-            if candidate is not None and not callable(candidate):
-                raise GitDataError(
-                    "GitData adapter blob-entry capability is invalid"
-                )
-            inventory_candidates[name] = candidate
-            inventory_capability = inventory_capability or callable(candidate)
-    except GitDataError:
-        raise
-    except Exception:
-        raise GitDataError(
-            "GitData adapter blob-entry capability lookup failed"
-        ) from None
+    inventory_candidates, inventory_capability = (
+        _capture_gitdata_inventory_capabilities(port)
+    )
 
     network_backed = (
         known_network_backed

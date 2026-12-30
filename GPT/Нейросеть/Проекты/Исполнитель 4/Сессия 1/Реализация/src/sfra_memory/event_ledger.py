@@ -2666,11 +2666,16 @@ def audit_event_ledger_stream(
             )
         return read_exact_file_legacy(pinned_commit, path)
 
-    if candidate_v3 and not network_backed:
-        # Keep the one captured local reader visible to the four EventLedger
-        # roots and the separate v3 payload map without re-reading a one-shot
-        # capability property inside either persisted-index factory.
-        capability_snapshot = (False, budgeted_exact_read, _budgeted_branch_head)
+    if candidate_v3:
+        # Keep the single captured adapter snapshot visible to the four
+        # EventLedger roots and the separate v3 payload map for both local and
+        # network-backed adapters. Nested factories must not re-read one-shot
+        # network markers or budget-aware reader properties.
+        capability_snapshot = (
+            network_backed,
+            budgeted_exact_read,
+            _budgeted_branch_head,
+        )
         try:
             with gitdata_capability_context(
                 port,
@@ -2687,7 +2692,7 @@ def audit_event_ledger_stream(
                 )
         except GitDataError:
             raise EventLedgerStreamAuditError(
-                "local v3 EventLedger capability snapshot changed during root opening"
+                "EventLedger capability snapshot changed during root opening"
             ) from None
     else:
         pair, payload_index = _open_event_ledger_audit_indexes(

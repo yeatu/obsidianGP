@@ -1710,6 +1710,7 @@ class CatalogueIndexPair:
         budgeted_reader: Any | None = None,
         network_backed: Any = _NETWORK_CLASSIFICATION_UNSET,
         branch_head_with_budget: Any | None = None,
+        local_reader_snapshot: tuple[Any | None, Any | None] | None = None,
     ) -> "CatalogueIndexPair":
         """Open a lazy append view over a persisted immutable pair of roots."""
         if type(read_path_streaming) is not bool:
@@ -1763,12 +1764,29 @@ class CatalogueIndexPair:
                 raise CatalogueIndexError(
                     "bounded Catalogue page reads require read_file_streaming_with_budget()"
                 )
-        local_reader_snapshot = None
+        if local_reader_snapshot is not None and (
+            type(local_reader_snapshot) is not tuple
+            or len(local_reader_snapshot) != 2
+            or any(
+                reader is not None and not callable(reader)
+                for reader in local_reader_snapshot
+            )
+        ):
+            raise CatalogueIndexError("catalogue pair local reader snapshot is invalid")
         if tree_get_budget is None:
-            local_reader_snapshot = capture_gitdata_local_readers(
-                port,
-                network_backed=network_backed,
-                read_path_streaming=read_path_streaming,
+            if network_backed and local_reader_snapshot is not None:
+                raise CatalogueIndexError(
+                    "network-backed Catalogue pairs cannot use a local reader snapshot"
+                )
+            if local_reader_snapshot is None:
+                local_reader_snapshot = capture_gitdata_local_readers(
+                    port,
+                    network_backed=network_backed,
+                    read_path_streaming=read_path_streaming,
+                )
+        elif local_reader_snapshot is not None:
+            raise CatalogueIndexError(
+                "local Catalogue reader snapshot cannot be combined with a Tree GET budget"
             )
         # This reader validates only the supplied immutable root descriptor.
         # All actual node reads happen through the two trees below, which reuse
