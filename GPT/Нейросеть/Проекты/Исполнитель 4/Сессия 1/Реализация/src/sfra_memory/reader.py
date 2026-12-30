@@ -8,6 +8,7 @@ import inspect
 import json
 import math
 import re
+from threading import Lock
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -50,6 +51,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     MAX_MEMORY_PATH_LENGTH,
     capture_gitdata_capabilities,
+    capture_gitdata_local_readers,
     gitdata_capability_context,
 )
 from .store import GitDataPort
@@ -193,6 +195,8 @@ class _MemoryReaderReadContext:
     network_backed: bool
     budgeted_reader: Any | None
     branch_head_with_budget: Any | None
+    local_streaming_reader: Any | None
+    local_exact_reader: Any | None
     request_budget: GitHubGetRequestBudget | None
     tree_get_budget: GitTreeRequestBudget | None
 
@@ -235,6 +239,11 @@ def _memory_reader_read_scope(reader: Any) -> Iterator[_MemoryReaderReadContext]
             "network-backed MemoryReader operations require read_file_streaming_with_budget()"
         )
 
+    local_streaming_reader = None
+    local_exact_reader = None
+    if not network_backed:
+        local_streaming_reader, local_exact_reader = reader._capture_local_readers_once()
+
     request_budget = None
     tree_get_budget = None
     if callable(budgeted_reader):
@@ -253,6 +262,8 @@ def _memory_reader_read_scope(reader: Any) -> Iterator[_MemoryReaderReadContext]
         network_backed=network_backed,
         budgeted_reader=budgeted_reader,
         branch_head_with_budget=branch_head_with_budget,
+        local_streaming_reader=local_streaming_reader,
+        local_exact_reader=local_exact_reader,
         request_budget=request_budget,
         tree_get_budget=tree_get_budget,
     )
@@ -770,11 +781,44 @@ class _JsonArrayObjectProjector:
             index += 1
 
 
+class _CapturedLocalMemoryReaderPort:
+    """Expose one captured local exact reader to nested B+ index readers."""
+
+    __slots__ = ("_delegate", "_exact_reader")
+    network_backed = False
+    is_network_backed = False
+
+    def __init__(self, delegate: Any, exact_reader: Any) -> None:
+        self._delegate = delegate
+        self._exact_reader = exact_reader
+
+    @property
+    def read_file_streaming_with_budget(self) -> None:
+        # Explicit local adapters never use the network budgeted path.
+        return None
+
+    def read_file_streaming(self, commit_sha: str, exact_path: str) -> bytes | None:
+        return self._exact_reader(commit_sha, exact_path)
+
+    def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+        return self._exact_reader(commit_sha, exact_path)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._delegate, name)
+
+
 class MemoryReader:
     """Read immutable memory records from one exact sfra-memory commit."""
 
     def __init__(self, port: GitDataPort) -> None:
         self.port = port
+        self._local_capability_lock = Lock()
+        self._local_readers_captured = False
+        self._local_streaming_reader: Any | None = None
+        self._local_exact_reader: Any | None = None
+        self._local_index_read_port: Any | None = None
+        self._local_branch_head_reader_captured = False
+        self._local_branch_head_reader: Any = _READER_CAPABILITY_UNSET
         # Cache only immutable exact-commit metadata and payload roots. Both maps
         # are deliberately small so a long-lived Reader cannot accumulate an
         # unbounded history of snapshots.
@@ -784,6 +828,78 @@ class MemoryReader:
         self._interaction_record_validator_cache: dict[str, Draft202012Validator] = {}
         self._computation_artifact_validator_cache: dict[str, Draft202012Validator] = {}
         self._knowledge_record_validator_cache: dict[str, Draft202012Validator] = {}
+
+    def _capture_local_readers_once(self) -> tuple[Any | None, Any | None]:
+        """Capture optional local exact readers once for this Reader instance."""
+        with self._local_capability_lock:
+            if not self._local_readers_captured:
+                try:
+                    streaming_reader, exact_reader = capture_gitdata_local_readers(
+                        self.port,
+                        network_backed=False,
+                        read_path_streaming=True,
+                    )
+                except GitDataError:
+                    raise MemoryReadError(
+                        "local MemoryReader exact-path capabilities could not be captured"
+                    ) from None
+                self._local_streaming_reader = streaming_reader
+                self._local_exact_reader = exact_reader
+                selected_reader = (
+                    streaming_reader if callable(streaming_reader) else exact_reader
+                )
+                self._local_index_read_port = (
+                    _CapturedLocalMemoryReaderPort(self.port, selected_reader)
+                    if callable(selected_reader)
+                    else None
+                )
+                self._local_readers_captured = True
+            return self._local_streaming_reader, self._local_exact_reader
+
+    def _capture_local_branch_head_once(self) -> Any:
+        """Capture the local branch-head method lazily and retain the result."""
+        with self._local_capability_lock:
+            if not self._local_branch_head_reader_captured:
+                try:
+                    self._local_branch_head_reader = getattr(
+                        self.port,
+                        "branch_head",
+                        None,
+                    )
+                except Exception:
+                    self._local_branch_head_reader = _READER_CAPABILITY_UNSET
+                self._local_branch_head_reader_captured = True
+            return self._local_branch_head_reader
+
+    def _nested_index_read_port(self) -> Any:
+        """Keep nested local B+ reads on the same captured exact reader."""
+        context = _MEMORY_READER_READ_CONTEXT.get()
+        if context is not None and context.port is self.port:
+            if context.network_backed:
+                return self.port
+            self._capture_local_readers_once()
+            if self._local_index_read_port is None:
+                raise MemoryReadError(
+                    "nested memory index has no captured local exact-path reader"
+                )
+            return self._local_index_read_port
+
+        try:
+            network_backed, _budgeted_reader, _branch_reader = (
+                capture_gitdata_capabilities(self.port)
+            )
+        except GitDataError:
+            raise MemoryReadError(
+                "MemoryReader GitData capabilities could not be captured safely"
+            ) from None
+        if network_backed:
+            return self.port
+        self._capture_local_readers_once()
+        if self._local_index_read_port is None:
+            raise MemoryReadError(
+                "nested memory index has no captured local exact-path reader"
+            )
+        return self._local_index_read_port
 
     def _remember_snapshot(self, head: str, catalogue: Mapping[str, Any]) -> None:
         catalogue_format = catalogue.get("format")
@@ -895,12 +1011,22 @@ class MemoryReader:
                 request_budget=request_budget,
             )
         else:
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-            raw = (
-                streaming_reader(commit_sha, path)
-                if callable(streaming_reader)
-                else self.port.read_file(commit_sha, path)
+            if context is not None and context.port is self.port:
+                streaming_reader = context.local_streaming_reader
+                exact_reader = context.local_exact_reader
+            else:
+                streaming_reader, exact_reader = self._capture_local_readers_once()
+            reader = (
+                streaming_reader if callable(streaming_reader) else exact_reader
             )
+            if not callable(reader):
+                raise MemoryReadError(
+                    "MemoryReader port does not expose an exact-commit file reader"
+                )
+            try:
+                raw = reader(commit_sha, path)
+            except Exception:
+                raise MemoryReadError("exact-commit memory read failed") from None
         if raw is not None and type(raw) is not bytes:
             raise MemoryReadError(
                 "exact-commit memory reader returned non-exact bytes"
@@ -1038,7 +1164,7 @@ class MemoryReader:
             }
         try:
             index = EventLedgerPayloadChunkIndex.from_root_descriptor(
-                self.port,
+                self._nested_index_read_port(),
                 commit_sha,
                 root_bytes,
                 **index_budget_kwargs,
@@ -1212,11 +1338,22 @@ class MemoryReader:
                     "bounded Catalogue pages require a budget-aware branch-head capability"
                 )
         else:
-            head = (
-                self.port.branch_head(MEMORY_BRANCH)
-                if commit_sha is None
-                else commit_sha
-            )
+            if commit_sha is None:
+                branch_head_reader = self._capture_local_branch_head_once()
+                if branch_head_reader is _READER_CAPABILITY_UNSET:
+                    raise MemoryReadError(
+                        "memory branch-head capability lookup failed"
+                    ) from None
+                if not callable(branch_head_reader):
+                    raise MemoryReadError(
+                        "MemoryReader port does not expose a branch-head reader"
+                    )
+                try:
+                    head = branch_head_reader(MEMORY_BRANCH)
+                except Exception:
+                    raise MemoryReadError("memory branch-head read failed") from None
+            else:
+                head = commit_sha
         if not _safe_isinstance(head, str):
             raise MemoryReadError("memory commit identity is invalid")
         # A Git commit identity is exactly 40 hexadecimal characters. Check
@@ -1402,7 +1539,7 @@ class MemoryReader:
                 raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
             try:
                 index_reader = PersistentCatalogueIndexReader(
-                    self.port,
+                    self._nested_index_read_port(),
                     head,
                     root_bytes,
                     tree_get_budget=tree_get_budget,
