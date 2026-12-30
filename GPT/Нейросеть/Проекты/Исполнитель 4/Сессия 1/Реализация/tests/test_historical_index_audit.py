@@ -904,7 +904,7 @@ def test_historical_audit_reuses_captured_capabilities_once() -> None:
                 request_budget.consume()
             for path in self.inner.iter_paths(commit_sha, prefix):
                 raw = self.inner.files[path]
-                blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\\x00"
+                blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
                 yield SimpleNamespace(
                     commit_sha=commit_sha,
                     path=path,
@@ -918,7 +918,7 @@ def test_historical_audit_reuses_captured_capabilities_once() -> None:
             if entry.commit_sha != PINNED_COMMIT:
                 raise AssertionError("blob hydration escaped the pinned commit")
             raw = self.inner.read_file(entry.commit_sha, entry.path)
-            blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\\x00"
+            blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
             if hashlib.sha1(blob_header + raw).hexdigest() != entry.blob_sha:
                 raise AssertionError("synthetic blob fixture does not match its descriptor")
             return raw
