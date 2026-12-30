@@ -4459,12 +4459,17 @@ def audit_event_ledger_stream(
                 "network-backed facet-assignment reference scan requires "
                 "iter_file_entries() and read_blob_entry() together"
             )
-        iter_paths = getattr(port, "iter_paths", None)
-        if not use_blob_entries and not callable(iter_paths):
-            raise EventLedgerStreamAuditError(
-                "orphan facet-assignment reference scan requires exact-commit "
-                "iter_file_entries()/read_blob_entry() or iter_paths() support"
-            )
+        iter_paths = None
+        if not use_blob_entries:
+            # The path-only compatibility reader is for explicit-local ports
+            # only. Do not resolve an unused descriptor after the exact blob
+            # reader pair has already been captured for a network adapter.
+            iter_paths = getattr(port, "iter_paths", None)
+            if not callable(iter_paths):
+                raise EventLedgerStreamAuditError(
+                    "orphan facet-assignment reference scan requires exact-commit "
+                    "iter_file_entries()/read_blob_entry() or iter_paths() support"
+                )
         facet_assignment_reference_file_count = 0
         orphan_facet_assignment_reference_count = 0
         matched_reference_files = 0
@@ -5061,12 +5066,16 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
         use_blob_entries = has_file_entries and has_blob_reader
-        iter_paths = getattr(port, "iter_paths", None)
-        if not use_blob_entries and not callable(iter_paths):
-            raise EventLedgerStreamAuditError(
-                "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
-                "or iter_paths() support"
-            )
+        iter_paths = None
+        if not use_blob_entries:
+            # Do not resolve the legacy path-only descriptor when the exact
+            # captured blob-entry API is selected for this invocation.
+            iter_paths = getattr(port, "iter_paths", None)
+            if not callable(iter_paths):
+                raise EventLedgerStreamAuditError(
+                    "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
+                    "or iter_paths() support"
+                )
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
         indexed_payload_chunk_file_count = 0
