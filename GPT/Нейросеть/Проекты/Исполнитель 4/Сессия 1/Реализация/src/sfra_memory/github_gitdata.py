@@ -665,6 +665,16 @@ class GitHubGitDataPort:
             or not _SHA_RE.fullmatch(expected_parent_sha)
         ):
             raise ValueError("expected_parent_sha must be a full Git SHA")
+        if request_budget is None:
+            raise ValueError(
+                "trusted memory commit verification requires an exact API GET budget"
+            )
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        _validated_budget_parent_chain(
+            request_budget,
+            allow_tree_budgets=False,
+        )
 
         value = self._request(
             "GET",

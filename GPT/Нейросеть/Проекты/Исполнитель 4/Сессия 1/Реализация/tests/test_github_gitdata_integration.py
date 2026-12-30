@@ -573,6 +573,19 @@ def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(mon
     )
 
 
+def test_gitdata_trusted_commit_verifier_requires_api_budget_before_http(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(
+        ValueError,
+        match="trusted memory commit verification requires an exact API GET budget",
+    ):
+        port.verify_trusted_memory_commit(fake.branch_head)
+
+    assert fake.calls == []
+
+
 @pytest.mark.parametrize(
     "override",
     [
@@ -622,10 +635,12 @@ def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monk
 def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
 
     assert port.verify_trusted_memory_commit(
         fake.branch_head,
         expected_parent_sha="3" * 40,
+        request_budget=budget,
     ) is False
 
 
