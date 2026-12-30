@@ -2760,9 +2760,6 @@ def test_gitdata_capability_snapshot_rejects_descriptor_backed_local_markers(
     class DescriptorLocalNetworkPort:
         marker_reads = 0
 
-        def __getattribute__(self, name):
-            return object.__getattribute__(self, name)
-
         def __init__(self) -> None:
             self.local_reads = 0
 
