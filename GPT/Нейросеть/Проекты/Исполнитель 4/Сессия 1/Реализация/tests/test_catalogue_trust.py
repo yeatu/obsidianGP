@@ -4534,6 +4534,115 @@ def test_event_ledger_payload_map_root_split_stops_at_shared_node_read_ceiling()
     assert observed_node_reads <= trust_module.MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
 
 
+def test_event_ledger_payload_map_counts_loads_after_legacy_scan_cache_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The complete legacy scan fits exactly inside the remaining shared budget,
+    # but PersistentBPlusTree._maximum_tree_height() evicts its fetched-node cache
+    # before the following path-copy re-reads the insertion path.
+    monkeypatch.setattr(
+        trust_module,
+        "MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS",
+        51,
+    )
+    port = FakeGitDataPort()
+    chunk_raw = canonical_json_bytes([{"role": "user", "content": "cache eviction budget"}])
+    chunk_sha = content_digest(chunk_raw)
+    chunk_path = (
+        "memory/v1/interactions/chunks/"
+        + chunk_sha.split(":", 1)[1]
+        + ".bin"
+    )
+    record = {
+        "entries": [],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": chunk_sha,
+            "byte_size": len(chunk_raw),
+            "parts": [{
+                "path": chunk_path,
+                "sha256": chunk_sha,
+                "byte_size": len(chunk_raw),
+            }],
+        },
+    }
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=1,
+        child_payload_object_bytes=canonical_json_bytes(record),
+        chunk_refs=[("interactions", chunk_sha)],
+        chunk_files={chunk_path: chunk_raw},
+        prior_chunk_refs=[
+            ("interactions", digest_number(value))
+            for value in range(1, 55)
+        ],
+    )
+    parent_root = json.loads(fixture["parent_root_bytes"].decode("utf-8"))
+    parent_payload_ref = parent_root["payload_chunk_root"]
+    observed_node_reads = 0
+    completed_height_scans: list[tuple[int, int]] = []
+    original_load = PersistentBPlusTree._load
+    original_maximum_tree_height = PersistentBPlusTree._maximum_tree_height
+
+    def count_all_event_ledger_node_reads(
+        tree: PersistentBPlusTree,
+        ref,
+        *,
+        is_root: bool | None = None,
+    ):
+        nonlocal observed_node_reads
+        if (
+            getattr(tree, "_read_port", None) is port
+            and getattr(tree, "_read_commit_sha", None)
+            in {fixture["parent_sha"], fixture["child_sha"]}
+            and ref.sha256 not in tree.nodes
+        ):
+            observed_node_reads += 1
+        return original_load(tree, ref, is_root=is_root)
+
+    def record_completed_legacy_height_scan(tree: PersistentBPlusTree) -> int:
+        result = original_maximum_tree_height(tree)
+        if (
+            getattr(tree, "_read_port", None) is port
+            and getattr(tree, "_read_commit_sha", None) == fixture["parent_sha"]
+            and tree.root.sha256 == parent_payload_ref["sha256"]
+        ):
+            completed_height_scans.append((
+                result,
+                len(tree.nodes) - len(tree.created_nodes),
+            ))
+        return result
+
+    monkeypatch.setattr(PersistentBPlusTree, "_load", count_all_event_ledger_node_reads)
+    monkeypatch.setattr(
+        PersistentBPlusTree,
+        "_maximum_tree_height",
+        record_completed_legacy_height_scan,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="successor payload map proof exceeded its shared B\\+ node-read ceiling",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+    # The legacy scan must finish and evict its cache. A monotonic counter still
+    # rejects the path re-read; a cache-size counter would reset and allow it.
+    assert completed_height_scans
+    assert completed_height_scans[0][1] == 0
+    assert observed_node_reads <= trust_module.MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
+
+
 def test_event_ledger_payload_delta_proves_exact_v2_manifest_insert() -> None:
     port = FakeGitDataPort()
     chunk_raw = canonical_json_bytes([{"role": "user", "content": "bounded v2 chunk"}])
