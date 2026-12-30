@@ -219,7 +219,11 @@ def _memory_reader_read_scope(reader: Any) -> Iterator[_MemoryReaderReadContext]
                 captured_inventory_capabilities=inventory_capabilities,
             )
         )
-    except GitDataError:
+    except GitDataError as exc:
+        if "network marker is invalid" in str(exc):
+            raise MemoryReadError(
+                "Catalogue page adapter network marker is invalid"
+            ) from None
         raise MemoryReadError(
             "MemoryReader GitData capabilities could not be captured safely"
         ) from None
