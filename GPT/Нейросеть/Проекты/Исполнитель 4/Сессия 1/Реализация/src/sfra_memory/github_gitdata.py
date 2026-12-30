@@ -2081,6 +2081,26 @@ _GITDATA_INVENTORY_CAPABILITY_CONTEXT: ContextVar[
 ] = ContextVar("sfra_gitdata_inventory_capability_context", default=None)
 
 
+def _has_dynamic_attribute_hooks(port: Any) -> bool:
+    """Detect caller-defined fallback hooks without invoking adapter code."""
+    missing = object()
+    try:
+        dynamic_getter = inspect.getattr_static(type(port), "__getattr__", missing)
+        dynamic_attribute = inspect.getattr_static(
+            type(port),
+            "__getattribute__",
+            object.__getattribute__,
+        )
+    except Exception:
+        raise GitDataError(
+            "GitData adapter dynamic capability lookup failed"
+        ) from None
+    return (
+        dynamic_getter is not missing
+        or dynamic_attribute is not object.__getattribute__
+    )
+
+
 def _capture_gitdata_inventory_capabilities(
     port: Any,
 ) -> tuple[dict[str, Any], bool]:
@@ -2102,21 +2122,9 @@ def _capture_gitdata_inventory_capabilities(
                 "GitData adapter blob-entry capability lookup failed"
             ) from None
         if static_candidate is missing:
-            # A dynamic fallback can advertise network-only capabilities
-            # without a statically visible attribute. Detect the hook itself
-            # without invoking it; never let an unmetered local read become a
-            # fallback for a possibly network-backed adapter.
-            try:
-                dynamic_getter = inspect.getattr_static(
-                    type(port),
-                    "__getattr__",
-                    missing,
-                )
-            except Exception:
-                raise GitDataError(
-                    "GitData adapter blob-entry capability lookup failed"
-                ) from None
-            if dynamic_getter is not missing:
+            # Dynamic hooks can synthesize network-only inventory APIs. Detect
+            # them statically and never invoke them while classifying a port.
+            if _has_dynamic_attribute_hooks(port):
                 advertised = True
             candidate = None
         else:
@@ -2239,28 +2247,36 @@ def capture_gitdata_capabilities(
     marker_values: list[object] = []
     malformed_network_marker = False
     if not concrete_github_adapter:
-        for name in ("network_backed", "is_network_backed"):
-            try:
-                value = getattr(port, name, None)
-            except Exception:
-                raise GitDataError(
-                    "GitData adapter network marker lookup failed"
-                ) from None
-            if value is not None and type(value) is not bool:
-                malformed_network_marker = True
-            marker_values.append(value)
-
-        if any(value is True for value in marker_values):
+        # A caller-defined attribute hook can synthesize an exact-False marker
+        # while also hiding network-only methods. Do not execute that hook to
+        # accept an unmetered local fallback: conservatively require the
+        # network-backed interface and its invocation budgets instead.
+        dynamic_attribute_hooks = _has_dynamic_attribute_hooks(port)
+        if dynamic_attribute_hooks:
             known_network_backed = True
         else:
-            known_network_backed = False
-        explicitly_local = (
-            not malformed_network_marker
-            and not known_network_backed
-            and any(value is False for value in marker_values)
-        )
-        if explicitly_local:
-            return False, None, None
+            for name in ("network_backed", "is_network_backed"):
+                try:
+                    value = getattr(port, name, None)
+                except Exception:
+                    raise GitDataError(
+                        "GitData adapter network marker lookup failed"
+                    ) from None
+                if value is not None and type(value) is not bool:
+                    malformed_network_marker = True
+                marker_values.append(value)
+
+            if any(value is True for value in marker_values):
+                known_network_backed = True
+            else:
+                known_network_backed = False
+            explicitly_local = (
+                not malformed_network_marker
+                and not known_network_backed
+                and any(value is False for value in marker_values)
+            )
+            if explicitly_local:
+                return False, None, None
     else:
         known_network_backed = True
 

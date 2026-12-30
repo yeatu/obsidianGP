@@ -3011,3 +3011,58 @@ def test_gitdata_blob_entry_reader_requires_api_budget_before_http(monkeypatch):
 
     assert fake.calls == []
 
+@pytest.mark.parametrize("hook_name", ["__getattr__", "__getattribute__"])
+def test_explicit_local_marker_cannot_bypass_dynamic_network_capability_detection(
+    hook_name: str,
+) -> None:
+    class ExplicitLocalDynamicPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.local_reads = 0
+            self.dynamic_inventory_lookups = 0
+            self.budget_lookups = []
+
+        def read_file(self, commit_sha: str, path: str):
+            self.local_reads += 1
+            return b"local"
+
+        def branch_head(self, branch: str):
+            self.local_reads += 1
+            return "a" * 40
+
+        if hook_name == "__getattr__":
+            def __getattr__(self, name: str):
+                if name in {"iter_file_entries", "read_blob_entry"}:
+                    self.dynamic_inventory_lookups += 1
+                    raise AssertionError(
+                        "inventory capabilities must be classified statically"
+                    )
+                self.budget_lookups.append(name)
+                raise AttributeError(name)
+        else:
+            def __getattribute__(self, name: str):
+                if name == "network_backed":
+                    raise AssertionError(
+                        "an overridden __getattribute__ must not supply a trusted local marker"
+                    )
+                if name in {"iter_file_entries", "read_blob_entry"}:
+                    self.dynamic_inventory_lookups += 1
+                    raise AssertionError(
+                        "inventory capabilities must be classified statically"
+                    )
+                if name in {"read_file_streaming_with_budget", "branch_head_with_budget"}:
+                    self.budget_lookups.append(name)
+                    raise AttributeError(name)
+                return object.__getattribute__(self, name)
+
+    port = ExplicitLocalDynamicPort()
+    network_backed, budgeted_reader, budgeted_branch_head = capture_gitdata_capabilities(port)
+
+    assert network_backed is True
+    assert budgeted_reader is None
+    assert budgeted_branch_head is None
+    assert port.local_reads == 0
+    assert port.dynamic_inventory_lookups == 0
+    assert "read_file_streaming_with_budget" in port.budget_lookups
+
