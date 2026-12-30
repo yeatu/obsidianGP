@@ -82,6 +82,10 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
     class FakeReader:
         def __init__(self, port):
             observed["reader_port"] = port
+            self._port = port
+
+        def resolve_commit_sha(self, requested_sha=None):
+            return requested_sha if requested_sha is not None else self._port.branch_head("sfra-memory")
 
         def query_knowledge_records(self, **kwargs):
             observed["query"] = kwargs
