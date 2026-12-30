@@ -731,6 +731,7 @@ def test_budgeted_exact_path_read_counts_tree_gets_separately_from_blob_get(monk
         COMMIT_SHA,
         path,
         tree_get_budget=budget,
+        request_budget=api_budget,
     )
 
     tree_gets = [
