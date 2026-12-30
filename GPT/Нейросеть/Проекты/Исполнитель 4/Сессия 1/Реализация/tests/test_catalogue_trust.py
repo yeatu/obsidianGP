@@ -4785,54 +4785,27 @@ def test_catalogue_path_copy_rejects_budget_pair_without_budgeted_reader_before_
     assert api_budget.used == 0
     assert tree_budget.used == 0
 
-def test_counting_path_copy_reader_rejects_adapter_removed_after_initialization(
-    monkeypatch,
-) -> None:
+def test_counting_path_copy_reader_rejects_missing_budgeted_adapter_before_initialization() -> None:
     port = FakeGitDataPort()
     api_budget = GitHubGetRequestBudget(
         limit=64,
-        purpose="path-copy adapter mutation regression",
+        purpose="path-copy missing adapter regression",
     )
     tree_budget = GitTreeRequestBudget(
         limit=128,
-        purpose="path-copy adapter mutation regression",
+        purpose="path-copy missing adapter regression",
         parent=api_budget,
-    )
-
-    def budgeted_reader(
-        _commit_sha: str,
-        _path: str,
-        *,
-        tree_get_budget,
-        request_budget,
-    ) -> bytes:
-        raise AssertionError("adapter is removed before the read")
-
-    monkeypatch.setattr(
-        port,
-        "read_file_streaming_with_budget",
-        budgeted_reader,
-        raising=False,
-    )
-    reader = trust_module._CountingReadPort(
-        port,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
-
-    # Capability may disappear after construction. A budgeted read must fail
-    # closed and must not fall back to ordinary streaming or read_file().
-    monkeypatch.delattr(
-        port,
-        "read_file_streaming_with_budget",
-        raising=False,
     )
 
     with pytest.raises(
         CatalogueTrustError,
-        match="budgeted Catalogue path-copy read requires the exact budget-aware adapter",
+        match="budgeted Catalogue transitions require an exact linked API/Tree pair and captured budgeted reader",
     ):
-        reader.read_file("6" * 40, "memory/v1/events/example.json")
+        trust_module._CountingReadPort(
+            port,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
     assert port.read_order == []
     assert api_budget.used == 0
