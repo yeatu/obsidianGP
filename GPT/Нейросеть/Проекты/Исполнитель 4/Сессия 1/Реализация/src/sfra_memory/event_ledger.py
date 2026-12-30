@@ -2372,10 +2372,6 @@ def audit_event_ledger_stream(
             "to bound exact-prefix EventLedger replay"
         )
 
-    read_exact_file_legacy = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file_legacy):
-        read_exact_file_legacy = getattr(port, "read_file", None)
-
     from .github_gitdata import (
         GitDataError,
         GitHubGetRequestBudget,
@@ -2384,6 +2380,7 @@ def audit_event_ledger_stream(
         MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
         capture_gitdata_capabilities,
+        capture_gitdata_local_readers,
     )
 
     captured_inventory_capabilities: dict[str, Any] = {}
@@ -2398,6 +2395,25 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "EventLedger adapter network capability snapshot is invalid"
         ) from None
+
+    # Legacy direct readers are local-only fallbacks. Classify the adapter
+    # first so a network-backed port never executes an unused local reader
+    # descriptor before the bounded reader is selected.
+    try:
+        local_streaming_reader, local_exact_reader = capture_gitdata_local_readers(
+            port,
+            network_backed=network_backed,
+            read_path_streaming=True,
+        )
+    except GitDataError:
+        raise EventLedgerStreamAuditError(
+            "EventLedger local exact-read capability snapshot is invalid"
+        ) from None
+    read_exact_file_legacy = (
+        local_streaming_reader
+        if callable(local_streaming_reader)
+        else local_exact_reader
+    )
 
     def inventory_capability(name: str) -> Any | None:
         if name in captured_inventory_capabilities:
