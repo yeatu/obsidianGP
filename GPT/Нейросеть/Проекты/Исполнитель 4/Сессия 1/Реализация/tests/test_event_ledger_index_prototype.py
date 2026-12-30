@@ -1363,7 +1363,13 @@ def test_event_ledger_audit_leaves_external_historical_phase_incomplete() -> Non
     assert report["phase_coverage"]["incomplete"] == [
         "historical_node_reachability",
     ]
-    assert report["phase_coverage"]["not_requested"] == []
+    assert report["phase_coverage"]["not_requested"] == [
+        "orphan_event_records",
+        "orphan_payload_chunks",
+        "orphan_taxonomy_snapshots",
+        "orphan_assignment_references",
+        "catalogue_objects",
+    ]
 
 
 def test_streaming_event_audit_enforces_exact_commit_interaction_schema() -> None:

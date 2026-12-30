@@ -5435,7 +5435,11 @@ def test_v3_store_reverifies_each_exact_child_commit_instead_of_inheriting_paren
         first.commit_sha,
     ]
     assert len(port.catalogue_root_attestation_reads) == 2
-    assert port.index_node_reads_before_attestation == [0, 0]
+    assert len(port.read_paths_before_attestation) == 2
+    assert all(
+        not any(path.startswith(INDEX_NODE_PATH_PREFIX) for path in paths)
+        for paths in port.read_paths_before_attestation
+    )
 
 
 def test_verified_catalogue_attestation_deep_freezes_nested_predicate_aliases() -> None:

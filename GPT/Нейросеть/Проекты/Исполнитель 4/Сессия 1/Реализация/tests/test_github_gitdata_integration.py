@@ -2759,24 +2759,19 @@ def test_gitdata_context_reuses_blob_inventory_capabilities_once() -> None:
             self.inventory_getter_reads = {"iter_file_entries": 0, "read_blob_entry": 0}
             self.iter_reader = lambda *_args, **_kwargs: iter(())
             self.blob_reader = lambda *_args, **_kwargs: b""
+            # Plain callable attributes are captured without executing arbitrary
+            # property descriptors on an adapter supplied by the caller.
+            self.read_file_streaming_with_budget = lambda *_args, **_kwargs: None
+            self.iter_file_entries = self.iter_reader
+            self.read_blob_entry = self.blob_reader
 
-        @property
-        def read_file_streaming_with_budget(self):
-            return lambda *_args, **_kwargs: None
-
-        @property
-        def iter_file_entries(self):
-            self.inventory_getter_reads["iter_file_entries"] += 1
-            if self.inventory_getter_reads["iter_file_entries"] > 1:
-                raise RuntimeError("iter_file_entries was captured more than once")
-            return self.iter_reader
-
-        @property
-        def read_blob_entry(self):
-            self.inventory_getter_reads["read_blob_entry"] += 1
-            if self.inventory_getter_reads["read_blob_entry"] > 1:
-                raise RuntimeError("read_blob_entry was captured more than once")
-            return self.blob_reader
+        def __getattribute__(self, name):
+            if name in {"iter_file_entries", "read_blob_entry"}:
+                counts = object.__getattribute__(self, "inventory_getter_reads")
+                counts[name] += 1
+                if counts[name] > 1:
+                    raise RuntimeError(f"{name} was captured more than once")
+            return object.__getattribute__(self, name)
 
     port = OneShotNetworkPort()
     with gitdata_capability_context(port) as snapshot:
