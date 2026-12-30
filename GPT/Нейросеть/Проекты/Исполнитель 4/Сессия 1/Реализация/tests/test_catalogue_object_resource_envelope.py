@@ -9,7 +9,7 @@ from sfra_memory.catalogue_object_audit import (
     OBJECT_DIRECTORY_PREFIX,
     audit_catalogue_object_files,
 )
-from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget, MAX_BLOB_BYTES
+from sfra_memory.github_gitdata import GitBlobEntry, GitHubGetRequestBudget, GitTreeRequestBudget, MAX_BLOB_BYTES
 from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX
 from test_catalogue_object_audit import (
     CATALOGUE_FAMILIES,
@@ -19,12 +19,8 @@ from test_catalogue_object_audit import (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class BlobEntry:
-    commit_sha: str
-    path: str
-    blob_sha: str
-    size: int
+# The audit deliberately accepts only the canonical immutable Git blob descriptor.
+BlobEntry = GitBlobEntry
 
 
 class StreamingCataloguePort:
