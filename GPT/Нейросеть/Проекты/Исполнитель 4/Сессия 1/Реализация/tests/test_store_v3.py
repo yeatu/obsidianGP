@@ -3502,7 +3502,7 @@ def test_v3_store_rejects_non_empty_legacy_event_head_before_bootstrap() -> None
 
     with pytest.raises(
         MemoryStoreError,
-        match="v3 bootstrap requires a verified empty candidate catalogue and legacy event head",
+        match="candidate v3 EventLedger append requires the exact pinned legacy V1 event head to remain empty",
     ):
         MemoryStore(port).append_record_v3(
             **_append_args(
@@ -4288,7 +4288,7 @@ def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append(
     original_commit_files = port.commit_files
     race = {"pending": True, "competing_result": None, "commit_attempts": 0}
 
-    def competing_commit_files(updates, *, expected_head, message, branch=BRANCH):
+    def competing_commit_files(updates, *, expected_head, message, branch=BRANCH, **commit_options):
         race["commit_attempts"] += 1
         if race["pending"]:
             race["pending"] = False
@@ -4306,6 +4306,7 @@ def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append(
             expected_head=expected_head,
             message=message,
             branch=branch,
+            **commit_options,
         )
 
     port.commit_files = competing_commit_files

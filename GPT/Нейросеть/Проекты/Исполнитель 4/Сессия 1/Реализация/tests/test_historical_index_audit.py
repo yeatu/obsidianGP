@@ -848,6 +848,25 @@ def test_historical_audit_reuses_captured_capabilities_once() -> None:
             self.reader_lookups = 0
             self.iterator_lookups = 0
             self.blob_reader_lookups = 0
+            # The capability capture API rejects arbitrary descriptors. Use
+            # plain bound callables while still proving each is resolved once.
+            self.read_file_streaming_with_budget = self._read_with_budget
+            self.iter_file_entries = self._iter_file_entries
+            self.read_blob_entry = self._read_blob_entry
+
+        def __getattribute__(self, name):
+            counters = {
+                "read_file_streaming_with_budget": "reader_lookups",
+                "iter_file_entries": "iterator_lookups",
+                "read_blob_entry": "blob_reader_lookups",
+            }
+            counter = counters.get(name)
+            if counter is not None:
+                count = object.__getattribute__(self, counter) + 1
+                object.__setattr__(self, counter, count)
+                if count > 1:
+                    raise AssertionError(f"{name} capability must be captured once")
+            return object.__getattribute__(self, name)
 
         @property
         def network_backed(self):
@@ -855,27 +874,6 @@ def test_historical_audit_reuses_captured_capabilities_once() -> None:
             if self.network_marker_lookups > 1:
                 raise AssertionError("network marker must be captured once")
             return True
-
-        @property
-        def read_file_streaming_with_budget(self):
-            self.reader_lookups += 1
-            if self.reader_lookups > 1:
-                raise AssertionError("budgeted exact reader must be captured once")
-            return self._read_with_budget
-
-        @property
-        def iter_file_entries(self):
-            self.iterator_lookups += 1
-            if self.iterator_lookups > 1:
-                raise AssertionError("entry iterator must be captured once")
-            return self._iter_file_entries
-
-        @property
-        def read_blob_entry(self):
-            self.blob_reader_lookups += 1
-            if self.blob_reader_lookups > 1:
-                raise AssertionError("blob reader must be captured once")
-            return self._read_blob_entry
 
         def __getattr__(self, name):
             return getattr(self.inner, name)
@@ -906,7 +904,7 @@ def test_historical_audit_reuses_captured_capabilities_once() -> None:
                 request_budget.consume()
             for path in self.inner.iter_paths(commit_sha, prefix):
                 raw = self.inner.files[path]
-                blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
+                blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\\x00"
                 yield SimpleNamespace(
                     commit_sha=commit_sha,
                     path=path,
@@ -920,7 +918,7 @@ def test_historical_audit_reuses_captured_capabilities_once() -> None:
             if entry.commit_sha != PINNED_COMMIT:
                 raise AssertionError("blob hydration escaped the pinned commit")
             raw = self.inner.read_file(entry.commit_sha, entry.path)
-            blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
+            blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\\x00"
             if hashlib.sha1(blob_header + raw).hexdigest() != entry.blob_sha:
                 raise AssertionError("synthetic blob fixture does not match its descriptor")
             return raw
@@ -980,7 +978,11 @@ def test_historical_audit_rejects_overridable_shared_budget_subclasses_before_re
     port = populated_fixture()
 
     api_subclass = UnlimitedApiBudget(limit=800)
-    exact_tree_child = GitTreeRequestBudget(limit=4096, parent=api_subclass)
+    exact_api_parent = GitHubGetRequestBudget(limit=800)
+    exact_tree_child = GitTreeRequestBudget(limit=4096, parent=exact_api_parent)
+    # Simulate a corrupted/mutated ancestry after construction. The public
+    # constructor correctly refuses subclass parents before this guard runs.
+    object.__setattr__(exact_tree_child, "parent", api_subclass)
     with pytest.raises(
         HistoricalIndexAuditError,
         match="shared historical audit budgets are not an exact matching API/Tree pair",
