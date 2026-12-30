@@ -1046,7 +1046,7 @@ def test_gitdata_list_paths_skips_directory_entries(monkeypatch):
         "memory/v1/taxonomy": {"type": "tree", "mode": "040000"},
         "README.md": {"type": "blob", "mode": "100644"},
     }
-    monkeypatch.setattr(port, "_tree_index", lambda _sha: index)
+    monkeypatch.setattr(port, "_tree_index", lambda _sha, **_kwargs: index)
 
     assert budgeted_list_paths(port, fake.branch_head, "memory/v1/") == (
         "memory/v1/events/event-1.json",
@@ -1060,7 +1060,7 @@ def test_gitdata_list_paths_still_rejects_symlink_entries(monkeypatch):
         "memory/v1/events": {"type": "tree", "mode": "040000"},
         "memory/v1/events/escape": {"type": "blob", "mode": "120000"},
     }
-    monkeypatch.setattr(port, "_tree_index", lambda _sha: index)
+    monkeypatch.setattr(port, "_tree_index", lambda _sha, **_kwargs: index)
 
     with pytest.raises(GitDataError, match="non-regular file entry"):
         budgeted_list_paths(port, fake.branch_head, "memory/v1/")
@@ -1791,7 +1791,7 @@ def test_catalogue_index_nodes_use_256_way_shards_with_bounded_git_tree_walk(mon
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail(
+        lambda _sha, **_kwargs: pytest.fail(
             "sharded catalogue-node enumeration must not construct a full path index"
         ),
     )
@@ -1845,7 +1845,7 @@ def test_gitdata_read_file_streaming_avoids_full_path_index(monkeypatch):
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("streaming exact-path read must not build a full path index"),
+        lambda _sha, **_kwargs: pytest.fail("streaming exact-path read must not build a full path index"),
     )
 
     assert budgeted_streaming_read(port, commit_sha, path) == content
@@ -1985,7 +1985,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("streaming event audit must not build a full path index"),
+        lambda _sha, **_kwargs: pytest.fail("streaming event audit must not build a full path index"),
     )
     result = audit_event_ledger_stream(
         port,
@@ -2127,7 +2127,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("candidate v2 Store append must use exact-path streaming reads"),
+        lambda _sha, **_kwargs: pytest.fail("candidate v2 Store append must use exact-path streaming reads"),
     )
 
     transcript = "synthetic Store + Ledger atomic integration " + ("x" * 600_000)
@@ -2368,7 +2368,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("facet-assignment append/audit must not build a global path index"),
+        lambda _sha, **_kwargs: pytest.fail("facet-assignment append/audit must not build a global path index"),
     )
     created_at = "2026-12-10T10:00:00Z"
     assignment = {
@@ -2532,7 +2532,7 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail(
+        lambda _sha, **_kwargs: pytest.fail(
             "candidate v2 catalogue page reads must use exact-path streaming reads"
         ),
     )
