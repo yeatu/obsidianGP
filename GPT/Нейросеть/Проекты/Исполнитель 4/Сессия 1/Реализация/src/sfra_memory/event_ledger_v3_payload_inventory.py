@@ -470,7 +470,7 @@ def audit_event_ledger_v3_payload_locations(
         nonlocal blob_entry_read_count
         blob_entry_read_count += 1
         return _read_inventory_blob(
-            read_blob_entry,
+            blob_reader,
             entry,
             declared_size,
             maximum_bytes=maximum_bytes,
@@ -535,7 +535,7 @@ def audit_event_ledger_v3_payload_locations(
                 descriptor_prefix = PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
                 descriptor_shard_counts = [0] * 256
                 for entry, path, declared_size in _iter_inventory_entries(
-                    iter_file_entries,
+                    entry_iterator,
                     commit_sha,
                     descriptor_prefix,
                     tree_get_budget=descriptor_tree_get_budget,
@@ -619,7 +619,7 @@ def audit_event_ledger_v3_payload_locations(
                     chunk_prefix = f"memory/v1/{namespace}/chunks/"
                     shard_counts = [0] * 256
                     for entry, path, declared_size in _iter_inventory_entries(
-                        iter_file_entries,
+                        entry_iterator,
                         commit_sha,
                         chunk_prefix,
                         tree_get_budget=namespace_tree_get_budgets[namespace],
