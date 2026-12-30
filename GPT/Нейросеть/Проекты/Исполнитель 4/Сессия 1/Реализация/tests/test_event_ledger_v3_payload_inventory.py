@@ -636,3 +636,50 @@ def test_v3_inventory_reuses_captured_network_capabilities_for_all_prefixes_and_
     assert result.blob_entry_reads == len(entries) + len(chunks)
     assert result.tree_get_attempts == budget.used
     assert budget.used >= 3
+
+
+def test_v3_inventory_does_not_reresolve_missing_local_capabilities_from_snapshot():
+    source_port, index, _entries, _chunks, _root_bytes = _inventory_fixture()
+    budget = GitTreeRequestBudget(
+        4096,
+        purpose="local v3 inventory absent-capability snapshot regression",
+    )
+    callbacks: list[str] = []
+
+    class LocalPortWithOneShotDescriptors:
+        network_backed = False
+
+        @property
+        def iter_file_entries(self):
+            callbacks.append("iter_file_entries")
+            raise AssertionError("an absent captured inventory capability must not be resolved again")
+
+        @property
+        def read_blob_entry(self):
+            callbacks.append("read_blob_entry")
+            raise AssertionError("an absent captured inventory capability must not be resolved again")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            callbacks.append("read_file_streaming_with_budget")
+            raise AssertionError("the explicitly supplied captured budgeted reader must be reused")
+
+    with pytest.raises(
+        EventLedgerV3PayloadInventoryError,
+        match="bounded v3 payload inventory requires captured iter_file_entries",
+    ):
+        audit_event_ledger_v3_payload_locations(
+            LocalPortWithOneShotDescriptors(),
+            COMMIT_SHA,
+            index,
+            tree_get_budget=budget,
+            captured_inventory_capabilities={
+                "iter_file_entries": None,
+                "read_blob_entry": None,
+            },
+            network_backed=False,
+            budgeted_reader=source_port.read_file_streaming_with_budget,
+        )
+
+    assert callbacks == []
+    assert budget.used == 0
