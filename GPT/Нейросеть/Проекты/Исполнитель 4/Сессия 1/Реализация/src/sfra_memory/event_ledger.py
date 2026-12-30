@@ -554,15 +554,27 @@ class EventLedgerIndexPair:
         self.root_sha = root_sha
         self._read_path_streaming = ordered._read_path_streaming
         # The companion Lineage HEAD is a sidecar read, not a B+ node read.
-        # Keep its exact-commit reader and budgets on the pair itself so an
-        # in-memory bootstrap never makes its four trees appear remotely backed.
-        self._sidecar_read_port = None
-        self._sidecar_read_tree_get_budget = None
-        self._sidecar_read_request_budget = None
-        self._sidecar_read_budgeted_reader = None
-        self._sidecar_read_network_backed = None
-        self._sidecar_read_streaming_reader = None
-        self._sidecar_read_exact_reader = None
+        # Persisted pairs inherit one immutable reader snapshot from their B+
+        # trees; empty bootstrap pairs bind their separate sidecar reader later.
+        self._sidecar_read_port = ordered._read_port
+        self._sidecar_read_tree_get_budget = getattr(
+            ordered, "_read_tree_get_budget", None
+        )
+        self._sidecar_read_request_budget = getattr(
+            ordered, "_read_api_request_budget", None
+        )
+        self._sidecar_read_budgeted_reader = getattr(
+            ordered, "_read_budgeted_reader", None
+        )
+        self._sidecar_read_network_backed = getattr(
+            ordered, "_read_network_backed", None
+        )
+        self._sidecar_read_streaming_reader = getattr(
+            ordered, "_read_streaming_reader", None
+        )
+        self._sidecar_read_exact_reader = getattr(
+            ordered, "_read_exact_reader", None
+        )
 
     def _validate_snapshot_binding(self) -> None:
         trees = (self.ordered, self.event_ids, self.event_digests, self.payload_chunks)
