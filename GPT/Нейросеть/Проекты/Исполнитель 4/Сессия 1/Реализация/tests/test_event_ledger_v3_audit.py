@@ -2365,3 +2365,61 @@ def _has_ancestor_budget(tree_budget, api_budget):
     while parent is not None and parent is not api_budget:
         parent = parent.parent
     return parent is api_budget
+
+
+def test_network_v2_payload_scan_rejects_path_only_fallback_before_lookup() -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+    from test_event_ledger_index_prototype import (
+        append_synthetic_event,
+        make_empty_atomic_ledger_port,
+    )
+
+    inner, _root = make_empty_atomic_ledger_port()
+    exact_head, _event_bytes = append_synthetic_event(inner, 1)
+    iter_paths_accesses: list[str] = []
+
+    class NetworkPathOnlyPort:
+        network_backed = True
+
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+
+        def __getattr__(self, name):
+            if name in {"iter_file_entries", "read_blob_entry"}:
+                raise AttributeError(name)
+            return getattr(self.wrapped, name)
+
+        @property
+        def iter_paths(self):
+            iter_paths_accesses.append("iter_paths")
+            return self.wrapped.iter_paths
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.wrapped.read_file(commit_sha, path)
+
+    port = NetworkPathOnlyPort(inner)
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed payload-chunk scan requires iter_file_entries\(\) and read_blob_entry\(\) together",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+            max_api_gets=128,
+        )
+
+    assert iter_paths_accesses == []
