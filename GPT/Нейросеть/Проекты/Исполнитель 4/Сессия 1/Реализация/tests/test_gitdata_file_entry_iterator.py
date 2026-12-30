@@ -170,23 +170,28 @@ def test_recursive_tree_index_rejects_missing_or_malformed_completeness_marker(
     marker_value,
 ):
     port = GitHubGitDataPort("owner/repo", "synthetic-token")
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: ROOT_TREE_SHA)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit, **_kwargs: ROOT_TREE_SHA)
     response = {"tree": []}
     if include_marker:
         response["truncated"] = marker_value
     calls = []
 
-    def fake_request(_method, route, _payload=None):
+    def fake_request(_method, route, _payload=None, **_kwargs):
         calls.append(route)
         return response
 
     monkeypatch.setattr(port, "_request", fake_request)
 
+    api_budget, tree_budget = make_linked_budgets()
     with pytest.raises(
         GitDataError,
         match="invalid recursive tree completeness marker",
     ):
-        port._tree_index(COMMIT_SHA)
+        port._tree_index(
+            COMMIT_SHA,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
     assert len(calls) == 1
     assert COMMIT_SHA not in port._tree_cache
@@ -213,17 +218,22 @@ def test_subtree_index_rejects_missing_or_malformed_completeness_marker(
         response["truncated"] = marker_value
     calls = []
 
-    def fake_request(_method, route, _payload=None):
+    def fake_request(_method, route, _payload=None, **_kwargs):
         calls.append(route)
         return response
 
     monkeypatch.setattr(port, "_request", fake_request)
 
+    api_budget, tree_budget = make_linked_budgets()
     with pytest.raises(
         GitDataError,
         match="incomplete or invalid memory subtree",
     ):
-        port._tree_index_from_subtrees(ROOT_TREE_SHA)
+        port._tree_index_from_subtrees(
+            ROOT_TREE_SHA,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
     assert len(calls) == 1
 
@@ -249,17 +259,22 @@ def test_direct_tree_entries_reject_missing_or_malformed_completeness_marker(
         response["truncated"] = marker_value
     calls = []
 
-    def fake_request(_method, route, _payload=None):
+    def fake_request(_method, route, _payload=None, **_kwargs):
         calls.append(route)
         return response
 
     monkeypatch.setattr(port, "_request", fake_request)
 
+    api_budget, tree_budget = make_linked_budgets()
     with pytest.raises(
         GitDataError,
         match="incomplete or invalid memory subtree",
     ):
-        port._tree_entries(ROOT_TREE_SHA)
+        port._tree_entries(
+            ROOT_TREE_SHA,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
     assert len(calls) == 1
     assert ROOT_TREE_SHA not in port._tree_entry_cache
@@ -310,6 +325,7 @@ def test_file_entry_iterator_rejects_budget_subclasses_before_requests(monkeypat
             "GET",
             "/repos/yeatu/obsidianGP/git/trees/" + ROOT_TREE_SHA,
             tree_get_budget=HostileTreeBudget(limit=10),
+            request_budget=GitHubGetRequestBudget(limit=10),
         )
 
     # Parent references are mutable; revalidate the whole ancestry at consume
@@ -388,7 +404,13 @@ def test_iter_paths_remains_a_compatible_projection_of_file_entries(monkeypatch)
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
 
-    paths = list(port.iter_paths(COMMIT_SHA, PREFIX))
+    api_budget, tree_budget = make_linked_budgets()
+    paths = list(port.iter_paths(
+        COMMIT_SHA,
+        PREFIX,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    ))
 
     assert paths == [
         PREFIX + "aa/" + "a" * 62 + ".bin",
@@ -521,13 +543,18 @@ def test_list_paths_rejects_overlong_tree_path_before_prefix_match(monkeypatch):
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _commit_sha: {
+        lambda _commit_sha, **_kwargs: {
             path: {"type": "blob", "mode": "100644"}
         },
     )
+    api_budget, tree_budget = make_linked_budgets()
 
     with pytest.raises(GitDataError, match="tree path exceeds the configured path length limit"):
-        port.list_paths(COMMIT_SHA)
+        port.list_paths(
+            COMMIT_SHA,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
 
 def test_file_entry_iterator_rejects_overlong_prefix_before_api_calls():
@@ -546,11 +573,11 @@ def test_file_entry_iterator_rejects_overlong_prefix_before_api_calls():
 
 def test_legacy_recursive_tree_index_rejects_overlong_path_before_caching(monkeypatch):
     port = GitHubGitDataPort("owner/repo", "synthetic-token")
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: ROOT_TREE_SHA)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit, **_kwargs: ROOT_TREE_SHA)
     overlong_path = "memory/v1/objects/" + ("x" * MAX_MEMORY_PATH_LENGTH)
     calls = []
 
-    def fake_request(_method, route, _payload=None):
+    def fake_request(_method, route, _payload=None, **_kwargs):
         calls.append(route)
         return {
             "truncated": False,
@@ -566,8 +593,13 @@ def test_legacy_recursive_tree_index_rejects_overlong_path_before_caching(monkey
 
     monkeypatch.setattr(port, "_request", fake_request)
 
+    api_budget, tree_budget = make_linked_budgets()
     with pytest.raises(GitDataError, match="memory tree path exceeds the configured path length limit"):
-        port._tree_index(COMMIT_SHA)
+        port._tree_index(
+            COMMIT_SHA,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
     assert len(calls) == 1
     assert COMMIT_SHA not in port._tree_cache
@@ -575,12 +607,12 @@ def test_legacy_recursive_tree_index_rejects_overlong_path_before_caching(monkey
 
 def test_legacy_truncated_tree_bounds_composed_path_before_concatenation(monkeypatch):
     port = GitHubGitDataPort("owner/repo", "synthetic-token")
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: ROOT_TREE_SHA)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit, **_kwargs: ROOT_TREE_SHA)
     parent_name = "a" * 4_000
     child_name = "b" * 97
     calls = []
 
-    def fake_request(_method, route, _payload=None):
+    def fake_request(_method, route, _payload=None, **_kwargs):
         calls.append(route)
         if route.endswith("?recursive=1"):
             return {"truncated": True, "tree": []}
@@ -612,8 +644,13 @@ def test_legacy_truncated_tree_bounds_composed_path_before_concatenation(monkeyp
 
     monkeypatch.setattr(port, "_request", fake_request)
 
+    api_budget, tree_budget = make_linked_budgets()
     with pytest.raises(GitDataError, match="memory tree path exceeds the configured path length limit"):
-        port._tree_index(COMMIT_SHA)
+        port._tree_index(
+            COMMIT_SHA,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
     assert len(calls) == 3
     assert not any(route.endswith(f"/git/trees/{V1_TREE_SHA}") for route in calls)
