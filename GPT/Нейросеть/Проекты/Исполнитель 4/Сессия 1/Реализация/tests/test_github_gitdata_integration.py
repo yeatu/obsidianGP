@@ -341,7 +341,7 @@ def budgeted_branch_head(port, branch=MEMORY_BRANCH, *, request_budget=None):
 
 def budgeted_read_file(port, commit_sha, path, *, budgets=None):
     tree_budget, api_budget = budgets or new_read_budget_pair()
-    return budgeted_read_file(port, 
+    return port.read_file(
         commit_sha,
         path,
         tree_get_budget=tree_budget,
@@ -351,7 +351,7 @@ def budgeted_read_file(port, commit_sha, path, *, budgets=None):
 
 def budgeted_list_paths(port, commit_sha, prefix=MEMORY_ROOT, *, budgets=None):
     tree_budget, api_budget = budgets or new_read_budget_pair()
-    return budgeted_list_paths(port, 
+    return port.list_paths(
         commit_sha,
         prefix,
         tree_get_budget=tree_budget,
@@ -361,7 +361,7 @@ def budgeted_list_paths(port, commit_sha, prefix=MEMORY_ROOT, *, budgets=None):
 
 def budgeted_iter_paths(port, commit_sha, prefix=MEMORY_ROOT, *, budgets=None):
     tree_budget, api_budget = budgets or new_read_budget_pair()
-    return budgeted_iter_paths(port, 
+    return port.iter_paths(
         commit_sha,
         prefix,
         tree_get_budget=tree_budget,
@@ -384,12 +384,12 @@ def budgeted_commit_files(port, updates, **kwargs):
             limit=20_000,
             purpose="test memory commit",
         )
-    return budgeted_commit_files(port, updates, **kwargs)
+    return port.commit_files(updates, **kwargs)
 
 
 def budgeted_streaming_read(port, commit_sha, path, *, budgets=None):
     tree_budget, api_budget = budgets or new_read_budget_pair()
-    return budgeted_streaming_read(port, 
+    return port.read_file_streaming(
         commit_sha,
         path,
         tree_get_budget=tree_budget,
