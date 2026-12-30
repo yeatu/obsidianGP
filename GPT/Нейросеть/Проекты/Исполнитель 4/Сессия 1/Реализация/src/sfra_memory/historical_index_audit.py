@@ -13,7 +13,7 @@ import json
 import re
 import sqlite3
 import tempfile
-from typing import Any, Iterator, Mapping, Protocol
+from typing import Any, Callable, Iterator, Mapping, Protocol
 
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
@@ -66,6 +66,10 @@ CATALOGUE_NODE_PREFIXES = tuple(dict.fromkeys((
 )))
 EVENT_NODE_PREFIXES = (EVENT_LEDGER_NODE_PATH_PREFIX,)
 LINEAGE_NODE_PREFIXES = (FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,)
+# Keep the path bound aligned with the GitData memory-path contract.
+MAX_HISTORICAL_AUDIT_PATH_LENGTH = 4_096
+# Bound the combined UTF-8 path bytes retained in the disk-backed inventory.
+MAX_HISTORICAL_INDEX_AUDIT_PATH_BYTES = 512 * 1024 * 1024
 MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS = 4_096
 MAX_HISTORICAL_INDEX_AUDIT_API_GETS = 4_096
 # Leave headroom below GitHub's 900 REST secondary-limit points per minute.
@@ -160,7 +164,7 @@ def _digest_from_path(
     allow_two_level_sharded: bool = False,
     label: str,
 ) -> str:
-    if not isinstance(path, str) or not path.startswith(prefix):
+    if type(path) is not str or not path.startswith(prefix):
         raise HistoricalIndexAuditError(f"{label} path is outside its fixed namespace")
     relative = path[len(prefix):]
     flat = re.fullmatch(r"([0-9a-f]{64})\.json", relative)
@@ -192,6 +196,7 @@ def _iter_exact_files(
     entry_iterator: Any = None,
     blob_reader: Any = None,
     budgeted_reader: Any = None,
+    before_read: Callable[[str, int | None], None] | None = None,
 ) -> Iterator[tuple[str, bytes]]:
     has_iterator = callable(entry_iterator)
     has_reader = callable(blob_reader)
@@ -222,7 +227,8 @@ def _iter_exact_files(
                 size = getattr(entry, "size", None)
                 if (
                     entry_commit != commit_sha
-                    or not isinstance(path, str)
+                    or type(path) is not str
+                    or len(path) > MAX_HISTORICAL_AUDIT_PATH_LENGTH
                     or not path.startswith(prefix)
                     or not isinstance(blob_sha, str)
                     or not GIT_SHA_RE.fullmatch(blob_sha)
@@ -238,6 +244,8 @@ def _iter_exact_files(
                     raise HistoricalIndexAuditError(
                         f"{label} iterator returned an invalid or differently pinned entry"
                     )
+                if before_read is not None:
+                    before_read(path, size)
                 raw = (
                     blob_reader(entry, request_budget=request_budget)
                     if network_backed else blob_reader(entry)
@@ -290,10 +298,16 @@ def _iter_exact_files(
             reader = port.read_file
     try:
         for path in iterator(commit_sha, prefix):
-            if not isinstance(path, str) or not path.startswith(prefix):
+            if (
+                type(path) is not str
+                or len(path) > MAX_HISTORICAL_AUDIT_PATH_LENGTH
+                or not path.startswith(prefix)
+            ):
                 raise HistoricalIndexAuditError(
                     f"{label} iterator returned a path outside its fixed namespace"
                 )
+            if before_read is not None:
+                before_read(path, None)
             raw = reader(commit_sha, path)
             if (
                 type(raw) is not bytes
@@ -1251,6 +1265,7 @@ def audit_historical_index_nodes(
 
     node_file_count = 0
     node_total_bytes = 0
+    inventory_path_total_bytes = 0
     namespace_counts = {"catalogue": 0, "event_ledger": 0, "facet_lineage": 0}
     root_counts = {"catalogue": 0, "event_ledger": 0, "facet_lineage": 0}
     reachable_node_count = 0
@@ -1308,9 +1323,63 @@ def audit_historical_index_nodes(
                 # before the temporary inventory can grow past the scale envelope.
                 catalogue_shard_counts = [0] * 256
 
+                def preflight_inventory_path(path: str) -> None:
+                    nonlocal inventory_path_total_bytes
+                    try:
+                        path_bytes = len(path.encode("utf-8", errors="strict"))
+                    except UnicodeEncodeError:
+                        raise HistoricalIndexAuditError(
+                            "historical B+ inventory contains a non-UTF-8 path"
+                        ) from None
+                    if path_bytes > (
+                        MAX_HISTORICAL_INDEX_AUDIT_PATH_BYTES
+                        - inventory_path_total_bytes
+                    ):
+                        raise HistoricalIndexAuditError(
+                            "historical B+ inventory exceeded its total path-byte budget"
+                        )
+                    inventory_path_total_bytes += path_bytes
+
+                def preflight_node_blob(path: str, declared_size: int | None) -> None:
+                    # Charge retained path storage and reject known count/byte
+                    # exhaustion while only immutable Tree metadata is available.
+                    preflight_inventory_path(path)
+                    if node_file_count >= max_node_files:
+                        raise HistoricalIndexAuditError(
+                            "historical B+ node inventory exceeded its file-count bound"
+                        )
+                    if (
+                        declared_size is not None
+                        and node_total_bytes + declared_size > max_node_total_bytes
+                    ):
+                        raise HistoricalIndexAuditError(
+                            "historical B+ node inventory exceeded its total byte budget"
+                        )
+
+                def preflight_root_blob(path: str, _declared_size: int | None) -> None:
+                    preflight_inventory_path(path)
+                    if sum(root_counts.values()) >= max_root_descriptors:
+                        raise HistoricalIndexAuditError(
+                            "historical B+ root inventory exceeded its descriptor-count bound"
+                        )
+
                 # Inventory and verify every physical node blob once.
                 for namespace, prefix, allow_flat, allow_sharded, allow_two_level_sharded in node_scans:
                     try:
+                        def preflight_node_entry(
+                            path: str,
+                            declared_size: int | None,
+                        ) -> None:
+                            _digest_from_path(
+                                path,
+                                prefix,
+                                allow_flat=allow_flat,
+                                allow_sharded=allow_sharded,
+                                allow_two_level_sharded=allow_two_level_sharded,
+                                label=f"{namespace} node inventory",
+                            )
+                            preflight_node_blob(path, declared_size)
+
                         for node_path, raw in _iter_exact_files(
                             port,
                             commit_sha,
@@ -1322,6 +1391,7 @@ def audit_historical_index_nodes(
                             entry_iterator=entry_iterator,
                             blob_reader=blob_reader,
                             budgeted_reader=budgeted_reader,
+                            before_read=preflight_node_entry,
                         ):
                             digest = _digest_from_path(
                                 node_path,
@@ -1387,6 +1457,20 @@ def audit_historical_index_nodes(
                 # Each root descriptor is an immutable retained starting point.
                 for category, prefix, root_type, family, allow_flat, allow_sharded, allow_two_level_sharded in root_scans:
                     try:
+                        def preflight_root_entry(
+                            path: str,
+                            declared_size: int | None,
+                        ) -> None:
+                            _digest_from_path(
+                                path,
+                                prefix,
+                                allow_flat=allow_flat,
+                                allow_sharded=allow_sharded,
+                                allow_two_level_sharded=allow_two_level_sharded,
+                                label=f"{category} root inventory",
+                            )
+                            preflight_root_blob(path, declared_size)
+
                         for root_path, raw in _iter_exact_files(
                             port,
                             commit_sha,
@@ -1398,6 +1482,7 @@ def audit_historical_index_nodes(
                             entry_iterator=entry_iterator,
                             blob_reader=blob_reader,
                             budgeted_reader=budgeted_reader,
+                            before_read=preflight_root_entry,
                         ):
                             if sum(root_counts.values()) >= max_root_descriptors:
                                 raise HistoricalIndexAuditError(
