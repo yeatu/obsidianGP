@@ -663,7 +663,7 @@ def test_public_gitdata_get_entrypoints_fail_closed_without_budgets(monkeypatch)
         port.read_file_streaming(fake.branch_head, "memory/v1/ledger/HEAD.json")
     with pytest.raises(ValueError, match="exact linked Tree/API GET budget pair"):
         port.list_paths(fake.branch_head, "memory/v1/")
-    with pytest.raises(GitDataError, match="linked Tree/API"):
+    with pytest.raises(ValueError, match="linked API/Tree"):
         list(port.iter_file_entries(fake.branch_head, "memory/v1/"))
     with pytest.raises(ValueError, match="invocation API GET budget"):
         port.commit_files(
