@@ -3692,8 +3692,6 @@ def audit_event_ledger_stream(
                                 raise ValueError("facet-assignment schema must be an object")
                             if canonical_json_bytes(schema_object) != assignment_schema:
                                 raise ValueError("facet-assignment schema bytes are not canonical JSON")
-                            if canonical_json_bytes(schema_object) != assignment_schema:
-                                raise ValueError("facet-assignment schema bytes are not canonical JSON")
                             Draft202012Validator.check_schema(schema_object)
                             facet_assignment_schema_validator = Draft202012Validator(
                                 schema_object,
