@@ -1330,9 +1330,14 @@ def test_audit_catalogue_objects_normalizes_unreadable_capabilities_before_reads
     api_budget = GitHubGetRequestBudget(64)
     tree_budget = GitTreeRequestBudget(64, parent=api_budget)
 
+    expected_error = (
+        "network-backed catalogue object audit requires iter_file_entries() and read_blob_entry()"
+        if capability in {"iter_file_entries", "read_blob_entry"}
+        else "catalogue object audit adapter capability lookup failed"
+    )
     with pytest.raises(
         CatalogueObjectAuditError,
-        match="catalogue object audit adapter capability lookup failed",
+        match=expected_error,
     ) as exc:
         audit_catalogue_object_files(
             port,
