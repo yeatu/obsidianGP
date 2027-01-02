@@ -880,7 +880,6 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
         network_backed = True
 
         def __init__(self) -> None:
-            self.iter_file_entries = port.iter_file_entries
             self.read_blob_entry = port.read_blob_entry
 
         def __getattr__(self, name):
