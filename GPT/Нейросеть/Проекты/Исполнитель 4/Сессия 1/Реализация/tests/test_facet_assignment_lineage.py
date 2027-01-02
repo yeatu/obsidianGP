@@ -1550,4 +1550,3 @@ def test_lineage_public_read_rejects_cleared_persisted_ports() -> None:
     ):
         opened.root_descriptor()
 
-[executed on device: DESKTOP-TFAJCL6 (4935f5f1-8816-4e84-baa0-1c67f2debc51)]
