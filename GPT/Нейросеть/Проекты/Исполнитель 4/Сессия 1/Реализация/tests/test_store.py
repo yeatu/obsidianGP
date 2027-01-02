@@ -1978,7 +1978,7 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     with pytest.raises(
         MemoryStoreError,
-        match="V3 catalogue append could not verify the exact parent commit provenance",
+        match="candidate V2 budgeted exact-path read failed",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -1992,8 +1992,9 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     assert port.head == original_head
     assert port.commits == 0
-    # The exact parent-commit provenance lookup is rejected by the exhausted
-    # shared budget before any candidate index blob is read.
+    # The branch-head GET consumes the sole request. The next schema-file GET
+    # is rejected by the shared API/Tree budget before reaching the adapter;
+    # neither catalogue nodes nor provenance endpoints can be fetched.
     assert port.budgeted_reads == []
     assert port.branch_head_reads
     api_budget = port.branch_head_reads[0][1]
