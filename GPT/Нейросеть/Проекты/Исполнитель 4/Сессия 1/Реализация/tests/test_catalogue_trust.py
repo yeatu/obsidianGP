@@ -78,6 +78,7 @@ from sfra_memory.catalogue_trust import (
     build_successor_predicate,
     verify_catalogue_pair_path_copy,
     verify_catalogue_root_attestation,
+    validate_verified_catalogue_root_attestation,
     verify_successor_attestation,
 )
 
@@ -5078,7 +5079,7 @@ def test_catalogue_path_copy_treats_budget_capable_adapter_as_network_backed() -
     port = BudgetCapableFixturePort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
     ):
         verify_catalogue_pair_path_copy(
             port,
