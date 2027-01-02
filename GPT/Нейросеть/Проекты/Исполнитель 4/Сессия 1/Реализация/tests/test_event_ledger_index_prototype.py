@@ -7758,12 +7758,16 @@ def test_local_event_ledger_bootstrap_and_sidecar_read_accepts_tree_only_budget(
     )
 
     assert plan is not None
-    # Captured exact-path readers replace the path-only port snapshot.
+    # Empty B+ roots remain in-memory; the sidecar HEAD read owns the Tree-only snapshot.
     assert pair.ordered._read_port is None
-    assert pair.ordered._read_tree_get_budget is tree_budget
+    assert pair.ordered._read_tree_get_budget is None
     assert pair.ordered._read_api_request_budget is None
-    assert callable(pair.ordered._read_budgeted_reader)
-    assert pair.ordered._read_budgeted_reader.__self__ is port
+    assert pair.ordered._read_budgeted_reader is None
+    assert pair._sidecar_read_port is port
+    assert pair._sidecar_read_tree_get_budget is tree_budget
+    assert pair._sidecar_read_request_budget is None
+    assert callable(pair._sidecar_read_budgeted_reader)
+    assert pair._sidecar_read_budgeted_reader.__self__ is port
     assert tree_budget.used == 1
     assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in plan.updates
 
@@ -8454,7 +8458,7 @@ def test_event_ledger_constructor_requires_exact_linked_api_tree_budget_pair() -
     )
     with pytest.raises(
         EventLedgerIndexError,
-        match="exact matching API/Tree GET pair",
+        match="event-ledger indexes are not pinned to one exact shared memory snapshot",
     ):
         EventLedgerIndexPair(
             unlinked.ordered,
