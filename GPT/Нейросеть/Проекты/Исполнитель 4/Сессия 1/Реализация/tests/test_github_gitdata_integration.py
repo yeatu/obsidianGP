@@ -470,8 +470,16 @@ def test_gitdata_response_parser_rejects_ambiguous_and_over_limit_json(
     fake = FakeGitHubApi()
     response = FakeResponse({})
     response.raw = raw
-    monkeypatch.setattr(fake, "urlopen", lambda _request, timeout: response)
     port = make_port(monkeypatch, fake)
+    # make_port captures the current bound urlopen callable; replace the
+    # module-level transport after adapter creation so this raw response is
+    # actually the one consumed by both REST and GraphQL parsers.
+    import sfra_memory.github_gitdata as gitdata_module
+    monkeypatch.setattr(
+        gitdata_module,
+        "urlopen",
+        lambda _request, timeout: response,
+    )
 
     expected_message = (
         "GitHub returned an invalid GraphQL response or exceeded parser bounds"
@@ -487,6 +495,41 @@ def test_gitdata_response_parser_rejects_ambiguous_and_over_limit_json(
                 "/synthetic/parser-bound",
                 request_budget=GitHubGetRequestBudget(limit=1),
             )
+
+
+@pytest.mark.parametrize("transport", ["rest", "graphql"])
+def test_gitdata_response_parser_ignores_brackets_inside_json_strings(
+    monkeypatch,
+    transport: str,
+) -> None:
+    # This is long but shallow JSON. The explicit nesting guard must ignore
+    # braces/brackets and escaped quotes inside string values.
+    string_value = ("[{}]" + chr(92) + '"' + "quoted [ text" + chr(92) + '"') * 300
+    document = (
+        {"value": string_value}
+        if transport == "rest"
+        else {"data": {"value": string_value}}
+    )
+    response = FakeResponse(document)
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    import sfra_memory.github_gitdata as gitdata_module
+    monkeypatch.setattr(
+        gitdata_module,
+        "urlopen",
+        lambda _request, timeout: response,
+    )
+
+    if transport == "graphql":
+        parsed = port._graphql_request("query Synthetic { viewer { login } }", {})
+    else:
+        parsed = port._request(
+            "GET",
+            "/synthetic/parser-bound",
+            request_budget=GitHubGetRequestBudget(limit=1),
+        )
+    assert parsed["value"] == string_value
+
 
 
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):

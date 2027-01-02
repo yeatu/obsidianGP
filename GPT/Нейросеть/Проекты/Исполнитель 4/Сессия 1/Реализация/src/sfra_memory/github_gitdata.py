@@ -52,6 +52,44 @@ def _parse_finite_json_float(token: str) -> float:
     return value
 
 
+MAX_JSON_NESTING_DEPTH = 128
+
+
+def _validate_json_nesting_depth(value: str) -> None:
+    """Reject deeply nested JSON independently of Python's decoder limits.
+
+    CPython's JSON decoder recursion behavior can vary between versions and
+    builds. GitHub responses are small, structured documents, so a modest
+    explicit depth ceiling keeps malformed or adversarial payloads from
+    consuming unbounded parser stack/CPU on any supported interpreter.
+    Brackets inside quoted strings are ignored, including escaped quotes.
+    """
+    if type(value) is not str:
+        raise ValueError("GitHub response JSON text must be a plain string")
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in value:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{" or character == "[":
+            depth += 1
+            if depth > MAX_JSON_NESTING_DEPTH:
+                raise ValueError(
+                    "GitHub response JSON exceeded the configured nesting-depth limit"
+                )
+        elif character == "}" or character == "]":
+            depth -= 1
+
+
 MEMORY_BRANCH = "sfra-memory"
 MEMORY_ROOT = "memory/v1/"
 # Keep a single persisted memory path within the configured adapter and Auditor limit.
@@ -544,8 +582,10 @@ class GitHubGitDataPort:
         if not raw and method == "DELETE":
             return {}
         try:
+            decoded = raw.decode("utf-8", errors="strict")
+            _validate_json_nesting_depth(decoded)
             value = json.loads(
-                raw.decode("utf-8", errors="strict"),
+                decoded,
                 object_pairs_hook=_reject_duplicate_json_keys,
                 parse_constant=_reject_non_finite_json_constant,
                 parse_float=_parse_finite_json_float,
@@ -600,8 +640,10 @@ class GitHubGitDataPort:
         except (URLError, TimeoutError, OSError):
             raise GitDataError("GitHub GraphQL request failed or timed out") from None
         try:
+            decoded = raw.decode("utf-8", errors="strict")
+            _validate_json_nesting_depth(decoded)
             value = json.loads(
-                raw.decode("utf-8", errors="strict"),
+                decoded,
                 object_pairs_hook=_reject_duplicate_json_keys,
                 parse_constant=_reject_non_finite_json_constant,
                 parse_float=_parse_finite_json_float,
