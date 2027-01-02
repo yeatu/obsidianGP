@@ -209,6 +209,7 @@ def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_during_file
         lambda *_args, **_kwargs: _evidence(),
     )
 
+    supported_dir_fd = set(os.supports_dir_fd)
     original_open = os.open
     swapped = False
 
@@ -235,6 +236,11 @@ def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_during_file
         return descriptor
 
     monkeypatch.setattr(cli.os, "open", swap_output_after_open)
+    monkeypatch.setattr(
+        cli.os,
+        "supports_dir_fd",
+        supported_dir_fd | {swap_output_after_open},
+    )
 
     assert cli.main([
         "audit-catalogue-bootstrap",
@@ -289,6 +295,7 @@ def test_audit_catalogue_successor_cli_rejects_output_directory_swap_during_file
         lambda *_args, **_kwargs: evidence,
     )
 
+    supported_dir_fd = set(os.supports_dir_fd)
     original_open = os.open
     swapped = False
 
@@ -312,6 +319,11 @@ def test_audit_catalogue_successor_cli_rejects_output_directory_swap_during_file
         return descriptor
 
     monkeypatch.setattr(cli.os, "open", swap_output_after_open)
+    monkeypatch.setattr(
+        cli.os,
+        "supports_dir_fd",
+        supported_dir_fd | {swap_output_after_open},
+    )
 
     assert cli.main([
         "audit-catalogue-successor",
