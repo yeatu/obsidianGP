@@ -1646,6 +1646,19 @@ def _candidate_v2_read_scope(method: Any) -> Any:
                 "network-backed candidate V2 appends require read_file_streaming_with_budget()"
             )
 
+        # A V2 invocation either uses one paired branch/file API capability
+        # snapshot, or uses the fully local legacy adapter path. Never combine
+        # budgeted exact-file reads with an unbudgeted branch-head fallback:
+        # that would leave one request outside the shared invocation budget.
+        if callable(budgeted_reader) and not callable(branch_head_with_budget):
+            raise MemoryStoreError(
+                "budgeted candidate index reads require branch_head_with_budget()"
+            )
+        if callable(branch_head_with_budget) and not callable(budgeted_reader):
+            raise MemoryStoreError(
+                "network-backed candidate index reads require read_file_streaming_with_budget()"
+            )
+
         try:
             branch_head_reader = getattr(port, "branch_head")
         except Exception:
