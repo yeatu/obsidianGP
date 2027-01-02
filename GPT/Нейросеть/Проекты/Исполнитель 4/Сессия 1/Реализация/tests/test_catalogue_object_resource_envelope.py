@@ -24,6 +24,8 @@ BlobEntry = GitBlobEntry
 
 
 class StreamingCataloguePort:
+    network_backed = True
+
     """Pre-indexed exact-commit fixture with scalar-only audit instrumentation.
 
     The snapshot and sorted physical object paths are built before tracemalloc
@@ -46,7 +48,6 @@ class StreamingCataloguePort:
         "_budget_identity_valid",
         "_physical_scan_active",
         "_index_reads_during_physical_scan",
-        "network_backed",
     )
 
     def __init__(self, files: dict[str, bytes]) -> None:
@@ -65,7 +66,6 @@ class StreamingCataloguePort:
         self._budget_identity_valid = True
         self._physical_scan_active = False
         self._index_reads_during_physical_scan: list[str] = []
-        self.network_backed = True
 
     @staticmethod
     def _check_commit(commit_sha: str) -> None:
