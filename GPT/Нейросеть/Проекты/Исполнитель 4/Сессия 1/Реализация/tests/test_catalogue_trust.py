@@ -1669,7 +1669,7 @@ def test_catalogue_path_copy_rejects_overridable_budget_subclasses_before_reads(
     )
     with pytest.raises(
         CatalogueTrustError,
-        match="Tree budget must be an exact child",
+        match="Tree budget must be an exact GitTreeRequestBudget",
     ):
         verify_catalogue_pair_path_copy(
             port,
@@ -1693,7 +1693,7 @@ def test_catalogue_path_copy_requires_shared_budgets_for_network_backed_ports():
     port = NetworkBackedFixturePort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+        match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
     ):
         verify_catalogue_pair_path_copy(
             port,
@@ -2008,7 +2008,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     )
     with pytest.raises(
         CatalogueTrustError,
-        match="parent audit attestation EventLedger/lineage snapshot is not bound",
+        match="parent audit attestation EventLedger/Lineage snapshot is not bound to its exact commit roots",
     ):
         build_successor_predicate(
             mismatched_parent_bundle,
@@ -2173,6 +2173,7 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         fanout=3,
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier, port=port)
     child_root, changed = append_pair(
         port, parent_sha, child_sha, parent_root, digest_number(999)
@@ -2712,7 +2713,7 @@ def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
         )
 
 
-def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_event():
+def test_successor_rejects_lineage_namespace_changes_without_a_facet_assignment_event():
     verifier = FakeAttestationVerifier()
     port = FakeGitDataPort()
     parent_sha = "a" * 40
@@ -2727,7 +2728,6 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
         port,
         parent_subject,
         {"knowledge_records": parent_root},
-        include_empty_lineage=False,
     )
     policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
         parent_subject,
@@ -2759,12 +2759,11 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
         child_subject,
         {"knowledge_records": child_root},
         event_record_bytes=child_event_bytes,
-        include_empty_lineage=False,
     )
 
     lineage = FacetAssignmentLineageIndex.create_empty(
-        leaf_capacity=2,
-        fanout=3,
+        leaf_capacity=3,
+        fanout=4,
     )
     lineage_root_bytes = lineage.root_descriptor()
     lineage_root_sha = content_digest(lineage_root_bytes)
@@ -2788,7 +2787,7 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
 
     with pytest.raises(
         CatalogueTrustError,
-        match="sidecar presence without an assignment event",
+        match="non-assignment successor changed the exact Lineage node/root/reference namespace",
     ):
         build_successor_predicate(
             parent_bundle,
@@ -3292,7 +3291,6 @@ def test_catalogue_path_copy_reuses_a_single_captured_budgeted_reader() -> None:
             request_budget: GitHubGetRequestBudget,
         ) -> bytes | None:
             tree_get_budget.consume()
-            request_budget.consume()
             return self._wrapped.read_file(commit_sha, exact_path)
 
         def __getattr__(self, name: str):
@@ -3358,7 +3356,6 @@ def test_event_ledger_index_delta_reuses_one_captured_budgeted_reader_across_bot
             request_budget: GitHubGetRequestBudget,
         ) -> bytes | None:
             tree_get_budget.consume()
-            request_budget.consume()
             return self._wrapped.read_file(commit_sha, exact_path)
 
         def __getattr__(self, name: str):
@@ -3711,7 +3708,6 @@ def test_counting_path_copy_reader_reuses_captured_adapter_after_live_attribute_
     ) -> bytes:
         calls.append((_commit_sha, _path))
         tree_get_budget.consume()
-        request_budget.consume()
         return b"captured read"
 
     monkeypatch.setattr(
@@ -3757,7 +3753,7 @@ def test_trust_exact_commit_reader_rejects_network_unbudgeted_fallback() -> None
     with trust_module._catalogue_trust_read_context(port):
         with pytest.raises(
             CatalogueTrustError,
-            match="captured budgeted reader",
+            match="captured budgeted exact reader",
         ):
             trust_module._read_exact_commit_file(
                 port,
@@ -4611,6 +4607,9 @@ def test_event_ledger_payload_map_counts_loads_after_legacy_scan_cache_eviction(
                 result,
                 len(tree.nodes) - len(tree.created_nodes),
             ))
+            # Force an exact lookup after the legacy DFS has evicted its cache.
+            # The invocation-wide counter must still include the completed scan.
+            tree.get(trust_module.payload_chunk_key("interactions", chunk_sha))
         return result
 
     monkeypatch.setattr(PersistentBPlusTree, "_load", count_all_event_ledger_node_reads)
@@ -5024,7 +5023,7 @@ def test_counting_path_copy_reader_rejects_missing_budgeted_adapter_before_initi
 
     with pytest.raises(
         CatalogueTrustError,
-        match="budgeted Catalogue transitions require an exact linked API/Tree pair and captured budgeted reader",
+        match="API budget must be an exact GitHubGetRequestBudget",
     ):
         trust_module._CountingReadPort(
             port,
@@ -5079,7 +5078,7 @@ def test_catalogue_path_copy_treats_budget_capable_adapter_as_network_backed() -
     port = BudgetCapableFixturePort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+        match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
     ):
         verify_catalogue_pair_path_copy(
             port,
@@ -5101,7 +5100,7 @@ def test_catalogue_path_copy_rejects_branch_budget_capability_without_file_budge
     port = BranchBudgetOnlyPort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+        match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
     ):
         verify_catalogue_pair_path_copy(
             port,
@@ -5145,7 +5144,7 @@ def test_catalogue_trust_malformed_network_markers_require_budgets_before_local_
     port = InvalidMarkerPort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+        match="Catalogue trust adapter capabilities could not be captured safely",
     ):
         trust_module._read_exact_commit_file(
             port,
@@ -5186,7 +5185,7 @@ def test_gitdata_tree_delta_rejects_invalid_budget_ancestry_before_network_io(
 
     with pytest.raises(
         ValueError,
-        match="bounded acyclic parent chain",
+        match="Git tree request budget state is invalid",
     ):
         port.compare_commit_tree_paths(
             "1" * 40,
@@ -5235,7 +5234,6 @@ def test_catalogue_trust_never_resolves_local_readers_for_network_adapters() -> 
         ) -> bytes | None:
             self.budgeted_reads.append((current_commit, current_path))
             tree_get_budget.consume()
-            request_budget.consume()
             return wrapped.read_file(current_commit, current_path)
 
         def __getattr__(self, name: str):
