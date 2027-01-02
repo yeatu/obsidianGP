@@ -1585,7 +1585,7 @@ class GitHubGitDataPort:
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
-        request_budget: GitHubGetRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         """Read an exact path while charging each uncached Tree GET attempt.
 
@@ -1595,6 +1595,10 @@ class GitHubGitDataPort:
         """
         if type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
+        if request_budget is None:
+            raise ValueError(
+                "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+            )
         if type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
         _validate_tree_request_budget_chain(tree_get_budget, request_budget)
