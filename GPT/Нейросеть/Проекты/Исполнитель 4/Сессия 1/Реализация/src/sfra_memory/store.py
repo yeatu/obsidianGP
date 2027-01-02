@@ -1894,6 +1894,24 @@ class MemoryStore:
                 "network-backed candidate V3 appends require read_file_streaming_with_budget() "
                 "to enforce a shared GitHub GET request ceiling"
             )
+        if network_backed and not callable(branch_head_with_budget):
+            # Some adapters expose the same request_budget-aware branch_head()
+            # method without the Store-facing alias. Capture that ordinary
+            # method statically before allocating budgets. Properties and
+            # custom descriptors are advertised-but-unavailable and must not
+            # execute during capability preflight.
+            try:
+                branch_head_with_budget = _capture_v1_memory_store_capability(
+                    port,
+                    "branch_head",
+                )
+            except MemoryStoreError:
+                branch_head_with_budget = None
+            if not callable(branch_head_with_budget):
+                raise MemoryStoreError(
+                    "network-backed candidate V3 appends require a safely captured "
+                    "budget-aware branch-head capability"
+                )
 
         request_budget = None
         tree_get_budget = None
@@ -1965,21 +1983,14 @@ class MemoryStore:
                 raise MemoryStoreError(
                     "budgeted candidate V3 ports must accept request_budget for branch_head()"
                 ) from None
-        if context.request_budget is None:
-            return self.port.branch_head(MEMORY_BRANCH)
-        try:
-            return self.port.branch_head(
-                MEMORY_BRANCH,
-                request_budget=context.request_budget,
+        if context.network_backed or context.request_budget is not None:
+            # Network-backed calls must use the exact callable captured by the
+            # outer scope. Never resolve an adapter descriptor here, after the
+            # request budget has been constructed and the operation has begun.
+            raise MemoryStoreError(
+                "network-backed candidate V3 append has no captured budget-aware branch-head capability"
             )
-        except GitDataError as exc:
-            raise MemoryStoreError(
-                f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
-            ) from None
-        except TypeError:
-            raise MemoryStoreError(
-                "budgeted candidate V3 ports must accept request_budget for branch_head()"
-            ) from None
+        return self.port.branch_head(MEMORY_BRANCH)
 
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
         def require_exact_bytes(raw: Any) -> bytes | None:
