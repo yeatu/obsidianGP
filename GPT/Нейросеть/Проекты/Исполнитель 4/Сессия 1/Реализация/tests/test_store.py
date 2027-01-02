@@ -1745,37 +1745,38 @@ def test_v2_network_writer_uses_one_budgeted_snapshot_for_all_exact_reads() -> N
             self.unbudgeted_reads = 0
             self.unbudgeted_heads = 0
 
-        @property
-        def read_file_streaming_with_budget(self):
-            self.reader_lookups += 1
-            if self.reader_lookups > 1:
-                raise AssertionError("budgeted exact reader must be captured once")
+        def __getattribute__(self, name):
+            if name == "read_file_streaming_with_budget":
+                lookups = object.__getattribute__(self, "reader_lookups") + 1
+                object.__setattr__(self, "reader_lookups", lookups)
+                if lookups > 1:
+                    raise AssertionError("budgeted exact reader must be captured once")
 
-            def read_exact(
-                commit_sha,
-                path,
-                *,
-                tree_get_budget,
-                request_budget,
-            ):
-                self.budgeted_calls.append(
-                    (commit_sha, path, tree_get_budget, request_budget)
-                )
-                tree_get_budget.consume()
-                return delegate.read_file(commit_sha, path)
+                def read_exact(
+                    commit_sha,
+                    path,
+                    *,
+                    tree_get_budget,
+                    request_budget,
+                ):
+                    object.__getattribute__(self, "budgeted_calls").append(
+                        (commit_sha, path, tree_get_budget, request_budget)
+                    )
+                    tree_get_budget.consume()
+                    return delegate.read_file(commit_sha, path)
 
-            return read_exact
+                return read_exact
+            if name == "branch_head_with_budget":
+                lookups = object.__getattribute__(self, "branch_reader_lookups") + 1
+                object.__setattr__(self, "branch_reader_lookups", lookups)
+                if lookups > 1:
+                    raise AssertionError("budgeted branch-head reader must be captured once")
 
-        @property
-        def branch_head_with_budget(self):
-            self.branch_reader_lookups += 1
-            if self.branch_reader_lookups > 1:
-                raise AssertionError("budgeted branch-head reader must be captured once")
+                def read_head(branch, *, request_budget):
+                    return delegate.branch_head(branch, request_budget=request_budget)
 
-            def read_head(branch, *, request_budget):
-                return delegate.branch_head(branch, request_budget=request_budget)
-
-            return read_head
+                return read_head
+            return object.__getattribute__(self, name)
 
         def branch_head(self, *_args, **_kwargs):
             self.unbudgeted_heads += 1
@@ -1845,37 +1846,38 @@ def test_v2_network_writer_reuses_budget_context_for_lineage_sidecar_reads() -> 
             self.unbudgeted_reads = 0
             self.unbudgeted_heads = 0
 
-        @property
-        def read_file_streaming_with_budget(self):
-            self.reader_lookups += 1
-            if self.reader_lookups > 2:
-                raise AssertionError("one exact reader snapshot is allowed per V2 append")
+        def __getattribute__(self, name):
+            if name == "read_file_streaming_with_budget":
+                lookups = object.__getattribute__(self, "reader_lookups") + 1
+                object.__setattr__(self, "reader_lookups", lookups)
+                if lookups > 2:
+                    raise AssertionError("one exact reader snapshot is allowed per V2 append")
 
-            def read_exact(
-                commit_sha,
-                exact_path,
-                *,
-                tree_get_budget,
-                request_budget,
-            ):
-                self.budgeted_calls.append(
-                    (commit_sha, exact_path, tree_get_budget, request_budget)
-                )
-                tree_get_budget.consume()
-                return delegate.read_file(commit_sha, exact_path)
+                def read_exact(
+                    commit_sha,
+                    exact_path,
+                    *,
+                    tree_get_budget,
+                    request_budget,
+                ):
+                    object.__getattribute__(self, "budgeted_calls").append(
+                        (commit_sha, exact_path, tree_get_budget, request_budget)
+                    )
+                    tree_get_budget.consume()
+                    return delegate.read_file(commit_sha, exact_path)
 
-            return read_exact
+                return read_exact
+            if name == "branch_head_with_budget":
+                lookups = object.__getattribute__(self, "branch_reader_lookups") + 1
+                object.__setattr__(self, "branch_reader_lookups", lookups)
+                if lookups > 2:
+                    raise AssertionError("one branch-head snapshot is allowed per V2 append")
 
-        @property
-        def branch_head_with_budget(self):
-            self.branch_reader_lookups += 1
-            if self.branch_reader_lookups > 2:
-                raise AssertionError("one branch-head snapshot is allowed per V2 append")
+                def read_head(branch, *, request_budget):
+                    return delegate.branch_head(branch, request_budget=request_budget)
 
-            def read_head(branch, *, request_budget):
-                return delegate.branch_head(branch, request_budget=request_budget)
-
-            return read_head
+                return read_head
+            return object.__getattribute__(self, name)
 
         def branch_head(self, *_args, **_kwargs):
             self.unbudgeted_heads += 1
