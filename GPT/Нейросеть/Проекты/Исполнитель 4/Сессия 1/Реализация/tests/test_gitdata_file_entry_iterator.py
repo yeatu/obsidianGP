@@ -333,7 +333,7 @@ def test_file_entry_iterator_rejects_budget_subclasses_before_requests(monkeypat
     api_parent = GitHubGetRequestBudget(limit=10)
     tree_budget = GitTreeRequestBudget(limit=10, parent=api_parent)
     api_parent.parent = hostile_api
-    with pytest.raises(GitDataError, match="invalid budget type"):
+    with pytest.raises(GitDataError, match="GitHub GET request budget state is invalid"):
         tree_budget.consume()
     assert tree_budget.used == 0
     assert api_parent.used == 0

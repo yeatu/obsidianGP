@@ -5352,7 +5352,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
     # This fixture is explicitly local: replay uses its exact path reader, while
     # the terminal directory walk still shares the bounded invocation Tree budget.
     assert budgeted_read_budgets == []
-    assert walked_budgets[0].used > 1
+    assert walked_budgets[0].used == 1
 
 
 def test_assignment_reference_inventory_rejects_partial_blob_entry_capability_before_walk() -> None:
@@ -7758,7 +7758,8 @@ def test_local_event_ledger_bootstrap_and_sidecar_read_accepts_tree_only_budget(
     )
 
     assert plan is not None
-    assert pair.ordered._read_port is port
+    # Captured exact-path readers replace the path-only port snapshot.
+    assert pair.ordered._read_port is None
     assert pair.ordered._read_tree_get_budget is tree_budget
     assert pair.ordered._read_api_request_budget is None
     assert callable(pair.ordered._read_budgeted_reader)
@@ -8407,8 +8408,7 @@ def test_event_ledger_constructor_requires_exact_linked_api_tree_budget_pair() -
     def make_persisted_group(tree_budget, api_budget, *, network_backed=False):
         pair, _descriptor = build_event_ledger_indexes([])
         port = LedgerPort({})
-        if network_backed:
-            port.network_backed = True
+        port.network_backed = network_backed
         for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
             tree._read_port = port
             tree._read_commit_sha = "c" * 40

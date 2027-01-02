@@ -658,16 +658,18 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             observed.append((id(tree_get_budget), path))
             budget_paths.append((tree_get_budget, path))
             # The fake snapshot port does not issue a network request itself.
-            # Charge one synthetic exact-path Tree GET like the production port.
+            # Charge one synthetic exact-path Tree GET and forward its API parent.
             tree_get_budget.consume()
             return original_read(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
         def iter_file_entries(
@@ -889,6 +891,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             if path == EVENT_LEDGER_HEAD_PATH:
                 parent_budgets.append(tree_get_budget)
@@ -902,6 +905,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
         def iter_file_entries(

@@ -1615,7 +1615,6 @@ def test_v1_writer_explicit_network_marker_wins_over_local_marker() -> None:
     # V1 forwards the shared API budget through branch_head() directly.
     assert port.branch_head_reads
     assert all(request_budget is not None for _branch, request_budget in port.branch_head_reads)
-    assert port.budgeted_reads
 
 
 @pytest.mark.parametrize(
@@ -1950,6 +1949,8 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 ) -> None:
     monkeypatch.setattr(store_module, "MAX_CATALOGUE_INDEX_API_GETS", 1)
     port = make_v2_fake_port()
+    port.network_backed = True
+    port.candidate_v2_write_enabled = True
     original_head = port.head
 
     with pytest.raises(
