@@ -340,13 +340,19 @@ def test_file_entry_iterator_rejects_budget_subclasses_before_requests(monkeypat
 
     cyclic_tree = GitTreeRequestBudget(limit=10)
     cyclic_tree.parent = cyclic_tree
-    with pytest.raises(GitDataError, match="contains a cycle"):
+    with pytest.raises(
+        GitDataError,
+        match="Git tree request budget state is invalid",
+    ):
         cyclic_tree.consume()
     assert cyclic_tree.used == 0
 
     cyclic_api = GitHubGetRequestBudget(limit=10)
     cyclic_api.parent = cyclic_api
-    with pytest.raises(GitDataError, match="contains a cycle"):
+    with pytest.raises(
+        GitDataError,
+        match="GitHub GET request budget state is invalid",
+    ):
         cyclic_api.consume()
     assert cyclic_api.used == 0
 
@@ -645,7 +651,7 @@ def test_legacy_truncated_tree_bounds_composed_path_before_concatenation(monkeyp
     monkeypatch.setattr(port, "_request", fake_request)
 
     api_budget, tree_budget = make_linked_budgets()
-    with pytest.raises(GitDataError, match="GitHub returned an invalid or duplicate tree path"):
+    with pytest.raises(GitDataError, match="memory tree path exceeds the configured path length limit"):
         port._tree_index(
             COMMIT_SHA,
             tree_get_budget=tree_budget,
