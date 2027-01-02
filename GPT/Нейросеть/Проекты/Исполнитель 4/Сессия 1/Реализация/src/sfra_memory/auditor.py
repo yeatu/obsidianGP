@@ -179,10 +179,43 @@ _AUDIT_CAPABILITY_LOOKUP_FAILED = object()
 
 
 def _capture_memory_audit_capability(port: object, name: str) -> Any:
+    """Capture one-shot budgeted readers without running arbitrary descriptors."""
+    missing = object()
     try:
-        return getattr(port, name, None)
+        static_candidate = inspect.getattr_static(port, name, missing)
     except Exception:
         return _AUDIT_CAPABILITY_LOOKUP_FAILED
+
+    if static_candidate is missing:
+        # Dynamic hooks are supported only after the adapter has already been
+        # classified as network-backed; their returned reader still receives
+        # the invocation's explicit request budgets.
+        try:
+            candidate = getattr(port, name, None)
+        except Exception:
+            return _AUDIT_CAPABILITY_LOOKUP_FAILED
+    else:
+        try:
+            descriptor_getter = inspect.getattr_static(
+                type(static_candidate),
+                "__get__",
+                missing,
+            )
+        except Exception:
+            return _AUDIT_CAPABILITY_LOOKUP_FAILED
+        if descriptor_getter is not missing and not inspect.isroutine(static_candidate):
+            # Properties and custom descriptors can execute arbitrary code
+            # before a budget is supplied. Presence is handled as an
+            # advertised-but-unavailable capability by the caller.
+            return _AUDIT_CAPABILITY_LOOKUP_FAILED
+        try:
+            candidate = getattr(port, name, None)
+        except Exception:
+            return _AUDIT_CAPABILITY_LOOKUP_FAILED
+
+    if candidate is not None and not callable(candidate):
+        return _AUDIT_CAPABILITY_LOOKUP_FAILED
+    return candidate
 
 
 def _capture_memory_audit_inventory_capability(
