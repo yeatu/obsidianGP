@@ -500,7 +500,11 @@ class FacetAssignmentLineageIndex:
             raise FacetAssignmentLineageError(
                 "lineage reader requires the exact linked Tree/API GET budget pair"
             )
-        if tree_get_budget is not None and budgeted_reader is None:
+        if (
+            tree_get_budget is not None
+            and budgeted_reader is None
+            and not network_backed
+        ):
             try:
                 budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
             except Exception:

@@ -625,8 +625,9 @@ def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets(
             request_budget.consume()
             return self.read_file(commit_sha, path)
 
-        @property
-        def read_file_streaming_with_budget(self):
+        def __getattr__(self, name):
+            if name != "read_file_streaming_with_budget":
+                raise AttributeError(name)
             self.budgeted_reader_lookups += 1
             if self.budgeted_reader_lookups > 1:
                 raise AssertionError(
@@ -677,6 +678,54 @@ def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets(
     assert all(api is api_budget for _path, _tree, api in port.budgeted_reads)
     assert api_budget.used == 2 * len(port.budgeted_reads)
     assert tree_budget.used == len(port.budgeted_reads)
+
+
+def test_network_backed_lineage_does_not_execute_budget_reader_descriptor_before_root_reads() -> None:
+    root_port = MemoryPort()
+    root_bytes, _root_sha = persist(make_index(), root_port)
+
+    class DescriptorBudgetedPort(MemoryPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.descriptor_reads = 0
+            self.read_attempts: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.descriptor_reads += 1
+            return lambda *args, **kwargs: self.read_file(*args[:2])
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_attempts.append(path)
+            return super().read_file(commit_sha, path)
+
+    port = DescriptorBudgetedPort()
+    port.files = dict(root_port.files)
+    api_budget = GitHubGetRequestBudget(
+        32,
+        purpose="synthetic descriptor-backed lineage capability preflight",
+    )
+    tree_budget = GitTreeRequestBudget(
+        16,
+        purpose="synthetic descriptor-backed lineage Tree GETs",
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="lineage reader requires read_file_streaming_with_budget",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+            network_backed=True,
+        )
+
+    assert port.descriptor_reads == 0
+    assert port.read_attempts == []
 
 
 @pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
