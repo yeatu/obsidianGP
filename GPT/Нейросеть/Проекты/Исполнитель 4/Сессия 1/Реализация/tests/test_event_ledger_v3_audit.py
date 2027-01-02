@@ -958,6 +958,10 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             appended.commit_sha,
             page_size=1,
             scan_orphan_payload_chunks=True,
+            # Isolate the per-namespace Tree ceilings under test. The complete
+            # descriptor + chunk blob walk legitimately exceeds the default
+            # 800 API GETs, so this fixture raises only the aggregate API cap.
+            max_api_gets=2048,
         )
 
     parent_budget = parent_budgets[0]
