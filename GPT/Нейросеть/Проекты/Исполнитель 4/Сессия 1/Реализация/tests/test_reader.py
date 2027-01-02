@@ -1957,7 +1957,7 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
     )
 
     assert reader.page(0, 1) == [(0, digest)]
-    assert reader._tree._read_budgeted_reader is captured_reader
+    assert reader._budgeted_reader is captured_reader
     assert len(port.reads) == 1
     assert api_budget.used == 1
     assert tree_budget.used == 1
