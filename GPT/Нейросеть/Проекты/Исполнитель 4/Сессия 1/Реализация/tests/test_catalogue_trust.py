@@ -5302,25 +5302,26 @@ def test_catalogue_path_copy_does_not_execute_optional_trust_method_descriptors(
             self.snapshots[child_sha] = {}
             self.commit_parents[child_sha] = parent_sha
 
-        @property
-        def verify_trusted_memory_commit(self):
-            if descriptor_name == "verify_trusted_memory_commit":
+    if descriptor_name == "verify_trusted_memory_commit":
+        class DescriptorBackedVerifierPort(DescriptorBackedTrustPort):
+            @property
+            def verify_trusted_memory_commit(self):
                 getter_calls["count"] += 1
                 raise AssertionError(
                     "trusted commit verifier descriptor must not execute during capture"
                 )
-            return super().verify_trusted_memory_commit
 
-        @property
-        def compare_commit_tree_paths(self):
-            if descriptor_name == "compare_commit_tree_paths":
+        port = DescriptorBackedVerifierPort()
+    else:
+        class DescriptorBackedTreeComparerPort(DescriptorBackedTrustPort):
+            @property
+            def compare_commit_tree_paths(self):
                 getter_calls["count"] += 1
                 raise AssertionError(
                     "tree comparer descriptor must not execute during capture"
                 )
-            return super().compare_commit_tree_paths
 
-    port = DescriptorBackedTrustPort()
+        port = DescriptorBackedTreeComparerPort()
     with pytest.raises(CatalogueTrustError, match=expected_error):
         verify_catalogue_pair_path_copy(
             port,
