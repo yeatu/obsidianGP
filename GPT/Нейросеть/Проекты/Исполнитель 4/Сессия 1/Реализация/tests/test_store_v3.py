@@ -6432,3 +6432,89 @@ def test_v3_append_rejects_malformed_network_markers_before_any_io(
         )
 
     assert calls == {"branch_head": 0, "file_read": 0, "commit": 0}
+
+def test_v3_catalogue_root_preflight_does_not_resolve_local_streaming_descriptor_for_network_ports(
+    monkeypatch,
+) -> None:
+    root_bytes = b"{}"
+    root_digest = content_digest(root_bytes)
+    family = "knowledge_records"
+    root_path = (
+        f"memory/v1/catalogue/index-roots/{family}/sha256/"
+        f"{root_digest.split(':', 1)[1]}.json"
+    )
+    catalogue = {
+        "catalogue_indexes": {
+            family: {
+                "count": 0,
+                "path": root_path,
+                "sha256": root_digest,
+            }
+        }
+    }
+    getter_calls = {"count": 0}
+    budgeted_reader = object()
+
+    class NetworkPort:
+        network_backed = True
+
+        @property
+        def read_file_streaming(self):
+            getter_calls["count"] += 1
+            raise AssertionError(
+                "local streaming descriptor must not execute for a network-backed V3 root"
+            )
+
+    port = NetworkPort()
+    fake_store = SimpleNamespace(
+        port=port,
+        _candidate_v3_read_budgets=lambda: (object(), object()),
+        _candidate_v3_read_context=lambda: SimpleNamespace(
+            network_backed=True,
+            budgeted_reader=budgeted_reader,
+            branch_head_with_budget=object(),
+        ),
+    )
+    observed = {}
+
+    def fake_from_root_descriptor(
+        supplied_port,
+        head,
+        supplied_root_bytes,
+        **kwargs,
+    ):
+        observed["port"] = supplied_port
+        observed["head"] = head
+        observed["root_bytes"] = supplied_root_bytes
+        observed.update(kwargs)
+        return SimpleNamespace(
+            ordered=SimpleNamespace(root=SimpleNamespace(count=0)),
+        )
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "_read_exact",
+        lambda _store, _head, _path: root_bytes,
+    )
+    monkeypatch.setattr(
+        v3_store_module.CatalogueIndexPair,
+        "from_root_descriptor",
+        staticmethod(fake_from_root_descriptor),
+    )
+
+    pair, pointer, resolved_path, resolved_root_bytes = v3_store_module._catalogue_index(
+        fake_store,
+        "a" * 40,
+        catalogue,
+        family,
+    )
+
+    assert getter_calls["count"] == 0
+    assert observed["port"] is port
+    assert observed["read_path_streaming"] is False
+    assert observed["budgeted_reader"] is budgeted_reader
+    assert pair.ordered.root.count == 0
+    assert pointer == catalogue["catalogue_indexes"][family]
+    assert resolved_path == root_path
+    assert resolved_root_bytes == root_bytes
+
