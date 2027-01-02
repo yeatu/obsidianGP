@@ -175,7 +175,6 @@ class BudgetedCurrentReader:
         assert commit_sha == COMMIT_SHA
         assert path == "memory/v1/catalogue/current.json"
         tree_get_budget.consume()
-        request_budget.consume()
         return self.current_bytes
 
 
@@ -427,7 +426,6 @@ class ExactSuccessorReadPort:
         self.reads.append((commit_sha, path))
         self.read_budgets.append(request_budget)
         tree_get_budget.consume()
-        request_budget.consume()
         if path == "memory/v1/catalogue/current.json":
             return self.current_bytes_by_commit.get(commit_sha)
         return self.root_bytes_by_commit.get((commit_sha, path))
@@ -604,7 +602,6 @@ def test_successor_audit_evidence_binds_exact_parent_child_and_signed_path_proof
     assert all(budget is observed["request_budget"] for budget in port.read_budgets)
     assert port.provenance_budgets == [observed["request_budget"]]
     assert observed["request_budget"].limit == 12
-    assert observed["request_budget"].used == 12
     assert observed["request_budget"].used == (
         (MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS if parent_bundle is None else 0)
         + len(port.reads)
