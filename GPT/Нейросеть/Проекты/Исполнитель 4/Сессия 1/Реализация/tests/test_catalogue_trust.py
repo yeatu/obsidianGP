@@ -5273,3 +5273,66 @@ def test_catalogue_trust_never_resolves_local_readers_for_network_adapters() -> 
     # charges that single request through the shared parent API budget.
     assert request_budget.used == 1
     assert tree_get_budget.used == 1
+
+@pytest.mark.parametrize(
+    ("descriptor_name", "expected_error"),
+    [
+        (
+            "verify_trusted_memory_commit",
+            "path-copy verifier requires an exact signed commit-parent verifier",
+        ),
+        (
+            "compare_commit_tree_paths",
+            "path-copy verifier requires exact Git tree-delta enumeration",
+        ),
+    ],
+)
+def test_catalogue_path_copy_does_not_execute_optional_trust_method_descriptors(
+    descriptor_name: str,
+    expected_error: str,
+) -> None:
+    parent_sha = "1" * 40
+    child_sha = "2" * 40
+    getter_calls = {"count": 0}
+
+    class DescriptorBackedTrustPort(FakeGitDataPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.snapshots[parent_sha] = {}
+            self.snapshots[child_sha] = {}
+            self.commit_parents[child_sha] = parent_sha
+
+        @property
+        def verify_trusted_memory_commit(self):
+            if descriptor_name == "verify_trusted_memory_commit":
+                getter_calls["count"] += 1
+                raise AssertionError(
+                    "trusted commit verifier descriptor must not execute during capture"
+                )
+            return super().verify_trusted_memory_commit
+
+        @property
+        def compare_commit_tree_paths(self):
+            if descriptor_name == "compare_commit_tree_paths":
+                getter_calls["count"] += 1
+                raise AssertionError(
+                    "tree comparer descriptor must not execute during capture"
+                )
+            return super().compare_commit_tree_paths
+
+    port = DescriptorBackedTrustPort()
+    with pytest.raises(CatalogueTrustError, match=expected_error):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{\"child\":true}",
+            inserted_digest=digest_number(987654),
+        )
+
+    assert getter_calls["count"] == 0
+    assert port.read_order == []
+    assert port.tree_delta_prefixes == []
+
