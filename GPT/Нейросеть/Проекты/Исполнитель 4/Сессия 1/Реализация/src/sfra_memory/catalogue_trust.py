@@ -1500,6 +1500,24 @@ def _validate_catalogue_transition_budgets(
     """Require one captured network/read snapshot and an exact linked GET pair."""
     from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 
+    # Validate caller-owned budget objects before consulting adapter getters.
+    # An invalid subclass or forged parent chain must fail at the trust boundary
+    # without allowing an adapter capability hook to mask the reason.
+    if tree_get_budget is not None or request_budget is not None:
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise CatalogueTrustError(
+                "API budget must be an exact GitHubGetRequestBudget"
+            )
+        if type(tree_get_budget) is not GitTreeRequestBudget:
+            raise CatalogueTrustError(
+                "Tree budget must be an exact GitTreeRequestBudget"
+            )
+        try:
+            from .github_gitdata import _validate_tree_request_budget_chain
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            raise CatalogueTrustError(str(exc)) from None
+
     snapshot = _current_catalogue_trust_capabilities(port)
     network_backed = snapshot[1]
     budgeted_reader = snapshot[2]
@@ -1511,13 +1529,6 @@ def _validate_catalogue_transition_budgets(
             )
         return network_backed, budgeted_reader
 
-    try:
-        from .github_gitdata import _validate_tree_request_budget_chain
-        _validate_tree_request_budget_chain(tree_get_budget, request_budget)
-    except ValueError:
-        raise CatalogueTrustError(
-            "budgeted Catalogue transitions require an exact linked API/Tree pair and captured budgeted reader"
-        ) from None
     if not callable(budgeted_reader):
         raise CatalogueTrustError(
             "budgeted Catalogue transitions require an exact linked API/Tree pair and captured budgeted reader"
