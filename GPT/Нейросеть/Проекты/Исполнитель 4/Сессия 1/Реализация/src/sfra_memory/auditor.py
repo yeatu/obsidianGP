@@ -185,6 +185,55 @@ def _capture_memory_audit_capability(port: object, name: str) -> Any:
         return _AUDIT_CAPABILITY_LOOKUP_FAILED
 
 
+def _capture_memory_audit_inventory_capability(
+    port: object,
+    name: str,
+    *,
+    allow_dynamic_getters: bool,
+) -> tuple[Any, bool]:
+    """Capture blob-entry inventory APIs without executing arbitrary descriptors."""
+    missing = object()
+    try:
+        static_candidate = inspect.getattr_static(port, name, missing)
+    except Exception:
+        return _AUDIT_CAPABILITY_LOOKUP_FAILED, True
+
+    if static_candidate is missing:
+        if not allow_dynamic_getters:
+            return None, False
+        candidate = _capture_memory_audit_capability(port, name)
+        if candidate is _AUDIT_CAPABILITY_LOOKUP_FAILED:
+            return candidate, True
+        if candidate is not None and not callable(candidate):
+            return _AUDIT_CAPABILITY_LOOKUP_FAILED, True
+        # A dynamic hook advertises a possible network capability even when
+        # the one-shot getter reports it as unavailable.
+        return candidate, True
+
+    try:
+        descriptor_getter = inspect.getattr_static(
+            type(static_candidate),
+            "__get__",
+            missing,
+        )
+    except Exception:
+        return _AUDIT_CAPABILITY_LOOKUP_FAILED, True
+
+    is_descriptor = descriptor_getter is not missing
+    if is_descriptor and not inspect.isroutine(static_candidate):
+        # Properties, cached properties and custom descriptors can execute
+        # arbitrary code. Their presence signals network capability, but
+        # their getter must never run during the budget preflight.
+        return _AUDIT_CAPABILITY_LOOKUP_FAILED, True
+
+    candidate = _capture_memory_audit_capability(port, name)
+    if candidate is _AUDIT_CAPABILITY_LOOKUP_FAILED:
+        return candidate, True
+    if candidate is not None and not callable(candidate):
+        return _AUDIT_CAPABILITY_LOOKUP_FAILED, True
+    return candidate, is_descriptor or callable(candidate)
+
+
 def _snapshot_memory_audit_capabilities(port: object) -> tuple[bool, dict[str, Any]]:
     """Validate marker identity statically, then capture one read snapshot.
 
@@ -246,14 +295,29 @@ def _snapshot_memory_audit_capabilities(port: object) -> tuple[bool, dict[str, A
         return False, capabilities
 
     lookup_failed = False
-    for name in names:
+    for name in ("branch_head_with_budget", "read_file_streaming_with_budget"):
         value = _capture_memory_audit_capability(port, name)
         capabilities[name] = value
         if value is _AUDIT_CAPABILITY_LOOKUP_FAILED:
             lookup_failed = True
 
-    network_backed = known_network_backed or lookup_failed or any(
-        callable(value) for value in capabilities.values()
+    inventory_advertised = False
+    for name in ("iter_file_entries", "read_blob_entry"):
+        value, advertised = _capture_memory_audit_inventory_capability(
+            port,
+            name,
+            allow_dynamic_getters=dynamic_attribute_hooks,
+        )
+        capabilities[name] = value
+        inventory_advertised = inventory_advertised or advertised
+        if value is _AUDIT_CAPABILITY_LOOKUP_FAILED:
+            lookup_failed = True
+
+    network_backed = (
+        known_network_backed
+        or lookup_failed
+        or inventory_advertised
+        or any(callable(value) for value in capabilities.values())
     )
     return network_backed, capabilities
 

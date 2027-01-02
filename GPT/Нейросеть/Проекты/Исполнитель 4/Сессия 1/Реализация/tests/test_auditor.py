@@ -2050,6 +2050,30 @@ def test_memory_auditor_does_not_accept_dynamic_false_network_marker(hook: str) 
     assert port.file_reads == 0
 
 
+def test_memory_auditor_does_not_execute_inventory_descriptors_before_budget_check() -> None:
+    class DescriptorInventoryPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.inventory_getter_reads: list[str] = []
+
+        @property
+        def iter_file_entries(self):
+            self.inventory_getter_reads.append("iter_file_entries")
+            return lambda *args, **kwargs: ()
+
+        @property
+        def read_blob_entry(self):
+            self.inventory_getter_reads.append("read_blob_entry")
+            return lambda *args, **kwargs: b""
+
+    port = DescriptorInventoryPort()
+    with pytest.raises(MemoryAuditError):
+        MemoryAuditor(port).audit("a" * 40)
+
+    assert port.inventory_getter_reads == []
+
+
 @pytest.mark.parametrize(
     "raw",
     [
