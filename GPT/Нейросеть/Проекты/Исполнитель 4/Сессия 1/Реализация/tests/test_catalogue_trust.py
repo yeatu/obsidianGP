@@ -1693,7 +1693,7 @@ def test_catalogue_path_copy_requires_shared_budgets_for_network_backed_ports():
     port = NetworkBackedFixturePort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
     ):
         verify_catalogue_pair_path_copy(
             port,
@@ -3753,7 +3753,7 @@ def test_trust_exact_commit_reader_rejects_network_unbudgeted_fallback() -> None
     with trust_module._catalogue_trust_read_context(port):
         with pytest.raises(
             CatalogueTrustError,
-            match="captured budgeted exact reader",
+            match="captured budgeted reader",
         ):
             trust_module._read_exact_commit_file(
                 port,
@@ -5078,7 +5078,7 @@ def test_catalogue_path_copy_treats_budget_capable_adapter_as_network_backed() -
     port = BudgetCapableFixturePort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
     ):
         verify_catalogue_pair_path_copy(
             port,
@@ -5100,7 +5100,7 @@ def test_catalogue_path_copy_rejects_branch_budget_capability_without_file_budge
     port = BranchBudgetOnlyPort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
     ):
         verify_catalogue_pair_path_copy(
             port,
