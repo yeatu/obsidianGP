@@ -5776,14 +5776,20 @@ class _BudgetedCandidatePort:
         self.budgeted_reader_lookups = 0
 
     def __getattr__(self, name):
+        # The production capability snapshot intentionally does not execute
+        # property/custom descriptors. Model a supported one-shot dynamic
+        # capability getter instead, and retain an explicit lookup count.
+        if name == "branch_head_with_budget":
+            self.branch_head_capability_lookups += 1
+            if self.branch_head_capability_lookups > 1:
+                raise AssertionError("candidate V3 append must not reacquire its branch-head capability")
+            return self._branch_head_with_budget
+        if name == "read_file_streaming_with_budget":
+            self.budgeted_reader_lookups += 1
+            if self.budgeted_reader_lookups > 1:
+                raise AssertionError("candidate V3 append must not reacquire its exact-read capability")
+            return self._read_file_streaming_with_budget
         return getattr(self.delegate, name)
-
-    @property
-    def branch_head_with_budget(self):
-        self.branch_head_capability_lookups += 1
-        if self.branch_head_capability_lookups > 1:
-            raise AssertionError("candidate V3 append must not reacquire its branch-head capability")
-        return self._branch_head_with_budget
 
     def _record_branch_head(self, branch, *, request_budget=None):
         assert request_budget is not None
@@ -5799,13 +5805,6 @@ class _BudgetedCandidatePort:
 
     def branch_head(self, branch, *, request_budget=None):
         return self._record_branch_head(branch, request_budget=request_budget)
-
-    @property
-    def read_file_streaming_with_budget(self):
-        self.budgeted_reader_lookups += 1
-        if self.budgeted_reader_lookups > 1:
-            raise AssertionError("candidate V3 append must not reacquire its exact-read capability")
-        return self._read_file_streaming_with_budget
 
     def _read_file_streaming_with_budget(
         self,
@@ -6268,14 +6267,15 @@ def test_v3_append_captures_budgeted_branch_head_capability_once() -> None:
             self.branch_head_capability_lookups = 0
             self._captured_branch_head = self._branch_head_with_budget
 
-        @property
-        def branch_head_with_budget(self):
-            self.branch_head_capability_lookups += 1
-            if self.branch_head_capability_lookups > 1:
-                raise AssertionError(
-                    "Store must reuse the captured budgeted branch-head capability"
-                )
-            return self._captured_branch_head
+        def __getattr__(self, name):
+            if name == "branch_head_with_budget":
+                self.branch_head_capability_lookups += 1
+                if self.branch_head_capability_lookups > 1:
+                    raise AssertionError(
+                        "Store must reuse the captured budgeted branch-head capability"
+                    )
+                return self._captured_branch_head
+            return super().__getattr__(name)
 
         def _branch_head_with_budget(self, branch, *, request_budget=None):
             return super().branch_head(branch, request_budget=request_budget)
