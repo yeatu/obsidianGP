@@ -1559,8 +1559,13 @@ def test_auditor_rejects_non_string_inventory_entries_before_deduplication():
         __hash__ = None
 
     class MalformedInventoryPort:
-        def __getattr__(self, name):
-            return getattr(delegate, name)
+        network_backed = False
+
+        def branch_head(self, branch=BRANCH):
+            return delegate.branch_head(branch)
+
+        def read_file(self, commit_sha, path):
+            return delegate.read_file(commit_sha, path)
 
         def list_paths(self, commit_sha, prefix="memory/v1/"):
             return (
@@ -1956,6 +1961,93 @@ def test_memory_auditor_rejects_malformed_network_markers_before_any_io(
     assert port.file_reads == 0
 
 
+
+
+def test_memory_auditor_rejects_descriptor_backed_false_network_marker_before_io() -> None:
+    delegate = AuditPort()
+
+    class DescriptorMarkerPort:
+        def __init__(self) -> None:
+            self.marker_reads = 0
+            self.branch_head_reads = 0
+            self.path_inventory_reads = 0
+            self.file_reads = 0
+
+        @property
+        def network_backed(self):
+            self.marker_reads += 1
+            return False
+
+        def branch_head(self, branch=BRANCH):
+            self.branch_head_reads += 1
+            return delegate.branch_head(branch)
+
+        def list_paths(self, commit_sha, prefix="memory/v1/"):
+            self.path_inventory_reads += 1
+            return delegate.list_paths(commit_sha, prefix)
+
+        def read_file(self, commit_sha, path):
+            self.file_reads += 1
+            return delegate.read_file(commit_sha, path)
+
+    port = DescriptorMarkerPort()
+    with pytest.raises(
+        MemoryAuditError,
+        match="network-backed memory audit requires",
+    ):
+        MemoryAuditor(port).audit()
+
+    assert port.marker_reads == 0
+    assert port.branch_head_reads == 0
+    assert port.path_inventory_reads == 0
+    assert port.file_reads == 0
+
+
+@pytest.mark.parametrize("hook", ["getattr", "getattribute"])
+def test_memory_auditor_does_not_accept_dynamic_false_network_marker(hook: str) -> None:
+    delegate = AuditPort()
+
+    class DynamicMarkerPort:
+        def __init__(self) -> None:
+            self.branch_head_reads = 0
+            self.path_inventory_reads = 0
+            self.file_reads = 0
+
+        def branch_head(self, branch=BRANCH):
+            self.branch_head_reads += 1
+            return delegate.branch_head(branch)
+
+        def list_paths(self, commit_sha, prefix="memory/v1/"):
+            self.path_inventory_reads += 1
+            return delegate.list_paths(commit_sha, prefix)
+
+        def read_file(self, commit_sha, path):
+            self.file_reads += 1
+            return delegate.read_file(commit_sha, path)
+
+    if hook == "getattr":
+        class Adapter(DynamicMarkerPort):
+            def __getattr__(self, name):
+                if name in {"network_backed", "is_network_backed"}:
+                    return False
+                raise AttributeError(name)
+    else:
+        class Adapter(DynamicMarkerPort):
+            def __getattribute__(self, name):
+                if name in {"network_backed", "is_network_backed"}:
+                    return False
+                return object.__getattribute__(self, name)
+
+    port = Adapter()
+    with pytest.raises(
+        MemoryAuditError,
+        match="network-backed memory audit requires",
+    ):
+        MemoryAuditor(port).audit()
+
+    assert port.branch_head_reads == 0
+    assert port.path_inventory_reads == 0
+    assert port.file_reads == 0
 
 
 @pytest.mark.parametrize(

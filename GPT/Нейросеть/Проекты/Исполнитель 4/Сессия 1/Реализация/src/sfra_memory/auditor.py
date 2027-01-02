@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 from collections.abc import Mapping
@@ -185,24 +186,47 @@ def _capture_memory_audit_capability(port: object, name: str) -> Any:
 
 
 def _snapshot_memory_audit_capabilities(port: object) -> tuple[bool, dict[str, Any]]:
-    """Capture network markers and every capability used by one audit exactly once."""
-    marker_values: list[object] = []
-    marker_lookup_failed = False
-    for marker in ("network_backed", "is_network_backed"):
-        try:
-            marker_values.append(getattr(port, marker, None))
-        except Exception:
-            marker_lookup_failed = True
-            break
+    """Validate marker identity statically, then capture one read snapshot.
 
-    marker_values_invalid = any(
-        value is not None and type(value) is not bool
-        for value in marker_values
-    )
+    Dynamic attribute hooks cannot manufacture an exact-False local opt-out.
+    Once an adapter is known to be network-backed, its supported one-shot
+    capability getters are still captured exactly once for this audit.
+    """
+    try:
+        dynamic_attribute_hooks = (
+            inspect.getattr_static(type(port), "__getattr__", None) is not None
+            or inspect.getattr_static(
+                type(port),
+                "__getattribute__",
+                object.__getattribute__,
+            )
+            is not object.__getattribute__
+        )
+        marker_values: list[object] = []
+        marker_malformed = False
+        missing = object()
+        for marker in ("network_backed", "is_network_backed"):
+            value = inspect.getattr_static(port, marker, missing)
+            if value is missing:
+                value = None
+            elif value is not None and type(value) is not bool:
+                # A property or other descriptor is not a trusted marker.
+                # inspect.getattr_static() observes it without running __get__.
+                marker_malformed = True
+            marker_values.append(value)
+    except Exception:
+        raise MemoryAuditError(
+            "network-backed memory audit requires a valid static network marker"
+        ) from None
+
+    if marker_malformed:
+        raise MemoryAuditError(
+            "network-backed memory audit requires a valid static network marker"
+        )
+
     known_network_backed = (
         issubclass(type(port), GitHubGitDataPort)
-        or marker_lookup_failed
-        or marker_values_invalid
+        or dynamic_attribute_hooks
         or any(value is True for value in marker_values)
     )
     explicitly_local = (
@@ -216,12 +240,12 @@ def _snapshot_memory_audit_capabilities(port: object) -> tuple[bool, dict[str, A
         "read_blob_entry",
     )
     capabilities: dict[str, Any] = {}
-    lookup_failed = False
     if explicitly_local:
         # Trusted local adapters do not need any REST/Tree-only descriptors.
         capabilities.update({name: None for name in names})
         return False, capabilities
 
+    lookup_failed = False
     for name in names:
         value = _capture_memory_audit_capability(port, name)
         capabilities[name] = value
