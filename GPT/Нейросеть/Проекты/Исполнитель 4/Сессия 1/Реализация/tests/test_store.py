@@ -1678,6 +1678,59 @@ def test_authoritative_v1_writer_rejects_malformed_network_markers_before_local_
 
 
 
+@pytest.mark.parametrize("descriptor_name", ["branch_head", "commit_files"])
+def test_authoritative_v1_writer_rejects_required_transport_descriptors_before_io(
+    descriptor_name: str,
+) -> None:
+    delegate = _BudgetedNetworkFakeGitDataPort()
+    getter_reads = {"count": 0}
+
+    class DescriptorBackedNetworkPort:
+        network_backed = True
+
+        def __getattr__(self, name: str):
+            return getattr(delegate, name)
+
+    if descriptor_name == "branch_head":
+        class DescriptorBackedNetworkPortWithBranch(DescriptorBackedNetworkPort):
+            @property
+            def branch_head(self):
+                getter_reads["count"] += 1
+                raise AssertionError("branch_head descriptor must not execute before budgeting")
+
+        port = DescriptorBackedNetworkPortWithBranch()
+    else:
+        class DescriptorBackedNetworkPortWithCommit(DescriptorBackedNetworkPort):
+            @property
+            def commit_files(self):
+                getter_reads["count"] += 1
+                raise AssertionError("commit_files descriptor must not execute before budgeting")
+
+        port = DescriptorBackedNetworkPortWithCommit()
+
+    original_head = delegate.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed V1 writes require safely capturable branch-head and commit capabilities",
+    ):
+        MemoryStore(port).append_interaction_record(
+            sample_interaction(),
+            event_id=f"v1-descriptor-{descriptor_name}",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2027-01-02T16:30:00Z",
+        )
+
+    assert getter_reads["count"] == 0
+    assert delegate.head == original_head
+    assert delegate.commits == 0
+    assert delegate.read_paths == []
+    assert delegate.branch_head_reads == []
+    assert delegate.budgeted_reads == []
+    assert delegate.budgeted_branch_head_reads == []
+    assert delegate.commit_budgets == []
+
+
 def test_v2_network_writer_uses_one_budgeted_snapshot_for_all_exact_reads() -> None:
     delegate = make_v2_fake_port()
 
