@@ -2953,11 +2953,12 @@ def test_persisted_bplus_tree_snapshots_budgeted_reader_before_all_node_loads() 
             self.reader_getter_reads = 0
             self.read_paths: list[str] = []
 
-        @property
-        def read_file_streaming_with_budget(self):
+        def __getattr__(self, name):
+            if name != "read_file_streaming_with_budget":
+                raise AttributeError(name)
             self.reader_getter_reads += 1
             if self.reader_getter_reads > 1:
-                raise RuntimeError("budgeted reader descriptor was resolved twice")
+                raise RuntimeError("dynamic budgeted reader was resolved twice")
             return self._read_file_streaming_with_budget
 
         def _read_file_streaming_with_budget(
@@ -3097,8 +3098,9 @@ def test_persisted_tree_captures_unmarked_network_budget_capability_once() -> No
             super().__init__(files)
             self.capability_reads = 0
 
-        @property
-        def read_file_streaming_with_budget(self):
+        def __getattr__(self, name):
+            if name != "read_file_streaming_with_budget":
+                raise AttributeError(name)
             self.capability_reads += 1
             if self.capability_reads > 1:
                 raise AssertionError("budgeted reader capability was inspected more than once")
@@ -3566,11 +3568,12 @@ def test_catalogue_tree_group_validation_reuses_each_captured_reader_snapshot() 
             self.reader_getter_reads = 0
             self.read_paths: list[str] = []
 
-        @property
-        def read_file_streaming_with_budget(self):
+        def __getattr__(self, name):
+            if name != "read_file_streaming_with_budget":
+                raise AttributeError(name)
             self.reader_getter_reads += 1
-            if self.reader_getter_reads > 2:
-                raise RuntimeError("captured budgeted reader was resolved again")
+            if self.reader_getter_reads > 1:
+                raise RuntimeError("captured dynamic budgeted reader was resolved again")
             return self._read_file_streaming_with_budget
 
         def _read_file_streaming_with_budget(
@@ -3637,6 +3640,7 @@ def test_catalogue_tree_group_validation_reuses_each_captured_reader_snapshot() 
     assert ordered.get(0) == values[0]
     assert membership.get(values[0]) == values[0]
     assert ordered._read_budgeted_reader is membership._read_budgeted_reader
+    assert port.reader_getter_reads == 1
     assert len(port.read_paths) >= 2
     assert tree_budget.used == api_budget.used == len(port.read_paths)
 
