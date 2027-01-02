@@ -1144,9 +1144,6 @@ def test_historical_audit_rejects_malformed_network_markers_before_local_reads(
         network_backed = network_marker
         is_network_backed = is_network_marker
 
-        def __getattr__(self, name):
-            return getattr(delegate, name)
-
     port = InvalidMarkerPort()
     with pytest.raises(
         HistoricalIndexAuditError,

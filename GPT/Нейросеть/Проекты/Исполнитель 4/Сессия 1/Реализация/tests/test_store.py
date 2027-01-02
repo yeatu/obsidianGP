@@ -1612,7 +1612,9 @@ def test_v1_writer_explicit_network_marker_wins_over_local_marker() -> None:
 
     assert result.sequence == 1
     assert port.commits == 1
-    assert port.budgeted_branch_head_reads
+    # V1 forwards the shared API budget through branch_head() directly.
+    assert port.branch_head_reads
+    assert all(request_budget is not None for _branch, request_budget in port.branch_head_reads)
     assert port.budgeted_reads
 
 
@@ -1744,6 +1746,11 @@ def test_v2_network_writer_uses_one_budgeted_snapshot_for_all_exact_reads() -> N
         tree_budget.used
         + sum(1 for _branch, budget in delegate.branch_head_reads if budget is not None)
         + len(delegate.provenance_reads)
+        + MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS * sum(
+            1
+            for _subject, budget in delegate.catalogue_root_attestation_reads
+            if budget is api_budget
+        )
     )
     assert all(item[2] is tree_budget and item[3] is api_budget for item in port.budgeted_calls)
 
@@ -1879,6 +1886,11 @@ def test_v2_network_writer_reuses_budget_context_for_lineage_sidecar_reads() -> 
             tree_budget.used
             + sum(1 for _, budget in delegate.branch_head_reads if budget is api_budget)
             + sum(1 for _, _, budget in delegate.provenance_reads if budget is api_budget)
+            + MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS * sum(
+                1
+                for _subject, budget in delegate.catalogue_root_attestation_reads
+                if budget is api_budget
+            )
         )
         assert api_budget.used == expected_api_attempts
 
@@ -1956,12 +1968,13 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     assert port.head == original_head
     assert port.commits == 0
-    # The first budgeted GET is sent. The next request is rejected by the
-    # exhausted budget before reaching the adapter or the fake HTTP port.
-    assert len(port.budgeted_reads) == 1
-    api_budget = port.budgeted_reads[0][3]
+    # The exact parent-commit provenance lookup is rejected by the exhausted
+    # shared budget before any candidate index blob is read.
+    assert port.budgeted_reads == []
+    assert port.branch_head_reads
+    api_budget = port.branch_head_reads[0][1]
     assert api_budget is not None
-    assert all(item[3] is api_budget for item in port.budgeted_reads)
+    assert all(budget is api_budget for _branch, budget in port.branch_head_reads)
     assert api_budget.used == 1
 
 
@@ -5108,7 +5121,8 @@ def test_v2_writer_rejects_noncanonical_legacy_bootstrap_head_before_commit() ->
 
 
 def test_v2_writer_rejects_noncanonical_candidate_event_ledger_head_before_commit() -> None:
-    port = make_v2_fake_port()
+    # Exercise the legacy V2 parser path rather than V3 root-attestation preflight.
+    port = make_v2_fake_port(height_metadata_enabled=False)
     store = MemoryStore(port)
     first = store.append_record_v2(
         sample_interaction(),
@@ -5440,6 +5454,10 @@ def test_v3_store_reverifies_each_exact_child_commit_instead_of_inheriting_paren
         created_at="2026-12-20T12:04:00Z",
         target_type="interaction",
     )
+    # Reads made while completing the first append occur after its attestation.
+    # Start the second invocation's pre-attestation window at the first return.
+    port._read_path_index_at_last_attestation = len(port.read_paths)
+    port._index_node_reads_at_last_attestation = len(port.index_node_reads)
     second = store.append_record_v2(
         sample_interaction("second exact-root attestation"),
         record_kind="interaction_record",
@@ -5539,7 +5557,7 @@ def test_store_rejects_network_adapter_without_budgeted_file_reader_before_any_r
 
     with pytest.raises(
         MemoryStoreError,
-        match="network-backed candidate index reads require read_file_streaming_with_budget",
+        match="network-backed candidate V2 appends require read_file_streaming_with_budget",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),

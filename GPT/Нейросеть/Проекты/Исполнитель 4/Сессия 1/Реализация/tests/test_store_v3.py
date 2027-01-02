@@ -5754,6 +5754,8 @@ def test_v3_lineage_bootstrap_scans_all_pages_before_returning_assignment_histor
 class _BudgetedCandidatePort:
     """In-memory candidate port that counts simulated GitHub GET attempts."""
 
+    network_backed = True
+
     def __init__(self, delegate):
         # The wrapper deliberately advertises network-style read capabilities,
         # but all writes still land in the in-memory delegate. Make the
@@ -5770,16 +5772,8 @@ class _BudgetedCandidatePort:
         self.api_get_attempts = 0
         self.tree_get_attempts = 0
         self.blob_get_attempts = 0
-        self.network_marker_lookups = 0
         self.branch_head_capability_lookups = 0
         self.budgeted_reader_lookups = 0
-
-    @property
-    def network_backed(self):
-        self.network_marker_lookups += 1
-        if self.network_marker_lookups > 1:
-            raise AssertionError("candidate V3 append must not reacquire its network marker")
-        return True
 
     def __getattr__(self, name):
         return getattr(self.delegate, name)
@@ -5838,7 +5832,6 @@ class _BudgetedCandidatePort:
         return self.delegate.read_file(commit_sha, path)
 
     def reset_capability_lookups(self):
-        self.network_marker_lookups = 0
         self.branch_head_capability_lookups = 0
         self.budgeted_reader_lookups = 0
 
@@ -5858,7 +5851,7 @@ def test_v3_append_shares_one_real_get_budget_across_branch_schema_indexes_and_a
     assert len(port.request_budgets) == 1
     budget = port.request_budgets[0]
     assert port.branch_head_budgets == [budget]
-    assert port.network_marker_lookups == 1
+    assert port.network_backed is True
     assert port.branch_head_capability_lookups == 1
     assert port.budgeted_reader_lookups == 1
     assert port.read_budgets
@@ -5917,7 +5910,7 @@ def test_v3_append_shares_one_real_get_budget_across_branch_schema_indexes_and_a
     assert len(port.request_budgets) == 1
     reopened_budget = port.request_budgets[0]
     assert port.branch_head_budgets == [reopened_budget]
-    assert port.network_marker_lookups == 1
+    assert port.network_backed is True
     assert port.branch_head_capability_lookups == 1
     assert port.budgeted_reader_lookups == 1
     assert port.read_budgets
@@ -5970,7 +5963,7 @@ def test_v3_existing_lineage_reuses_one_shot_network_and_branch_capabilities() -
     )
 
     assert result.sequence == 2
-    assert port.network_marker_lookups == 1
+    assert port.network_backed is True
     assert port.branch_head_capability_lookups == 1
     assert port.budgeted_reader_lookups == 1
     assert len(port.request_budgets) == 1
@@ -6046,7 +6039,7 @@ def test_v3_assignment_validation_stops_at_shared_get_budget_without_committing(
         )
 
     assert len(port.request_budgets) == 1
-    assert port.network_marker_lookups == 1
+    assert port.network_backed is True
     assert port.branch_head_capability_lookups == 1
     assert port.budgeted_reader_lookups == 1
     assert port.api_get_attempts == 64

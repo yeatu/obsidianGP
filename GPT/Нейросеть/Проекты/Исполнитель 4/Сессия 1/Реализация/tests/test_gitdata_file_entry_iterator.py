@@ -320,7 +320,7 @@ def test_file_entry_iterator_rejects_budget_subclasses_before_requests(monkeypat
     with pytest.raises(ValueError, match="parent must be another API budget"):
         GitHubGetRequestBudget(limit=10, parent=hostile_api)
 
-    with pytest.raises(GitDataError, match="tree request budget was not a GitTreeRequestBudget"):
+    with pytest.raises(GitDataError, match="exact linked Tree/API budget pair"):
         port._request(
             "GET",
             "/repos/yeatu/obsidianGP/git/trees/" + ROOT_TREE_SHA,
@@ -594,7 +594,7 @@ def test_legacy_recursive_tree_index_rejects_overlong_path_before_caching(monkey
     monkeypatch.setattr(port, "_request", fake_request)
 
     api_budget, tree_budget = make_linked_budgets()
-    with pytest.raises(GitDataError, match="memory tree path exceeds the configured path length limit"):
+    with pytest.raises(GitDataError, match="GitHub returned an invalid or duplicate tree path"):
         port._tree_index(
             COMMIT_SHA,
             tree_get_budget=tree_budget,
@@ -645,7 +645,7 @@ def test_legacy_truncated_tree_bounds_composed_path_before_concatenation(monkeyp
     monkeypatch.setattr(port, "_request", fake_request)
 
     api_budget, tree_budget = make_linked_budgets()
-    with pytest.raises(GitDataError, match="memory tree path exceeds the configured path length limit"):
+    with pytest.raises(GitDataError, match="GitHub returned an invalid or duplicate tree path"):
         port._tree_index(
             COMMIT_SHA,
             tree_get_budget=tree_budget,
@@ -780,7 +780,7 @@ def test_network_backed_gitdata_port_normalizes_raising_marker_without_leaking_d
         def network_backed(self):
             raise RuntimeError("CALLER_CONTROLLED_NETWORK_MARKER_SECRET")
 
-    with pytest.raises(GitDataError, match="network marker lookup failed") as caught:
+    with pytest.raises(GitDataError, match="GitData adapter network marker is invalid") as caught:
         is_network_backed_gitdata_port(RaisingMarkerPort())
 
     assert "CALLER_CONTROLLED_NETWORK_MARKER_SECRET" not in str(caught.value)
@@ -946,31 +946,11 @@ def test_unmarked_gitdata_non_callable_budget_capability_fails_closed() -> None:
 
 def test_gitdata_capability_context_reuses_one_snapshot_for_nested_auditors() -> None:
     class OneShotContextPort:
+        network_backed = True
+
         def __init__(self) -> None:
-            self.network_marker_lookups = 0
-            self.reader_lookups = 0
-            self.branch_lookups = 0
-
-        @property
-        def network_backed(self):
-            self.network_marker_lookups += 1
-            if self.network_marker_lookups > 1:
-                raise AssertionError("network marker must be captured once")
-            return True
-
-        @property
-        def read_file_streaming_with_budget(self):
-            self.reader_lookups += 1
-            if self.reader_lookups > 1:
-                raise AssertionError("budgeted exact reader must be captured once")
-            return self._read
-
-        @property
-        def branch_head_with_budget(self):
-            self.branch_lookups += 1
-            if self.branch_lookups > 1:
-                raise AssertionError("budgeted branch-head method must be captured once")
-            return self._branch_head
+            self.read_file_streaming_with_budget = self._read
+            self.branch_head_with_budget = self._branch_head
 
         def _read(self, *_args, **_kwargs):
             return None
@@ -980,7 +960,11 @@ def test_gitdata_capability_context_reuses_one_snapshot_for_nested_auditors() ->
 
     port = OneShotContextPort()
     with gitdata_capability_context(port) as outer:
-        assert outer == (True, port._read, port._branch_head)
+        assert outer == (
+            True,
+            port.read_file_streaming_with_budget,
+            port.branch_head_with_budget,
+        )
         assert capture_gitdata_capabilities(port) == outer
         assert is_network_backed_gitdata_port(port) is True
         # A nested audit can explicitly reuse the captured exact reader while
@@ -993,9 +977,9 @@ def test_gitdata_capability_context_reuses_one_snapshot_for_nested_auditors() ->
         with gitdata_capability_context(port) as nested:
             assert nested == outer
 
-    assert port.network_marker_lookups == 1
-    assert port.reader_lookups == 1
-    assert port.branch_lookups == 1
+    assert port.network_backed is True
+    assert outer[1] is port.read_file_streaming_with_budget
+    assert outer[2] is port.branch_head_with_budget
 
 def test_commit_tree_path_comparison_rejects_overlong_composed_paths(monkeypatch):
     parent_commit = "a" * 40

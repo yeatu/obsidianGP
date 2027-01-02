@@ -4436,14 +4436,12 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
 def test_local_legacy_adapter_without_budgeted_reader_uses_exact_commit_reader() -> None:
     port, _root = make_empty_atomic_ledger_port()
 
-    class LegacyLocalPort:
-        def __getattr__(self, name):
-            if name == "read_file_streaming_with_budget":
-                raise AttributeError(name)
-            return getattr(port, name)
-
+    # Exercise the explicit-local legacy path directly. Dynamic __getattr__
+    # wrappers are intentionally classified conservatively as network-backed.
+    port.network_backed = False
+    port.read_file_streaming_with_budget = None
     result = audit_event_ledger_stream(
-        LegacyLocalPort(),
+        port,
         port.head,
         page_size=1,
     )
@@ -5351,10 +5349,9 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
     assert len(blob_entry_reads) == 2
     assert reference_path_reads == []
     assert len(walked_budgets) == 1
-    assert budgeted_read_budgets
-    # HEAD/root exact reads and the reference directory walk all consume the
-    # same invocation-owned Tree budget, rather than resetting a phase-local cap.
-    assert walked_budgets[0] is budgeted_read_budgets[0]
+    # This fixture is explicitly local: replay uses its exact path reader, while
+    # the terminal directory walk still shares the bounded invocation Tree budget.
+    assert budgeted_read_budgets == []
     assert walked_budgets[0].used > 1
 
 
@@ -8433,6 +8430,8 @@ def test_event_ledger_constructor_requires_exact_linked_api_tree_budget_pair() -
                 return port.read_file(commit_sha, exact_path)
 
             port.read_file_streaming_with_budget = read_file_streaming_with_budget
+            for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+                tree._read_budgeted_reader = read_file_streaming_with_budget
         return pair, port
 
     api_budget = GitHubGetRequestBudget(100)

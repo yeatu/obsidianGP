@@ -643,6 +643,12 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     original_read = port.read_file_streaming_with_budget
 
     class TrackingBudgetPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.iter_file_entries = port.iter_file_entries
+            self.read_blob_entry = port.read_blob_entry
+
         def __getattr__(self, name):
             return getattr(port, name)
 
@@ -868,6 +874,12 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
     original_read = port.read_file_streaming_with_budget
 
     class BudgetBoundaryPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.iter_file_entries = port.iter_file_entries
+            self.read_blob_entry = port.read_blob_entry
+
         def __getattr__(self, name):
             return getattr(port, name)
 

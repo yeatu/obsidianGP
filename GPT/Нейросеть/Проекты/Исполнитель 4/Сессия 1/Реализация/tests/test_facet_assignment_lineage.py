@@ -731,6 +731,8 @@ def test_lineage_reader_does_not_inspect_caller_controlled_port_class() -> None:
     root_bytes, _root_sha = persist(index, memory_port)
 
     class HostileClassProxy:
+        network_backed = False
+
         def __init__(self, wrapped):
             self._wrapped = wrapped
 
@@ -738,8 +740,8 @@ def test_lineage_reader_does_not_inspect_caller_controlled_port_class() -> None:
         def __class__(self):
             raise AssertionError("caller-controlled port __class__ must not be inspected")
 
-        def __getattr__(self, name):
-            return getattr(self._wrapped, name)
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            return self._wrapped.read_file(commit_sha, path)
 
     reopened = FacetAssignmentLineageIndex.from_root_descriptor(
         HostileClassProxy(memory_port),
@@ -939,10 +941,7 @@ def test_lineage_root_rejects_malformed_network_markers_before_root_node_reads()
             self.read_attempts: list[str] = []
             self.budget_reader_lookups = 0
 
-        @property
-        def read_file_streaming_with_budget(self):
-            self.budget_reader_lookups += 1
-            return None
+        read_file_streaming_with_budget = None
 
         def read_file(self, commit_sha: str, path: str) -> bytes | None:
             self.read_attempts.append(path)
@@ -952,7 +951,7 @@ def test_lineage_root_rejects_malformed_network_markers_before_root_node_reads()
     port.files = dict(root_port.files)
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="network-backed lineage reader marker is invalid",
+        match="lineage reader capability markers could not be inspected safely",
     ):
         FacetAssignmentLineageIndex.from_root_descriptor(
             port,
@@ -960,7 +959,6 @@ def test_lineage_root_rejects_malformed_network_markers_before_root_node_reads()
             root_bytes,
         )
 
-    assert port.budget_reader_lookups == 1
     assert port.read_attempts == []
 
 

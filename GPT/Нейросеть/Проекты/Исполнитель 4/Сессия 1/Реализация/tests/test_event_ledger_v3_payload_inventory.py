@@ -208,7 +208,7 @@ def test_v3_inventory_fails_closed_without_budgeted_blob_and_tree_capabilities()
 
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
-        match="bounded v3 payload inventory requires iter_file_entries",
+        match=r"bounded v3 payload inventory requires captured iter_file_entries\(\) and read_blob_entry\(\)",
     ):
         audit_event_ledger_v3_payload_locations(
             fallback,
@@ -383,7 +383,7 @@ def test_v3_inventory_rejects_an_incomplete_blob_entry_capability():
     partial = PartialBlobEntryPort(port.files)
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
-        match="bounded v3 payload inventory requires iter_file_entries",
+        match=r"bounded v3 payload inventory requires captured iter_file_entries\(\) and read_blob_entry\(\)",
     ):
         audit_event_ledger_v3_payload_locations(
             partial,
@@ -531,7 +531,7 @@ def test_v3_inventory_fails_closed_when_budgeted_exact_reader_is_missing():
 
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
-        match="bounded v3 payload inventory requires read_file_streaming_with_budget",
+        match=r"bounded v3 payload inventory requires a captured read_file_streaming_with_budget\(\)",
     ):
         audit_event_ledger_v3_payload_locations(
             unbudgeted,
