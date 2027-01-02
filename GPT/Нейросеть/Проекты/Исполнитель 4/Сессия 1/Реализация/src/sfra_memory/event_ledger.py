@@ -1327,9 +1327,21 @@ def _prepare_payload_chunk_refs(
             "atomic chunk update set must contain exactly the newly referenced payload chunks"
         )
 
-    if pair.payload_chunks._read_port is None or pair.commit_sha != expected_head_sha:
-        if parts:
-            raise EventLedgerIndexError("payload chunk reuse requires a persisted exact-commit reader")
+    # A persisted reader is needed only for chunks reused from the exact
+    # existing commit. Newly referenced chunks are supplied in the same
+    # atomic additional_blobs set and are independently size/digest checked
+    # below; requiring an existing-tree reader for those new bytes would
+    # reject valid first writes without strengthening their verification.
+    requires_persisted_reader = any(
+        part["path"] not in additional_blobs for part in parts
+    )
+    if requires_persisted_reader and (
+        pair.payload_chunks._read_port is None
+        or pair.commit_sha != expected_head_sha
+    ):
+        raise EventLedgerIndexError(
+            "payload chunk reuse requires a persisted exact-commit reader"
+        )
 
     read_port = pair.payload_chunks._read_port
     streaming_reader = getattr(read_port, "read_file_streaming", None) if read_port is not None else None
