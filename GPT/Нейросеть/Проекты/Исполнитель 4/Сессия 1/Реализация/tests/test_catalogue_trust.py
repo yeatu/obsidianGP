@@ -3274,14 +3274,16 @@ def test_catalogue_path_copy_reuses_a_single_captured_budgeted_reader() -> None:
             self._wrapped = wrapped
             self.budgeted_reader_lookups = 0
 
-        @property
-        def read_file_streaming_with_budget(self):
-            self.budgeted_reader_lookups += 1
-            if self.budgeted_reader_lookups > 1:
-                raise AssertionError(
-                    "Catalogue Trust must capture the budgeted exact reader once per proof"
-                )
-            return self._read_file_streaming_with_budget
+        def __getattribute__(self, name):
+            if name == "read_file_streaming_with_budget":
+                lookups = object.__getattribute__(self, "budgeted_reader_lookups") + 1
+                object.__setattr__(self, "budgeted_reader_lookups", lookups)
+                if lookups > 1:
+                    raise AssertionError(
+                        "Catalogue Trust must capture the budgeted exact reader once per proof"
+                    )
+                return object.__getattribute__(self, "_read_file_streaming_with_budget")
+            return object.__getattribute__(self, name)
 
         def _read_file_streaming_with_budget(
             self,
@@ -3339,14 +3341,16 @@ def test_event_ledger_index_delta_reuses_one_captured_budgeted_reader_across_bot
             self._wrapped = wrapped
             self.budgeted_reader_lookups = 0
 
-        @property
-        def read_file_streaming_with_budget(self):
-            self.budgeted_reader_lookups += 1
-            if self.budgeted_reader_lookups > 1:
-                raise AssertionError(
-                    "EventLedger Trust delta must capture one exact reader for both roots"
-                )
-            return self._read_file_streaming_with_budget
+        def __getattribute__(self, name):
+            if name == "read_file_streaming_with_budget":
+                lookups = object.__getattribute__(self, "budgeted_reader_lookups") + 1
+                object.__setattr__(self, "budgeted_reader_lookups", lookups)
+                if lookups > 1:
+                    raise AssertionError(
+                        "EventLedger Trust delta must capture one exact reader for both roots"
+                    )
+                return object.__getattribute__(self, "_read_file_streaming_with_budget")
+            return object.__getattribute__(self, name)
 
         def _read_file_streaming_with_budget(
             self,
@@ -5218,12 +5222,14 @@ def test_catalogue_trust_never_resolves_local_readers_for_network_adapters() -> 
         def read_file(self):
             raise AssertionError("network trust reads must not resolve the local exact reader")
 
-        @property
-        def read_file_streaming_with_budget(self):
-            self.budgeted_reader_lookups += 1
-            if self.budgeted_reader_lookups > 1:
-                raise AssertionError("trust must capture its budgeted reader once")
-            return self._read_file_streaming_with_budget
+        def __getattribute__(self, name):
+            if name == "read_file_streaming_with_budget":
+                lookups = object.__getattribute__(self, "budgeted_reader_lookups") + 1
+                object.__setattr__(self, "budgeted_reader_lookups", lookups)
+                if lookups > 1:
+                    raise AssertionError("trust must capture its budgeted reader once")
+                return object.__getattribute__(self, "_read_file_streaming_with_budget")
+            return object.__getattribute__(self, name)
 
         def _read_file_streaming_with_budget(
             self,
