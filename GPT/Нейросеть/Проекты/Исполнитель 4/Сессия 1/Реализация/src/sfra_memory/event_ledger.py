@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 from dataclasses import dataclass
@@ -46,8 +47,10 @@ from .audit_resume_cursor import (
 )
 from .facet_engine import (
     FacetValidationError,
+    assignment_validity_intervals_overlap,
     validate_assignment_review_transition,
     validate_facet_assignment,
+    validate_facet_taxonomy_continuity,
     validate_taxonomy,
 )
 from .entity_registry_stream import (
@@ -70,8 +73,19 @@ from .facet_assignment_lineage import (
     facet_assignment_sequence_key,
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
+    _MAX_CARDINALITY_ASSIGNMENT_SCAN,
 )
-from .github_gitdata import MEMORY_ROOT
+from .github_gitdata import (
+    MEMORY_ROOT,
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    capture_gitdata_capabilities,
+    capture_gitdata_local_readers,
+    gitdata_capability_context,
+    is_network_backed_gitdata_port,
+    _validated_budget_parent_chain,
+)
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     parse_payload_chunk_manifest,
@@ -92,6 +106,10 @@ from .catalogue_index import (
     NodeRef,
     PersistentBPlusTree,
     SHA256_REF_RE,
+    _api_budget_ancestor,
+    _normalize_commit_sha,
+    _validate_tree_group_snapshot_binding,
+    _NETWORK_CLASSIFICATION_UNSET,
     decode_cursor,
     encode_cursor,
 )
@@ -165,20 +183,106 @@ class DuplicateEventDigest(EventLedgerIndexError):
     """An immutable event digest is already assigned to another sequence."""
 
 
+_MAX_EVENT_LEDGER_JSON_DEPTH = 64
+_MAX_EVENT_LEDGER_INTEGER_TOKEN_DIGITS = 4_300
+
+
+def _preflight_event_ledger_json_depth(text: str) -> None:
+    """Reject excessive nesting before the recursive stdlib decoder runs."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{" or character == "[":
+            depth += 1
+            if depth > _MAX_EVENT_LEDGER_JSON_DEPTH:
+                raise ValueError("event-ledger JSON exceeds the nesting limit")
+        elif character == "}" or character == "]":
+            if depth:
+                depth -= 1
+
+
+def _parse_event_ledger_integer(token: str) -> int:
+    """Parse a bounded integer independently of CPython's process-wide digit limit."""
+    negative = token.startswith("-")
+    digits = token[1:] if negative else token
+    if len(digits) > _MAX_EVENT_LEDGER_INTEGER_TOKEN_DIGITS:
+        raise ValueError("event-ledger JSON integer token exceeds the digit limit")
+    value = 0
+    for offset in range(0, len(digits), 9):
+        chunk = digits[offset:offset + 9]
+        value = value * (10 ** len(chunk)) + int(chunk)
+    return -value if negative else value
+
+
+def _parse_event_ledger_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("event-ledger JSON float is not finite")
+    return value
+
+
+def _reject_event_ledger_json_constant(token: str) -> None:
+    raise ValueError(f"{token} is not a JSON number")
+
+
+def _reject_duplicate_event_ledger_pairs(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _loads_bounded_event_ledger_json(text: str) -> Any:
+    """Decode persisted EventLedger JSON using stable depth and number limits."""
+    _preflight_event_ledger_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_event_ledger_pairs,
+        parse_int=_parse_event_ledger_integer,
+        parse_float=_parse_event_ledger_float,
+        parse_constant=_reject_event_ledger_json_constant,
+    )
+
+
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
-    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise EventLedgerIndexError(
+            f"{label} is not exact, non-empty, bounded built-in bytes"
+        )
 
     try:
-        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON") from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+        text = raw.decode("utf-8", errors="strict")
+        value = _loads_bounded_event_ledger_json(text)
+        if type(value) is not dict:
+            raise ValueError("root JSON value must be an object")
+        canonical = canonical_json_bytes(value)
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        raise EventLedgerIndexError(
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
+        ) from None
+    if canonical != raw:
         raise EventLedgerIndexError(f"{label} is not a canonical JSON object")
     return value
 
@@ -188,7 +292,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
 
 def _validated_event_record(raw: bytes) -> dict[str, Any]:
     """Validate the strict canonical v1 event envelope shared by planner and auditor."""
-    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
         raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
     event = _strict_json_object(raw, "event record")
     required_fields = {
@@ -251,6 +355,47 @@ def _validated_event_record(raw: bytes) -> dict[str, Any]:
     ):
         raise EventLedgerIndexError("event previous-event digest is invalid")
     return event
+
+
+def _validate_facet_assignment_registry_target(
+    target: Any,
+    entity_registry: EntityRegistryStreamAudit,
+) -> None:
+    """Require typed Entity/Relation references to resolve to earlier exact Registry revisions."""
+    if type(target) is not dict:
+        raise EventLedgerStreamAuditError("facet assignment target is malformed")
+    target_type = target.get("target_type")
+    target_id = target.get("target_id")
+    if type(target_type) is not str or not target_type:
+        raise EventLedgerStreamAuditError("facet assignment target type is malformed")
+    if type(target_id) is not str or not target_id:
+        raise EventLedgerStreamAuditError("facet assignment target identity is malformed")
+
+    if target_type == "entity":
+        if not entity_registry.contains_entity(target_id):
+            raise EventLedgerStreamAuditError(
+                "facet assignment entity target is missing from prior Entity Registry events"
+            )
+    elif target_type == "relation":
+        if not entity_registry.contains_relation(target_id):
+            raise EventLedgerStreamAuditError(
+                "facet assignment relation target is missing from prior Entity Registry events"
+            )
+    else:
+        return
+
+    # Legacy V3-compatible history may omit/null the optional content hash.
+    # Whenever supplied, it must resolve to the exact earlier immutable
+    # Knowledge object digest recorded at the same EventLedger position.
+    target_content_hash = target.get("content_hash")
+    if target_content_hash is not None and not entity_registry.contains_target_revision(
+        target_type,
+        target_id,
+        target_content_hash,
+    ):
+        raise EventLedgerStreamAuditError(
+            f"facet assignment {target_type} target content hash does not match a prior Entity Registry revision"
+        )
 
 
 def event_id_key(event_id: str) -> str:
@@ -359,6 +504,11 @@ class EventLedgerIndexPair:
         commit_sha: str | None = None,
         root_sha: str | None = None,
     ) -> None:
+        trees = (ordered, event_ids, event_digests, payload_chunks)
+        if any(type(tree) is not PersistentBPlusTree for tree in trees):
+            raise EventLedgerIndexError(
+                "event ledger requires exact built-in B+ tree instances"
+            )
         if (
             ordered.kind != "ordered"
             or event_ids.kind != "mapping"
@@ -366,19 +516,34 @@ class EventLedgerIndexPair:
             or payload_chunks.kind != "mapping"
         ):
             raise EventLedgerIndexError("event ledger requires ordered and three mapping indexes")
-        bounds = {
-            (tree.leaf_capacity, tree.fanout)
-            for tree in (ordered, event_ids, event_digests, payload_chunks)
-        }
+        bounds = {(tree.leaf_capacity, tree.fanout) for tree in trees}
         if len(bounds) != 1:
             raise EventLedgerIndexError("event-ledger indexes must use identical node bounds")
         counts = {tree.root.count for tree in (ordered, event_ids, event_digests)}
         if len(counts) != 1:
             raise EventLedgerIndexError("event-ledger index counts disagree")
-        if commit_sha is not None and (
-            not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha)
-        ):
-            raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
+        if commit_sha is not None:
+            try:
+                commit_sha = _normalize_commit_sha(commit_sha)
+            except CatalogueIndexError:
+                raise EventLedgerIndexError(
+                    "event-ledger memory commit SHA is invalid"
+                ) from None
+        try:
+            _validate_tree_group_snapshot_binding(
+                trees,
+                commit_sha,
+                label="event-ledger index group",
+                expected_path_config=(
+                    EVENT_LEDGER_NODE_PATH_PREFIX,
+                    True,
+                    ordered._read_path_streaming,
+                ),
+            )
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "event-ledger indexes are not pinned to one exact shared memory snapshot"
+            ) from None
         if root_sha is not None and (
             not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha)
         ):
@@ -389,6 +554,126 @@ class EventLedgerIndexPair:
         self.payload_chunks = payload_chunks
         self.commit_sha = commit_sha
         self.root_sha = root_sha
+        self._read_path_streaming = ordered._read_path_streaming
+        # The companion Lineage HEAD is a sidecar read, not a B+ node read.
+        # Persisted pairs inherit one immutable reader snapshot from their B+
+        # trees; empty bootstrap pairs bind their separate sidecar reader later.
+        self._sidecar_read_port = ordered._read_port
+        self._sidecar_read_tree_get_budget = getattr(
+            ordered, "_read_tree_get_budget", None
+        )
+        self._sidecar_read_request_budget = getattr(
+            ordered, "_read_api_request_budget", None
+        )
+        self._sidecar_read_budgeted_reader = getattr(
+            ordered, "_read_budgeted_reader", None
+        )
+        self._sidecar_read_network_backed = getattr(
+            ordered, "_read_network_backed", None
+        )
+        self._sidecar_read_streaming_reader = getattr(
+            ordered, "_read_streaming_reader", None
+        )
+        self._sidecar_read_exact_reader = getattr(
+            ordered, "_read_exact_reader", None
+        )
+        self._sidecar_reader_detached = False
+        self._capture_sidecar_reader_snapshot()
+
+    def _sidecar_reader_values(self) -> tuple[Any, ...]:
+        return (
+            self._sidecar_read_port,
+            self._sidecar_read_tree_get_budget,
+            self._sidecar_read_request_budget,
+            self._sidecar_read_budgeted_reader,
+            self._sidecar_read_network_backed,
+            self._sidecar_read_streaming_reader,
+            self._sidecar_read_exact_reader,
+        )
+
+    def _capture_sidecar_reader_snapshot(self) -> None:
+        self._sidecar_read_snapshot = self._sidecar_reader_values()
+
+    def _validate_sidecar_reader_snapshot(self) -> None:
+        current = self._sidecar_reader_values()
+        captured = getattr(self, "_sidecar_read_snapshot", None)
+        if (
+            type(captured) is not tuple
+            or len(captured) != len(current)
+            or any(value is not expected for value, expected in zip(current, captured))
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger sidecar reader capability snapshot was replaced"
+            )
+
+        detached = getattr(self, "_sidecar_reader_detached", False)
+        if type(detached) is not bool:
+            raise EventLedgerIndexError(
+                "event-ledger sidecar reader snapshot mode is invalid"
+            )
+        if detached:
+            if self.root_sha is not None:
+                raise EventLedgerIndexError(
+                    "detached EventLedger sidecar reader is valid only before its root is persisted"
+                )
+            for tree in (
+                self.ordered,
+                self.event_ids,
+                self.event_digests,
+                self.payload_chunks,
+            ):
+                marker = getattr(tree, "_read_network_backed", _NETWORK_CLASSIFICATION_UNSET)
+                if (
+                    getattr(tree, "_read_port", None) is not None
+                    or getattr(tree, "_read_commit_sha", None) is not None
+                    or getattr(tree, "_read_tree_get_budget", None) is not None
+                    or getattr(tree, "_read_api_request_budget", None) is not None
+                    or getattr(tree, "_read_budgeted_reader", None) is not None
+                    or getattr(tree, "_read_streaming_reader", None) is not None
+                    or getattr(tree, "_read_exact_reader", None) is not None
+                    or (marker is not False and marker is not _NETWORK_CLASSIFICATION_UNSET)
+                ):
+                    raise EventLedgerIndexError(
+                        "empty EventLedger bootstrap indexes must remain detached from sidecar reads"
+                    )
+        else:
+            ordered = self.ordered
+            expected = (
+                getattr(ordered, "_read_port", None),
+                getattr(ordered, "_read_tree_get_budget", None),
+                getattr(ordered, "_read_api_request_budget", None),
+                getattr(ordered, "_read_budgeted_reader", None),
+                getattr(ordered, "_read_network_backed", _NETWORK_CLASSIFICATION_UNSET),
+                getattr(ordered, "_read_streaming_reader", None),
+                getattr(ordered, "_read_exact_reader", None),
+            )
+            if any(value is not source for value, source in zip(captured, expected)):
+                raise EventLedgerIndexError(
+                    "event-ledger sidecar reader is not bound to the exact persisted index snapshot"
+                )
+
+    def _validate_snapshot_binding(self) -> None:
+        trees = (self.ordered, self.event_ids, self.event_digests, self.payload_chunks)
+        if any(type(tree) is not PersistentBPlusTree for tree in trees):
+            raise EventLedgerIndexError(
+                "event ledger requires exact built-in B+ tree instances"
+            )
+        try:
+            _validate_tree_group_snapshot_binding(
+                trees,
+                self.commit_sha,
+                label="event-ledger index group",
+                expected_path_config=(
+                    EVENT_LEDGER_NODE_PATH_PREFIX,
+                    True,
+                    self._read_path_streaming,
+                ),
+            )
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "event-ledger indexes are not pinned to one exact shared memory snapshot"
+            ) from None
+        self._validate_sidecar_reader_snapshot()
 
     @classmethod
     def from_root_descriptor(
@@ -399,12 +684,123 @@ class EventLedgerIndexPair:
         *,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
+        budgeted_reader: Any | None = None,
+        read_path_streaming: bool | None = True,
     ) -> "EventLedgerIndexPair":
-        """Open all four roots at one immutable commit without scanning the trees."""
-        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-            raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
-        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+        """Open all four roots at one immutable commit without scanning the trees.
+
+        read_path_streaming is a compatibility switch for trusted local adapters.
+        Network-backed ports always require the exact linked Tree/API GET pair.
+        """
+        try:
+            commit_sha = _normalize_commit_sha(commit_sha)
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "event-ledger memory commit SHA is invalid"
+            ) from None
+        if read_path_streaming is not None and type(read_path_streaming) is not bool:
+            raise EventLedgerIndexError(
+                "event-ledger streaming-read compatibility flag must be boolean"
+            )
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
+        captured_inventory_capabilities: dict[str, Any] = {}
+        try:
+            if budgeted_reader is None:
+                capability_snapshot = capture_gitdata_capabilities(
+                    port,
+                    captured_inventory_capabilities=captured_inventory_capabilities,
+                )
+            else:
+                capability_snapshot = capture_gitdata_capabilities(
+                    port,
+                    read_file_streaming_with_budget=budgeted_reader,
+                    captured_inventory_capabilities=captured_inventory_capabilities,
+                )
+            network_backed, captured_reader, captured_branch_head = capability_snapshot
+            if budgeted_reader is None and captured_reader is not None:
+                budgeted_reader = captured_reader
+                capability_snapshot = (
+                    network_backed,
+                    budgeted_reader,
+                    captured_branch_head,
+                )
+        except GitDataError:
+            raise EventLedgerIndexError(
+                "event-ledger adapter capabilities could not be captured"
+            ) from None
+        if tree_get_budget is not None and budgeted_reader is None and not network_backed:
+            try:
+                # Explicit local adapters may opt into a Tree-only reader when
+                # the caller supplied a Tree budget; otherwise optional network
+                # capability getters are never inspected.
+                budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+                capability_snapshot = (
+                    network_backed,
+                    budgeted_reader,
+                    captured_branch_head,
+                )
+            except Exception:
+                raise EventLedgerIndexError(
+                    "bounded EventLedger node-read capability could not be captured"
+                ) from None
+        if network_backed and tree_get_budget is None:
+            raise EventLedgerIndexError(
+                "network-backed event-ledger reads require linked Tree/API GET budgets"
+            )
+        if tree_get_budget is not None and read_path_streaming is False:
+            raise EventLedgerIndexError(
+                "Tree GET budgets require streaming persisted reads"
+            )
+        streaming_reads = read_path_streaming is True or tree_get_budget is not None
+        local_reader_snapshot = None
+        if tree_get_budget is None:
+            local_reader_snapshot = capture_gitdata_local_readers(
+                port,
+                network_backed=network_backed,
+                read_path_streaming=streaming_reads,
+            )
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise EventLedgerIndexError(
+                "event-ledger reader requires an exact GitHubGetRequestBudget"
+            )
+        if tree_get_budget is None:
+            if request_budget is not None:
+                raise EventLedgerIndexError(
+                    "event-ledger request budget requires its exact linked Tree GET budget"
+                )
+        else:
+            if type(tree_get_budget) is not GitTreeRequestBudget:
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires an exact GitTreeRequestBudget"
+                )
+            try:
+                api_ancestor = _api_budget_ancestor(tree_get_budget)
+            except CatalogueIndexError as exc:
+                raise EventLedgerIndexError(
+                    f"event-ledger Tree budget parent chain is invalid: {exc}"
+                ) from None
+            if request_budget is not None and api_ancestor is not request_budget:
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires the exact linked Tree/API GET budget pair"
+                )
+            if request_budget is None and api_ancestor is not None:
+                raise EventLedgerIndexError(
+                    "event-ledger reader is missing the API budget at the root of its Tree budget chain"
+                )
+            if network_backed and (request_budget is None or api_ancestor is not request_budget):
+                raise EventLedgerIndexError(
+                    "event-ledger reader requires an exact linked Tree/API GET budget pair"
+                )
+        if tree_get_budget is not None:
+            if not callable(budgeted_reader):
+                raise EventLedgerIndexError(
+                    "bounded EventLedger node reads require read_file_streaming_with_budget()"
+                )
+        elif budgeted_reader is not None:
+            raise EventLedgerIndexError(
+                "budgeted EventLedger reader requires an invocation Tree GET budget"
+            )
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
         required = {
             "event_digest_key",
@@ -459,76 +855,97 @@ class EventLedgerIndexPair:
         )
         leaf_capacity = root["leaf_capacity"]
         fanout = root["fanout"]
-        ordered = PersistentBPlusTree.from_persisted_root(
-            "ordered",
-            ordered_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        event_ids = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            id_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        event_digests = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            digest_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        payload_chunks = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            chunk_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        return cls(
-            ordered,
-            event_ids,
-            event_digests,
-            payload_chunks,
-            commit_sha=commit_sha,
-            root_sha=content_digest(root_bytes),
-        )
+        with gitdata_capability_context(
+            port,
+            snapshot=capability_snapshot,
+            inventory_snapshot=captured_inventory_capabilities,
+        ):
+            try:
+                ordered = PersistentBPlusTree.from_persisted_root(
+                    "ordered",
+                    ordered_ref,
+                    leaf_capacity=leaf_capacity,
+                    fanout=fanout,
+                    port=port,
+                    commit_sha=commit_sha,
+                    node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                    node_path_sharded=True,
+                    read_path_streaming=streaming_reads,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
+                    local_reader_snapshot=local_reader_snapshot,
+                )
+                event_ids = PersistentBPlusTree.from_persisted_root(
+                    "mapping",
+                    id_ref,
+                    leaf_capacity=leaf_capacity,
+                    fanout=fanout,
+                    port=port,
+                    commit_sha=commit_sha,
+                    node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                    node_path_sharded=True,
+                    read_path_streaming=streaming_reads,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
+                    local_reader_snapshot=local_reader_snapshot,
+                )
+                event_digests = PersistentBPlusTree.from_persisted_root(
+                    "mapping",
+                    digest_ref,
+                    leaf_capacity=leaf_capacity,
+                    fanout=fanout,
+                    port=port,
+                    commit_sha=commit_sha,
+                    node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                    node_path_sharded=True,
+                    read_path_streaming=streaming_reads,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
+                    local_reader_snapshot=local_reader_snapshot,
+                )
+                payload_chunks = PersistentBPlusTree.from_persisted_root(
+                    "mapping",
+                    chunk_ref,
+                    leaf_capacity=leaf_capacity,
+                    fanout=fanout,
+                    port=port,
+                    commit_sha=commit_sha,
+                    node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                    node_path_sharded=True,
+                    read_path_streaming=streaming_reads,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                    budgeted_reader=budgeted_reader,
+                    local_reader_snapshot=local_reader_snapshot,
+                )
+                return cls(
+                    ordered,
+                    event_ids,
+                    event_digests,
+                    payload_chunks,
+                    commit_sha=commit_sha,
+                    root_sha=content_digest(root_bytes),
+                )
+            except CatalogueIndexError as exc:
+                raise EventLedgerIndexError(
+                    f"persisted event-ledger root initialization failed: {exc}"
+                ) from None
 
     @property
     def event_count(self) -> int:
+        self._validate_snapshot_binding()
         return self.ordered.root.count
 
     @property
     def payload_chunk_count(self) -> int:
+        self._validate_snapshot_binding()
         return self.payload_chunks.root.count
 
     def verify_payload_chunk(self, namespace: str, digest: str) -> None:
+        self._validate_snapshot_binding()
         key = payload_chunk_key(namespace, digest)
         if self.payload_chunks.get(key) != digest:
             raise EventLedgerIndexError("payload chunk reference index does not match the manifest")
@@ -536,6 +953,7 @@ class EventLedgerIndexPair:
     @property
     def created_nodes(self) -> dict[str, bytes]:
         """Return only newly created nodes reachable from the four current roots."""
+        self._validate_snapshot_binding()
         result: dict[str, bytes] = {}
         for tree in (self.ordered, self.event_ids, self.event_digests, self.payload_chunks):
             pending = [tree.root.sha256]
@@ -561,6 +979,7 @@ class EventLedgerIndexPair:
         chunk_refs: Sequence[tuple[str, str]] = (),
     ) -> bool:
         """Append one event and all newly referenced chunks as one four-root mutation."""
+        self._validate_snapshot_binding()
         id_key = event_id_key(event_id)
         if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
             raise EventLedgerIndexError("event payload digest must be a full SHA-256 reference")
@@ -665,6 +1084,7 @@ class EventLedgerIndexPair:
 
     def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
         """Verify one event against ordered, ID and digest roots."""
+        self._validate_snapshot_binding()
         id_key = self._validate_event_lookup(event_id, event_sha256, sequence)
         if self.ordered.get(sequence - 1) != event_sha256:
             raise EventLedgerIndexError("event sequence index does not match the streamed event")
@@ -682,17 +1102,20 @@ class EventLedgerIndexPair:
         membership. Repeating an ordered point lookup here performs the same
         B+ descent and leaf validation a second time for every streamed event.
         """
+        self._validate_snapshot_binding()
         id_key = self._validate_event_lookup(event_id, event_sha256, sequence)
         self._verify_event_mapping_roots(id_key, event_sha256, sequence)
 
     def page(self, start: int, limit: int) -> list[tuple[int, str]]:
         """Return a bounded sequence page using one-based ledger sequence numbers."""
+        self._validate_snapshot_binding()
         return [
             (sequence + 1, digest)
             for sequence, digest in self.ordered.page(start, limit)
         ]
 
     def _require_persisted_snapshot(self) -> None:
+        self._validate_snapshot_binding()
         if self.commit_sha is None or self.root_sha is None:
             raise EventLedgerIndexError("event-ledger cursor requires a persisted exact-commit snapshot")
         if content_digest(self.root_descriptor()) != self.root_sha:
@@ -722,6 +1145,7 @@ class EventLedgerIndexPair:
 
     def validate(self) -> int:
         """Verify tree structure and point-check sequence/digest correspondence."""
+        self._validate_snapshot_binding()
         counts = (
             self.ordered.validate().count,
             self.event_ids.validate().count,
@@ -757,6 +1181,7 @@ class EventLedgerIndexPair:
 
     def root_descriptor(self) -> bytes:
         """Serialize the bounded root descriptor that a versioned ledger head references."""
+        self._validate_snapshot_binding()
         root = canonical_json_bytes(
             {
                 "event_count": self.event_count,
@@ -902,9 +1327,21 @@ def _prepare_payload_chunk_refs(
             "atomic chunk update set must contain exactly the newly referenced payload chunks"
         )
 
-    if pair.payload_chunks._read_port is None or pair.commit_sha != expected_head_sha:
-        if parts:
-            raise EventLedgerIndexError("payload chunk reuse requires a persisted exact-commit reader")
+    # A persisted reader is needed only for chunks reused from the exact
+    # existing commit. Newly referenced chunks are supplied in the same
+    # atomic additional_blobs set and are independently size/digest checked
+    # below; requiring an existing-tree reader for those new bytes would
+    # reject valid first writes without strengthening their verification.
+    requires_persisted_reader = any(
+        part["path"] not in additional_blobs for part in parts
+    )
+    if requires_persisted_reader and (
+        pair.payload_chunks._read_port is None
+        or pair.commit_sha != expected_head_sha
+    ):
+        raise EventLedgerIndexError(
+            "payload chunk reuse requires a persisted exact-commit reader"
+        )
 
     read_port = pair.payload_chunks._read_port
     streaming_reader = getattr(read_port, "read_file_streaming", None) if read_port is not None else None
@@ -941,9 +1378,9 @@ def _prepare_payload_chunk_refs(
 
     if transcript_bytes is not None:
         try:
-            entries = json.loads(bytes(transcript_bytes).decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise EventLedgerIndexError("chunked interaction transcript is not valid UTF-8 JSON") from None
+            entries = _loads_bounded_event_ledger_json(bytes(transcript_bytes).decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, TypeError, ValueError, OverflowError):
+            raise EventLedgerIndexError("chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds") from None
         if (
             not isinstance(entries, list)
             or any(not isinstance(item, dict) for item in entries)
@@ -977,21 +1414,97 @@ def prepare_event_ledger_commit(
         raise EventLedgerIndexError("expected event-ledger commit SHA is invalid")
     if pair.commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
+    pair._validate_snapshot_binding()
+    if facet_assignment_lineage is not None:
+        if type(facet_assignment_lineage) is not FacetAssignmentLineageIndex:
+            raise EventLedgerIndexError(
+                "facet-assignment lineage must be an exact built-in index"
+            )
+        try:
+            facet_assignment_lineage._validate_snapshot_binding()
+        except FacetAssignmentLineageError:
+            raise EventLedgerIndexError(
+                "lineage indexes are not pinned to one exact shared memory snapshot"
+            ) from None
     if facet_assignment_lineage is None:
-        exact_port = getattr(pair.ordered, "_read_port", None)
+        exact_port = getattr(pair, "_sidecar_read_port", None)
+        if exact_port is None:
+            exact_port = getattr(pair.ordered, "_read_port", None)
         if exact_port is not None:
-            sidecar_reader = getattr(exact_port, "read_file_streaming", None)
-            if not callable(sidecar_reader):
-                sidecar_reader = getattr(exact_port, "read_file", None)
-            if callable(sidecar_reader):
+            tree_get_budget = getattr(pair, "_sidecar_read_tree_get_budget", None)
+            request_budget = getattr(pair, "_sidecar_read_request_budget", None)
+            budgeted_reader = getattr(pair, "_sidecar_read_budgeted_reader", None)
+            if getattr(pair, "_sidecar_read_port", None) is None:
+                tree_get_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
+                request_budget = getattr(pair.ordered, "_read_api_request_budget", None)
+                budgeted_reader = getattr(pair.ordered, "_read_budgeted_reader", None)
+            captured_network = getattr(pair, "_sidecar_read_network_backed", None)
+            if type(captured_network) is bool:
+                network_backed = captured_network
+            else:
+                try:
+                    network_backed = is_network_backed_gitdata_port(exact_port)
+                except Exception:
+                    raise EventLedgerIndexError(
+                        "EventLedger sidecar adapter network classification failed"
+                    ) from None
+
+            if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+                raise EventLedgerIndexError(
+                    "EventLedger sidecar API budget must be an exact GitHubGetRequestBudget"
+                )
+            if tree_get_budget is None:
+                if request_budget is not None:
+                    raise EventLedgerIndexError(
+                        "EventLedger sidecar API budget requires its exact Tree GET budget"
+                    )
+                if network_backed:
+                    raise EventLedgerIndexError(
+                        "network-backed EventLedger sidecar reads require linked API/Tree GET budgets"
+                    )
+                sidecar_reader = getattr(pair, "_sidecar_read_streaming_reader", None)
+                if not callable(sidecar_reader):
+                    sidecar_reader = getattr(pair, "_sidecar_read_exact_reader", None)
+                if not callable(sidecar_reader):
+                    sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+                if not callable(sidecar_reader):
+                    sidecar_reader = getattr(exact_port, "read_file", None)
+                if not callable(sidecar_reader):
+                    raise EventLedgerIndexError(
+                        "local EventLedger sidecar exact-path reader is unavailable"
+                    )
                 existing_sidecar_head = sidecar_reader(
                     expected_head_sha,
                     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
                 )
-                if existing_sidecar_head is not None:
-                    raise EventLedgerIndexError(
-                        "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
+            else:
+                try:
+                    from .github_gitdata import _validate_tree_request_budget_chain
+                    _validate_tree_request_budget_chain(
+                        tree_get_budget,
+                        request_budget,
+                        require_api_budget=network_backed,
                     )
+                except ValueError:
+                    raise EventLedgerIndexError(
+                        "EventLedger sidecar read requires an exact bounded Tree budget and linked API budget for network adapters"
+                    ) from None
+                if not callable(budgeted_reader):
+                    raise EventLedgerIndexError(
+                        "EventLedger sidecar read requires an exact bounded Tree budget and linked API budget for network adapters"
+                    )
+                read_kwargs = {"tree_get_budget": tree_get_budget}
+                if request_budget is not None:
+                    read_kwargs["request_budget"] = request_budget
+                existing_sidecar_head = budgeted_reader(
+                    expected_head_sha,
+                    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                    **read_kwargs,
+                )
+            if existing_sidecar_head is not None:
+                raise EventLedgerIndexError(
+                    "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
+                )
     if facet_assignment_lineage is not None:
         if (
             facet_assignment_lineage.commit_sha is not None
@@ -1028,7 +1541,7 @@ def prepare_event_ledger_commit(
     id_key = event_id_key(event_id)
     event_sha = content_digest(event_bytes)
     payload_sha = event["payload_sha256"]
-    if not isinstance(payload_object_bytes, bytes) or not payload_object_bytes:
+    if type(payload_object_bytes) is not bytes or not payload_object_bytes:
         raise EventLedgerIndexError("event payload object must be non-empty canonical JSON")
     payload_record = _strict_json_object(payload_object_bytes, "event payload object")
     if content_digest(payload_object_bytes) != payload_sha:
@@ -1086,7 +1599,7 @@ def prepare_event_ledger_commit(
     for extra_path, extra_bytes in extras.items():
         if not isinstance(extra_path, str) or not _EVENT_CHUNK_PATH_RE.fullmatch(extra_path):
             raise EventLedgerIndexError("additional event blobs are restricted to content-addressed memory chunks")
-        if not isinstance(extra_bytes, bytes) or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
+        if type(extra_bytes) is not bytes or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("additional event chunks must be non-empty bounded byte strings")
         expected = content_digest(extra_bytes).split(":", 1)[1]
         if not extra_path.endswith("/" + expected + ".bin"):
@@ -1188,7 +1701,7 @@ def prepare_event_ledger_commit(
             ) from exc
 
     for update_path, update_bytes in updates.items():
-        if not isinstance(update_path, str) or not isinstance(update_bytes, bytes) or not update_bytes:
+        if not isinstance(update_path, str) or type(update_bytes) is not bytes or not update_bytes:
             raise EventLedgerIndexError("event-ledger commit plan contains an invalid path or blob")
         if len(update_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger commit plan contains an oversized blob")
@@ -1357,7 +1870,7 @@ class _CanonicalJsonObjectArrayStream:
         )
 
     def feed(self, chunk: bytes) -> None:
-        if self._finished or not isinstance(chunk, bytes):
+        if self._finished or type(chunk) is not bytes:
             raise self._invalid()
         try:
             self._consume(chunk)
@@ -1567,7 +2080,7 @@ def _verify_event_payload_chunks(
             )
         chunk = read_file(commit_sha, location.path)
         if (
-            not isinstance(chunk, bytes)
+            type(chunk) is not bytes
             or len(chunk) != part.byte_size
             or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
         ):
@@ -1606,6 +2119,7 @@ def _open_event_ledger_audit_indexes(
     *,
     tree_get_budget: Any | None = None,
     request_budget: Any | None = None,
+    budgeted_reader: Any | None = None,
 ):
     """Open event indexes plus the version-aware payload map at one exact commit."""
     from .github_gitdata import GitDataError
@@ -1627,6 +2141,7 @@ def _open_event_ledger_audit_indexes(
                 root_bytes,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
             )
             payload_index = EventLedgerPayloadChunkIndex(
                 port,
@@ -1635,6 +2150,7 @@ def _open_event_ledger_audit_indexes(
                 pair.payload_chunks,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                budgeted_reader=budgeted_reader,
             )
             return pair, payload_index
 
@@ -1644,6 +2160,7 @@ def _open_event_ledger_audit_indexes(
             root_bytes,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         root = _strict_json_object(root_bytes, "EventLedger v3 root descriptor")
         legacy_view = dict(root)
@@ -1660,6 +2177,7 @@ def _open_event_ledger_audit_indexes(
             canonical_json_bytes(legacy_view),
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         # Keep the pair's internal B+ cursor bound to the canonical v2
         # compatibility-view descriptor passed to from_root_descriptor().
@@ -1708,6 +2226,7 @@ def audit_event_ledger_stream(
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
     scan_catalogue_objects: bool = False,
+    include_historical_index_reachability: bool = False,
     resume_cursor: str | None = None,
     phase_resume_cursor: str | None = None,
     max_pages: int | None = None,
@@ -1824,6 +2343,7 @@ def audit_event_ledger_stream(
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
             scan_orphan_facet_assignment_references=scan_orphan_facet_assignment_references,
             scan_catalogue_objects=scan_catalogue_objects,
+            include_historical_index_reachability=include_historical_index_reachability,
         )
     except AuditContractError as exc:
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
@@ -1864,25 +2384,60 @@ def audit_event_ledger_stream(
             "to bound exact-prefix EventLedger replay"
         )
 
-    read_exact_file_legacy = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file_legacy):
-        read_exact_file_legacy = getattr(port, "read_file", None)
-
     from .github_gitdata import (
+        GitDataError,
         GitHubGetRequestBudget,
-        GitHubGitDataPort,
         GitTreeRequestBudget,
         MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
         MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+        capture_gitdata_capabilities,
+        capture_gitdata_local_readers,
     )
 
-    budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = (
-        isinstance(port, GitHubGitDataPort)
-        or getattr(port, "network_backed", False) is True
-        or getattr(port, "is_network_backed", False) is True
+    captured_inventory_capabilities: dict[str, Any] = {}
+    try:
+        network_backed, budgeted_exact_read, _budgeted_branch_head = (
+            capture_gitdata_capabilities(
+                port,
+                captured_inventory_capabilities=captured_inventory_capabilities,
+            )
+        )
+    except GitDataError:
+        raise EventLedgerStreamAuditError(
+            "EventLedger adapter network capability snapshot is invalid"
+        ) from None
+
+    # Legacy direct readers are local-only fallbacks. Classify the adapter
+    # first so a network-backed port never executes an unused local reader
+    # descriptor before the bounded reader is selected.
+    try:
+        local_streaming_reader, local_exact_reader = capture_gitdata_local_readers(
+            port,
+            network_backed=network_backed,
+            read_path_streaming=True,
+        )
+    except GitDataError:
+        raise EventLedgerStreamAuditError(
+            "EventLedger local exact-read capability snapshot is invalid"
+        ) from None
+    read_exact_file_legacy = (
+        local_streaming_reader
+        if callable(local_streaming_reader)
+        else local_exact_reader
     )
+
+    def inventory_capability(name: str) -> Any | None:
+        if name in captured_inventory_capabilities:
+            return captured_inventory_capabilities[name]
+        if network_backed:
+            return None
+        try:
+            candidate = getattr(port, name, None)
+        except Exception:
+            candidate = None
+        captured_inventory_capabilities[name] = candidate
+        return candidate
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     api_request_budget = (
@@ -1904,8 +2459,8 @@ def audit_event_ledger_stream(
     if network_backed and (
         scan_orphan_event_records or scan_orphan_taxonomy_snapshots
     ):
-        has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
-        has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+        has_entry_iterator = callable(inventory_capability("iter_file_entries"))
+        has_blob_reader = callable(inventory_capability("read_blob_entry"))
         if has_entry_iterator != has_blob_reader or not has_entry_iterator:
             # Event-record/taxonomy scans do not hydrate file blobs, but the
             # network adapter still must expose the complete immutable-entry
@@ -1915,8 +2470,8 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
     if network_backed and scan_catalogue_objects:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-        blob_reader = getattr(port, "read_blob_entry", None)
+        entry_iterator = inventory_capability("iter_file_entries")
+        blob_reader = inventory_capability("read_blob_entry")
         has_entry_iterator = callable(entry_iterator)
         has_blob_reader = callable(blob_reader)
         if has_entry_iterator != has_blob_reader:
@@ -1932,8 +2487,8 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
     if network_backed and scan_orphan_facet_assignment_references:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-        blob_reader = getattr(port, "read_blob_entry", None)
+        entry_iterator = inventory_capability("iter_file_entries")
+        blob_reader = inventory_capability("read_blob_entry")
         has_entry_iterator = callable(entry_iterator)
         has_blob_reader = callable(blob_reader)
         if has_entry_iterator != has_blob_reader:
@@ -1951,8 +2506,8 @@ def audit_event_ledger_stream(
             )
 
     if network_backed and scan_orphan_payload_chunks:
-        has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
-        has_blob_reader = callable(getattr(port, "read_blob_entry", None))
+        has_entry_iterator = callable(inventory_capability("iter_file_entries"))
+        has_blob_reader = callable(inventory_capability("read_blob_entry"))
         if has_entry_iterator != has_blob_reader or not has_entry_iterator:
             # V2 and v3 physical chunk walks must use immutable blob entries.
             # A path-only network fallback would re-resolve each chunk without
@@ -2062,12 +2617,24 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
-    if (
-        payload_root_contract.schema_version == 3
-        and not callable(budgeted_exact_read)
-    ):
+    candidate_v3 = payload_root_contract.schema_version == 3
+    if candidate_v3 and not callable(budgeted_exact_read) and not network_backed:
+        # Only after the exact root proves V3 do local synthetic adapters opt
+        # into their Tree-only bounded reader. Explicit-local capability
+        # snapshots intentionally skip optional network getters.
+        try:
+            budgeted_exact_read = getattr(
+                port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+        except Exception:
+            raise EventLedgerStreamAuditError(
+                "local v3 EventLedger bounded exact reader could not be captured"
+            ) from None
+    if candidate_v3 and not callable(budgeted_exact_read):
         raise EventLedgerStreamAuditError(
-            "v3 EventLedger auditing requires read_file_streaming_with_budget()"
+            "v3 EventLedger auditing requires a bounded exact-commit reader"
         )
     # Every network-backed payload version reuses the invocation budget already
     # charged for HEAD/root bootstrap. V3 additionally applies the descriptor
@@ -2127,13 +2694,43 @@ def audit_event_ledger_stream(
             )
         return read_exact_file_legacy(pinned_commit, path)
 
-    pair, payload_index = _open_event_ledger_audit_indexes(
-        port,
-        commit_sha,
-        root_bytes,
-        tree_get_budget=payload_tree_get_budget,
-        request_budget=api_request_budget,
-    )
+    if candidate_v3:
+        # Keep the single captured adapter snapshot visible to the four
+        # EventLedger roots and the separate v3 payload map for both local and
+        # network-backed adapters. Nested factories must not re-read one-shot
+        # network markers or budget-aware reader properties.
+        capability_snapshot = (
+            network_backed,
+            budgeted_exact_read,
+            _budgeted_branch_head,
+        )
+        try:
+            with gitdata_capability_context(
+                port,
+                snapshot=capability_snapshot,
+                inventory_snapshot=captured_inventory_capabilities,
+            ):
+                pair, payload_index = _open_event_ledger_audit_indexes(
+                    port,
+                    commit_sha,
+                    root_bytes,
+                    tree_get_budget=payload_tree_get_budget,
+                    request_budget=api_request_budget,
+                    budgeted_reader=budgeted_exact_read,
+                )
+        except GitDataError:
+            raise EventLedgerStreamAuditError(
+                "EventLedger capability snapshot changed during root opening"
+            ) from None
+    else:
+        pair, payload_index = _open_event_ledger_audit_indexes(
+            port,
+            commit_sha,
+            root_bytes,
+            tree_get_budget=payload_tree_get_budget,
+            request_budget=api_request_budget,
+            budgeted_reader=budgeted_exact_read,
+        )
     if pair.event_count != event_count:
         raise EventLedgerStreamAuditError("event-ledger HEAD count disagrees with its event index roots")
     _validate_payload_inventory_mode(
@@ -2163,7 +2760,7 @@ def audit_event_ledger_stream(
     def read_payload_file(pinned_commit: str, path: str) -> bytes | None:
         if payload_tree_get_budget is None:
             return read_exact_file(pinned_commit, path)
-        bounded_reader = getattr(port, "read_file_streaming_with_budget", None)
+        bounded_reader = budgeted_exact_read
         if not callable(bounded_reader):
             raise EventLedgerStreamAuditError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
@@ -2209,7 +2806,7 @@ def audit_event_ledger_stream(
         directory walk is charged to the invocation budget. Legacy path-only
         adapters remain supported for local synthetic fixtures.
         """
-        entry_iterator = getattr(port, "iter_file_entries", None)
+        entry_iterator = inventory_capability("iter_file_entries")
         if callable(entry_iterator):
             tree_get_budget = payload_tree_get_budget or bootstrap_tree_get_budget
             # Exact payload reads during event replay and the later physical
@@ -2355,7 +2952,13 @@ def audit_event_ledger_stream(
                 tree_get_budget=(bootstrap_tree_get_budget if network_backed else None),
                 request_budget=api_request_budget,
                 network_backed=network_backed,
+                capabilities_captured=True,
+                budgeted_reader=budgeted_exact_read,
             )
+            if lineage.assignment_id_count > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
+                raise FacetAssignmentLineageError(
+                    "facet-assignment history exceeds the bounded audit replay limit"
+                )
             if (
                 lineage.assignment_event_count != lineage_head["assignment_event_count"]
                 or lineage.assignment_event_count > event_count
@@ -2598,6 +3201,8 @@ def audit_event_ledger_stream(
     facet_assignment_reviews_verified = 0
     facet_assignment_id_entries_verified = 0
     facet_assignment_cardinality_groups_verified = 0
+    # Compact replay state is bounded by the lineage assignment-ID limit.
+    cardinality_active_assignments_by_group: dict[str, dict[str, dict[str, Any]]] = {}
     last_facet_assignment_sequence: int | None = None
     facet_assignment_schema_validator: Any | None = None
     taxonomy_schema_validator: Any | None = None
@@ -2628,20 +3233,13 @@ def audit_event_ledger_stream(
                 f"required {record_kind} schema is missing or oversized"
             )
         try:
-            def reject_duplicate_schema_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                result: dict[str, Any] = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError("duplicate JSON key")
-                    result[key] = value
-                return result
-
-            schema = json.loads(
-                schema_bytes.decode("utf-8", errors="strict"),
-                object_pairs_hook=reject_duplicate_schema_keys,
+            schema = _loads_bounded_event_ledger_json(
+                schema_bytes.decode("utf-8", errors="strict")
             )
             if not isinstance(schema, dict):
                 raise ValueError("schema must be a JSON object")
+            if canonical_json_bytes(schema) != schema_bytes:
+                raise ValueError("record schema bytes are not canonical JSON")
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema, format_checker=FormatChecker())
         except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
@@ -2691,11 +3289,13 @@ def audit_event_ledger_stream(
                     "facet-assignment schema is missing or oversized"
                 )
             try:
-                assignment_schema = json.loads(
+                assignment_schema = _loads_bounded_event_ledger_json(
                     schema_bytes.decode("utf-8", errors="strict")
                 )
                 if not isinstance(assignment_schema, dict):
                     raise ValueError("facet-assignment schema must be an object")
+                if canonical_json_bytes(assignment_schema) != schema_bytes:
+                    raise ValueError("facet-assignment schema bytes are not canonical JSON")
                 Draft202012Validator.check_schema(assignment_schema)
                 facet_assignment_schema_validator = Draft202012Validator(
                     assignment_schema,
@@ -2724,25 +3324,23 @@ def audit_event_ledger_stream(
         if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
         try:
-            schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+            schema = _strict_json_object(schema_bytes, "facet taxonomy schema")
             Draft202012Validator.check_schema(schema)
             taxonomy_schema_validator = Draft202012Validator(
                 schema,
                 format_checker=FormatChecker(),
             )
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+        except (EventLedgerIndexError, UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
             raise EventLedgerStreamAuditError("facet taxonomy schema is invalid") from None
 
         initial_bytes = read_exact_file(commit_sha, TAXONOMY_INITIAL_PATH)
         if initial_bytes is None or len(initial_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("initial facet taxonomy snapshot is missing or oversized")
         try:
-            initial = json.loads(initial_bytes.decode("utf-8", errors="strict"))
-            if not isinstance(initial, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            initial = _strict_json_object(initial_bytes, "initial facet taxonomy snapshot")
             taxonomy_schema_validator.validate(initial)
             validate_taxonomy(initial)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
+        except (EventLedgerIndexError, UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
             raise EventLedgerStreamAuditError(
                 "initial facet taxonomy snapshot failed schema or hierarchy validation"
             ) from None
@@ -2788,13 +3386,11 @@ def audit_event_ledger_stream(
                 "taxonomy event payload snapshot is missing, oversized or corrupt"
             )
         try:
-            snapshot = json.loads(raw.decode("utf-8", errors="strict"))
-            if not isinstance(snapshot, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            snapshot = _strict_json_object(raw, "taxonomy event snapshot")
             assert taxonomy_schema_validator is not None
             taxonomy_schema_validator.validate(snapshot)
             validate_taxonomy(snapshot)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError):
+        except (EventLedgerIndexError, UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, AssertionError, ValueError):
             raise EventLedgerStreamAuditError(
                 "taxonomy event snapshot failed schema or hierarchy validation"
             ) from None
@@ -2816,6 +3412,117 @@ def audit_event_ledger_stream(
                 "taxonomy snapshot history exceeds its bounded audit limit"
             )
         return snapshot, raw
+
+    def bootstrap_active_taxonomy_for_first_assignment(
+        assignment: Mapping[str, Any],
+    ) -> None:
+        """Adopt a reviewed direct V1->V2 snapshot only for empty-history bootstrap."""
+        nonlocal timeline_taxonomy, timeline_taxonomy_digest, timeline_taxonomy_path
+        nonlocal taxonomy_snapshots_verified
+
+        if timeline_taxonomy is None or timeline_taxonomy_digest is None:
+            raise EventLedgerStreamAuditError(
+                "initial taxonomy timeline is unavailable for candidate bootstrap"
+            )
+        if (
+            taxonomy_snapshots_verified != 1
+            or taxonomy_snapshot_paths != {TAXONOMY_INITIAL_PATH}
+            or facet_assignment_events_verified != 0
+            or catalogue is None
+        ):
+            raise FacetValidationError(
+                "assignment taxonomy differs from the event-time taxonomy without a preceding transition"
+            )
+
+        current_ref = catalogue.get("taxonomy")
+        if (
+            not isinstance(current_ref, Mapping)
+            or set(current_ref) != {"taxonomy_id", "version", "path", "sha256", "status"}
+            or type(current_ref.get("taxonomy_id")) is not str
+            or current_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+            or type(current_ref.get("version")) is not int
+            or current_ref.get("version") != 2
+            or type(current_ref.get("path")) is not str
+            or type(current_ref.get("sha256")) is not str
+            or not SHA256_REF_RE.fullmatch(current_ref.get("sha256", ""))
+            or current_ref.get("status") != "active"
+            or assignment.get("taxonomy") != {
+                "taxonomy_id": current_ref.get("taxonomy_id"),
+                "version": current_ref.get("version"),
+                "taxonomy_sha256": current_ref.get("sha256"),
+            }
+        ):
+            raise FacetValidationError(
+                "assignment taxonomy does not match the permitted active V2 bootstrap pointer"
+            )
+
+        snapshot, snapshot_bytes = read_taxonomy_snapshot(
+            current_ref.get("path"),
+            current_ref.get("sha256"),
+            current_ref.get("taxonomy_id"),
+            current_ref.get("version"),
+            "active",
+        )
+        parent = snapshot.get("parent_taxonomy")
+        review = snapshot.get("review")
+        if (
+            not isinstance(parent, Mapping)
+            or set(parent) != {"taxonomy_id", "version", "sha256"}
+            or parent.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+            or type(parent.get("version")) is not int
+            or parent.get("version") != 1
+            or parent.get("sha256") != timeline_taxonomy_digest
+            or not isinstance(review, Mapping)
+            or set(review) != {"reviewer", "reviewed_at", "outcome"}
+            or not isinstance(review.get("reviewer"), str)
+            or not review.get("reviewer").strip()
+            or not isinstance(review.get("reviewed_at"), str)
+            or not review.get("reviewed_at")
+            or review.get("outcome") != "approved"
+        ):
+            raise FacetValidationError(
+                "active V2 bootstrap taxonomy lacks its exact parent or approved review metadata"
+            )
+
+        previous_facets = timeline_taxonomy.get("facets")
+        if not isinstance(previous_facets, list):
+            raise FacetValidationError("initial taxonomy facets are malformed")
+        current_digest = content_digest(snapshot_bytes)
+        for previous_facet in previous_facets:
+            if not isinstance(previous_facet, Mapping):
+                raise FacetValidationError("initial taxonomy contains a malformed facet")
+            facet_id = previous_facet.get("facet_id")
+            assignment_value: Any = None
+            if previous_facet.get("value_type") == "controlled":
+                values = previous_facet.get("values")
+                if not isinstance(values, list) or not values:
+                    raise FacetValidationError(
+                        "controlled bootstrap facet has no preserved values"
+                    )
+                first_value = values[0]
+                if (
+                    not isinstance(first_value, Mapping)
+                    or not isinstance(first_value.get("value_id"), str)
+                    or not first_value.get("value_id")
+                ):
+                    raise FacetValidationError(
+                        "controlled bootstrap facet has an invalid first value"
+                    )
+                assignment_value = first_value.get("value_id")
+            validate_facet_taxonomy_continuity(
+                timeline_taxonomy,
+                snapshot,
+                previous_sha256=timeline_taxonomy_digest,
+                current_sha256=current_digest,
+                facet_id=facet_id,
+                assignment_value=assignment_value,
+            )
+
+        timeline_taxonomy = snapshot
+        timeline_taxonomy_digest = current_digest
+        timeline_taxonomy_path = current_ref.get("path")
+        taxonomy_snapshot_paths.add(timeline_taxonomy_path)
+        taxonomy_snapshots_verified += 1
 
     while next_cursor is not None:
         try:
@@ -3038,7 +3745,10 @@ def audit_event_ledger_stream(
 
                 if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
                     try:
-                        entity_registry_audit.add_knowledge_record(payload_record)
+                        entity_registry_audit.add_knowledge_record(
+                            payload_record,
+                            object_sha256=payload_sha,
+                        )
                     except EntityRegistryStreamAuditError as exc:
                         raise EventLedgerStreamAuditError(
                             f"Entity Registry record failed identity/bounds validation: {exc}"
@@ -3084,25 +3794,39 @@ def audit_event_ledger_stream(
                                 "facet-assignment schema is missing or oversized"
                             )
                         if facet_assignment_schema_validator is None:
-                            schema_object = json.loads(
+                            schema_object = _loads_bounded_event_ledger_json(
                                 assignment_schema.decode("utf-8", errors="strict")
                             )
                             if not isinstance(schema_object, dict):
                                 raise ValueError("facet-assignment schema must be an object")
+                            if canonical_json_bytes(schema_object) != assignment_schema:
+                                raise ValueError("facet-assignment schema bytes are not canonical JSON")
                             Draft202012Validator.check_schema(schema_object)
                             facet_assignment_schema_validator = Draft202012Validator(
                                 schema_object,
                                 format_checker=FormatChecker(),
                             )
                         facet_assignment_schema_validator.validate(payload_record)
+                        assignment_taxonomy_ref = payload_record.get("taxonomy")
+                        if (
+                            not isinstance(assignment_taxonomy_ref, Mapping)
+                            or assignment_taxonomy_ref.get("taxonomy_id") != timeline_taxonomy.get("taxonomy_id")
+                            or assignment_taxonomy_ref.get("version") != timeline_taxonomy.get("version")
+                            or assignment_taxonomy_ref.get("taxonomy_sha256") != timeline_taxonomy_digest
+                        ):
+                            bootstrap_active_taxonomy_for_first_assignment(payload_record)
                         validate_facet_assignment(
                             payload_record,
                             timeline_taxonomy,
                             existing_assignments=(),
                         )
+                        _validate_facet_assignment_registry_target(
+                            payload_record.get("target"),
+                            entity_registry_audit,
+                        )
                     except EventLedgerStreamAuditError:
                         raise
-                    except (EventLedgerIndexError, SchemaError, ValidationError, FacetValidationError, TypeError, ValueError) as exc:
+                    except (EventLedgerIndexError, SchemaError, ValidationError, FacetValidationError, TypeError, ValueError, RecursionError, OverflowError) as exc:
                         raise EventLedgerStreamAuditError(
                             f"facet-assignment event {sequence} failed schema/taxonomy validation: {type(exc).__name__}"
                         ) from exc
@@ -3160,34 +3884,42 @@ def audit_event_ledger_stream(
                             "facet-assignment event references a facet absent from its event-time taxonomy"
                         )
                     cardinality_one = facet.get("cardinality") == "one"
-                    try:
-                        group_key = cardinality_group_key_for_assignment(
-                            payload_record,
-                            cardinality_one=cardinality_one,
-                        )
-                        if group_key is not None:
-                            representative = lineage.get_cardinality_representative(group_key)
-                            if representative is None or representative.sequence > sequence:
-                                raise FacetAssignmentLineageError(
-                                    "cardinality-one assignment has no prior indexed representative"
+                    group_key = cardinality_group_key_for_assignment(
+                        payload_record,
+                        cardinality_one=cardinality_one,
+                    )
+                    if group_key is not None:
+                        representative = lineage.get_cardinality_representative(group_key)
+                        if representative is None:
+                            raise EventLedgerStreamAuditError(
+                                "cardinality-one assignment has no indexed representative"
+                            )
+                        if not candidate_v3:
+                            # V2 preserves its original first-representative value
+                            # equality contract. V3 uses event-order state and
+                            # half-open temporal intervals below.
+                            if representative.sequence > sequence:
+                                raise EventLedgerStreamAuditError(
+                                    "V2 cardinality representative is not prior to its assignment event"
                                 )
-                            if representative.sequence == sequence:
-                                if representative.assignment_sha256 != payload_sha:
-                                    raise FacetAssignmentLineageError(
-                                        "first cardinality representative does not match its event"
+                            if representative.sequence != sequence:
+                                try:
+                                    validate_cardinality_one_assignment(
+                                        lineage,
+                                        payload_record,
+                                        cardinality_one=True,
+                                        load_assignment=lambda digest: read_assignment_object(digest),
                                     )
-                                facet_assignment_cardinality_groups_verified += 1
-                            else:
-                                validate_cardinality_one_assignment(
-                                    lineage,
-                                    payload_record,
-                                    cardinality_one=True,
-                                    load_assignment=lambda digest: read_assignment_object(digest),
+                                except FacetAssignmentLineageError as exc:
+                                    raise EventLedgerStreamAuditError(
+                                        f"facet-assignment event {sequence} V2 cardinality lineage failed: {exc}"
+                                    ) from exc
+                        if representative.sequence == sequence:
+                            if representative.assignment_sha256 != payload_sha:
+                                raise EventLedgerStreamAuditError(
+                                    "cardinality representative does not match its indexed event"
                                 )
-                    except FacetAssignmentLineageError as exc:
-                        raise EventLedgerStreamAuditError(
-                            f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
-                        ) from exc
+                            facet_assignment_cardinality_groups_verified += 1
 
                     assignment_state = payload_record.get("state")
                     if assignment_state in {"confirmed", "rejected", "disputed"}:
@@ -3226,6 +3958,45 @@ def audit_event_ledger_stream(
                                 "reviewed assignment is not the exact unique successor indexed for its predecessor"
                             )
                         facet_assignment_reviews_verified += 1
+
+                        predecessor_group_key = cardinality_group_key_for_assignment(
+                            predecessor,
+                            cardinality_one=cardinality_one,
+                        )
+                        if candidate_v3 and predecessor_group_key is not None:
+                            active_group = cardinality_active_assignments_by_group.get(
+                                predecessor_group_key
+                            )
+                            if active_group is None or predecessor_id not in active_group:
+                                raise EventLedgerStreamAuditError(
+                                    "facet review predecessor is missing from active cardinality replay"
+                                )
+                            del active_group[predecessor_id]
+
+                    if candidate_v3 and group_key is not None:
+                        active_group = cardinality_active_assignments_by_group.setdefault(
+                            group_key,
+                            {},
+                        )
+                        value_digest = content_digest(
+                            canonical_json_bytes(payload_record.get("value"))
+                        )
+                        for previous in active_group.values():
+                            if (
+                                previous["value_sha256"] != value_digest
+                                and assignment_validity_intervals_overlap(
+                                    previous,
+                                    payload_record,
+                                )
+                            ):
+                                raise EventLedgerStreamAuditError(
+                                    "single-cardinality facet has overlapping active values"
+                                )
+                        active_group[assignment_id] = {
+                            "value_sha256": value_digest,
+                            "valid_from": payload_record.get("valid_from"),
+                            "valid_until": payload_record.get("valid_until"),
+                        }
 
                     facet_assignment_events_verified += 1
                     last_facet_assignment_sequence = sequence
@@ -3366,10 +4137,13 @@ def audit_event_ledger_stream(
                 maximum_assignment_sequence = max(maximum_assignment_sequence, reference.sequence)
                 if sequence_entries % page_size == 0:
                     clear_lineage_caches()
+            expected_last_assignment_sequence = (
+                maximum_assignment_sequence if sequence_entries else None
+            )
             if (
                 sequence_entries != lineage.assignment_event_count
                 or sequence_entries != facet_assignment_events_verified
-                or maximum_assignment_sequence != lineage.last_assignment_event_sequence
+                or expected_last_assignment_sequence != lineage.last_assignment_event_sequence
             ):
                 raise EventLedgerStreamAuditError(
                     "assignment sequence root count or numeric tail does not reconcile with the event stream"
@@ -3682,8 +4456,8 @@ def audit_event_ledger_stream(
     facet_assignment_reference_file_count: int | None = None
     orphan_facet_assignment_reference_count: int | None = None
     if scan_orphan_facet_assignment_references:
-        entry_iterator = getattr(port, "iter_file_entries", None)
-        blob_reader = getattr(port, "read_blob_entry", None)
+        entry_iterator = inventory_capability("iter_file_entries")
+        blob_reader = inventory_capability("read_blob_entry")
         has_entry_iterator = callable(entry_iterator)
         has_blob_reader = callable(blob_reader)
         if has_entry_iterator != has_blob_reader:
@@ -3697,12 +4471,17 @@ def audit_event_ledger_stream(
                 "network-backed facet-assignment reference scan requires "
                 "iter_file_entries() and read_blob_entry() together"
             )
-        iter_paths = getattr(port, "iter_paths", None)
-        if not use_blob_entries and not callable(iter_paths):
-            raise EventLedgerStreamAuditError(
-                "orphan facet-assignment reference scan requires exact-commit "
-                "iter_file_entries()/read_blob_entry() or iter_paths() support"
-            )
+        iter_paths = None
+        if not use_blob_entries:
+            # The path-only compatibility reader is for explicit-local ports
+            # only. Do not resolve an unused descriptor after the exact blob
+            # reader pair has already been captured for a network adapter.
+            iter_paths = getattr(port, "iter_paths", None)
+            if not callable(iter_paths):
+                raise EventLedgerStreamAuditError(
+                    "orphan facet-assignment reference scan requires exact-commit "
+                    "iter_file_entries()/read_blob_entry() or iter_paths() support"
+                )
         facet_assignment_reference_file_count = 0
         orphan_facet_assignment_reference_count = 0
         matched_reference_files = 0
@@ -3804,7 +4583,7 @@ def audit_event_ledger_stream(
                             "facet-assignment reference blob entry could not be read"
                         ) from exc
                     if (
-                        not isinstance(raw_reference, bytes)
+                        type(raw_reference) is not bytes
                         or not raw_reference
                         or len(raw_reference) > MAX_BLOB_BYTES
                         or (
@@ -4206,12 +4985,20 @@ def audit_event_ledger_stream(
                 f"{max_items_per_invocation}-item invocation ceiling"
             )
 
+        # Capture local inventory readers here as well. The complete mapping
+        # (including explicit None values) is handed to the inventory helper so
+        # it cannot mistake an absent captured getter for permission to look it up again.
+        inventory_capability("iter_file_entries")
+        inventory_capability("read_blob_entry")
         try:
             inventory_result = audit_event_ledger_v3_payload_locations(
                 port,
                 commit_sha,
                 payload_index,
                 max_map_references=MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES,
+                captured_inventory_capabilities=captured_inventory_capabilities,
+                network_backed=network_backed,
+                budgeted_reader=budgeted_exact_read,
                 tree_get_budget=payload_tree_get_budget,
                 request_budget=api_request_budget,
                 namespace_tree_get_budgets=payload_namespace_tree_get_budgets,
@@ -4281,8 +5068,8 @@ def audit_event_ledger_stream(
                 f"{max_items_per_invocation}"
             )
 
-        iter_file_entries = getattr(port, "iter_file_entries", None)
-        read_blob_entry = getattr(port, "read_blob_entry", None)
+        iter_file_entries = inventory_capability("iter_file_entries")
+        read_blob_entry = inventory_capability("read_blob_entry")
         has_file_entries = callable(iter_file_entries)
         has_blob_reader = callable(read_blob_entry)
         if has_file_entries != has_blob_reader:
@@ -4291,12 +5078,20 @@ def audit_event_ledger_stream(
                 "iter_file_entries() and read_blob_entry() together"
             )
         use_blob_entries = has_file_entries and has_blob_reader
-        iter_paths = getattr(port, "iter_paths", None)
-        if not use_blob_entries and not callable(iter_paths):
+        if network_backed and not use_blob_entries:
             raise EventLedgerStreamAuditError(
-                "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
-                "or iter_paths() support"
+                "network-backed payload-chunk scan requires iter_file_entries() and read_blob_entry() together"
             )
+        iter_paths = None
+        if not use_blob_entries:
+            # The path-only compatibility reader is local-only. Network-backed
+            # scans must use the exact-commit blob-entry pair above.
+            iter_paths = getattr(port, "iter_paths", None)
+            if not callable(iter_paths):
+                raise EventLedgerStreamAuditError(
+                    "orphan payload-chunk scan requires exact-commit iter_file_entries()/read_blob_entry() "
+                    "or iter_paths() support"
+                )
         payload_chunk_file_count = 0
         orphan_payload_chunk_file_count = 0
         indexed_payload_chunk_file_count = 0
@@ -4407,7 +5202,7 @@ def audit_event_ledger_stream(
                         )
                     )
                     if (
-                        not isinstance(chunk, bytes)
+                        type(chunk) is not bytes
                         or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
                         or (
                             use_blob_entries
@@ -4587,7 +5382,11 @@ def audit_event_ledger_stream(
                     catalogue_object_bytes_verified=None,
                     catalogue_object_family_counts=None,
                     audit_profile_sha256=audit_profile_sha256,
-                    audit_report=build_report(audit_profile.required_phases[:-1]),
+                    audit_report=build_report(
+                        audit_profile.required_phases[
+                            :-2 if include_historical_index_reachability else -1
+                        ]
+                    ),
                     inventory_items_scanned=inventory_items_scanned,
                     resume_phase="catalogue_objects",
                     verified_phase_items=catalogue_object_summary.next_position,
@@ -4658,7 +5457,12 @@ def audit_event_ledger_stream(
                 for family, count in catalogue_object_summary.family_counts
             },
         }
-    audit_report = build_report(audit_profile.required_phases, phase_counts)
+    completed_phases = (
+        audit_profile.required_phases[:-1]
+        if include_historical_index_reachability
+        else audit_profile.required_phases
+    )
+    audit_report = build_report(completed_phases, phase_counts)
 
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
@@ -4777,6 +5581,8 @@ def empty_event_ledger_pair_for_commit(
     *,
     leaf_capacity: int = 256,
     fanout: int = 128,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
 ) -> EventLedgerIndexPair:
     """Create an empty four-root bootstrap draft pinned to one exact base commit.
 
@@ -4786,8 +5592,83 @@ def empty_event_ledger_pair_for_commit(
     """
     if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
         raise EventLedgerIndexError("event-ledger bootstrap commit SHA is invalid")
-    if not callable(getattr(port, "read_file", None)):
+    try:
+        network_backed, budgeted_reader, _ = capture_gitdata_capabilities(port)
+    except GitDataError:
+        raise EventLedgerIndexError(
+            "event-ledger bootstrap adapter capabilities could not be captured"
+        ) from None
+    try:
+        streaming_reader, exact_reader = capture_gitdata_local_readers(
+            port,
+            network_backed=network_backed,
+            read_path_streaming=True,
+        )
+    except GitDataError:
+        raise EventLedgerIndexError(
+            "event-ledger bootstrap local reader capabilities could not be captured"
+        ) from None
+    if (
+        not network_backed
+        and not callable(exact_reader)
+        and not callable(streaming_reader)
+    ):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
+    if tree_get_budget is not None and budgeted_reader is None and not network_backed:
+        try:
+            # Explicit local adapters may opt into a Tree-only reader only when
+            # the caller explicitly supplies the corresponding Tree budget.
+            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        except Exception:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap bounded reader could not be captured"
+            ) from None
+    if tree_get_budget is None:
+        if request_budget is not None:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap API request budget requires its exact linked Tree GET budget"
+            )
+        if network_backed:
+            raise EventLedgerIndexError(
+                "network-backed event-ledger bootstrap requires linked Tree/API GET budgets"
+            )
+    else:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or not callable(budgeted_reader)
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap requires an exact bounded Tree GET reader"
+            )
+        try:
+            budget_chain = _validated_budget_parent_chain(
+                tree_get_budget,
+                allow_tree_budgets=True,
+            )
+        except GitDataError:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap Tree GET budget chain is invalid"
+            ) from None
+        api_ancestor = next(
+            (
+                budget for budget in budget_chain
+                if type(budget) is GitHubGetRequestBudget
+            ),
+            None,
+        )
+        if request_budget is not None and (
+            type(request_budget) is not GitHubGetRequestBudget
+            or api_ancestor is not request_budget
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap requires the exact linked Tree/API GET budget pair"
+            )
+        if request_budget is None and (
+            api_ancestor is not None or network_backed
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap requires the exact linked Tree/API GET budget pair"
+            )
     pair, _root_bytes = build_event_ledger_indexes(
         [],
         leaf_capacity=leaf_capacity,
@@ -4795,10 +5676,13 @@ def empty_event_ledger_pair_for_commit(
     )
     pair.commit_sha = commit_sha
     pair.root_sha = None
-    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-        tree._read_port = port
-        tree._read_commit_sha = commit_sha
-        tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
-        tree._read_node_path_sharded = True
-        tree._read_path_streaming = True
+    pair._sidecar_read_port = port
+    pair._sidecar_read_tree_get_budget = tree_get_budget
+    pair._sidecar_read_request_budget = request_budget
+    pair._sidecar_read_budgeted_reader = budgeted_reader
+    pair._sidecar_read_network_backed = network_backed
+    pair._sidecar_read_streaming_reader = streaming_reader if not network_backed else None
+    pair._sidecar_read_exact_reader = exact_reader if not network_backed else None
+    pair._sidecar_reader_detached = True
+    pair._capture_sidecar_reader_snapshot()
     return pair

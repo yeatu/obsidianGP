@@ -13,7 +13,7 @@ import json
 import re
 import sqlite3
 import tempfile
-from typing import Any, Iterator, Mapping, Protocol
+from typing import Any, Callable, Iterator, Mapping, Protocol
 
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
@@ -48,13 +48,15 @@ from .facet_assignment_lineage import (
     validate_facet_assignment_lineage_head,
 )
 from .github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MAX_PENDING_TREE_NODES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
-    GitHubGetRequestBudget,
-    GitHubGitDataPort,
-    GitTreeRequestBudget,
+    capture_gitdata_capabilities,
 )
 
 
@@ -64,6 +66,10 @@ CATALOGUE_NODE_PREFIXES = tuple(dict.fromkeys((
 )))
 EVENT_NODE_PREFIXES = (EVENT_LEDGER_NODE_PATH_PREFIX,)
 LINEAGE_NODE_PREFIXES = (FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,)
+# Keep the path bound aligned with the GitData memory-path contract.
+MAX_HISTORICAL_AUDIT_PATH_LENGTH = 4_096
+# Bound the combined UTF-8 path bytes retained in the disk-backed inventory.
+MAX_HISTORICAL_INDEX_AUDIT_PATH_BYTES = 512 * 1024 * 1024
 MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS = 4_096
 MAX_HISTORICAL_INDEX_AUDIT_API_GETS = 4_096
 # Leave headroom below GitHub's 900 REST secondary-limit points per minute.
@@ -105,6 +111,14 @@ class HistoricalIndexAuditResult:
     namespace_node_counts: tuple[tuple[str, int], ...]
     tree_get_attempts: int
     api_get_attempts: int
+
+    @property
+    def complete(self) -> bool:
+        """A returned result is complete only when every inventoried node is reachable."""
+        return (
+            self.orphan_node_count == 0
+            and self.node_file_count == self.reachable_node_count
+        )
 
 
 def _strict_json_object(raw: object, label: str) -> dict[str, Any]:
@@ -150,7 +164,7 @@ def _digest_from_path(
     allow_two_level_sharded: bool = False,
     label: str,
 ) -> str:
-    if not isinstance(path, str) or not path.startswith(prefix):
+    if type(path) is not str or not path.startswith(prefix):
         raise HistoricalIndexAuditError(f"{label} path is outside its fixed namespace")
     relative = path[len(prefix):]
     flat = re.fullmatch(r"([0-9a-f]{64})\.json", relative)
@@ -179,9 +193,11 @@ def _iter_exact_files(
     tree_get_budget: GitTreeRequestBudget,
     request_budget: GitHubGetRequestBudget,
     network_backed: bool,
+    entry_iterator: Any = None,
+    blob_reader: Any = None,
+    budgeted_reader: Any = None,
+    before_read: Callable[[str, int | None], None] | None = None,
 ) -> Iterator[tuple[str, bytes]]:
-    entry_iterator = getattr(port, "iter_file_entries", None)
-    blob_reader = getattr(port, "read_blob_entry", None)
     has_iterator = callable(entry_iterator)
     has_reader = callable(blob_reader)
     if has_iterator != has_reader:
@@ -211,7 +227,8 @@ def _iter_exact_files(
                 size = getattr(entry, "size", None)
                 if (
                     entry_commit != commit_sha
-                    or not isinstance(path, str)
+                    or type(path) is not str
+                    or len(path) > MAX_HISTORICAL_AUDIT_PATH_LENGTH
                     or not path.startswith(prefix)
                     or not isinstance(blob_sha, str)
                     or not GIT_SHA_RE.fullmatch(blob_sha)
@@ -227,6 +244,8 @@ def _iter_exact_files(
                     raise HistoricalIndexAuditError(
                         f"{label} iterator returned an invalid or differently pinned entry"
                     )
+                if before_read is not None:
+                    before_read(path, size)
                 raw = (
                     blob_reader(entry, request_budget=request_budget)
                     if network_backed else blob_reader(entry)
@@ -259,7 +278,6 @@ def _iter_exact_files(
         raise HistoricalIndexAuditError(
             f"{label} requires exact-commit iter_paths() or Git blob-entry streaming"
         )
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     if callable(budgeted_reader):
         if network_backed:
             reader = lambda commit, path: budgeted_reader(
@@ -280,10 +298,16 @@ def _iter_exact_files(
             reader = port.read_file
     try:
         for path in iterator(commit_sha, prefix):
-            if not isinstance(path, str) or not path.startswith(prefix):
+            if (
+                type(path) is not str
+                or len(path) > MAX_HISTORICAL_AUDIT_PATH_LENGTH
+                or not path.startswith(prefix)
+            ):
                 raise HistoricalIndexAuditError(
                     f"{label} iterator returned a path outside its fixed namespace"
                 )
+            if before_read is not None:
+                before_read(path, None)
             raw = reader(commit_sha, path)
             if (
                 type(raw) is not bytes
@@ -747,8 +771,8 @@ def _read_exact(
     tree_get_budget: GitTreeRequestBudget,
     request_budget: GitHubGetRequestBudget,
     network_backed: bool,
+    budgeted_reader: Any | None = None,
 ) -> bytes | None:
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     try:
         if callable(budgeted_reader):
             if network_backed:
@@ -799,6 +823,7 @@ def _verify_current_root_anchors(
     tree_get_budget: GitTreeRequestBudget,
     request_budget: GitHubGetRequestBudget,
     network_backed: bool,
+    budgeted_reader: Any | None = None,
 ) -> None:
     catalogue_raw = _read_exact(
         port,
@@ -807,6 +832,7 @@ def _verify_current_root_anchors(
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
         network_backed=network_backed,
+        budgeted_reader=budgeted_reader,
     )
     catalogue: dict[str, Any] | None = None
     if catalogue_raw is not None:
@@ -879,6 +905,7 @@ def _verify_current_root_anchors(
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
         network_backed=network_backed,
+        budgeted_reader=budgeted_reader,
     )
     if event_head_raw is None:
         event_head = None
@@ -973,6 +1000,7 @@ def _verify_current_root_anchors(
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
                 network_backed=network_backed,
+                budgeted_reader=budgeted_reader,
             )
             if (
                 event_root_raw is None
@@ -1060,6 +1088,7 @@ def _verify_current_root_anchors(
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
         network_backed=network_backed,
+        budgeted_reader=budgeted_reader,
     )
     if lineage_head_raw is not None:
         if event_head is None:
@@ -1136,15 +1165,31 @@ def audit_historical_index_nodes(
             "historical GitHub GET limit is outside its configured bound"
         )
 
-    network_backed = isinstance(port, GitHubGitDataPort) or any(
-        getattr(port, marker, False) is True
-        for marker in ("network_backed", "is_network_backed")
-    )
-    has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
-    has_blob_reader = callable(getattr(port, "read_blob_entry", None))
-    has_budgeted_reader = callable(
-        getattr(port, "read_file_streaming_with_budget", None)
-    )
+    captured_inventory: dict[str, Any] = {}
+    try:
+        network_backed, budgeted_reader, _budgeted_branch_head = (
+            capture_gitdata_capabilities(
+                port,
+                captured_inventory_capabilities=captured_inventory,
+            )
+        )
+    except GitDataError:
+        raise HistoricalIndexAuditError(
+            "historical index audit adapter capability snapshot is invalid"
+        ) from None
+    if network_backed:
+        # Network-backed inventory properties were already read exactly once
+        # while classifying the adapter. Reuse those captured callables.
+        entry_iterator = captured_inventory.get("iter_file_entries")
+        blob_reader = captured_inventory.get("read_blob_entry")
+    else:
+        # Explicit-local adapters intentionally skip network-only capability
+        # capture, but may still provide a local immutable blob inventory.
+        entry_iterator = getattr(port, "iter_file_entries", None)
+        blob_reader = getattr(port, "read_blob_entry", None)
+    has_entry_iterator = callable(entry_iterator)
+    has_blob_reader = callable(blob_reader)
+    has_budgeted_reader = callable(budgeted_reader)
     if has_entry_iterator != has_blob_reader:
         raise HistoricalIndexAuditError(
             "historical index audit adapter exposes an incomplete exact Git blob-entry interface"
@@ -1220,6 +1265,7 @@ def audit_historical_index_nodes(
 
     node_file_count = 0
     node_total_bytes = 0
+    inventory_path_total_bytes = 0
     namespace_counts = {"catalogue": 0, "event_ledger": 0, "facet_lineage": 0}
     root_counts = {"catalogue": 0, "event_ledger": 0, "facet_lineage": 0}
     reachable_node_count = 0
@@ -1277,9 +1323,63 @@ def audit_historical_index_nodes(
                 # before the temporary inventory can grow past the scale envelope.
                 catalogue_shard_counts = [0] * 256
 
+                def preflight_inventory_path(path: str) -> None:
+                    nonlocal inventory_path_total_bytes
+                    try:
+                        path_bytes = len(path.encode("utf-8", errors="strict"))
+                    except UnicodeEncodeError:
+                        raise HistoricalIndexAuditError(
+                            "historical B+ inventory contains a non-UTF-8 path"
+                        ) from None
+                    if path_bytes > (
+                        MAX_HISTORICAL_INDEX_AUDIT_PATH_BYTES
+                        - inventory_path_total_bytes
+                    ):
+                        raise HistoricalIndexAuditError(
+                            "historical B+ inventory exceeded its total path-byte budget"
+                        )
+                    inventory_path_total_bytes += path_bytes
+
+                def preflight_node_blob(path: str, declared_size: int | None) -> None:
+                    # Charge retained path storage and reject known count/byte
+                    # exhaustion while only immutable Tree metadata is available.
+                    preflight_inventory_path(path)
+                    if node_file_count >= max_node_files:
+                        raise HistoricalIndexAuditError(
+                            "historical B+ node inventory exceeded its file-count bound"
+                        )
+                    if (
+                        declared_size is not None
+                        and node_total_bytes + declared_size > max_node_total_bytes
+                    ):
+                        raise HistoricalIndexAuditError(
+                            "historical B+ node inventory exceeded its total byte budget"
+                        )
+
+                def preflight_root_blob(path: str, _declared_size: int | None) -> None:
+                    preflight_inventory_path(path)
+                    if sum(root_counts.values()) >= max_root_descriptors:
+                        raise HistoricalIndexAuditError(
+                            "historical B+ root inventory exceeded its descriptor-count bound"
+                        )
+
                 # Inventory and verify every physical node blob once.
                 for namespace, prefix, allow_flat, allow_sharded, allow_two_level_sharded in node_scans:
                     try:
+                        def preflight_node_entry(
+                            path: str,
+                            declared_size: int | None,
+                        ) -> None:
+                            _digest_from_path(
+                                path,
+                                prefix,
+                                allow_flat=allow_flat,
+                                allow_sharded=allow_sharded,
+                                allow_two_level_sharded=allow_two_level_sharded,
+                                label=f"{namespace} node inventory",
+                            )
+                            preflight_node_blob(path, declared_size)
+
                         for node_path, raw in _iter_exact_files(
                             port,
                             commit_sha,
@@ -1288,6 +1388,10 @@ def audit_historical_index_nodes(
                             tree_get_budget=tree_get_budget,
                             request_budget=api_get_budget,
                             network_backed=network_backed,
+                            entry_iterator=entry_iterator,
+                            blob_reader=blob_reader,
+                            budgeted_reader=budgeted_reader,
+                            before_read=preflight_node_entry,
                         ):
                             digest = _digest_from_path(
                                 node_path,
@@ -1353,6 +1457,20 @@ def audit_historical_index_nodes(
                 # Each root descriptor is an immutable retained starting point.
                 for category, prefix, root_type, family, allow_flat, allow_sharded, allow_two_level_sharded in root_scans:
                     try:
+                        def preflight_root_entry(
+                            path: str,
+                            declared_size: int | None,
+                        ) -> None:
+                            _digest_from_path(
+                                path,
+                                prefix,
+                                allow_flat=allow_flat,
+                                allow_sharded=allow_sharded,
+                                allow_two_level_sharded=allow_two_level_sharded,
+                                label=f"{category} root inventory",
+                            )
+                            preflight_root_blob(path, declared_size)
+
                         for root_path, raw in _iter_exact_files(
                             port,
                             commit_sha,
@@ -1361,6 +1479,10 @@ def audit_historical_index_nodes(
                             tree_get_budget=tree_get_budget,
                             request_budget=api_get_budget,
                             network_backed=network_backed,
+                            entry_iterator=entry_iterator,
+                            blob_reader=blob_reader,
+                            budgeted_reader=budgeted_reader,
+                            before_read=preflight_root_entry,
                         ):
                             if sum(root_counts.values()) >= max_root_descriptors:
                                 raise HistoricalIndexAuditError(
@@ -1454,6 +1576,7 @@ def audit_historical_index_nodes(
                     tree_get_budget=tree_get_budget,
                     request_budget=api_get_budget,
                     network_backed=network_backed,
+                    budgeted_reader=budgeted_reader,
                 )
 
                 orphan_rows = connection.execute(

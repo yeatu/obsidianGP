@@ -41,6 +41,8 @@ INTERACTION_MEDIA = "application/vnd.sfra.interaction-entries+json"
 class ExactCommitPort:
     """Small synthetic immutable snapshot port used only by Auditor unit tests."""
 
+    network_backed = False
+
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
         self.calls: list[tuple[str, str]] = []
@@ -133,6 +135,80 @@ def _chunked_payload_fixture(
     root_path = event_ledger_root_path(content_digest(root_bytes))
     port.files[root_path] = root_bytes
     return port, manifest, payload, parts, root_bytes
+
+
+def test_public_v3_audit_reuses_one_captured_budgeted_reader_across_all_roots() -> None:
+    from sfra_memory.event_ledger import _open_event_ledger_audit_indexes
+    from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+
+    source, _manifest, _payload, parts, root_bytes = _chunked_payload_fixture(
+        manifest_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+        index_schemes=(FLAT_SHA256_V1, SHA256_PREFIX_2_V1),
+    )
+
+    class OneShotBudgetedPort:
+        network_backed = True
+
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.reader_lookups = 0
+            self.tree_budgets = []
+            self.api_budgets = []
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_lookups += 1
+            if self.reader_lookups > 1:
+                raise AssertionError("EventLedger must reuse its captured exact-read capability")
+            return self._read_with_budget
+
+        def _read_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            self.tree_budgets.append(tree_get_budget)
+            self.api_budgets.append(request_budget)
+            tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
+            return self.wrapped.read_file_streaming(commit_sha, path)
+
+    port = OneShotBudgetedPort(source)
+    api_budget = GitHubGetRequestBudget(128, purpose="synthetic EventLedger API budget")
+    tree_budget = GitTreeRequestBudget(
+        128,
+        purpose="synthetic EventLedger Tree budget",
+        parent=api_budget,
+    )
+    captured_reader = port.read_file_streaming_with_budget
+    pair, payload_index = _open_event_ledger_audit_indexes(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+        budgeted_reader=captured_reader,
+    )
+
+    assert pair.event_count == 1
+    assert payload_index.schema_version == 3
+    resolved = payload_index.resolve("interactions", parts[0].sha256)
+    assert resolved is not None
+    assert resolved.path == parts[0].path
+    assert port.reader_lookups == 1
+    assert port.tree_budgets
+    assert all(item is tree_budget for item in port.tree_budgets)
+    assert port.api_budgets
+    assert all(item is api_budget for item in port.api_budgets)
+    assert tree_budget.used > 0
+    assert api_budget.used > 0
 
 
 def test_auditor_verifies_v3_manifest_through_exact_location_map() -> None:
@@ -567,6 +643,11 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
     original_read = port.read_file_streaming_with_budget
 
     class TrackingBudgetPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.read_blob_entry = port.read_blob_entry
+
         def __getattr__(self, name):
             return getattr(port, name)
 
@@ -576,16 +657,18 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             observed.append((id(tree_get_budget), path))
             budget_paths.append((tree_get_budget, path))
             # The fake snapshot port does not issue a network request itself.
-            # Charge one synthetic exact-path Tree GET like the production port.
+            # Charge one synthetic exact-path Tree GET and forward its API parent.
             tree_get_budget.consume()
             return original_read(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
         def iter_file_entries(
@@ -594,6 +677,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
             prefix: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ):
             # Model GitHubGitDataPort's per-directory child beneath the
             # persistent descriptor or namespace budget supplied by the Auditor.
@@ -614,6 +698,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
                 commit_sha,
                 prefix,
                 tree_get_budget=local_budget,
+                request_budget=request_budget,
             )
 
     report = audit_event_ledger_stream(
@@ -792,6 +877,11 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
     original_read = port.read_file_streaming_with_budget
 
     class BudgetBoundaryPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.read_blob_entry = port.read_blob_entry
+
         def __getattr__(self, name):
             return getattr(port, name)
 
@@ -801,6 +891,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             path: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ) -> bytes | None:
             if path == EVENT_LEDGER_HEAD_PATH:
                 parent_budgets.append(tree_get_budget)
@@ -814,6 +905,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
         def iter_file_entries(
@@ -822,6 +914,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             prefix: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ):
             attempted_inventory_prefixes.append(prefix)
             if prefix == "memory/v1/ledger/v3/payload-chunk-locations/sha256/":
@@ -835,6 +928,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                     commit_sha,
                     prefix,
                     tree_get_budget=walk_budget,
+                    request_budget=request_budget,
                 )
                 return
 
@@ -855,6 +949,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                 commit_sha,
                 prefix,
                 tree_get_budget=walk_budget,
+                request_budget=request_budget,
             )
 
     with pytest.raises(EventLedgerStreamAuditError):
@@ -863,6 +958,10 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             appended.commit_sha,
             page_size=1,
             scan_orphan_payload_chunks=True,
+            # Isolate the per-namespace Tree ceilings under test. The complete
+            # descriptor + chunk blob walk legitimately exceeds the default
+            # 800 API GETs, so this fixture raises only the aggregate API cap.
+            max_api_gets=2048,
         )
 
     parent_budget = parent_budgets[0]
@@ -940,6 +1039,77 @@ def test_public_v3_auditor_rejects_network_adapter_without_budgeted_reader_befor
         )
 
     assert port.read_attempts == []
+
+
+def test_public_v3_auditor_does_not_resolve_local_reader_descriptors_on_network_port() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class NetworkBackedPort:
+        network_backed = True
+
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.budgeted_reads: list[str] = []
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("network audits must not resolve the local streaming reader")
+
+        @property
+        def read_file(self):
+            raise AssertionError("network audits must not resolve the local exact reader")
+
+        @property
+        def iter_paths(self):
+            raise AssertionError("network audits must not resolve the local path-only fallback")
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        def iter_file_entries(
+            self,
+            commit_sha: str,
+            prefix: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            request_budget.consume()
+            yield from self.wrapped.iter_file_entries(commit_sha, prefix)
+
+        def read_blob_entry(self, entry, *, request_budget):
+            request_budget.consume()
+            return self.wrapped.read_blob_entry(entry)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ) -> bytes | None:
+            self.budgeted_reads.append(path)
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.wrapped.read_file_streaming(commit_sha, path)
+
+    port = NetworkBackedPort(delegate)
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+        scan_orphan_facet_assignment_references=True,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert port.budgeted_reads
+    assert port.budgeted_reads[0] == event_ledger_module.EVENT_LEDGER_HEAD_PATH
+    assert report.payload_chunk_file_count == len(_chunks)
 
 
 @pytest.mark.parametrize(
@@ -1037,10 +1207,16 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
 
 
 def _enable_synthetic_blob_entry_capability(port) -> None:
-    """Expose exact snapshot blobs without simulating network Tree GETs."""
+    """Expose in-memory inventory; charge blob hydration to the shared API budget."""
     port.blob_reads = []
 
-    def iter_file_entries(commit_sha: str, prefix: str, *, tree_get_budget=None):
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
         if commit_sha not in port.snapshots:
             raise AssertionError("synthetic blob listing escaped its immutable commit")
         for path, raw in sorted(port.snapshots[commit_sha].items()):
@@ -1052,7 +1228,9 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
                     blob_sha=content_digest(raw),
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
+        if request_budget is not None:
+            request_budget.consume()
         snapshot = port.snapshots.get(entry.commit_sha)
         if snapshot is None:
             raise AssertionError("synthetic blob read escaped its immutable commit")
@@ -1106,6 +1284,7 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
         *,
         tree_get_budget=None,
         request_budget=None,
+        budgeted_reader=None,
     ):
         pair, payload_index = original_open(
             port_arg,
@@ -1113,6 +1292,7 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
             root_bytes,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         original_resolve = payload_index.resolve
 
@@ -1922,6 +2102,10 @@ def test_public_event_ledger_audit_threads_one_api_budget_through_exact_reads() 
     class BudgetedNetworkPort:
         network_backed = True
 
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled port __class__ must not be inspected")
+
         def __init__(self, inner):
             self.inner = inner
             self.request_budgets = []
@@ -2026,6 +2210,10 @@ def test_public_v2_payload_inventory_charges_blob_get_to_shared_api_budget() -> 
 
     class BudgetedNetworkPort:
         network_backed = True
+
+        @property
+        def iter_paths(self):
+            raise AssertionError("network payload scans must not resolve the unused path-only fallback")
 
         def __init__(self, inner):
             self.inner = inner
@@ -2144,6 +2332,10 @@ def test_public_v3_audit_threads_one_api_budget_through_map_descriptors_and_blob
     class BudgetedNetworkPort:
         network_backed = True
 
+        @property
+        def iter_paths(self):
+            raise AssertionError("network facet scans must not resolve the unused path-only fallback")
+
         def __init__(self, wrapped):
             self.wrapped = wrapped
             self.request_budgets = []
@@ -2200,6 +2392,7 @@ def test_public_v3_audit_threads_one_api_budget_through_map_descriptors_and_blob
         appended.commit_sha,
         page_size=1,
         scan_orphan_payload_chunks=True,
+        scan_orphan_facet_assignment_references=True,
         max_api_gets=256,
     )
 
@@ -2227,3 +2420,62 @@ def _has_ancestor_budget(tree_budget, api_budget):
     while parent is not None and parent is not api_budget:
         parent = parent.parent
     return parent is api_budget
+
+
+def test_network_v2_payload_scan_rejects_path_only_fallback_before_lookup() -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+    from test_event_ledger_index_prototype import (
+        append_synthetic_event,
+        make_empty_atomic_ledger_port,
+    )
+
+    inner, _root = make_empty_atomic_ledger_port()
+    exact_head, _event_bytes = append_synthetic_event(inner, 1)
+    iter_paths_accesses: list[str] = []
+
+    class NetworkPathOnlyPort:
+        network_backed = True
+
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+
+        def __getattr__(self, name):
+            if name in {"iter_file_entries", "read_blob_entry"}:
+                raise AttributeError(name)
+            return getattr(self.wrapped, name)
+
+        @property
+        def iter_paths(self):
+            iter_paths_accesses.append("iter_paths")
+            return self.wrapped.iter_paths
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.wrapped.read_file(commit_sha, path)
+
+    port = NetworkPathOnlyPort(inner)
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match=r"network-backed payload inventory requires iter_file_entries\(\) and read_blob_entry\(\) together",
+    ):
+        audit_event_ledger_stream(
+            port,
+            exact_head,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+            max_api_gets=128,
+        )
+
+    assert iter_paths_accesses == []
+

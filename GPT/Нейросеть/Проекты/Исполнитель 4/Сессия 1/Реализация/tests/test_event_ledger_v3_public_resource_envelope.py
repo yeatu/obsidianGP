@@ -37,6 +37,9 @@ class StreamingPublicAuditPort:
     they consume no synthetic Git Tree GET budget units.
     """
 
+    # This is an in-memory exact-snapshot adapter; Tree-only budgets are intentional.
+    network_backed = False
+
     __slots__ = (
         "_commit_sha",
         "_files",

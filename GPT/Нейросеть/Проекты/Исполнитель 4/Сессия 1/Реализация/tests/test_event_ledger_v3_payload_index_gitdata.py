@@ -21,7 +21,12 @@ from sfra_memory.event_ledger_payload_index import (
     EventLedgerPayloadChunkIndex,
     payload_chunk_location_object_path,
 )
-from sfra_memory.github_gitdata import GitDataError, GitHubGitDataPort, GitTreeRequestBudget
+from sfra_memory.github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+)
 from sfra_memory.payload_chunks import (
     FLAT_SHA256_V1,
     SHA256_PREFIX_2_V1,
@@ -185,15 +190,26 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("v3 payload index must not build a global tree path index"),
+        lambda _sha, **_kwargs: pytest.fail("v3 payload index must not build a global tree path index"),
     )
 
     # The fake exposes only exact commit/tree/blob endpoints; any ref lookup
     # fails immediately, and every successful read below is pinned to COMMIT_SHA.
+    api_budget = GitHubGetRequestBudget(
+        limit=128,
+        purpose="synthetic exact-commit payload-index read",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="synthetic exact-commit payload-index Tree reads",
+        parent=api_budget,
+    )
     index = EventLedgerPayloadChunkIndex.from_root_descriptor(
         port,
         COMMIT_SHA,
         root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
     )
 
     expected = [
@@ -283,9 +299,14 @@ def test_descriptor_inventory_walk_charges_all_256_shard_tree_gets(monkeypatch) 
         api_url="https://api.github.com",
         timeout=1.0,
     )
+    api_budget = GitHubGetRequestBudget(
+        limit=1024,
+        purpose="synthetic all-shards descriptor API budget",
+    )
     budget = GitTreeRequestBudget(
         limit=263,
         purpose="synthetic all-shards descriptor inventory",
+        parent=api_budget,
     )
 
     entries = list(
@@ -293,6 +314,7 @@ def test_descriptor_inventory_walk_charges_all_256_shard_tree_gets(monkeypatch) 
             COMMIT_SHA,
             "memory/v1/ledger/v3/payload-chunk-locations/sha256/",
             tree_get_budget=budget,
+            request_budget=api_budget,
         )
     )
 
@@ -323,9 +345,14 @@ def test_namespace_exact_path_child_budgets_are_independent_and_compose_parent(m
         api_url="https://api.github.com",
         timeout=1.0,
     )
+    api_budget = GitHubGetRequestBudget(
+        4096,
+        purpose="synthetic v3 invocation API budget",
+    )
     invocation_budget = GitTreeRequestBudget(
         4096,
         purpose="synthetic v3 invocation",
+        parent=api_budget,
     )
     interaction_budget = invocation_budget.child(
         262,
@@ -347,6 +374,7 @@ def test_namespace_exact_path_child_budgets_are_independent_and_compose_parent(m
                     COMMIT_SHA,
                     path,
                     tree_get_budget=child_budget,
+                    request_budget=api_budget,
                 )
             except GitDataError:
                 return

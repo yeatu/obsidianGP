@@ -2,6 +2,8 @@ import json
 
 import pytest
 
+from sfra_memory.cli import _parser
+
 from sfra_memory.canonical import content_digest
 from sfra_memory.write_request import MemoryWriteRequestError, process_write_request
 
@@ -881,3 +883,18 @@ def test_write_request_reader_detects_hard_link_added_during_payload_read(
     assert linked is True
     assert outside.samefile(payload_path)
     assert store.calls == []
+
+
+def test_consume_cli_exposes_bounded_v1_api_get_limit() -> None:
+    default_args = _parser().parse_args([
+        "consume", "--request-file", "request.json", "--inbox-root", "inbox",
+        "--repository", "owner/repo", "--authenticated-actor", "owner",
+    ])
+    bounded_args = _parser().parse_args([
+        "consume", "--request-file", "request.json", "--inbox-root", "inbox",
+        "--repository", "owner/repo", "--authenticated-actor", "owner",
+        "--max-api-gets", "512",
+    ])
+    assert default_args.max_api_gets == 800
+    assert bounded_args.max_api_gets == 512
+

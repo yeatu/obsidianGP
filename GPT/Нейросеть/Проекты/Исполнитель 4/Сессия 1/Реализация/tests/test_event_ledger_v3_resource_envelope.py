@@ -32,6 +32,8 @@ class StreamingInventoryPort:
     a time and does not build a per-call list of paths or entries.
     """
 
+    network_backed = False
+
     __slots__ = (
         "_files",
         "_paths",
@@ -67,6 +69,7 @@ class StreamingInventoryPort:
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ) -> bytes | None:
         self._check_commit(commit_sha)
         if self._invocation_budget is None:
@@ -81,6 +84,7 @@ class StreamingInventoryPort:
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget=None,
     ):
         self._check_commit(commit_sha)
         if self._invocation_budget is None:
@@ -111,7 +115,7 @@ class StreamingInventoryPort:
                     blob_sha="a" * 40,
                 )
 
-    def read_blob_entry(self, entry) -> bytes:
+    def read_blob_entry(self, entry, *, request_budget=None) -> bytes:
         self._check_commit(entry.commit_sha)
         raw = self._files.get(entry.path)
         if raw is None or len(raw) != entry.size:

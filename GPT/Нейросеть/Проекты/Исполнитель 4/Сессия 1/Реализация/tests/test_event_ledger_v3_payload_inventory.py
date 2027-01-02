@@ -26,6 +26,10 @@ from test_event_ledger_v3_payload_index import COMMIT_SHA, make_v3_snapshot
 
 
 class ExactInventoryPort:
+    # This fixture is an in-memory exact-snapshot adapter, not a network port.
+    # Blob-entry methods alone intentionally classify unmarked adapters as network-backed.
+    network_backed = False
+
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)
         self.read_calls: list[tuple[str, str]] = []
@@ -204,7 +208,7 @@ def test_v3_inventory_fails_closed_without_budgeted_blob_and_tree_capabilities()
 
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
-        match="bounded v3 payload inventory requires iter_file_entries",
+        match=r"bounded v3 payload inventory requires captured iter_file_entries\(\) and read_blob_entry\(\)",
     ):
         audit_event_ledger_v3_payload_locations(
             fallback,
@@ -379,7 +383,7 @@ def test_v3_inventory_rejects_an_incomplete_blob_entry_capability():
     partial = PartialBlobEntryPort(port.files)
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
-        match="bounded v3 payload inventory requires iter_file_entries",
+        match=r"bounded v3 payload inventory requires captured iter_file_entries\(\) and read_blob_entry\(\)",
     ):
         audit_event_ledger_v3_payload_locations(
             partial,
@@ -527,7 +531,7 @@ def test_v3_inventory_fails_closed_when_budgeted_exact_reader_is_missing():
 
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
-        match="bounded v3 payload inventory requires read_file_streaming_with_budget",
+        match=r"bounded v3 payload inventory requires a captured read_file_streaming_with_budget\(\)",
     ):
         audit_event_ledger_v3_payload_locations(
             unbudgeted,
@@ -588,3 +592,94 @@ def test_v3_inventory_rejects_map_reference_bound_above_shared_audit_ceiling():
     # hydration; the caller cannot widen the audit profile's hard ceiling.
     assert port.entry_scans == []
     assert port.blob_reads == []
+
+
+def test_v3_inventory_reuses_captured_network_capabilities_for_all_prefixes_and_blobs():
+    source_port, index, entries, chunks, _root_bytes = _inventory_fixture()
+    budget = GitTreeRequestBudget(
+        4096,
+        purpose="network v3 inventory captured-capability regression",
+    )
+
+    class NetworkBackedPort:
+        network_backed = True
+
+        @property
+        def iter_file_entries(self):
+            raise AssertionError("inventory must reuse the captured blob-entry iterator")
+
+        @property
+        def read_blob_entry(self):
+            raise AssertionError("inventory must reuse the captured blob reader")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("inventory must reuse the captured budgeted exact reader")
+
+    result = audit_event_ledger_v3_payload_locations(
+        NetworkBackedPort(),
+        COMMIT_SHA,
+        index,
+        tree_get_budget=budget,
+        captured_inventory_capabilities={
+            "iter_file_entries": source_port.iter_file_entries,
+            "read_blob_entry": source_port.read_blob_entry,
+        },
+        budgeted_reader=source_port.read_file_streaming_with_budget,
+        network_backed=True,
+    )
+
+    assert result.complete is True
+    assert result.location_reference_count == len(entries)
+    assert result.location_descriptor_file_count == len(entries)
+    assert result.payload_chunk_file_count == len(chunks)
+    assert result.blob_entry_reads == len(entries) + len(chunks)
+    assert result.tree_get_attempts == budget.used
+    assert budget.used >= 3
+
+
+def test_v3_inventory_does_not_reresolve_missing_local_capabilities_from_snapshot():
+    source_port, index, _entries, _chunks, _root_bytes = _inventory_fixture()
+    budget = GitTreeRequestBudget(
+        4096,
+        purpose="local v3 inventory absent-capability snapshot regression",
+    )
+    callbacks: list[str] = []
+
+    class LocalPortWithOneShotDescriptors:
+        network_backed = False
+
+        @property
+        def iter_file_entries(self):
+            callbacks.append("iter_file_entries")
+            raise AssertionError("an absent captured inventory capability must not be resolved again")
+
+        @property
+        def read_blob_entry(self):
+            callbacks.append("read_blob_entry")
+            raise AssertionError("an absent captured inventory capability must not be resolved again")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            callbacks.append("read_file_streaming_with_budget")
+            raise AssertionError("the explicitly supplied captured budgeted reader must be reused")
+
+    with pytest.raises(
+        EventLedgerV3PayloadInventoryError,
+        match="bounded v3 payload inventory requires captured iter_file_entries",
+    ):
+        audit_event_ledger_v3_payload_locations(
+            LocalPortWithOneShotDescriptors(),
+            COMMIT_SHA,
+            index,
+            tree_get_budget=budget,
+            captured_inventory_capabilities={
+                "iter_file_entries": None,
+                "read_blob_entry": None,
+            },
+            network_backed=False,
+            budgeted_reader=source_port.read_file_streaming_with_budget,
+        )
+
+    assert callbacks == []
+    assert budget.used == 0

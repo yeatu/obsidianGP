@@ -10,6 +10,8 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
+    CatalogueIndexPair,
+    PersistentBPlusTree,
     build_catalogue_indexes,
     catalogue_index_node_path,
 )
@@ -33,10 +35,12 @@ from sfra_memory.github_gitdata import (
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
     GitHubGitDataPort,
+    capture_gitdata_capabilities,
+    gitdata_capability_context,
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
-from sfra_memory.store import MemoryStore
+from sfra_memory.store import MemoryStore, MemoryStoreError
 from sfra_memory.reader import MemoryReadError, MemoryReader
 
 
@@ -318,19 +322,231 @@ def make_port(monkeypatch, fake):
     )
 
 
+def new_read_budget_pair(limit=4096):
+    api_budget = GitHubGetRequestBudget(limit=limit, purpose="test GitHub GET invocation")
+    tree_budget = GitTreeRequestBudget(
+        limit=limit,
+        purpose="test Git Tree traversal",
+        parent=api_budget,
+    )
+    return tree_budget, api_budget
+
+
+def budgeted_branch_head(port, branch=MEMORY_BRANCH, *, request_budget=None):
+    if request_budget is None:
+        request_budget = GitHubGetRequestBudget(
+            limit=4096,
+            purpose="test branch-head GET",
+        )
+    return port.branch_head(branch, request_budget=request_budget)
+
+
+def budgeted_read_file(port, commit_sha, path, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port.read_file(
+        commit_sha,
+        path,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def budgeted_list_paths(port, commit_sha, prefix=MEMORY_ROOT, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port.list_paths(
+        commit_sha,
+        prefix,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def budgeted_iter_paths(port, commit_sha, prefix=MEMORY_ROOT, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port.iter_paths(
+        commit_sha,
+        prefix,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def budgeted_tree_index(port, commit_sha, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port._tree_index(
+        commit_sha,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def budgeted_commit_files(port, updates, **kwargs):
+    if kwargs.get("request_budget") is None:
+        kwargs["request_budget"] = GitHubGetRequestBudget(
+            limit=20_000,
+            purpose="test memory commit",
+        )
+    return port.commit_files(updates, **kwargs)
+
+
+def budgeted_streaming_read(port, commit_sha, path, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port.read_file_streaming(
+        commit_sha,
+        path,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def budgeted_tree_entries(port, tree_sha, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port._tree_entries(
+        tree_sha,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def budgeted_commit_tree_sha(port, commit_sha, *, request_budget=None):
+    if request_budget is None:
+        request_budget = GitHubGetRequestBudget(limit=4096, purpose="test commit tree lookup")
+    return port._commit_tree_sha(commit_sha, request_budget=request_budget)
+
+
+def budgeted_tree_index_from_subtrees(port, tree_sha, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port._tree_index_from_subtrees(
+        tree_sha,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def test_v2_store_rejects_unmarked_github_adapter_before_any_api_io(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate V2 writes are synthetic-only.*candidate_v2_write_enabled=True",
+    ):
+        MemoryStore(port).append_record_v2(
+            {},
+            record_kind="interaction_record",
+            event_id="unmarked-github-v2-write",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at="2026-12-30T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert fake.calls == []
+    assert fake.refs[MEMORY_BRANCH] == fake.branch_head
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(b'{"value":1,"value":1}', id="duplicate-json-key"),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+@pytest.mark.parametrize("transport", ["rest", "graphql"])
+def test_gitdata_response_parser_rejects_ambiguous_and_over_limit_json(
+    monkeypatch,
+    raw: bytes,
+    transport: str,
+) -> None:
+    fake = FakeGitHubApi()
+    response = FakeResponse({})
+    response.raw = raw
+    port = make_port(monkeypatch, fake)
+    # make_port captures the current bound urlopen callable; replace the
+    # module-level transport after adapter creation so this raw response is
+    # actually the one consumed by both REST and GraphQL parsers.
+    import sfra_memory.github_gitdata as gitdata_module
+    monkeypatch.setattr(
+        gitdata_module,
+        "urlopen",
+        lambda _request, timeout: response,
+    )
+
+    expected_message = (
+        "GitHub returned an invalid GraphQL response or exceeded parser bounds"
+        if transport == "graphql"
+        else "GitHub returned an invalid JSON response or exceeded parser bounds"
+    )
+    with pytest.raises(GitDataError, match=expected_message):
+        if transport == "graphql":
+            port._graphql_request("query Synthetic { viewer { login } }", {})
+        else:
+            port._request(
+                "GET",
+                "/synthetic/parser-bound",
+                request_budget=GitHubGetRequestBudget(limit=1),
+            )
+
+
+@pytest.mark.parametrize("transport", ["rest", "graphql"])
+def test_gitdata_response_parser_ignores_brackets_inside_json_strings(
+    monkeypatch,
+    transport: str,
+) -> None:
+    # This is long but shallow JSON. The explicit nesting guard must ignore
+    # braces/brackets and escaped quotes inside string values.
+    string_value = ("[{}]" + chr(92) + '"' + "quoted [ text" + chr(92) + '"') * 300
+    document = (
+        {"value": string_value}
+        if transport == "rest"
+        else {"data": {"value": string_value}}
+    )
+    response = FakeResponse(document)
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    import sfra_memory.github_gitdata as gitdata_module
+    monkeypatch.setattr(
+        gitdata_module,
+        "urlopen",
+        lambda _request, timeout: response,
+    )
+
+    if transport == "graphql":
+        parsed = port._graphql_request("query Synthetic { viewer { login } }", {})
+    else:
+        parsed = port._request(
+            "GET",
+            "/synthetic/parser-bound",
+            request_budget=GitHubGetRequestBudget(limit=1),
+        )
+    assert parsed["value"] == string_value
+
+
+
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("commit read-back must use direct exact-path reads"),
+        lambda _sha, **_kwargs: pytest.fail("commit read-back must use direct exact-path reads"),
     )
     original_head = fake.branch_head
     first = b'{"format":"sfra.memory.object.v1","value":"one"}'
     second = b'{"sequence":1}'
 
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         {
             "memory/v1/objects/sha256/" + "a" * 64 + ".json": first,
             "memory/v1/ledger/HEAD.json": second,
@@ -341,8 +557,8 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
 
     assert fake.branch_head == commit_sha
     assert commit_sha != original_head
-    assert port.read_file_streaming(commit_sha, "memory/v1/objects/sha256/" + "a" * 64 + ".json") == first
-    assert port.read_file_streaming(commit_sha, "memory/v1/ledger/HEAD.json") == second
+    assert budgeted_streaming_read(port, commit_sha, "memory/v1/objects/sha256/" + "a" * 64 + ".json") == first
+    assert budgeted_streaming_read(port, commit_sha, "memory/v1/ledger/HEAD.json") == second
     assert all(call[3] is None for call in fake.calls if call[0] == "GET")
     ref_updates = [call for call in fake.calls if call[0] == "PATCH"]
     assert len(ref_updates) == 1
@@ -367,7 +583,7 @@ def test_gitdata_commit_reads_each_shared_directory_once_for_multi_file_readback
         "memory/v1/catalogue/current.json": b'{"format":"sfra.memory.catalogue.v1"}',
     }
 
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         updates,
         expected_head=fake.branch_head,
         message="shared directory read-back",
@@ -375,7 +591,7 @@ def test_gitdata_commit_reads_each_shared_directory_once_for_multi_file_readback
 
     assert fake.branch_head == commit_sha
     assert all(
-        port.read_file_streaming(commit_sha, path) == expected
+        budgeted_streaming_read(port, commit_sha, path) == expected
         for path, expected in updates.items()
     )
     tree_reads = [
@@ -410,7 +626,7 @@ def test_gitdata_legacy_commit_does_not_publish_when_readback_differs(monkeypatc
 
     monkeypatch.setattr(port, "_verify_files_at_commit", corrupt_readback)
     with pytest.raises(GitDataError, match="read-back verification failed"):
-        port.commit_files(
+        budgeted_commit_files(port, 
             updates,
             expected_head=original_head,
             message="do not publish an unverified commit",
@@ -429,7 +645,7 @@ def test_gitdata_legacy_commit_accounts_for_base_tree_and_readback_budgets(monke
     api_budget = GitHubGetRequestBudget(limit=64)
     tree_budget = GitTreeRequestBudget(limit=32, parent=api_budget)
 
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
         expected_head=fake.branch_head,
         message="legacy bounded memory commit",
@@ -456,7 +672,7 @@ def test_gitdata_legacy_commit_preflights_readback_budgets_before_ref_update(mon
         GitDataError,
         match="cannot reserve the shared GET budget",
     ):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=fake.branch_head,
             message="legacy commit with insufficient budget",
@@ -474,6 +690,36 @@ def test_gitdata_legacy_commit_preflights_readback_budgets_before_ref_update(mon
     )
 
 
+def test_public_gitdata_get_entrypoints_fail_closed_without_budgets(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    initial_calls = len(fake.calls)
+
+    with pytest.raises(GitDataError, match="every GitHub GET requires an exact API request budget"):
+        port._request(
+            "get",
+            "/repos/yeatu/obsidianGP/git/commits/" + "a" * 40,
+        )
+    with pytest.raises(ValueError, match="exact API GET budget"):
+        port.branch_head()
+    with pytest.raises(ValueError, match="exact linked Tree/API GET budget pair"):
+        port.read_file(fake.branch_head, "memory/v1/ledger/HEAD.json")
+    with pytest.raises(ValueError, match="exact linked Tree/API GET budget pair"):
+        port.read_file_streaming(fake.branch_head, "memory/v1/ledger/HEAD.json")
+    with pytest.raises(ValueError, match="exact linked Tree/API GET budget pair"):
+        port.list_paths(fake.branch_head, "memory/v1/")
+    with pytest.raises(ValueError, match="linked API/Tree"):
+        list(port.iter_file_entries(fake.branch_head, "memory/v1/"))
+    with pytest.raises(ValueError, match="invocation API GET budget"):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=fake.branch_head,
+            message="must reject unbudgeted commit",
+        )
+
+    assert len(fake.calls) == initial_calls
+
+
 def test_gitdata_branch_head_consumes_shared_get_budget(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
@@ -484,6 +730,20 @@ def test_gitdata_branch_head_consumes_shared_get_budget(monkeypatch):
 
     with pytest.raises(GitDataError, match="exceeded its 1-request"):
         port.branch_head(request_budget=budget)
+
+    assert budget.used == 1
+
+
+def test_gitdata_branch_head_with_budget_exposes_store_capability(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+
+    assert port.branch_head_with_budget(request_budget=budget) == fake.branch_head
+    assert budget.used == 1
+
+    with pytest.raises(GitDataError, match="exceeded its 1-request"):
+        port.branch_head_with_budget(request_budget=budget)
 
     assert budget.used == 1
 
@@ -505,6 +765,19 @@ def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(mon
         method == "GET" and route.endswith("/commits/" + fake.branch_head)
         for method, route, *_ in fake.calls
     )
+
+
+def test_gitdata_trusted_commit_verifier_requires_api_budget_before_http(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(
+        ValueError,
+        match="trusted memory commit verification requires an exact API GET budget",
+    ):
+        port.verify_trusted_memory_commit(fake.branch_head)
+
+    assert fake.calls == []
 
 
 @pytest.mark.parametrize(
@@ -530,8 +803,13 @@ def test_gitdata_rejects_untrusted_memory_commit_provenance(monkeypatch, overrid
     fake = FakeGitHubApi()
     fake.commits[fake.branch_head].update(override)
     port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
 
-    assert port.verify_trusted_memory_commit(fake.branch_head) is False
+    assert port.verify_trusted_memory_commit(
+        fake.branch_head,
+        request_budget=budget,
+    ) is False
+    assert budget.used == 1
 
 
 def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monkeypatch):
@@ -556,10 +834,12 @@ def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monk
 def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
 
     assert port.verify_trusted_memory_commit(
         fake.branch_head,
         expected_parent_sha="3" * 40,
+        request_budget=budget,
     ) is False
 
 
@@ -570,7 +850,7 @@ def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verificati
     tree_budget = GitTreeRequestBudget(limit=32, parent=budget)
     original_head = fake.branch_head
 
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
         expected_head=original_head,
         message="verified memory writer commit",
@@ -611,7 +891,7 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
     tree_budget = GitTreeRequestBudget(limit=32, parent=budget)
 
     with pytest.raises(GitDataError, match="verified single-parent"):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=original_head,
             message="unverified memory writer commit",
@@ -653,7 +933,7 @@ def test_gitdata_trusted_commit_does_not_publish_when_readback_differs(monkeypat
 
     monkeypatch.setattr(port, "_verify_files_at_commit", corrupt_readback)
     with pytest.raises(GitDataError, match="read-back verification failed"):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=original_head,
             message="trusted write must verify before publication",
@@ -689,7 +969,7 @@ def test_gitdata_trusted_commit_preflights_readback_budgets_before_staging(
     tree_budget = GitTreeRequestBudget(limit=tree_limit, parent=api_budget)
 
     with pytest.raises(GitDataError, match=expected_message):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=fake.branch_head,
             message="read-back budget must be reserved before publication",
@@ -715,7 +995,7 @@ def test_gitdata_trusted_write_requires_the_authenticated_actions_bot_before_cre
     port = make_port(monkeypatch, fake)
 
     with pytest.raises(GitDataError, match="require the GitHub Actions bot identity"):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=fake.branch_head,
             message="wrong identity must not write",
@@ -738,9 +1018,9 @@ def test_gitdata_adapter_rejects_branch_and_path_escape(monkeypatch):
     with pytest.raises(ValueError):
         port.branch_head("main")
     with pytest.raises(ValueError):
-        port.read_file(fake.branch_head, "../main/secret.md")
+        budgeted_read_file(port, fake.branch_head, "../main/secret.md")
     with pytest.raises(ValueError):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"main/README.md": b"not allowed"},
             expected_head=fake.branch_head,
             message="invalid path",
@@ -754,7 +1034,7 @@ def test_gitdata_adapter_turns_non_fast_forward_into_branch_conflict(monkeypatch
     original_head = fake.branch_head
 
     with pytest.raises(BranchConflict):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=original_head,
             message="concurrent writer test",
@@ -774,7 +1054,7 @@ def test_gitdata_adapter_rejects_symlink_mode_in_memory_tree(monkeypatch):
     fake.modes[path] = "120000"
     port = make_port(monkeypatch, fake)
     with pytest.raises(Exception, match="regular file blob"):
-        port.read_file(fake.branch_head, path)
+        budgeted_read_file(port, fake.branch_head, path)
 
 
 def test_gitdata_tree_cache_is_bounded_to_four_exact_commits(monkeypatch):
@@ -785,7 +1065,7 @@ def test_gitdata_tree_cache_is_bounded_to_four_exact_commits(monkeypatch):
         tree_sha = f"{index + 30:040x}"
         fake.commits[commit_sha] = {"tree": tree_sha, "parent": None}
         fake.trees[tree_sha] = {}
-        assert port.read_file(commit_sha, "memory/v1/absent.json") is None
+        assert budgeted_read_file(port, commit_sha, "memory/v1/absent.json") is None
     assert len(port._tree_cache) == 4
     assert f"{20:040x}" not in port._tree_cache
     assert len(port._commit_tree_cache) == 4
@@ -805,14 +1085,14 @@ def test_gitdata_list_paths_is_exact_prefix_scoped_and_sorted(monkeypatch):
     fake.blobs["6" * 40] = b"a"
     fake.blobs["7" * 40] = b"readme"
 
-    assert port.list_paths(fake.branch_head, "memory/v1/") == (
+    assert budgeted_list_paths(port, fake.branch_head, "memory/v1/") == (
         "memory/v1/a.json",
         "memory/v1/z.json",
     )
     with pytest.raises(ValueError):
-        port.list_paths(fake.branch_head, "main/")
+        budgeted_list_paths(port, fake.branch_head, "main/")
     with pytest.raises(ValueError):
-        port.list_paths(fake.branch_head, "memory/v1/../")
+        budgeted_list_paths(port, fake.branch_head, "memory/v1/../")
 
 
 
@@ -825,9 +1105,9 @@ def test_gitdata_list_paths_skips_directory_entries(monkeypatch):
         "memory/v1/taxonomy": {"type": "tree", "mode": "040000"},
         "README.md": {"type": "blob", "mode": "100644"},
     }
-    monkeypatch.setattr(port, "_tree_index", lambda _sha: index)
+    monkeypatch.setattr(port, "_tree_index", lambda _sha, **_kwargs: index)
 
-    assert port.list_paths(fake.branch_head, "memory/v1/") == (
+    assert budgeted_list_paths(port, fake.branch_head, "memory/v1/") == (
         "memory/v1/events/event-1.json",
     )
 
@@ -839,10 +1119,10 @@ def test_gitdata_list_paths_still_rejects_symlink_entries(monkeypatch):
         "memory/v1/events": {"type": "tree", "mode": "040000"},
         "memory/v1/events/escape": {"type": "blob", "mode": "120000"},
     }
-    monkeypatch.setattr(port, "_tree_index", lambda _sha: index)
+    monkeypatch.setattr(port, "_tree_index", lambda _sha, **_kwargs: index)
 
     with pytest.raises(GitDataError, match="non-regular file entry"):
-        port.list_paths(fake.branch_head, "memory/v1/")
+        budgeted_list_paths(port, fake.branch_head, "memory/v1/")
 
 
 def test_gitdata_retries_transient_504_for_read_requests(monkeypatch):
@@ -1037,7 +1317,7 @@ def test_gitdata_prefix_iterator_rejects_incomplete_api_budget_before_http(monke
 
     with pytest.raises(
         ValueError,
-        match="request_budget requires tree_get_budget for exact prefix traversal",
+        match="network-backed GitHubGitDataPort prefix traversal requires an exact linked API/Tree GET budget pair",
     ):
         list(
             port.iter_file_entries(
@@ -1172,10 +1452,8 @@ def test_gitdata_rejects_nested_tree_budget_without_api_budget_before_http(
             parent=api_budget,
         )
 
-    with pytest.raises(
-        ValueError,
-        match="request_budget is required when tree_get_budget has a GitHub GET budget ancestor",
-    ):
+    expected_error = "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+    with pytest.raises(ValueError, match=expected_error):
         if operation == "prefix_iterator":
             list(
                 port.iter_file_entries(
@@ -1238,7 +1516,7 @@ def test_gitdata_tree_index_falls_back_to_bounded_non_recursive_walk_when_trunca
     v1_sha = "c" * 40
     events_sha = "d" * 40
     blob_sha = "e" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit, **_kwargs: root_sha)
 
     responses = {
         root_sha: {
@@ -1263,7 +1541,7 @@ def test_gitdata_tree_index_falls_back_to_bounded_non_recursive_walk_when_trunca
     }
     calls = []
 
-    def request(method, route, payload=None):
+    def request(method, route, payload=None, **kwargs):
         assert method == "GET"
         assert payload is None
         calls.append(route)
@@ -1274,7 +1552,7 @@ def test_gitdata_tree_index_falls_back_to_bounded_non_recursive_walk_when_trunca
 
     monkeypatch.setattr(port, "_request", request)
 
-    assert port.list_paths(fake.branch_head, "memory/v1/") == (
+    assert budgeted_list_paths(port, fake.branch_head, "memory/v1/") == (
         "memory/v1/events/event-1.json",
     )
     assert calls[0].endswith(f"/git/trees/{root_sha}?recursive=1")
@@ -1291,9 +1569,9 @@ def test_gitdata_tree_fallback_fails_closed_when_a_child_tree_is_truncated(monke
     root_sha = "a" * 40
     memory_sha = "b" * 40
     events_sha = "c" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit, **_kwargs: root_sha)
 
-    def request(method, route, payload=None):
+    def request(method, route, payload=None, **kwargs):
         assert method == "GET"
         assert payload is None
         if route.endswith("?recursive=1"):
@@ -1313,8 +1591,8 @@ def test_gitdata_tree_fallback_fails_closed_when_a_child_tree_is_truncated(monke
 
     monkeypatch.setattr(port, "_request", request)
 
-    with pytest.raises(GitDataError, match="memory subtree response was truncated"):
-        port.list_paths(fake.branch_head, "memory/v1/")
+    with pytest.raises(GitDataError, match="incomplete or invalid memory subtree"):
+        budgeted_list_paths(port, fake.branch_head, "memory/v1/")
     assert fake.branch_head not in port._tree_cache
 
 
@@ -1322,9 +1600,9 @@ def test_gitdata_tree_fallback_rejects_unsafe_child_names(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     root_sha = "a" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit, **_kwargs: root_sha)
 
-    def request(method, route, payload=None):
+    def request(method, route, payload=None, **kwargs):
         assert method == "GET"
         if route.endswith("?recursive=1"):
             return {"truncated": True, "tree": []}
@@ -1336,7 +1614,7 @@ def test_gitdata_tree_fallback_rejects_unsafe_child_names(monkeypatch):
     monkeypatch.setattr(port, "_request", request)
 
     with pytest.raises(GitDataError, match="unsafe memory tree entry path"):
-        port.list_paths(fake.branch_head, "memory/v1/")
+        budgeted_list_paths(port, fake.branch_head, "memory/v1/")
     assert fake.branch_head not in port._tree_cache
 
 
@@ -1371,10 +1649,10 @@ def test_gitdata_iter_paths_walks_only_requested_prefix_without_full_index(monke
         nested_sha: [_tree_entry("event-2.json", "blob", "4" * 40)],
     }
     calls = []
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda sha: root_sha if sha == commit_sha else pytest.fail("wrong commit"))
-    monkeypatch.setattr(port, "_tree_index", lambda _sha: pytest.fail("full path index must not be constructed"))
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda sha, **_kwargs: root_sha if sha == commit_sha else pytest.fail("wrong commit"))
+    monkeypatch.setattr(port, "_tree_index", lambda _sha, **_kwargs: pytest.fail("full path index must not be constructed"))
 
-    def request(method, route, payload=None):
+    def request(method, route, payload=None, **kwargs):
         assert method == "GET"
         assert payload is None
         tree_sha = route.rsplit("/", 1)[1]
@@ -1383,7 +1661,7 @@ def test_gitdata_iter_paths_walks_only_requested_prefix_without_full_index(monke
 
     monkeypatch.setattr(port, "_request", request)
 
-    paths = list(port.iter_paths(commit_sha, "memory/v1/"))
+    paths = list(budgeted_iter_paths(port, commit_sha, "memory/v1/"))
     assert set(paths) == {
         "memory/v1/catalogue",
         "memory/v1/events/event-1.json",
@@ -1417,16 +1695,16 @@ def test_gitdata_iter_paths_has_no_global_250k_path_ceiling(monkeypatch):
             for item in range(3)
         ]
     monkeypatch.setattr(module, "MAX_TREE_ENTRIES", 3)
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha, **_kwargs: root_sha)
 
-    def request(method, route, payload=None):
+    def request(method, route, payload=None, **kwargs):
         assert method == "GET"
         assert payload is None
         return {"truncated": False, "tree": responses[route.rsplit("/", 1)[1]]}
 
     monkeypatch.setattr(port, "_request", request)
 
-    paths = list(port.iter_paths(commit_sha, "memory/v1/"))
+    paths = list(budgeted_iter_paths(port, commit_sha, "memory/v1/"))
     assert len(paths) == 9
     assert len(paths) > module.MAX_TREE_ENTRIES
     assert commit_sha not in port._tree_cache
@@ -1436,9 +1714,9 @@ def test_gitdata_iter_paths_rejects_truncated_single_subtrees(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     root_sha = "a" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha, **_kwargs: root_sha)
 
-    def request(method, route, payload=None):
+    def request(method, route, payload=None, **kwargs):
         assert method == "GET"
         assert payload is None
         if route.endswith("/git/trees/" + root_sha):
@@ -1450,8 +1728,8 @@ def test_gitdata_iter_paths_rejects_truncated_single_subtrees(monkeypatch):
         raise AssertionError(route)
 
     monkeypatch.setattr(port, "_request", request)
-    with pytest.raises(GitDataError, match="memory subtree response was truncated"):
-        list(port.iter_paths(fake.branch_head, "memory/v1/"))
+    with pytest.raises(GitDataError, match="incomplete or invalid memory subtree"):
+        list(budgeted_iter_paths(port, fake.branch_head, "memory/v1/"))
     assert fake.branch_head not in port._tree_cache
 
 
@@ -1459,9 +1737,9 @@ def test_gitdata_iter_paths_rejects_symlink_or_unusual_modes(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     root_sha = "a" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha, **_kwargs: root_sha)
 
-    def request(method, route, payload=None):
+    def request(method, route, payload=None, **kwargs):
         assert method == "GET"
         assert payload is None
         tree_sha = route.rsplit("/", 1)[1]
@@ -1478,7 +1756,7 @@ def test_gitdata_iter_paths_rejects_symlink_or_unusual_modes(monkeypatch):
 
     monkeypatch.setattr(port, "_request", request)
     with pytest.raises(GitDataError, match="non-regular file entry"):
-        list(port.iter_paths(fake.branch_head, "memory/v1/"))
+        list(budgeted_iter_paths(port, fake.branch_head, "memory/v1/"))
 
 
 def test_gitdata_iter_paths_bounds_pending_subtree_frontier(monkeypatch):
@@ -1488,7 +1766,7 @@ def test_gitdata_iter_paths_bounds_pending_subtree_frontier(monkeypatch):
     port = make_port(monkeypatch, fake)
     root_sha = "a" * 40
     monkeypatch.setattr(module, "MAX_PENDING_TREE_NODES", 1)
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha, **_kwargs: root_sha)
 
     responses = {
         root_sha: [_tree_entry("memory", "tree", "b" * 40)],
@@ -1499,14 +1777,14 @@ def test_gitdata_iter_paths_bounds_pending_subtree_frontier(monkeypatch):
         ],
     }
 
-    def request(method, route, payload=None):
+    def request(method, route, payload=None, **kwargs):
         assert method == "GET"
         assert payload is None
         return {"truncated": False, "tree": responses[route.rsplit("/", 1)[1]]}
 
     monkeypatch.setattr(port, "_request", request)
     with pytest.raises(GitDataError, match="pending-subtree bound"):
-        list(port.iter_paths(fake.branch_head, "memory/v1/"))
+        list(budgeted_iter_paths(port, fake.branch_head, "memory/v1/"))
 
 
 
@@ -1515,10 +1793,10 @@ def test_gitdata_iter_paths_returns_empty_for_missing_prefix_without_full_index(
     port = make_port(monkeypatch, fake)
     root_sha = "a" * 40
     memory_sha = "b" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _sha, **_kwargs: root_sha)
     calls = []
 
-    def request(method, route, payload=None):
+    def request(method, route, payload=None, **kwargs):
         assert method == "GET"
         assert payload is None
         tree_sha = route.rsplit("/", 1)[1]
@@ -1530,9 +1808,9 @@ def test_gitdata_iter_paths_returns_empty_for_missing_prefix_without_full_index(
         raise AssertionError(route)
 
     monkeypatch.setattr(port, "_request", request)
-    monkeypatch.setattr(port, "_tree_index", lambda _sha: pytest.fail("full path index must not be constructed"))
+    monkeypatch.setattr(port, "_tree_index", lambda _sha, **_kwargs: pytest.fail("full path index must not be constructed"))
 
-    assert list(port.iter_paths(fake.branch_head, "memory/v1/missing/")) == []
+    assert list(budgeted_iter_paths(port, fake.branch_head, "memory/v1/missing/")) == []
     assert calls == [root_sha, memory_sha]
     assert fake.branch_head not in port._tree_cache
 
@@ -1542,7 +1820,7 @@ def test_gitdata_iter_paths_rejects_repeated_or_unsafe_prefix_separators(monkeyp
     port = make_port(monkeypatch, fake)
     for prefix in ("memory/v1//", "memory/v1//events/", "memory/v1/../"):
         with pytest.raises(ValueError):
-            list(port.iter_paths(fake.branch_head, prefix))
+            list(budgeted_iter_paths(port, fake.branch_head, prefix))
 
 
 
@@ -1561,7 +1839,7 @@ def test_catalogue_index_nodes_use_256_way_shards_with_bounded_git_tree_walk(mon
         assert len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 2
         updates[path] = raw
 
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         updates,
         expected_head=fake.branch_head,
         message="Synthetic one-byte-sharded catalogue index nodes",
@@ -1572,7 +1850,7 @@ def test_catalogue_index_nodes_use_256_way_shards_with_bounded_git_tree_walk(mon
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail(
+        lambda _sha, **_kwargs: pytest.fail(
             "sharded catalogue-node enumeration must not construct a full path index"
         ),
     )
@@ -1584,7 +1862,7 @@ def test_catalogue_index_nodes_use_256_way_shards_with_bounded_git_tree_walk(mon
         return original_request(*args, **kwargs)
 
     monkeypatch.setattr(port, "_request", record_request)
-    observed = list(port.iter_paths(commit_sha, INDEX_NODE_PATH_PREFIX))
+    observed = list(budgeted_iter_paths(port, commit_sha, INDEX_NODE_PATH_PREFIX))
     assert len(observed) == len(updates)
     assert set(observed) == set(updates)
 
@@ -1595,7 +1873,7 @@ def test_catalogue_index_nodes_use_256_way_shards_with_bounded_git_tree_walk(mon
     assert tree_gets <= 270
 
     sample_path = next(iter(updates))
-    assert port.read_file_streaming(commit_sha, sample_path) == updates[sample_path]
+    assert budgeted_streaming_read(port, commit_sha, sample_path) == updates[sample_path]
     assert port._tree_cache == {}
     assert all(
         len(entries) <= 256
@@ -1614,7 +1892,7 @@ def test_gitdata_read_file_streaming_avoids_full_path_index(monkeypatch):
         + ".json"
     )
     content = b'{"format":"synthetic.streaming-read.v1"}'
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         {path: content},
         expected_head=fake.branch_head,
         message="Synthetic direct-path read test",
@@ -1626,12 +1904,12 @@ def test_gitdata_read_file_streaming_avoids_full_path_index(monkeypatch):
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("streaming exact-path read must not build a full path index"),
+        lambda _sha, **_kwargs: pytest.fail("streaming exact-path read must not build a full path index"),
     )
 
-    assert port.read_file_streaming(commit_sha, path) == content
+    assert budgeted_streaming_read(port, commit_sha, path) == content
     calls_after_first_read = len(fake.calls)
-    assert port.read_file_streaming(
+    assert budgeted_streaming_read(port, 
         commit_sha,
         "memory/v1/ledger/v2/event-records/sha256/ab/" + "d" * 62 + ".json",
     ) is None
@@ -1651,7 +1929,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
 
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    initial_head = port.branch_head()
+    initial_head = budgeted_branch_head(port)
 
     empty_pair, empty_root = build_event_ledger_indexes([])
     empty_root_sha = content_digest(empty_root)
@@ -1683,17 +1961,24 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
         "additionalProperties": True,
     })
     initial_updates[EVENT_LEDGER_HEAD_PATH] = empty_head
-    snapshot_head = port.commit_files(
+    snapshot_head = budgeted_commit_files(port, 
         initial_updates,
         expected_head=initial_head,
         message="Synthetic event-ledger v2 bootstrap",
     )
 
-    observed_head = port.read_file(snapshot_head, EVENT_LEDGER_HEAD_PATH)
+    observed_head = budgeted_read_file(port, snapshot_head, EVENT_LEDGER_HEAD_PATH)
     assert observed_head == empty_head
-    root_doc = port.read_file(snapshot_head, event_ledger_root_path(empty_root_sha))
+    root_doc = budgeted_read_file(port, snapshot_head, event_ledger_root_path(empty_root_sha))
     assert root_doc == empty_root
-    loaded = EventLedgerIndexPair.from_root_descriptor(port, snapshot_head, root_doc)
+    load_tree_budget, load_api_budget = new_read_budget_pair()
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        snapshot_head,
+        root_doc,
+        tree_get_budget=load_tree_budget,
+        request_budget=load_api_budget,
+    )
 
     transcript = canonical_json_bytes(
         [{
@@ -1750,14 +2035,14 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     )
     assert plan is not None
 
-    event_head = port.commit_files(
+    event_head = budgeted_commit_files(port, 
         plan.updates,
         expected_head=plan.expected_head_sha,
         message=plan.message,
     )
     assert fake.branch_head == event_head
-    assert port.read_file(event_head, EVENT_LEDGER_HEAD_PATH) == plan.updates[EVENT_LEDGER_HEAD_PATH]
-    assert port.read_file(event_head, event_record_path(plan.event_sha256)) == event_bytes
+    assert budgeted_read_file(port, event_head, EVENT_LEDGER_HEAD_PATH) == plan.updates[EVENT_LEDGER_HEAD_PATH]
+    assert budgeted_read_file(port, event_head, event_record_path(plan.event_sha256)) == event_bytes
 
     # The production read_file() intentionally still uses the bounded full
     # path index. The streaming auditor must choose the direct exact-path reader
@@ -1766,7 +2051,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("streaming event audit must not build a full path index"),
+        lambda _sha, **_kwargs: pytest.fail("streaming event audit must not build a full path index"),
     )
     result = audit_event_ledger_stream(
         port,
@@ -1804,7 +2089,9 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
 def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    base_head = port.branch_head()
+    # Isolated FakeGitHubApi transport only; never use this opt-in live.
+    port.candidate_v2_write_enabled = True
+    base_head = budgeted_branch_head(port)
 
     families = (
         "knowledge_records",
@@ -1851,7 +2138,20 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         }),
     }
     for family in families:
-        ordered, membership, root_bytes = build_catalogue_indexes([])
+        # This is an explicitly V2 compatibility fixture. The shared builder
+        # defaults to V3 height metadata, which correctly activates the V3
+        # provenance/attestation gate and is not the scenario under test here.
+        ordered = PersistentBPlusTree.bulk_load(
+            "ordered",
+            [],
+            height_metadata_enabled=False,
+        )
+        membership = PersistentBPlusTree.bulk_load(
+            "membership",
+            [],
+            height_metadata_enabled=False,
+        )
+        root_bytes = CatalogueIndexPair(ordered, membership).root_descriptor()
         for tree in (ordered, membership):
             for digest, raw in tree.nodes.items():
                 seed_updates[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
@@ -1885,7 +2185,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         "event_head": None,
         "updated_at": None,
     })
-    seeded_head = port.commit_files(
+    seeded_head = budgeted_commit_files(port, 
         seed_updates,
         expected_head=base_head,
         message="Synthetic v2 catalogue and empty legacy event-head fixture",
@@ -1906,7 +2206,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("candidate v2 Store append must use exact-path streaming reads"),
+        lambda _sha, **_kwargs: pytest.fail("candidate v2 Store append must use exact-path streaming reads"),
     )
 
     transcript = "synthetic Store + Ledger atomic integration " + ("x" * 600_000)
@@ -1940,14 +2240,14 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
     assert result.idempotent_replay is False
     assert result.commit_sha == fake.branch_head
     assert result.commit_sha != seeded_head
-    stored = port.read_file_streaming(result.commit_sha, result.object_path)
+    stored = budgeted_streaming_read(port, result.commit_sha, result.object_path)
     record_object = json.loads(stored)
     manifest = record_object["transcript_payload"]
-    event_head_raw = port.read_file_streaming(result.commit_sha, EVENT_LEDGER_HEAD_PATH)
+    event_head_raw = budgeted_streaming_read(port, result.commit_sha, EVENT_LEDGER_HEAD_PATH)
     event_head = json.loads(event_head_raw)
     assert event_head["event_count"] == event_head["sequence"] == 1
 
-    catalogue = json.loads(port.read_file_streaming(
+    catalogue = json.loads(budgeted_streaming_read(port, 
         result.commit_sha,
         f"{MEMORY_ROOT}catalogue/current.json",
     ))
@@ -1958,8 +2258,15 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         "event_sha256": result.event_sha256,
     }
 
-    root_bytes = port.read_file_streaming(result.commit_sha, event_head["root_path"])
-    pair = EventLedgerIndexPair.from_root_descriptor(port, result.commit_sha, root_bytes)
+    root_bytes = budgeted_streaming_read(port, result.commit_sha, event_head["root_path"])
+    pair_tree_budget, pair_api_budget = new_read_budget_pair()
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        result.commit_sha,
+        root_bytes,
+        tree_get_budget=pair_tree_budget,
+        request_budget=pair_api_budget,
+    )
     assert pair.event_count == 1
     assert pair.payload_chunk_count == len(manifest["parts"])
     pair.verify_event(result.event_id, result.event_sha256, 1)
@@ -2001,6 +2308,8 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
 def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_without_global_tree_index(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
+    # Isolated FakeGitHubApi transport only; never use this opt-in live.
+    port.candidate_v2_write_enabled = True
 
     # Bootstrap an empty candidate catalogue/EventLedger v2 plus the canonical
     # sfra.core v1 draft. All following reads must be exact-path streaming reads.
@@ -2094,7 +2403,20 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         "facet_assignments",
         "computation_artifacts",
     ):
-        ordered, membership, root_bytes = build_catalogue_indexes([])
+        # This is an explicitly V2 compatibility fixture. The shared builder
+        # defaults to V3 height metadata, which correctly activates the V3
+        # provenance/attestation gate and is not the scenario under test here.
+        ordered = PersistentBPlusTree.bulk_load(
+            "ordered",
+            [],
+            height_metadata_enabled=False,
+        )
+        membership = PersistentBPlusTree.bulk_load(
+            "membership",
+            [],
+            height_metadata_enabled=False,
+        )
+        root_bytes = CatalogueIndexPair(ordered, membership).root_descriptor()
         for tree in (ordered, membership):
             for digest, raw in tree.nodes.items():
                 seed_updates[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
@@ -2128,9 +2450,9 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         "event_head": None,
         "updated_at": None,
     })
-    seeded_head = port.commit_files(
+    seeded_head = budgeted_commit_files(port, 
         seed_updates,
-        expected_head=port.branch_head(),
+        expected_head=budgeted_branch_head(port),
         message="Synthetic candidate catalogue with canonical taxonomy and empty v2 ledger",
         branch=MEMORY_BRANCH,
         require_trusted_memory_commit=True,
@@ -2145,7 +2467,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("facet-assignment append/audit must not build a global path index"),
+        lambda _sha, **_kwargs: pytest.fail("facet-assignment append/audit must not build a global path index"),
     )
     created_at = "2026-12-10T10:00:00Z"
     assignment = {
@@ -2189,10 +2511,10 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
     assert result.commit_sha == fake.branch_head
     assert result.commit_sha != seeded_head
 
-    stored_object = port.read_file_streaming(result.commit_sha, result.object_path)
+    stored_object = budgeted_streaming_read(port, result.commit_sha, result.object_path)
     stored_assignment = json.loads(stored_object)
     assert stored_assignment["assignment_id"] == result.logical_id
-    event_raw = port.read_file_streaming(
+    event_raw = budgeted_streaming_read(port, 
         result.commit_sha,
         event_record_path(result.event_sha256),
     )
@@ -2200,9 +2522,9 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
     assert event["metadata"]["record_kind"] == "facet_assignment"
     assert event["target"]["target_id"] == result.logical_id
 
-    event_head = json.loads(port.read_file_streaming(result.commit_sha, EVENT_LEDGER_HEAD_PATH))
+    event_head = json.loads(budgeted_streaming_read(port, result.commit_sha, EVENT_LEDGER_HEAD_PATH))
     lineage_head = json.loads(
-        port.read_file_streaming(result.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+        budgeted_streaming_read(port, result.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
     )
     assert lineage_head["event_count"] == 1
     assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
@@ -2296,7 +2618,7 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
         "event_head": None,
         "updated_at": None,
     })
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         seed_updates,
         expected_head=fake.branch_head,
         message="Synthetic bounded catalogue page reader fixture",
@@ -2309,7 +2631,7 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail(
+        lambda _sha, **_kwargs: pytest.fail(
             "candidate v2 catalogue page reads must use exact-path streaming reads"
         ),
     )
@@ -2350,7 +2672,7 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
         and route.rsplit("/", 1)[1] in node_blob_shas
     )
     before_stale_cursor = count_node_blob_reads()
-    next_commit = port.commit_files(
+    next_commit = budgeted_commit_files(port, 
         {f"{MEMORY_ROOT}synthetic/page-reader-commit-advance.json": b"next snapshot"},
         expected_head=commit_sha,
         message="Synthetic advance for stale catalogue cursor rejection",
@@ -2641,3 +2963,436 @@ def test_gitdata_tree_retry_stops_before_request_when_aggregate_budget_is_exhaus
     assert fake.calls == []
     assert api_budget.used == 1
     assert tree_budget.used == 1
+
+
+@pytest.mark.parametrize("explicit_network_marker", [None, True])
+def test_gitdata_capability_snapshot_does_not_execute_budget_reader_descriptors(
+    explicit_network_marker,
+) -> None:
+    from sfra_memory.github_gitdata import capture_gitdata_capabilities
+
+    class DescriptorBudgetPort:
+        def __init__(self) -> None:
+            self.getter_reads: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.getter_reads.append("read_file_streaming_with_budget")
+            return lambda *_args, **_kwargs: b"{}"
+
+        @property
+        def branch_head_with_budget(self):
+            self.getter_reads.append("branch_head_with_budget")
+            return lambda *_args, **_kwargs: "a" * 40
+
+    if explicit_network_marker is not None:
+        DescriptorBudgetPort.network_backed = explicit_network_marker
+
+    port = DescriptorBudgetPort()
+    network_backed, budgeted_reader, budgeted_branch_head = capture_gitdata_capabilities(port)
+
+    assert network_backed is True
+    assert budgeted_reader is None
+    assert budgeted_branch_head is None
+    assert port.getter_reads == []
+
+
+def test_gitdata_capability_snapshot_classifies_unmarked_tree_and_blob_readers_fail_closed() -> None:
+    from sfra_memory.github_gitdata import capture_gitdata_capabilities
+
+    class UnmarkedTreeInventoryPort:
+        def iter_file_entries(self, *_args, **_kwargs):
+            raise AssertionError("classification must not call the iterator")
+
+    class UnmarkedBlobHydrationPort:
+        def read_blob_entry(self, *_args, **_kwargs):
+            raise AssertionError("classification must not call blob hydration")
+
+    class DescriptorOnlyTreePort:
+        @property
+        def iter_file_entries(self):
+            raise AssertionError("classification must not invoke descriptors")
+
+    class ExplicitLocalTreePort:
+        network_backed = False
+
+        def iter_file_entries(self, *_args, **_kwargs):
+            raise AssertionError("explicit-local classification must not call the iterator")
+
+    for port in (
+        UnmarkedTreeInventoryPort(),
+        UnmarkedBlobHydrationPort(),
+        DescriptorOnlyTreePort(),
+    ):
+        network_backed, reader, branch_reader = capture_gitdata_capabilities(port)
+        assert network_backed is True
+        assert reader is None
+        assert branch_reader is None
+
+    local_network, local_reader, local_branch = capture_gitdata_capabilities(
+        ExplicitLocalTreePort()
+    )
+    assert local_network is False
+    assert local_reader is None
+    assert local_branch is None
+
+
+@pytest.mark.parametrize("marker_name", ["network_backed", "is_network_backed"])
+def test_gitdata_capability_snapshot_rejects_descriptor_backed_local_markers(
+    marker_name: str,
+) -> None:
+    from sfra_memory.github_gitdata import capture_gitdata_capabilities
+
+    class DescriptorLocalNetworkPort:
+        marker_reads = 0
+
+        def __init__(self) -> None:
+            self.local_reads = 0
+
+        @property
+        def network_backed(self):
+            if marker_name != "network_backed":
+                raise AttributeError("network_backed")
+            self.marker_reads += 1
+            return False
+
+        @property
+        def is_network_backed(self):
+            if marker_name != "is_network_backed":
+                raise AttributeError("is_network_backed")
+            self.marker_reads += 1
+            return False
+
+        def iter_file_entries(self, *_args, **_kwargs):
+            raise AssertionError("classification must not enumerate network entries")
+
+        def read_blob_entry(self, *_args, **_kwargs):
+            raise AssertionError("classification must not hydrate network blobs")
+
+        def read_file(self, *_args, **_kwargs):
+            self.local_reads += 1
+            return b"local fallback"
+
+    port = DescriptorLocalNetworkPort()
+    with pytest.raises(GitDataError, match="network marker is invalid"):
+        capture_gitdata_capabilities(port)
+
+    assert port.marker_reads == 0
+    assert port.local_reads == 0
+
+
+def test_gitdata_context_reuses_blob_inventory_capabilities_once() -> None:
+    class OneShotNetworkPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.inventory_getter_reads = {"iter_file_entries": 0, "read_blob_entry": 0}
+            self.iter_reader = lambda *_args, **_kwargs: iter(())
+            self.blob_reader = lambda *_args, **_kwargs: b""
+            # Plain callable attributes are captured without executing arbitrary
+            # property descriptors on an adapter supplied by the caller.
+            self.read_file_streaming_with_budget = lambda *_args, **_kwargs: None
+            self.iter_file_entries = self.iter_reader
+            self.read_blob_entry = self.blob_reader
+
+        def __getattribute__(self, name):
+            if name in {"iter_file_entries", "read_blob_entry"}:
+                counts = object.__getattribute__(self, "inventory_getter_reads")
+                counts[name] += 1
+                if counts[name] > 1:
+                    raise RuntimeError(f"{name} was captured more than once")
+            return object.__getattribute__(self, name)
+
+    port = OneShotNetworkPort()
+    with gitdata_capability_context(port) as snapshot:
+        first: dict[str, object] = {}
+        second: dict[str, object] = {}
+        assert capture_gitdata_capabilities(
+            port,
+            captured_inventory_capabilities=first,
+        ) == snapshot
+        assert capture_gitdata_capabilities(
+            port,
+            captured_inventory_capabilities=second,
+        ) == snapshot
+
+    assert first == second
+    assert first == {
+        "iter_file_entries": port.iter_reader,
+        "read_blob_entry": port.blob_reader,
+    }
+    assert port.inventory_getter_reads == {
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("target_kind", "field", "invalid_value"),
+    [
+        ("api", "limit", 0),
+        ("api", "used", -1),
+        ("api", "purpose", 7),
+        ("tree", "limit", True),
+        ("tree", "used", -1),
+        ("tree", "purpose", " "),
+        ("api", "limit", 80),
+        ("api", "used", 0),
+        ("api", "purpose", "changed but non-empty"),
+        ("tree", "limit", 60),
+        ("tree", "used", 0),
+        ("tree", "purpose", "changed but non-empty"),
+    ],
+)
+def test_gitdata_budget_consume_rejects_mutated_ancestor_state_atomically(
+    target_kind,
+    field,
+    invalid_value,
+) -> None:
+    import sfra_memory.github_gitdata as module
+
+    api_budget = module.GitHubGetRequestBudget(limit=8)
+    invocation_tree_budget = module.GitTreeRequestBudget(
+        limit=6,
+        parent=api_budget,
+    )
+    child_tree_budget = invocation_tree_budget.child(
+        limit=4,
+        purpose="nested audit walk",
+    )
+    # Establish a consumed high-water mark so valid-looking counter resets
+    # are rejected just like malformed budget state.
+    child_tree_budget.consume()
+    target = api_budget if target_kind == "api" else invocation_tree_budget
+    object.__setattr__(target, field, invalid_value)
+    before = (
+        api_budget.used,
+        invocation_tree_budget.used,
+        child_tree_budget.used,
+    )
+
+    with pytest.raises(GitDataError, match="budget state is invalid"):
+        child_tree_budget.consume()
+
+    assert (
+        api_budget.used,
+        invocation_tree_budget.used,
+        child_tree_budget.used,
+    ) == before
+
+
+def test_gitdata_budget_consume_rejects_replaced_valid_parent_before_any_increment() -> None:
+    api_budget = GitHubGetRequestBudget(limit=20)
+    invocation_tree_budget = GitTreeRequestBudget(limit=1, parent=api_budget)
+    child_tree_budget = invocation_tree_budget.child(limit=8, purpose="nested audit walk")
+    child_tree_budget.consume()
+    replacement_tree_budget = GitTreeRequestBudget(limit=100, parent=api_budget)
+    object.__setattr__(invocation_tree_budget, "parent", replacement_tree_budget)
+    before = (api_budget.used, invocation_tree_budget.used, child_tree_budget.used, replacement_tree_budget.used)
+
+    with pytest.raises(GitDataError, match="Git tree request budget state is invalid"):
+        child_tree_budget.consume()
+
+    assert (api_budget.used, invocation_tree_budget.used, child_tree_budget.used, replacement_tree_budget.used) == before
+
+
+def test_gitdata_tree_budget_accepts_nested_tree_chain_with_exact_api_ancestor(monkeypatch) -> None:
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = module.GitHubGetRequestBudget(limit=8)
+    invocation_tree_budget = module.GitTreeRequestBudget(
+        limit=6,
+        parent=api_budget,
+    )
+    nested_tree_budget = invocation_tree_budget.child(
+        limit=4,
+        purpose="nested audit walk",
+    )
+    response = port._request(
+        "GET",
+        f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+        tree_get_budget=nested_tree_budget,
+        request_budget=api_budget,
+    )
+    assert response["tree"] == []
+    assert api_budget.used == 1
+    assert invocation_tree_budget.used == 1
+    assert nested_tree_budget.used == 1
+
+@pytest.mark.parametrize(
+    "timeout",
+    [0, -1, True, "1", float("nan"), float("inf"), float("-inf")],
+)
+def test_github_gitdata_port_rejects_non_finite_or_non_positive_timeout(timeout) -> None:
+    with pytest.raises(ValueError, match="timeout must be a finite positive number"):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "test-token",
+            timeout=timeout,
+        )
+
+def test_github_gitdata_port_rejects_hostile_float_subclass_before_conversion() -> None:
+    class HostileFloat(float):
+        def __float__(self):
+            raise AssertionError("caller-defined __float__ must not run")
+
+    with pytest.raises(ValueError, match="timeout must be a finite positive number"):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "test-token",
+            timeout=HostileFloat(1.0),
+        )
+
+
+def test_network_budgeted_path_read_requires_api_parent_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    tree_budget = module.GitTreeRequestBudget(limit=5)
+
+    with pytest.raises(
+        ValueError,
+        match="request_budget is required when tree_get_budget has a GitHub GET budget ancestor",
+    ):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=tree_budget,
+        )
+
+    assert tree_budget.used == 0
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("with_tree_budget", [False, True])
+def test_gitdata_prefix_iterator_requires_linked_api_tree_budget_before_http(
+    monkeypatch,
+    with_tree_budget,
+):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    tree_budget = module.GitTreeRequestBudget(limit=5) if with_tree_budget else None
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort prefix traversal requires an exact linked API/Tree GET budget pair",
+    ):
+        list(
+            port.iter_file_entries(
+                fake.branch_head,
+                "memory/v1/",
+                tree_get_budget=tree_budget,
+            )
+        )
+
+    assert tree_budget is None or tree_budget.used == 0
+    assert fake.calls == []
+
+
+def test_gitdata_blob_entry_reader_requires_api_budget_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    path = "memory/v1/catalogue/current.json"
+    blob_sha = "b" * 40
+    entry = module.GitBlobEntry(
+        commit_sha=fake.branch_head,
+        path=path,
+        blob_sha=blob_sha,
+        size=1,
+        _signature=port._blob_entry_signature(fake.branch_head, path, blob_sha, 1),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort blob reads require an exact API GET budget",
+    ):
+        port.read_blob_entry(entry)
+
+    assert fake.calls == []
+
+@pytest.mark.parametrize("hook_name", ["__getattr__", "__getattribute__"])
+def test_explicit_local_marker_cannot_bypass_dynamic_network_capability_detection(
+    hook_name: str,
+) -> None:
+    class ExplicitLocalDynamicPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.local_reads = 0
+            self.dynamic_inventory_lookups = 0
+            self.budget_lookups = []
+
+        def read_file(self, commit_sha: str, path: str):
+            self.local_reads += 1
+            return b"local"
+
+        def branch_head(self, branch: str):
+            self.local_reads += 1
+            return "a" * 40
+
+        if hook_name == "__getattr__":
+            def __getattr__(self, name: str):
+                if name in {"iter_file_entries", "read_blob_entry"}:
+                    self.dynamic_inventory_lookups += 1
+                    raise AssertionError(
+                        "inventory capabilities must be classified statically"
+                    )
+                self.budget_lookups.append(name)
+                raise AttributeError(name)
+        else:
+            def __getattribute__(self, name: str):
+                if name == "network_backed":
+                    raise AssertionError(
+                        "an overridden __getattribute__ must not supply a trusted local marker"
+                    )
+                if name in {"iter_file_entries", "read_blob_entry"}:
+                    self.dynamic_inventory_lookups += 1
+                    raise AssertionError(
+                        "inventory capabilities must be classified statically"
+                    )
+                if name in {"read_file_streaming_with_budget", "branch_head_with_budget"}:
+                    self.budget_lookups.append(name)
+                    raise AttributeError(name)
+                return object.__getattribute__(self, name)
+
+    port = ExplicitLocalDynamicPort()
+    network_backed, budgeted_reader, budgeted_branch_head = capture_gitdata_capabilities(port)
+
+    assert network_backed is True
+    assert budgeted_reader is None
+    assert budgeted_branch_head is None
+    assert port.local_reads == 0
+    assert port.dynamic_inventory_lookups == 0
+    assert "read_file_streaming_with_budget" in port.budget_lookups
+

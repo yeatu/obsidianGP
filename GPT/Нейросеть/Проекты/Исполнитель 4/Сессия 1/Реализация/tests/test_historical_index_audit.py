@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -37,6 +38,7 @@ from sfra_memory.facet_assignment_lineage import (
     facet_assignment_lineage_root_path,
 )
 from sfra_memory.github_gitdata import (
+    GitBlobEntry,
     MEMORY_BRANCH,
     MEMORY_ROOT,
     GitHubGetRequestBudget,
@@ -71,6 +73,88 @@ class FixturePort:
         if commit_sha != PINNED_COMMIT:
             raise AssertionError("path inventory escaped its pinned commit")
         yield from sorted(path for path in self.files if path.startswith(prefix))
+
+
+class BudgetedBlobEntryPort:
+    """Synthetic network-shaped adapter that keeps all data in memory."""
+
+    network_backed = True
+
+    def __init__(self, delegate: FixturePort) -> None:
+        self.files = delegate.files
+        self.blob_reads: list[str] = []
+        self.tree_gets = 0
+        self.api_gets = 0
+        self.entry_overrides: dict[str, list[GitBlobEntry]] = {}
+
+    @staticmethod
+    def make_entry(
+        commit_sha: str,
+        path: str,
+        *,
+        size: int | None,
+        blob_sha: str = "a" * 40,
+    ) -> GitBlobEntry:
+        return GitBlobEntry(
+            commit_sha=commit_sha,
+            path=path,
+            blob_sha=blob_sha,
+            size=size,
+        )
+
+    @staticmethod
+    def _git_blob_sha(raw: bytes) -> str:
+        header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
+        return hashlib.sha1(header + raw).hexdigest()
+
+    def iter_file_entries(
+        self,
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        tree_get_budget.consume()
+        request_budget.consume()
+        self.tree_gets += 1
+        self.api_gets += 1
+        if prefix in self.entry_overrides:
+            yield from self.entry_overrides[prefix]
+            return
+        for path, raw in sorted(self.files.items()):
+            if path.startswith(prefix):
+                yield self.make_entry(
+                    commit_sha,
+                    path,
+                    size=len(raw),
+                    blob_sha=self._git_blob_sha(raw),
+                )
+
+    def read_blob_entry(self, entry, *, request_budget):
+        request_budget.consume()
+        self.api_gets += 1
+        self.blob_reads.append(entry.path)
+        raw = self.files[entry.path]
+        if self._git_blob_sha(raw) != entry.blob_sha:
+            raise AssertionError("synthetic Git blob descriptor does not match stored bytes")
+        return raw
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        tree_get_budget.consume()
+        request_budget.consume()
+        self.tree_gets += 1
+        self.api_gets += 1
+        if commit_sha != PINNED_COMMIT:
+            raise AssertionError("budgeted exact read escaped its pinned commit")
+        return self.files.get(path)
 
 
 def catalogue_node_path(digest: str) -> str:
@@ -539,11 +623,18 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
     fixture = populated_fixture()
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    initial_head = port.branch_head()
+    initial_head = port.branch_head(request_budget=GitHubGetRequestBudget(
+        limit=4096,
+        purpose="synthetic historical audit setup branch head",
+    ))
     exact_commit = port.commit_files(
         fixture.files,
         expected_head=initial_head,
         message="Synthetic historical B+ root and node inventory",
+        request_budget=GitHubGetRequestBudget(
+            limit=20_000,
+            purpose="synthetic historical audit fixture commit",
+        ),
     )
     assert fake.branch_head == exact_commit
 
@@ -556,7 +647,7 @@ def test_historical_audit_uses_real_gitdata_blob_entries_without_global_tree_ind
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("historical B+ audit must use exact Git blob entries"),
+        lambda _sha, **_kwargs: pytest.fail("historical B+ audit must use exact Git blob entries"),
     )
 
     tree_budgets = []
@@ -636,8 +727,15 @@ def test_historical_audit_enforces_one_shared_total_github_get_cap(monkeypatch) 
     port = make_port(monkeypatch, fake)
     exact_commit = port.commit_files(
         fixture.files,
-        expected_head=port.branch_head(),
+        expected_head=port.branch_head(request_budget=GitHubGetRequestBudget(
+        limit=4096,
+        purpose="synthetic historical audit setup branch head",
+    )),
         message="Synthetic historical B+ total GitHub GET budget exhaustion",
+        request_budget=GitHubGetRequestBudget(
+            limit=20_000,
+            purpose="synthetic historical audit fixture commit",
+        ),
     )
     port._tree_cache.clear()
     port._tree_entry_cache.clear()
@@ -646,7 +744,7 @@ def test_historical_audit_enforces_one_shared_total_github_get_cap(monkeypatch) 
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("historical B+ audit must not build a recursive tree index"),
+        lambda _sha, **_kwargs: pytest.fail("historical B+ audit must not build a recursive tree index"),
     )
     call_start = len(fake.calls)
 
@@ -675,8 +773,15 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
     port = make_port(monkeypatch, fake)
     exact_commit = port.commit_files(
         fixture.files,
-        expected_head=port.branch_head(),
+        expected_head=port.branch_head(request_budget=GitHubGetRequestBudget(
+        limit=4096,
+        purpose="synthetic historical audit setup branch head",
+    )),
         message="Synthetic historical B+ shared Tree GET budget exhaustion",
+        request_budget=GitHubGetRequestBudget(
+            limit=20_000,
+            purpose="synthetic historical audit fixture commit",
+        ),
     )
     port._tree_cache.clear()
     # iter_file_entries() has a separate bounded direct-tree cache; clear it too
@@ -686,7 +791,7 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("historical B+ audit must not build a recursive tree index"),
+        lambda _sha, **_kwargs: pytest.fail("historical B+ audit must not build a recursive tree index"),
     )
     call_start = len(fake.calls)
 
@@ -712,8 +817,15 @@ def test_historical_audit_reuses_invocation_budgets_and_reports_only_its_delta(m
     port = make_port(monkeypatch, fake)
     exact_commit = port.commit_files(
         fixture.files,
-        expected_head=port.branch_head(),
+        expected_head=port.branch_head(request_budget=GitHubGetRequestBudget(
+        limit=4096,
+        purpose="synthetic historical audit setup branch head",
+    )),
         message="Synthetic historical audit shared invocation budgets",
+        request_budget=GitHubGetRequestBudget(
+            limit=20_000,
+            purpose="synthetic historical audit fixture commit",
+        ),
     )
     port._tree_cache.clear()
     port._tree_entry_cache.clear()
@@ -751,6 +863,73 @@ def test_historical_audit_reuses_invocation_budgets_and_reports_only_its_delta(m
     assert result.api_get_attempts < api_budget.used
     assert result.tree_get_attempts < tree_budget.used
 
+
+def test_historical_audit_reuses_captured_capabilities_once() -> None:
+    import hashlib
+
+    wrapped = populated_fixture()
+
+    class OneShotNetworkPort:
+        def __init__(self, inner):
+            self.inner = inner
+            self._captured_reader = self._read_with_budget
+            self._captured_iterator = self._iter_file_entries
+            self._captured_blob_reader = self._read_blob_entry
+            self.read_file_streaming_with_budget = self._captured_reader
+            self.iter_file_entries = self._captured_iterator
+            self.read_blob_entry = self._captured_blob_reader
+
+        network_backed = True
+
+        def _read_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            tree_get_budget.consume()
+            return self.inner.read_file_streaming(commit_sha, path)
+
+        def _iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            tree_get_budget.consume()
+            for path in self.inner.iter_paths(commit_sha, prefix):
+                raw = self.inner.files[path]
+                blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
+                yield SimpleNamespace(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha=hashlib.sha1(blob_header + raw).hexdigest(),
+                    size=len(raw),
+                )
+
+        def _read_blob_entry(self, entry, *, request_budget=None):
+            if request_budget is not None:
+                request_budget.consume()
+            if entry.commit_sha != PINNED_COMMIT:
+                raise AssertionError("blob hydration escaped the pinned commit")
+            raw = self.inner.read_file(entry.commit_sha, entry.path)
+            blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
+            if hashlib.sha1(blob_header + raw).hexdigest() != entry.blob_sha:
+                raise AssertionError("synthetic blob fixture does not match its descriptor")
+            return raw
+
+    port = OneShotNetworkPort(wrapped)
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.complete is True
+    assert report.node_file_count == report.reachable_node_count
+    assert port.read_file_streaming_with_budget is port._captured_reader
+    assert port.iter_file_entries is port._captured_iterator
+    assert port.read_blob_entry is port._captured_blob_reader
 
 def test_historical_audit_rejects_incomplete_or_mismatched_shared_budget_pairs_before_reads() -> None:
     port = populated_fixture()
@@ -797,7 +976,11 @@ def test_historical_audit_rejects_overridable_shared_budget_subclasses_before_re
     port = populated_fixture()
 
     api_subclass = UnlimitedApiBudget(limit=800)
-    exact_tree_child = GitTreeRequestBudget(limit=4096, parent=api_subclass)
+    exact_api_parent = GitHubGetRequestBudget(limit=800)
+    exact_tree_child = GitTreeRequestBudget(limit=4096, parent=exact_api_parent)
+    # Simulate a corrupted/mutated ancestry after construction. The public
+    # constructor correctly refuses subclass parents before this guard runs.
+    object.__setattr__(exact_tree_child, "parent", api_subclass)
     with pytest.raises(
         HistoricalIndexAuditError,
         match="shared historical audit budgets are not an exact matching API/Tree pair",
@@ -916,6 +1099,59 @@ def test_historical_audit_rejects_tree_get_limit_above_contract_before_reads() -
 
     # Invalid resource profiles fail before any exact-commit file read.
     assert port.reads == []
+
+
+def test_historical_audit_does_not_inspect_caller_controlled_port_class() -> None:
+    wrapped = populated_fixture()
+
+    class HostileClassProxy:
+        network_backed = True
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled port __class__ must not be inspected")
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(HostileClassProxy(wrapped), PINNED_COMMIT)
+
+    assert wrapped.reads == []
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        pytest.param(False, 1, id="local-plus-integer"),
+        pytest.param(False, "false", id="local-plus-string"),
+        pytest.param(0, False, id="integer-plus-local"),
+    ],
+)
+def test_historical_audit_rejects_malformed_network_markers_before_local_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    delegate = populated_fixture()
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical index audit adapter capability snapshot is invalid",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert delegate.reads == []
 
 
 @pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
@@ -1723,3 +1959,125 @@ def test_exact_root_read_rejects_oversized_builtin_bytes_before_returning_them()
             network_backed=False,
         )
 
+
+
+@pytest.mark.parametrize("inventory_kind", ["node", "root"])
+def test_historical_audit_rejects_noncanonical_digest_path_before_blob_read(
+    inventory_kind: str,
+) -> None:
+    fixture = populated_fixture()
+    if inventory_kind == "node":
+        target_prefix = historical_index_audit.CATALOGUE_NODE_PREFIXES[0]
+    else:
+        target_prefix = historical_index_audit.CATALOGUE_ROOT_PREFIXES[0][0]
+    invalid_path = target_prefix + "not-a-content-digest.json"
+    port = BudgetedBlobEntryPort(fixture)
+    port.entry_overrides[target_prefix] = [
+        port.make_entry(PINNED_COMMIT, invalid_path, size=1)
+    ]
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="canonical content-addressed file path",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert invalid_path not in port.blob_reads
+
+
+def test_historical_audit_bounds_aggregate_node_path_bytes_before_next_blob(
+    monkeypatch,
+) -> None:
+    fixture = populated_fixture()
+    target_prefix = historical_index_audit.CATALOGUE_NODE_PREFIXES[0]
+    existing_paths = sorted(
+        path for path in fixture.files if path.startswith(target_prefix)
+    )
+    assert len(existing_paths) >= 2
+    admitted_paths = existing_paths[:2]
+    extra_path = target_prefix + "f" * 64 + ".json"
+    assert extra_path not in fixture.files
+
+    byte_limit = sum(len(path.encode("utf-8")) for path in admitted_paths)
+    monkeypatch.setattr(
+        historical_index_audit,
+        "MAX_HISTORICAL_INDEX_AUDIT_PATH_BYTES",
+        byte_limit,
+    )
+
+    port = BudgetedBlobEntryPort(fixture)
+    port.entry_overrides[target_prefix] = [
+        *[
+            port.make_entry(
+                PINNED_COMMIT,
+                path,
+                size=len(fixture.files[path]),
+                blob_sha=port._git_blob_sha(fixture.files[path]),
+            )
+            for path in admitted_paths
+        ],
+        port.make_entry(PINNED_COMMIT, extra_path, size=1, blob_sha="b" * 40),
+    ]
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="total path-byte budget",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.blob_reads == admitted_paths
+
+
+def test_historical_audit_shares_path_byte_budget_between_nodes_and_roots(
+    monkeypatch,
+) -> None:
+    fixture = populated_fixture()
+    node_prefixes = (
+        *historical_index_audit.CATALOGUE_NODE_PREFIXES,
+        *historical_index_audit.EVENT_NODE_PREFIXES,
+        *historical_index_audit.LINEAGE_NODE_PREFIXES,
+    )
+    node_paths = sorted({
+        path
+        for path in fixture.files
+        if any(path.startswith(prefix) for prefix in node_prefixes)
+    })
+    root_prefixes = [
+        prefix
+        for prefix, _family in historical_index_audit.CATALOGUE_ROOT_PREFIXES
+    ] + [
+        historical_index_audit.EVENT_LEDGER_ROOT_PATH_PREFIX,
+        historical_index_audit.FACET_ASSIGNMENT_LINEAGE_ROOT_PATH_PREFIX,
+    ]
+    root_paths_in_scan_order = [
+        path
+        for prefix in root_prefixes
+        for path in sorted(
+            candidate
+            for candidate in fixture.files
+            if candidate.startswith(prefix)
+        )
+    ]
+    assert len(node_paths) > 0
+    assert len(root_paths_in_scan_order) >= 2
+    first_root_path, second_root_path = root_paths_in_scan_order[:2]
+    byte_limit = (
+        sum(len(path.encode("utf-8")) for path in node_paths)
+        + len(first_root_path.encode("utf-8"))
+    )
+    monkeypatch.setattr(
+        historical_index_audit,
+        "MAX_HISTORICAL_INDEX_AUDIT_PATH_BYTES",
+        byte_limit,
+    )
+
+    port = BudgetedBlobEntryPort(fixture)
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="total path-byte budget",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert first_root_path in port.blob_reads
+    assert second_root_path not in port.blob_reads
+    assert all(path in port.blob_reads for path in node_paths)

@@ -129,7 +129,10 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
 
     class FakeReader:
         def __init__(self, _port):
-            pass
+            self._port = _port
+
+        def resolve_commit_sha(self, requested_sha=None):
+            return requested_sha if requested_sha is not None else self._port.branch_head("sfra-memory")
 
         def query_memory_records(self, **kwargs):
             observed["query"] = kwargs
@@ -261,7 +264,10 @@ def test_query_memory_cli_rejects_result_from_different_memory_commit(monkeypatc
 
     class FakeReader:
         def __init__(self, _port):
-            pass
+            self._port = _port
+
+        def resolve_commit_sha(self, requested_sha=None):
+            return requested_sha if requested_sha is not None else self._port.branch_head("sfra-memory")
 
         def query_memory_records(self, **_kwargs):
             return _query_result(memory_sha="c" * 40)

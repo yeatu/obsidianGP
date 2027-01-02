@@ -97,7 +97,24 @@ def test_interaction_transcript_chunks_use_exact_path_reads() -> None:
     chunk = canonical_json_bytes(entries)
     digest = content_digest(chunk)
     path = f"memory/v1/interactions/chunks/{digest.split(':', 1)[1]}.bin"
-    port = StreamingOnlyPort({path: chunk})
+    schema_path = "memory/v1/schemas/interaction-record.schema.json"
+    schema = canonical_json_bytes({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "entries": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["entry_id"],
+                    "properties": {
+                        "entry_id": {"type": "string", "minLength": 1}
+                    },
+                },
+            }
+        },
+    })
+    port = StreamingOnlyPort({path: chunk, schema_path: schema})
     record = {
         "entries": [],
         "transcript_payload": {
@@ -116,7 +133,10 @@ def test_interaction_transcript_chunks_use_exact_path_reads() -> None:
     restored = reader._load_interaction_entries(COMMIT, record)
 
     assert restored == entries
-    assert port.streaming_reads == [(COMMIT, path)]
+    assert port.streaming_reads == [
+        (COMMIT, schema_path),
+        (COMMIT, path),
+    ]
 
 
 def test_taxonomy_snapshot_uses_exact_path_reads() -> None:

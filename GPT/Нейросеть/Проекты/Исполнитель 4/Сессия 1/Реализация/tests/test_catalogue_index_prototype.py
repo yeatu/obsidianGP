@@ -3,13 +3,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sys
 
 import pytest
 
+from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
+    _strict_json_object,
     FORMAT_NODE,
     FORMAT_NODE_HEIGHT,
     FORMAT_ROOT_HEIGHT,
@@ -202,6 +205,7 @@ def test_persisted_bplus_node_reads_forward_shared_api_and_tree_budgets(
         commit_sha=commit_sha,
         node_path_prefix=INDEX_NODE_PATH_PREFIX,
         node_path_sharded=False,
+        read_path_streaming=True,
         tree_get_budget=tree_budget,
         request_budget=api_budget,
     )
@@ -1294,6 +1298,10 @@ def test_bplus_item_iterator_can_clear_each_node_without_changing_default_cache_
     tree._read_commit_sha = "a" * 40
     tree._read_node_path_prefix = INDEX_NODE_PATH_PREFIX
     tree._read_node_path_sharded = True
+    # A hand-assembled persisted tree must carry the same captured reader
+    # snapshot that from_persisted_root would otherwise pin for this invocation.
+    tree._read_exact_reader = port.read_file
+    tree._read_network_backed = False
     tree.nodes.clear()
     tree.refs.clear()
 
@@ -2466,7 +2474,11 @@ def test_catalogue_strict_json_normalizes_canonicalization_recursion(
     def unexpected_recursion(_value: object) -> bytes:
         raise RecursionError("synthetic canonicalizer recursion")
 
-    monkeypatch.setattr(catalogue_index, "canonical_json_bytes", unexpected_recursion)
+    monkeypatch.setattr(
+        catalogue_index,
+        "_strict_canonical_json_bytes",
+        unexpected_recursion,
+    )
     with pytest.raises(CatalogueIndexError, match="not canonical JSON"):
         catalogue_index._strict_json_object(b"{}", "catalogue index root")
 
@@ -2626,3 +2638,1041 @@ def test_lazy_catalogue_append_reader_rejects_flat_descendant_inside_sharded_tre
 
     assert ("b" * 40, sharded_path) in port.calls
     assert ("b" * 40, flat_path) not in port.calls
+
+
+def test_catalogue_strict_json_parser_enforces_stable_bytes_depth_and_integer_bounds() -> None:
+    previous_digit_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+        accepted_positive = b'{"value":' + b"9" * 4300 + b"}"
+        accepted_negative = b'{"value":-' + b"9" * 4300 + b"}"
+        assert _strict_json_object(accepted_positive, "synthetic catalogue")["value"] > 0
+        assert _strict_json_object(accepted_negative, "synthetic catalogue")["value"] < 0
+
+        for token in (
+            b"9" * 4301,
+            b"-" + b"9" * 4301,
+            b"9" * 5000,
+        ):
+            with pytest.raises(
+                CatalogueIndexError,
+                match="exceeds parser bounds",
+            ):
+                _strict_json_object(b'{"value":' + token + b"}", "synthetic catalogue")
+    finally:
+        sys.set_int_max_str_digits(previous_digit_limit)
+
+    depth_64 = b'{"value":' + b"[" * 63 + b"0" + b"]" * 63 + b"}"
+    depth_65 = b'{"value":' + b"[" * 64 + b"0" + b"]" * 64 + b"}"
+    assert isinstance(_strict_json_object(depth_64, "synthetic catalogue"), dict)
+    with pytest.raises(CatalogueIndexError, match="exceeds parser bounds"):
+        _strict_json_object(depth_65, "synthetic catalogue")
+
+    string_with_delimiters = canonical_json_bytes({
+        "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
+    })
+    assert _strict_json_object(string_with_delimiters, "synthetic catalogue") == {
+        "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
+    }
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+        pytest.param(b'{"value":1,"value":2}', id="duplicate-key"),
+    ],
+)
+def test_catalogue_strict_json_parser_rejects_non_json_values(raw: bytes) -> None:
+    with pytest.raises(CatalogueIndexError):
+        _strict_json_object(raw, "synthetic catalogue")
+
+def test_mapping_replace_path_copies_values_and_preserves_historical_root() -> None:
+    tree = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
+    keys = sorted(digest_for(number) for number in range(17))
+    original_values = {
+        key: digest_for(10_000 + position)
+        for position, key in enumerate(keys)
+    }
+    for key, value in original_values.items():
+        tree.insert(key, value)
+
+    assert tree.height >= 2
+    historical_root = tree.root
+    historical = PersistentBPlusTree("mapping", leaf_capacity=4, fanout=3)
+    historical.root = historical_root
+    historical.nodes = dict(tree.nodes)
+    historical.refs = dict(tree.refs)
+
+    selected_key = keys[8]
+    replacement_value = digest_for(20_000)
+    assert tree.replace(selected_key, replacement_value) is True
+    assert tree.get(selected_key) == replacement_value
+    assert historical.get(selected_key) == original_values[selected_key]
+    assert tree.replace(selected_key, replacement_value) is False
+
+    current_root_sha = tree.root.sha256
+    with pytest.raises(CatalogueIndexError, match="replacement key is missing"):
+        tree.replace(digest_for(100_000), digest_for(20_001))
+    assert tree.root.sha256 == current_root_sha
+
+def test_mapping_replace_is_not_available_for_non_mapping_indexes() -> None:
+    tree = PersistentBPlusTree("ordered")
+    with pytest.raises(CatalogueIndexError, match="only by mapping indexes"):
+        tree.replace(digest_for(1), digest_for(2))
+
+def test_persistent_catalogue_reader_forwards_one_shared_page_budget_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(513)
+    commit_sha = "a" * 40
+    api_budget = GitHubGetRequestBudget(limit=256)
+    tree_budget = GitTreeRequestBudget(limit=256, parent=api_budget)
+    observed: list[tuple[object, object | None, str]] = []
+
+    def read_budgeted(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        observed.append((tree_get_budget, request_budget, exact_path))
+        request_budget.consume()
+        tree_get_budget.consume()
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+    reader = PersistentCatalogueIndexReader(
+        port,
+        commit_sha,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert reader.page(37, 7) == [(sequence, values[sequence]) for sequence in range(37, 44)]
+    assert len(observed) > 1
+    assert all(tree is tree_budget and api is api_budget for tree, api, _ in observed)
+    assert tree_budget.used == len(observed)
+    assert api_budget.used == 2 * len(observed)
+
+
+def test_persistent_catalogue_reader_stops_on_shared_page_budget_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        GitDataError,
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(513)
+    api_budget = GitHubGetRequestBudget(limit=16)
+    tree_budget = GitTreeRequestBudget(limit=1, parent=api_budget)
+    observed_paths: list[str] = []
+
+    def read_budgeted(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        request_budget.consume()
+        tree_get_budget.consume()
+        observed_paths.append(exact_path)
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+    reader = PersistentCatalogueIndexReader(
+        port,
+        "a" * 40,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    with pytest.raises(GitDataError, match="non-recursive Git tree GET budget"):
+        reader.page(37, 7)
+
+    assert len(observed_paths) == 1
+    assert tree_budget.used == 1
+    # The second path's commit->tree GET is charged before its Tree GET
+    # exhausts the invocation Tree budget; the over-budget Tree request is not sent.
+    assert api_budget.used == 3
+
+
+def test_persistent_catalogue_reader_rejects_unbudgeted_network_node_read_before_io() -> None:
+    _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(20)
+    port.network_backed = True
+
+    # Opening the immutable root descriptor is metadata-only; it does not
+    # perform a node GET and is also used by CatalogueIndexPair's legacy
+    # append-view constructor. The first lazy node read must still fail closed.
+    reader = PersistentCatalogueIndexReader(
+        port,
+        "a" * 40,
+        root_bytes,
+    )
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed Catalogue pages require linked API/Tree GET budgets",
+    ):
+        reader.page(0, 1)
+
+    assert port.calls == []
+
+
+def test_persistent_catalogue_reader_revalidates_budget_snapshot_before_node_reads() -> None:
+    _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(20)
+    api_budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
+    reads: list[str] = []
+
+    def budgeted_reader(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget,
+    ) -> bytes | None:
+        reads.append(exact_path)
+        request_budget.consume()
+        tree_get_budget.consume()
+        return port.read_file(exact_commit, exact_path)
+
+    reader = PersistentCatalogueIndexReader(
+        port,
+        "a" * 40,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+        budgeted_reader=budgeted_reader,
+        network_backed=True,
+    )
+    reader._request_budget = GitHubGetRequestBudget(limit=64)
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="persistent Catalogue reader exact-commit/budget snapshot was replaced",
+    ):
+        reader.page(0, 1)
+
+    assert reads == []
+    assert port.calls == []
+
+
+
+
+
+@pytest.mark.parametrize("capability", ("iter_file_entries", "read_blob_entry"))
+def test_unmarked_network_blob_capabilities_cannot_use_local_btree_fallback(
+    capability: str,
+) -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+
+    class UnmarkedNetworkBlobPort:
+        def __init__(self) -> None:
+            self.local_reads = 0
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.local_reads += 1
+            return source.nodes.get(source.root.sha256)
+
+        def __getattr__(self, name: str):
+            if name == capability:
+                return self._network_capability
+            raise AttributeError(name)
+
+        def _network_capability(self, *args, **kwargs):
+            raise AssertionError("network-only capability must not be used as local fallback")
+
+    port = UnmarkedNetworkBlobPort()
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+        )
+
+    assert port.local_reads == 0
+
+
+def test_persisted_bplus_tree_snapshots_budgeted_reader_before_all_node_loads() -> None:
+    source = PersistentBPlusTree(
+        "ordered",
+        leaf_capacity=2,
+        fanout=3,
+    )
+    values = [f"sha256:{index:064x}" for index in range(1, 10)]
+    for value in values:
+        source.append(value)
+
+    files: dict[str, bytes] = {}
+    for object_sha, raw in source.created_nodes.items():
+        digest = object_sha.split(":", 1)[1]
+        path = (
+            INDEX_NODE_PATH_PREFIX
+            + digest[:2]
+            + "/"
+            + digest[2:]
+            + ".json"
+        )
+        files[path] = raw
+
+    class OneShotBudgetedReaderPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reader_getter_reads = 0
+            self.read_paths: list[str] = []
+
+        def __getattr__(self, name):
+            if name != "read_file_streaming_with_budget":
+                raise AttributeError(name)
+            self.reader_getter_reads += 1
+            if self.reader_getter_reads > 1:
+                raise RuntimeError("dynamic budgeted reader was resolved twice")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            assert commit_sha == "a" * 40
+            tree_get_budget.consume()
+            self.read_paths.append(exact_path)
+            return files.get(exact_path)
+
+    port = OneShotBudgetedReaderPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=64,
+        purpose="persisted B+ tree reader snapshot regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=64,
+        purpose="persisted B+ tree reader snapshot regression",
+        parent=api_budget,
+    )
+
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        source.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+        read_path_streaming=True,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert persisted.get(0) == values[0]
+    assert port.reader_getter_reads == 1
+    assert len(port.read_paths) >= 2
+    assert tree_budget.used == len(port.read_paths)
+    assert api_budget.used == tree_budget.used
+
+
+def test_persisted_btree_falls_back_when_optional_local_streaming_reader_raises() -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    digest = source.root.sha256.split(":", 1)[1]
+    root_path = INDEX_NODE_PATH_PREFIX + digest[:2] + "/" + digest[2:] + ".json"
+    files = {root_path: source.nodes[source.root.sha256]}
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.budgeted_getter_reads = 0
+            self.read_paths: list[str] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local no-budget B+ open must skip budgeted reader")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise RuntimeError("local exact reader descriptor was resolved twice")
+
+            def exact_reader(commit_sha: str, exact_path: str) -> bytes | None:
+                assert commit_sha == "a" * 40
+                self.read_paths.append(exact_path)
+                return files.get(exact_path)
+            return exact_reader
+
+    port = ExplicitLocalPortWithUnavailableStreamingReader()
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        source.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+        read_path_streaming=True,
+    )
+
+    assert persisted.root == source.root
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.budgeted_getter_reads == 0
+    assert port.read_paths == [root_path]
+
+def test_persisted_tree_explicit_local_adapter_skips_budget_capability_getter() -> None:
+    values, ordered, _membership, _root, source_port, _reader = make_pinned_reader(20)
+
+    class ExplicitLocalPort(InMemoryPinnedReadPort):
+        network_backed = False
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("explicit local adapters must not expose optional network capabilities")
+
+    port = ExplicitLocalPort(source_port.files)
+    lazy = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+    )
+
+    lazy.nodes.clear()
+    lazy.refs.clear()
+    assert lazy.get(0) == values[0]
+    assert port.calls
+
+
+def test_persisted_tree_captures_unmarked_network_budget_capability_once() -> None:
+    values, ordered, _membership, _root, source_port, _reader = make_pinned_reader(20)
+
+    class OneShotNetworkPort(InMemoryPinnedReadPort):
+        def __init__(self, files):
+            super().__init__(files)
+            self.capability_reads = 0
+
+        def __getattr__(self, name):
+            if name != "read_file_streaming_with_budget":
+                raise AttributeError(name)
+            self.capability_reads += 1
+            if self.capability_reads > 1:
+                raise AssertionError("budgeted reader capability was inspected more than once")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            tree_get_budget.consume()
+            if request_budget is not None:
+                request_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    port = OneShotNetworkPort(source_port.files)
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered.root,
+            leaf_capacity=ordered.leaf_capacity,
+            fanout=ordered.fanout,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+        )
+
+    assert port.capability_reads == 1
+    assert port.calls == []
+
+
+@pytest.mark.parametrize("mutation", ["drop_api", "drop_both", "unlink_tree"])
+def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    api_budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
+    budgeted_reads = []
+
+    def read_budgeted(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        budgeted_reads.append((exact_commit, exact_path, tree_get_budget, request_budget))
+        tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+    tree = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+        read_path_streaming=True,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    # Remove the root node from the lazy cache so a subsequent point lookup
+    # would need a persisted read. Direct B+ usage must enforce the same pair
+    # invariant as EventLedger/Lineage composition wrappers.
+    tree.nodes.clear()
+    tree.refs.clear()
+    port.calls.clear()
+    budgeted_reads.clear()
+    api_used_before = api_budget.used
+    tree_used_before = tree_budget.used
+    if mutation == "drop_api":
+        tree._read_api_request_budget = None
+    elif mutation == "drop_both":
+        tree._read_tree_get_budget = None
+        tree._read_api_request_budget = None
+    else:
+        tree._read_tree_get_budget = GitTreeRequestBudget(limit=64)
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match=r"persisted B\+ tree lost its exact linked API/Tree GET budget pair",
+    ):
+        tree.get(17)
+
+    assert port.calls == []
+    assert budgeted_reads == []
+    assert api_budget.used == api_used_before
+    assert tree_budget.used == tree_used_before
+
+
+def test_catalogue_root_loader_rejects_network_port_before_node_reads_without_budgets() -> None:
+    _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(17)
+    port.network_backed = True
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed Catalogue pairs require linked API/Tree GET budgets",
+    ):
+        CatalogueIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            root_bytes,
+        )
+
+    assert port.calls == []
+
+
+@pytest.mark.parametrize(
+    ("budget_factory", "message"),
+    [
+        (
+            "unlinked",
+            "Tree GET budget must be parented to the same API GET budget",
+        ),
+        (
+            "tree_subclass",
+            "tree_get_budget must be an exact GitTreeRequestBudget",
+        ),
+        (
+            "api_subclass",
+            "request_budget must be an exact GitHubGetRequestBudget",
+        ),
+        (
+            "missing_api",
+            "network-backed persisted index reads require linked Tree/API GET budgets",
+        ),
+    ],
+)
+def test_persisted_bplus_rejects_unlinked_or_overridable_budgets_before_root_read(
+    monkeypatch: pytest.MonkeyPatch,
+    budget_factory: str,
+    message: str,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    class UnlimitedApiBudget(GitHubGetRequestBudget):
+        def consume(self) -> None:
+            return None
+
+    class UnlimitedTreeBudget(GitTreeRequestBudget):
+        def consume(self) -> None:
+            return None
+
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    api_budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
+    if budget_factory == "unlinked":
+        tree_budget = GitTreeRequestBudget(limit=64)
+    elif budget_factory == "tree_subclass":
+        tree_budget = UnlimitedTreeBudget(limit=64, parent=api_budget)
+    elif budget_factory == "api_subclass":
+        api_budget = UnlimitedApiBudget(limit=64)
+        tree_budget = GitTreeRequestBudget(
+            limit=64,
+            parent=GitHubGetRequestBudget(limit=64),
+        )
+        # Construct a valid budget first, then simulate hostile post-init
+        # mutation so the persisted factory can reject the exact API type.
+        object.__setattr__(tree_budget, "parent", api_budget)
+    elif budget_factory == "missing_api":
+        api_budget = None
+        tree_budget = GitTreeRequestBudget(limit=64)
+
+    budgeted_reads = []
+
+    def read_budgeted(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        budgeted_reads.append((exact_commit, exact_path, tree_get_budget, request_budget))
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+
+    with pytest.raises(CatalogueIndexError, match=message):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered.root,
+            leaf_capacity=ordered.leaf_capacity,
+            fanout=ordered.fanout,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.calls == []
+    assert budgeted_reads == []
+
+
+def test_persisted_bplus_rejects_unbudgeted_network_capable_port_before_root_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    budgeted_reads = []
+
+    def read_budgeted(exact_commit, exact_path, *, tree_get_budget, request_budget=None):
+        budgeted_reads.append((exact_commit, exact_path))
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered.root,
+            leaf_capacity=ordered.leaf_capacity,
+            fanout=ordered.fanout,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+        )
+
+    assert port.calls == []
+    assert budgeted_reads == []
+
+
+def test_persisted_bplus_rejects_streaming_read_without_shared_budgets_before_root_read() -> None:
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    port.network_backed = True
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
+    ):
+        PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered.root,
+            leaf_capacity=ordered.leaf_capacity,
+            fanout=ordered.fanout,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=False,
+            read_path_streaming=True,
+        )
+
+    assert port.calls == []
+
+def test_explicit_local_btree_marker_does_not_probe_network_only_capabilities() -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+
+    class ExplicitLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append(exact_path)
+            return source.nodes.get(source.root.sha256)
+
+
+    port = ExplicitLocalPort()
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        source.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+    )
+
+    assert persisted.root == source.root
+    assert port.read_paths
+
+
+def test_catalogue_tree_group_validation_reuses_stable_budget_reader_instance() -> None:
+    from sfra_memory.catalogue_index import _validate_tree_group_snapshot_binding
+    ordered_source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    membership_source = PersistentBPlusTree("membership", leaf_capacity=2, fanout=3)
+    values = [f"sha256:{index:064x}" for index in range(1, 5)]
+    for sequence, value in enumerate(values):
+        ordered_source.append(value)
+        membership_source.insert(value, value)
+
+    files: dict[str, bytes] = {}
+    for source in (ordered_source, membership_source):
+        for object_sha, raw in source.created_nodes.items():
+            digest = object_sha.split(":", 1)[1]
+            files[
+                INDEX_NODE_PATH_PREFIX + digest[:2] + "/" + digest[2:] + ".json"
+            ] = raw
+
+    class TwoShotBudgetedReaderPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+            self.read_file_streaming_with_budget = self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            assert commit_sha == "a" * 40
+            tree_get_budget.consume()
+            self.read_paths.append(exact_path)
+            return files.get(exact_path)
+
+    port = TwoShotBudgetedReaderPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=32,
+        purpose="catalogue pair captured adapter snapshot regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=32,
+        purpose="catalogue pair captured adapter snapshot regression",
+        parent=api_budget,
+    )
+
+    from sfra_memory.github_gitdata import gitdata_capability_context
+
+    with gitdata_capability_context(port):
+        ordered = PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered_source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+        membership = PersistentBPlusTree.from_persisted_root(
+            "membership",
+            membership_source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    _validate_tree_group_snapshot_binding(
+        (ordered, membership),
+        "a" * 40,
+        label="synthetic catalogue pair",
+        expected_path_config=(INDEX_NODE_PATH_PREFIX, True, True),
+    )
+
+    assert ordered.get(0) == values[0]
+    assert membership.get(values[0]) == values[0]
+    assert ordered._read_budgeted_reader is membership._read_budgeted_reader
+    assert len(port.read_paths) >= 2
+    assert tree_budget.used == api_budget.used == len(port.read_paths)
+
+
+def test_persisted_btree_classification_does_not_read_hostile_instance_class() -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    files = {
+        INDEX_NODE_PATH_PREFIX
+        + source.root.sha256.split(":", 1)[1][:2]
+        + "/"
+        + source.root.sha256.split(":", 1)[1][2:]
+        + ".json": source.nodes[source.root.sha256]
+    }
+
+    class ExplicitLocalPortWithHostileClass:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def read_file(self, _commit_sha: str, exact_path: str) -> bytes | None:
+            return files.get(exact_path)
+
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        source.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=ExplicitLocalPortWithHostileClass(),
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+    )
+
+    assert persisted.root == source.root
+
+def test_catalogue_tree_group_validation_reuses_each_captured_reader_snapshot() -> None:
+    from sfra_memory.catalogue_index import _validate_tree_group_snapshot_binding
+    from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+    ordered_source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    membership_source = PersistentBPlusTree("membership", leaf_capacity=2, fanout=3)
+    values = [f"sha256:{index:064x}" for index in range(1, 5)]
+    for sequence, value in enumerate(values):
+        ordered_source.append(value)
+        membership_source.insert(value, value)
+
+    files: dict[str, bytes] = {}
+    for source in (ordered_source, membership_source):
+        for object_sha, raw in source.created_nodes.items():
+            digest = object_sha.split(":", 1)[1]
+            files[
+                INDEX_NODE_PATH_PREFIX + digest[:2] + "/" + digest[2:] + ".json"
+            ] = raw
+
+    class TwoShotBudgetedReaderPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reader_getter_reads = 0
+            self.read_paths: list[str] = []
+
+        def __getattr__(self, name):
+            if name != "read_file_streaming_with_budget":
+                raise AttributeError(name)
+            self.reader_getter_reads += 1
+            if self.reader_getter_reads > 1:
+                raise RuntimeError("captured dynamic budgeted reader was resolved again")
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget,
+        ) -> bytes | None:
+            assert commit_sha == "a" * 40
+            tree_get_budget.consume()
+            self.read_paths.append(exact_path)
+            return files.get(exact_path)
+
+    port = TwoShotBudgetedReaderPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=32,
+        purpose="catalogue pair captured adapter snapshot regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=32,
+        purpose="catalogue pair captured adapter snapshot regression",
+        parent=api_budget,
+    )
+
+    from sfra_memory.github_gitdata import gitdata_capability_context
+
+    with gitdata_capability_context(port):
+        ordered = PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered_source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+        membership = PersistentBPlusTree.from_persisted_root(
+            "membership",
+            membership_source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    _validate_tree_group_snapshot_binding(
+        (ordered, membership),
+        "a" * 40,
+        label="synthetic catalogue pair",
+        expected_path_config=(INDEX_NODE_PATH_PREFIX, True, True),
+    )
+
+    assert ordered.get(0) == values[0]
+    assert membership.get(values[0]) == values[0]
+    assert ordered._read_budgeted_reader is membership._read_budgeted_reader
+    assert port.reader_getter_reads == 1
+    assert len(port.read_paths) >= 2
+    assert tree_budget.used == api_budget.used == len(port.read_paths)
+
+def test_persisted_btree_classification_does_not_read_hostile_instance_class() -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    files = {
+        INDEX_NODE_PATH_PREFIX
+        + source.root.sha256.split(":", 1)[1][:2]
+        + "/"
+        + source.root.sha256.split(":", 1)[1][2:]
+        + ".json": source.nodes[source.root.sha256]
+    }
+
+    class ExplicitLocalPortWithHostileClass:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def read_file(self, _commit_sha: str, exact_path: str) -> bytes | None:
+            return files.get(exact_path)
+
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        source.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=ExplicitLocalPortWithHostileClass(),
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+    )
+
+    assert persisted.root == source.root

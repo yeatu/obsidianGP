@@ -9,7 +9,7 @@ from sfra_memory.catalogue_object_audit import (
     OBJECT_DIRECTORY_PREFIX,
     audit_catalogue_object_files,
 )
-from sfra_memory.github_gitdata import GitTreeRequestBudget, MAX_BLOB_BYTES
+from sfra_memory.github_gitdata import GitBlobEntry, GitHubGetRequestBudget, GitTreeRequestBudget, MAX_BLOB_BYTES
 from sfra_memory.catalogue_index import INDEX_NODE_PATH_PREFIX
 from test_catalogue_object_audit import (
     CATALOGUE_FAMILIES,
@@ -19,12 +19,8 @@ from test_catalogue_object_audit import (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class BlobEntry:
-    commit_sha: str
-    path: str
-    blob_sha: str
-    size: int
+# The audit deliberately accepts only the canonical immutable Git blob descriptor.
+BlobEntry = GitBlobEntry
 
 
 class StreamingCataloguePort:
@@ -36,10 +32,13 @@ class StreamingCataloguePort:
     Auditor's in-invocation Python working set from fixture construction.
     """
 
+    network_backed = True
+
     __slots__ = (
         "_files",
         "_object_paths",
         "_invocation_budget",
+        "_api_invocation_budget",
         "_exact_read_count",
         "_entry_scan_count",
         "_blob_read_count",
@@ -49,7 +48,6 @@ class StreamingCataloguePort:
         "_budget_identity_valid",
         "_physical_scan_active",
         "_index_reads_during_physical_scan",
-        "network_backed",
     )
 
     def __init__(self, files: dict[str, bytes]) -> None:
@@ -58,6 +56,7 @@ class StreamingCataloguePort:
             sorted(path for path in files if path.startswith(OBJECT_DIRECTORY_PREFIX))
         )
         self._invocation_budget: GitTreeRequestBudget | None = None
+        self._api_invocation_budget: GitHubGetRequestBudget | None = None
         self._exact_read_count = 0
         self._entry_scan_count = 0
         self._blob_read_count = 0
@@ -67,7 +66,6 @@ class StreamingCataloguePort:
         self._budget_identity_valid = True
         self._physical_scan_active = False
         self._index_reads_during_physical_scan: list[str] = []
-        self.network_backed = True
 
     @staticmethod
     def _check_commit(commit_sha: str) -> None:
@@ -85,12 +83,18 @@ class StreamingCataloguePort:
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
         self._check_commit(commit_sha)
         if self._invocation_budget is None:
             self._invocation_budget = tree_get_budget
         elif self._invocation_budget is not tree_get_budget:
             self._budget_identity_valid = False
+        if request_budget is not None:
+            if self._api_invocation_budget is None:
+                self._api_invocation_budget = request_budget
+            elif self._api_invocation_budget is not request_budget:
+                self._budget_identity_valid = False
         self._exact_read_count += 1
         if self._physical_scan_active and path.startswith(INDEX_NODE_PATH_PREFIX):
             self._index_reads_during_physical_scan.append(path)
@@ -102,12 +106,18 @@ class StreamingCataloguePort:
         prefix: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> Iterator[BlobEntry]:
         self._check_commit(commit_sha)
         if prefix != OBJECT_DIRECTORY_PREFIX:
             raise AssertionError("catalogue audit requested an unexpected physical prefix")
         if self._invocation_budget is not tree_get_budget:
             self._budget_identity_valid = False
+        if request_budget is not None:
+            if self._api_invocation_budget is None:
+                self._api_invocation_budget = request_budget
+            elif self._api_invocation_budget is not request_budget:
+                self._budget_identity_valid = False
         self._entry_scan_count += 1
         self._physical_scan_active = True
         try:
@@ -131,8 +141,19 @@ class StreamingCataloguePort:
         finally:
             self._physical_scan_active = False
 
-    def read_blob_entry(self, entry: BlobEntry) -> bytes:
+    def read_blob_entry(
+        self,
+        entry: BlobEntry,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes:
         self._check_commit(entry.commit_sha)
+        if request_budget is not None:
+            if self._api_invocation_budget is None:
+                self._api_invocation_budget = request_budget
+            elif self._api_invocation_budget is not request_budget:
+                self._budget_identity_valid = False
+            request_budget.consume()
         raw = self._files.get(entry.path)
         if (
             raw is None
@@ -179,9 +200,14 @@ def _measure_inventory(object_count: int) -> InventoryMeasurement:
     if tracemalloc.is_tracing():
         raise RuntimeError("catalogue-object resource test requires exclusive tracemalloc ownership")
 
+    api_budget = GitHubGetRequestBudget(
+        4_096,
+        purpose="synthetic catalogue-object resource-envelope API audit",
+    )
     budget = GitTreeRequestBudget(
         4_096,
         purpose="synthetic catalogue-object resource-envelope audit",
+        parent=api_budget,
     )
     tracemalloc.start()
     try:
@@ -191,6 +217,7 @@ def _measure_inventory(object_count: int) -> InventoryMeasurement:
             page_size=64,
             network_backed=True,
             tree_get_budget=budget,
+            request_budget=api_budget,
         )
         _current_bytes, peak_bytes = tracemalloc.get_traced_memory()
     finally:
@@ -211,6 +238,7 @@ def _measure_inventory(object_count: int) -> InventoryMeasurement:
     assert port._active_entries == 0
     assert port._exact_read_count > 0
     assert port._invocation_budget is budget
+    assert port._api_invocation_budget is api_budget
     assert port._budget_identity_valid is True
     assert port._max_blob_bytes <= MAX_BLOB_BYTES
     # All four B+ membership roots were fully reconciled into SQLite before

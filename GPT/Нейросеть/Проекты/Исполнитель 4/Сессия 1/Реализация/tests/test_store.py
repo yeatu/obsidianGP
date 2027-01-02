@@ -1,11 +1,22 @@
 import json
+import os
 import sqlite3
+from types import MappingProxyType
 
 import pytest
 
 import sfra_memory.store as store_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_trust import (
+    AUDITOR_PROTOCOL_VERSION,
+    PREDICATE_FORMAT,
+    TRUST_REQUIRED_AUDIT_PHASES,
+    MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
+    ExactCatalogueSubject,
+    VerifiedCatalogueRootAttestation,
+    _VERIFIED_ROOT_ATTESTATION_SEAL,
+)
 from sfra_memory.catalogue_index import (
     FORMAT_NODE,
     FORMAT_ROOT,
@@ -21,9 +32,11 @@ from sfra_memory.event_ledger import (
     EVENT_RECORD_PATH_PREFIX,
     EventLedgerIndexPair,
     audit_event_ledger_stream,
+    build_event_ledger_indexes,
     event_ledger_node_path,
     event_payload_object_path,
     event_record_path,
+    event_ledger_root_path,
 )
 from sfra_memory.capture import (
     build_b1_context_pack_request,
@@ -34,12 +47,23 @@ from sfra_memory.capture import (
 )
 from sfra_memory.github_gitdata import BranchConflict
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
+from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
-from sfra_memory.write_request import process_write_request
+from sfra_memory.write_request import (
+    _SUPPORTS_OPEN_DIR_FD,
+    _SUPPORTS_STAT_DIR_FD,
+    process_write_request,
+)
 
 
 BRANCH = "sfra-memory"
+_SECURE_INBOX_READS_SUPPORTED = (
+    _SUPPORTS_OPEN_DIR_FD
+    and _SUPPORTS_STAT_DIR_FD
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
 CATALOGUE = "memory/v1/catalogue/current.json"
 LEDGER = "memory/v1/ledger/HEAD.json"
 SCHEMA = "memory/v1/schemas/interaction-record.schema.json"
@@ -48,6 +72,7 @@ HEAD_1 = "0" * 40
 
 
 class FakeGitDataPort:
+    network_backed = False
     def __init__(self):
         self.head = HEAD_1
         self.snapshots = {
@@ -141,7 +166,16 @@ class FakeGitDataPort:
                         "capture_mode": {"enum": ["full_transcript","structured","summary","decision_log","mixed"]},
                         "created_at": {"type": "string", "format":"date-time"},
                         "participants": {"type":"array", "minItems":1},
-                        "entries": {"type":"array"},
+                        "entries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["entry_id"],
+                                "properties": {
+                                    "entry_id": {"type": "string", "minLength": 1}
+                                },
+                            },
+                        },
                         "state": {"enum":["open","closed","superseded","archived"]},
                         "interaction_id": {"type":"string"}
                     }
@@ -155,6 +189,19 @@ class FakeGitDataPort:
         self.provenance_reads = []
         self.trusted_memory_commit = True
         self.trusted_commit_publications = 0
+        self.catalogue_root_attestation_mode = "valid"
+        self.catalogue_root_attestation_reads = []
+        self.catalogue_root_descriptor_reads = []
+        self.index_node_reads = []
+        self.read_paths = []
+        self.index_node_reads_before_attestation = []
+        self._index_node_reads_at_last_attestation = 0
+        self._read_path_index_at_last_attestation = 0
+        self.root_descriptors_before_attestation = []
+        self.read_paths_before_attestation = []
+        self.budgeted_branch_head_reads = []
+        self.candidate_v2_write_enabled = False
+        self.after_catalogue_attestation = None
 
     def branch_head(self, branch=BRANCH, *, request_budget=None):
         assert branch == BRANCH
@@ -162,6 +209,10 @@ class FakeGitDataPort:
         if request_budget is not None:
             request_budget.consume()
         return self.head
+
+    def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+        self.budgeted_branch_head_reads.append((branch, request_budget))
+        return self.branch_head(branch, request_budget=request_budget)
 
     def verify_trusted_memory_commit(
         self,
@@ -175,7 +226,144 @@ class FakeGitDataPort:
             request_budget.consume()
         return self.trusted_memory_commit
 
+    def verify_catalogue_root_attestation(
+        self,
+        subject,
+        *,
+        request_budget=None,
+    ):
+        self.catalogue_root_attestation_reads.append((subject, request_budget))
+        if request_budget is not None:
+            for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+                request_budget.consume()
+        current_node_reads = len(self.index_node_reads)
+        self.index_node_reads_before_attestation.append(
+            current_node_reads - self._index_node_reads_at_last_attestation
+        )
+        self._index_node_reads_at_last_attestation = current_node_reads
+        paths_since_previous_attestation = self.read_paths[
+            self._read_path_index_at_last_attestation:
+        ]
+        self.root_descriptors_before_attestation.append(
+            sum(path.startswith("memory/v1/catalogue/index-roots/") for path in paths_since_previous_attestation)
+        )
+        self.read_paths_before_attestation.append(tuple(paths_since_previous_attestation))
+        self._read_path_index_at_last_attestation = len(self.read_paths)
+        if self.catalogue_root_attestation_mode == "missing":
+            return None
+        if self.catalogue_root_attestation_mode == "raw_result":
+            return {"subject": subject, "signature_verified": True}
+
+        attested_subject = subject
+        if self.catalogue_root_attestation_mode == "wrong_commit":
+            attested_subject = ExactCatalogueSubject.capture(
+                "f" * 40,
+                subject.current_bytes,
+            )
+        snapshot = self.snapshots[subject.memory_commit_sha]
+        event_head_raw = snapshot[EVENT_LEDGER_HEAD_PATH]
+        event_head = json.loads(event_head_raw.decode("utf-8"))
+        event_head_sha256 = content_digest(event_head_raw)
+        event_root_sha256 = event_head["root_sha256"]
+        if self.catalogue_root_attestation_mode == "wrong_event_head":
+            event_head_sha256 = "sha256:" + "f" * 64
+        if self.catalogue_root_attestation_mode == "wrong_event_root":
+            event_root_sha256 = "sha256:" + "e" * 64
+
+        lineage_head_raw = snapshot.get(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+        if lineage_head_raw is None:
+            lineage_head_sha256 = None
+            lineage_root_sha256 = {
+                "assignment_event_sequence": None,
+                "assignment_id": None,
+                "reviewed_successor": None,
+                "cardinality_group": None,
+            }
+        else:
+            lineage_head = json.loads(lineage_head_raw.decode("utf-8"))
+            lineage_root_raw = snapshot[lineage_head["lineage_root_path"]]
+            lineage_root = json.loads(lineage_root_raw.decode("utf-8"))
+            lineage_head_sha256 = content_digest(lineage_head_raw)
+            lineage_root_sha256 = {
+                "assignment_event_sequence": lineage_root["assignment_event_sequence_root"]["sha256"],
+                "assignment_id": lineage_root["assignment_id_root"]["sha256"],
+                "reviewed_successor": lineage_root["reviewed_successor_root"]["sha256"],
+                "cardinality_group": lineage_root["cardinality_group_root"]["sha256"],
+            }
+            if self.catalogue_root_attestation_mode == "wrong_lineage_roots":
+                lineage_root_sha256 = dict(lineage_root_sha256)
+                lineage_root_sha256["assignment_id"] = "sha256:" + "d" * 64
+        if self.catalogue_root_attestation_mode == "wrong_lineage_head":
+            lineage_head_sha256 = "sha256:" + "c" * 64
+
+        family_roots = dict(attested_subject.family_root_sha256)
+        if self.catalogue_root_attestation_mode == "wrong_family_root":
+            first_family = sorted(family_roots)[0]
+            family_roots[first_family] = "sha256:" + "b" * 64
+        predicate = MappingProxyType({
+            "format": PREDICATE_FORMAT,
+            "schema_version": 1,
+            "attestation_kind": "bootstrap",
+            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+            "repository": "yeatu/obsidianGP",
+            "memory_commit_sha": attested_subject.memory_commit_sha,
+            "catalogue_current_sha256": attested_subject.catalogue_current_sha256,
+            "catalogue_family_root_sha256": family_roots,
+            "event_head_sha256": event_head_sha256,
+            "event_root_sha256": event_root_sha256,
+            "facet_assignment_lineage_head_sha256": lineage_head_sha256,
+            "facet_assignment_lineage_root_sha256": lineage_root_sha256,
+            "audit_profile_sha256": content_digest(b"synthetic audit profile"),
+            "audit_report_sha256": content_digest(b"synthetic audit report"),
+            "audit_snapshot_sha256": content_digest(b"synthetic audit snapshot"),
+            "completed_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
+            "required_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
+            "historical_index_audit_sha256": content_digest(b"synthetic historical audit"),
+            "historical_index_counts": {
+                "root_descriptor_count": 4,
+                "catalogue_root_descriptor_count": 4,
+                "event_ledger_root_descriptor_count": 0,
+                "facet_lineage_root_descriptor_count": 0,
+                "node_file_count": 0,
+                "reachable_node_count": 0,
+                "orphan_node_count": 0,
+                "node_total_bytes": 0,
+                "tree_get_attempts": 0,
+                "api_get_attempts": 0,
+            },
+        })
+        bundle_sha256 = content_digest(b"synthetic verified bundle")
+        bootstrap_bundle_sha256 = (
+            content_digest(b"wrong bootstrap bundle")
+            if self.catalogue_root_attestation_mode == "bootstrap_digest_mismatch"
+            else bundle_sha256
+        )
+        result = VerifiedCatalogueRootAttestation(
+            subject=attested_subject,
+            predicate=predicate,
+            bundle_sha256=bundle_sha256,
+            bootstrap_bundle_sha256=bootstrap_bundle_sha256,
+            _verification_seal=(
+                None
+                if self.catalogue_root_attestation_mode == "unsealed_result"
+                else _VERIFIED_ROOT_ATTESTATION_SEAL
+            ),
+        )
+        if callable(self.after_catalogue_attestation):
+            self.after_catalogue_attestation(snapshot)
+        return result
+
     def read_file(self, commit_sha, path):
+        self.read_paths.append(path)
+        if path.startswith("memory/v1/catalogue/index-roots/"):
+            self.catalogue_root_descriptor_reads.append((commit_sha, path))
+        indexed_prefixes = (
+            INDEX_NODE_PATH_PREFIX,
+            EVENT_LEDGER_NODE_PATH_PREFIX,
+            "memory/v1/facet-assignment-lineage/nodes/",
+        )
+        if path.startswith(indexed_prefixes):
+            self.index_node_reads.append((commit_sha, path))
         return self.snapshots[commit_sha].get(path)
 
     def read_file_streaming(self, commit_sha, path):
@@ -213,6 +401,7 @@ class FakeGitDataPort:
         require_trusted_memory_commit=False,
         request_budget=None,
         tree_get_budget=None,
+        remove_paths=(),
     ):
         assert branch == BRANCH
         if expected_head != self.head:
@@ -225,6 +414,8 @@ class FakeGitDataPort:
             if request_budget is not None:
                 request_budget.consume()
         current = dict(self.snapshots[self.head])
+        for path in remove_paths:
+            current.pop(path, None)
         current.update(updates)
         self.snapshots[next_sha] = current
         self.head = next_sha
@@ -251,6 +442,65 @@ def sample_interaction(content="We decided to persist this project decision."):
         }],
         "state": "open",
     }
+
+
+def test_store_taxonomy_ref_rejects_overlong_path_before_splitting():
+    import tracemalloc
+
+    from sfra_memory.github_gitdata import MAX_MEMORY_PATH_LENGTH
+
+    path = "memory/v1/taxonomy/" + ("xy/" * 300_000) + "xy"
+    catalogue = {
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "path": path,
+            "sha256": None,
+            "status": "active",
+        }
+    }
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(MemoryStoreError, match="taxonomy pointer is malformed"):
+            MemoryStore._taxonomy_ref(catalogue)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+    assert len(path) > MAX_MEMORY_PATH_LENGTH
+
+
+def test_store_taxonomy_ref_rejects_hostile_string_subclass_before_hooks():
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled startswith must not run")
+
+        def split(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled split must not run")
+
+    catalogue = {
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "path": HostileString("memory/v1/taxonomy/demo.json"),
+            "sha256": None,
+            "status": "active",
+        }
+    }
+
+    with pytest.raises(MemoryStoreError, match="taxonomy pointer is malformed"):
+        MemoryStore._taxonomy_ref(catalogue)
 
 
 def test_append_record_writes_object_event_head_and_catalogue_atomically():
@@ -459,6 +709,10 @@ def test_large_interaction_transcript_is_chunked_and_restored_losslessly():
 
 
 
+@pytest.mark.skipif(
+    not _SECURE_INBOX_READS_SUPPORTED,
+    reason="secure descriptor-relative inbox reads require POSIX open/stat dir_fd support",
+)
 def test_interaction_inbox_round_trips_through_store_and_reader(tmp_path):
     created_at = "2026-12-09T12:30:00Z"
     session_id = "session-inbox-roundtrip"
@@ -677,6 +931,10 @@ def test_query_artifacts_rejects_invalid_filters():
 
 
 
+@pytest.mark.skipif(
+    not _SECURE_INBOX_READS_SUPPORTED,
+    reason="secure descriptor-relative inbox reads require POSIX open/stat dir_fd support",
+)
 def test_computation_artifact_inbox_round_trips_to_provenance_query(tmp_path):
     created_at = "2026-12-09T15:45:00Z"
     request_id = "b1-context-pack-inbox-e2e"
@@ -791,6 +1049,10 @@ def _persist_capture_request(tmp_path, store, request, payload):
     return request["record"]["artifact_kind"], request["record"]["producer"]["component"], payload
 
 
+@pytest.mark.skipif(
+    not _SECURE_INBOX_READS_SUPPORTED,
+    reason="secure descriptor-relative inbox reads require POSIX open/stat dir_fd support",
+)
 def test_e1_e2_b1_capture_adapters_round_trip_through_store_and_reader(tmp_path):
     created_at = "2026-12-09T17:00:00Z"
     source_binding = _capture_source_binding()
@@ -1120,6 +1382,31 @@ def make_v2_fake_port(
             "count": 0,
         }
 
+    if height_metadata_enabled:
+        event_pair, event_root_bytes = build_event_ledger_indexes([])
+        for tree in (
+            event_pair.ordered,
+            event_pair.event_ids,
+            event_pair.event_digests,
+            event_pair.payload_chunks,
+        ):
+            for node_digest, node_bytes in tree.nodes.items():
+                snapshot[event_ledger_node_path(node_digest)] = node_bytes
+        event_root_sha = content_digest(event_root_bytes)
+        event_root_path = event_ledger_root_path(event_root_sha)
+        snapshot[event_root_path] = event_root_bytes
+        snapshot[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+            "event_count": 0,
+            "event_id_key": None,
+            "event_sha256": None,
+            "format": "sfra.memory.event-ledger-head.v2",
+            "previous_event_sha256": None,
+            "root_path": event_root_path,
+            "root_sha256": event_root_sha,
+            "schema_version": 2,
+            "sequence": 0,
+        })
+
     snapshot["memory/v1/catalogue/current.json"] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
@@ -1256,9 +1543,485 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
         len(port.budgeted_reads)
         + len(port.provenance_reads)
         + budgeted_branch_head_reads
+        + len(port.catalogue_root_attestation_reads)
+        * MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
     )
     assert len(port.provenance_reads) == 2
     assert port.trusted_commit_publications == 1
+
+
+def test_v1_store_snapshots_local_branch_read_and_commit_capabilities_once() -> None:
+    delegate = FakeGitDataPort()
+
+    class OneShotLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.branch_getter_reads = 0
+            self.file_getter_reads = 0
+            self.commit_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.read_paths: list[tuple[str, str]] = []
+
+        @property
+        def branch_head(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise RuntimeError("local branch-head descriptor was resolved twice")
+            return delegate.branch_head
+
+        @property
+        def read_file(self):
+            self.file_getter_reads += 1
+            if self.file_getter_reads > 1:
+                raise RuntimeError("local exact-path descriptor was resolved twice")
+
+            def tracked_read(commit_sha: str, exact_path: str):
+                self.read_paths.append((commit_sha, exact_path))
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked_read
+
+        @property
+        def commit_files(self):
+            self.commit_getter_reads += 1
+            if self.commit_getter_reads > 1:
+                raise RuntimeError("local commit descriptor was resolved twice")
+            return delegate.commit_files
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise RuntimeError("local streaming descriptor was resolved twice")
+            return None
+
+    port = OneShotLocalPort()
+    result = MemoryStore(port).append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-local-capability-snapshot",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:20:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.branch_getter_reads == 1
+    assert port.file_getter_reads == 1
+    assert port.commit_getter_reads == 1
+    assert port.streaming_getter_reads == 1
+    assert len(port.read_paths) > 1
+    assert delegate.commits == 1
+
+
+def test_v1_writer_explicit_network_marker_wins_over_local_marker() -> None:
+    class ContradictoryNetworkPort(_BudgetedNetworkFakeGitDataPort):
+        def __init__(self) -> None:
+            super().__init__()
+            self.network_backed = False
+            self.is_network_backed = True
+
+    port = ContradictoryNetworkPort()
+    result = MemoryStore(port).append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v1-conflicting-network-markers",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:13:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+    # V1 forwards the shared API budget through branch_head() directly.
+    assert port.branch_head_reads
+    assert all(request_budget is not None for _branch, request_budget in port.branch_head_reads)
+
+
+@pytest.mark.parametrize(
+    ("marker_name", "marker_value"),
+    [
+        ("network_backed", 1),
+        ("network_backed", "true"),
+        ("is_network_backed", 1),
+    ],
+)
+def test_authoritative_v1_writer_rejects_malformed_network_markers_before_local_io(
+    marker_name: str,
+    marker_value: object,
+) -> None:
+    port = make_v2_fake_port()
+    setattr(port, marker_name, marker_value)
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="V1 MemoryStore GitData capability snapshot is invalid",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-malformed-network-marker",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-29T00:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_branch_head_reads == []
+    assert port.budgeted_reads == []
+
+
+
+@pytest.mark.parametrize("descriptor_name", ["branch_head", "commit_files"])
+def test_authoritative_v1_writer_rejects_required_transport_descriptors_before_io(
+    descriptor_name: str,
+) -> None:
+    delegate = _BudgetedNetworkFakeGitDataPort()
+    getter_reads = {"count": 0}
+
+    class DescriptorBackedNetworkPort:
+        network_backed = True
+
+        def __getattr__(self, name: str):
+            return getattr(delegate, name)
+
+    if descriptor_name == "branch_head":
+        class DescriptorBackedNetworkPortWithBranch(DescriptorBackedNetworkPort):
+            @property
+            def branch_head(self):
+                getter_reads["count"] += 1
+                raise AssertionError("branch_head descriptor must not execute before budgeting")
+
+        port = DescriptorBackedNetworkPortWithBranch()
+    else:
+        class DescriptorBackedNetworkPortWithCommit(DescriptorBackedNetworkPort):
+            @property
+            def commit_files(self):
+                getter_reads["count"] += 1
+                raise AssertionError("commit_files descriptor must not execute before budgeting")
+
+        port = DescriptorBackedNetworkPortWithCommit()
+
+    original_head = delegate.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed V1 writes require safely capturable branch-head and commit capabilities",
+    ):
+        MemoryStore(port).append_interaction_record(
+            sample_interaction(),
+            event_id=f"v1-descriptor-{descriptor_name}",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2027-01-02T16:30:00Z",
+        )
+
+    assert getter_reads["count"] == 0
+    assert delegate.head == original_head
+    assert delegate.commits == 0
+    assert delegate.read_paths == []
+    assert delegate.branch_head_reads == []
+    assert delegate.budgeted_reads == []
+    assert delegate.budgeted_branch_head_reads == []
+    assert delegate.commit_budgets == []
+
+
+def test_v2_network_writer_uses_one_budgeted_snapshot_for_all_exact_reads() -> None:
+    delegate = make_v2_fake_port()
+
+    class BudgetedNetworkPort:
+        candidate_v2_write_enabled = True
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reader_lookups = 0
+            self.branch_reader_lookups = 0
+            self.budgeted_calls = []
+            self.unbudgeted_reads = 0
+            self.unbudgeted_heads = 0
+
+        def __getattribute__(self, name):
+            if name == "read_file_streaming_with_budget":
+                lookups = object.__getattribute__(self, "reader_lookups") + 1
+                object.__setattr__(self, "reader_lookups", lookups)
+                if lookups > 1:
+                    raise AssertionError("budgeted exact reader must be captured once")
+
+                def read_exact(
+                    commit_sha,
+                    path,
+                    *,
+                    tree_get_budget,
+                    request_budget,
+                ):
+                    object.__getattribute__(self, "budgeted_calls").append(
+                        (commit_sha, path, tree_get_budget, request_budget)
+                    )
+                    tree_get_budget.consume()
+                    return delegate.read_file(commit_sha, path)
+
+                return read_exact
+            if name == "branch_head_with_budget":
+                lookups = object.__getattribute__(self, "branch_reader_lookups") + 1
+                object.__setattr__(self, "branch_reader_lookups", lookups)
+                if lookups > 1:
+                    raise AssertionError("budgeted branch-head reader must be captured once")
+
+                def read_head(branch, *, request_budget):
+                    return delegate.branch_head(branch, request_budget=request_budget)
+
+                return read_head
+            return object.__getattribute__(self, name)
+
+        @property
+        def branch_head(self):
+            self.unbudgeted_heads += 1
+            raise AssertionError("network V2 append must not even resolve an unbudgeted branch-head descriptor")
+
+        def read_file_streaming(self, *_args, **_kwargs):
+            self.unbudgeted_reads += 1
+            raise AssertionError("network V2 append must not use an unbudgeted streaming reader")
+
+        def read_file(self, *_args, **_kwargs):
+            self.unbudgeted_reads += 1
+            raise AssertionError("network V2 append must not use an unbudgeted exact reader")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = BudgetedNetworkPort()
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-26-shared-network-read-context",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-20T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.reader_lookups == 1
+    assert port.branch_reader_lookups == 1
+    assert port.unbudgeted_reads == 0
+    assert port.unbudgeted_heads == 0
+    assert port.budgeted_calls
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_calls}
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_calls}
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    tree_budget = next(iter(tree_budgets.values()))
+    api_budget = next(iter(api_budgets.values()))
+    assert tree_budget.parent is api_budget
+    assert tree_budget.used == len(port.budgeted_calls)
+    assert api_budget.used == (
+        tree_budget.used
+        + sum(1 for _branch, budget in delegate.branch_head_reads if budget is not None)
+        + len(delegate.provenance_reads)
+        + MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS * sum(
+            1
+            for _subject, budget in delegate.catalogue_root_attestation_reads
+            if budget is api_budget
+        )
+    )
+    assert all(item[2] is tree_budget and item[3] is api_budget for item in port.budgeted_calls)
+
+
+def test_v2_network_writer_reuses_budget_context_for_lineage_sidecar_reads() -> None:
+    delegate = make_v2_fake_port()
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(delegate)
+
+    class BudgetedNetworkPort:
+        candidate_v2_write_enabled = True
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reader_lookups = 0
+            self.branch_reader_lookups = 0
+            self.budgeted_calls = []
+            self.unbudgeted_reads = 0
+            self.unbudgeted_heads = 0
+
+        def __getattribute__(self, name):
+            if name == "read_file_streaming_with_budget":
+                lookups = object.__getattribute__(self, "reader_lookups") + 1
+                object.__setattr__(self, "reader_lookups", lookups)
+                if lookups > 2:
+                    raise AssertionError("one exact reader snapshot is allowed per V2 append")
+
+                def read_exact(
+                    commit_sha,
+                    exact_path,
+                    *,
+                    tree_get_budget,
+                    request_budget,
+                ):
+                    object.__getattribute__(self, "budgeted_calls").append(
+                        (commit_sha, exact_path, tree_get_budget, request_budget)
+                    )
+                    tree_get_budget.consume()
+                    return delegate.read_file(commit_sha, exact_path)
+
+                return read_exact
+            if name == "branch_head_with_budget":
+                lookups = object.__getattribute__(self, "branch_reader_lookups") + 1
+                object.__setattr__(self, "branch_reader_lookups", lookups)
+                if lookups > 2:
+                    raise AssertionError("one branch-head snapshot is allowed per V2 append")
+
+                def read_head(branch, *, request_budget):
+                    return delegate.branch_head(branch, request_budget=request_budget)
+
+                return read_head
+            return object.__getattribute__(self, name)
+
+        @property
+        def branch_head(self):
+            self.unbudgeted_heads += 1
+            raise AssertionError("network V2 appends must not even resolve unbudgeted branch-head descriptors")
+
+        def read_file_streaming(self, *_args, **_kwargs):
+            self.unbudgeted_reads += 1
+            raise AssertionError("network V2 appends must not use unbudgeted streaming reads")
+
+        def read_file(self, *_args, **_kwargs):
+            self.unbudgeted_reads += 1
+            raise AssertionError("network V2 appends must not use unbudgeted exact reads")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = BudgetedNetworkPort()
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["version"] = 2
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    created = store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-network-proposal",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    review_time = "2026-12-09T10:15:00Z"
+    reviewed_record = dict(proposal)
+    reviewed_record.update({
+        "state": "confirmed",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "confirmed",
+        },
+    })
+    reviewed_record["assignment_id"] = logical_record_id(
+        reviewed_record,
+        "assignment_id",
+    )
+    reviewed = store.append_record_v2(
+        reviewed_record,
+        record_kind="facet_assignment",
+        event_id="facet-network-review",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+        target_type="facet_assignment",
+    )
+
+    assert created.sequence == 1
+    assert reviewed.sequence == 2
+    assert port.reader_lookups == 2
+    assert port.branch_reader_lookups == 2
+    assert port.unbudgeted_reads == 0
+    assert port.unbudgeted_heads == 0
+    assert any("facet-assignment-lineage" in path for _, path, _, _ in port.budgeted_calls)
+
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_calls}
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_calls}
+    assert len(api_budgets) == 2
+    assert len(tree_budgets) == 2
+    for api_budget in api_budgets.values():
+        matching_tree = [
+            tree for tree in tree_budgets.values() if tree.parent is api_budget
+        ]
+        assert len(matching_tree) == 1
+        tree_budget = matching_tree[0]
+        assert tree_budget.used == sum(
+            1 for _, _, tree, api in port.budgeted_calls
+            if tree is tree_budget and api is api_budget
+        )
+        expected_api_attempts = (
+            tree_budget.used
+            + sum(1 for _, budget in delegate.branch_head_reads if budget is api_budget)
+            + sum(1 for _, _, budget in delegate.provenance_reads if budget is api_budget)
+            + MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS * sum(
+                1
+                for _subject, budget in delegate.catalogue_root_attestation_reads
+                if budget is api_budget
+            )
+        )
+        assert api_budget.used == expected_api_attempts
+
+
+def test_v2_network_writer_rejects_missing_budgeted_exact_reader_before_io() -> None:
+    delegate = make_v2_fake_port()
+
+    class MissingBudgetReaderPort:
+        candidate_v2_write_enabled = True
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.branch_head_calls = 0
+            self.read_calls = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            return None
+
+        @property
+        def branch_head_with_budget(self):
+            return None
+
+        def branch_head(self, *_args, **_kwargs):
+            self.branch_head_calls += 1
+            return delegate.head
+
+        def read_file(self, *_args, **_kwargs):
+            self.read_calls += 1
+            return None
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = MissingBudgetReaderPort()
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate V2 appends require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-26-network-without-budget-reader",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.branch_head_calls == 0
+    assert port.read_calls == 0
+    assert delegate.commits == 0
 
 
 def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
@@ -1266,11 +2029,13 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 ) -> None:
     monkeypatch.setattr(store_module, "MAX_CATALOGUE_INDEX_API_GETS", 1)
     port = make_v2_fake_port()
+    port.network_backed = True
+    port.candidate_v2_write_enabled = True
     original_head = port.head
 
     with pytest.raises(
         MemoryStoreError,
-        match="lazy path-copy validation",
+        match="candidate V2 budgeted exact-path read failed",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -1284,17 +2049,28 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     assert port.head == original_head
     assert port.commits == 0
-    # The first budgeted GET is sent. The next request is rejected by the
-    # exhausted budget before reaching the adapter or the fake HTTP port.
+    # The branch-head GET consumes the sole request. The next schema-file
+    # read reaches the budgeted adapter wrapper but is rejected by the shared
+    # API parent before the fake transport reads a path or any root/node data.
     assert len(port.budgeted_reads) == 1
-    api_budget = port.budgeted_reads[0][3]
+    assert port.read_paths == []
+    assert port.budgeted_branch_head_reads
+    api_budget = port.budgeted_branch_head_reads[0][1]
     assert api_budget is not None
-    assert all(item[3] is api_budget for item in port.budgeted_reads)
+    assert all(
+        budget is api_budget
+        for _branch, budget in port.budgeted_branch_head_reads
+    )
+    assert port.budgeted_reads[0][3] is api_budget
     assert api_budget.used == 1
 
 
 def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
     port = make_v2_fake_port()
+    initial_event_nodes = {
+        item for item in port.snapshots[port.head]
+        if item.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+    }
     store = MemoryStore(port)
 
     result = store.append_record_v2(
@@ -1352,7 +2128,10 @@ def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
         path for path in snapshot
         if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
     }
-    assert actual_event_nodes == expected_event_nodes
+    # The exact commit retains immutable parent nodes for historical roots.
+    # It must contain those plus every node reachable from the new four roots,
+    # without dropping historical objects or inventing extra blobs.
+    assert actual_event_nodes == initial_event_nodes | expected_event_nodes
     pair = EventLedgerIndexPair.from_root_descriptor(port, result.commit_sha, event_root)
     pair.verify_event("session-27-turn-1", result.event_sha256, 1)
 
@@ -1502,6 +2281,8 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
         len(port.budgeted_reads)
         + len(port.provenance_reads)
         + budgeted_branch_head_reads
+        + len(port.catalogue_root_attestation_reads)
+        * MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
     )
     assert port.trusted_commit_publications == 1
 
@@ -1685,6 +2466,61 @@ def seed_candidate_assignment_environment(port: FakeGitDataPort) -> str:
     snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
     return taxonomy_sha
 
+
+def seed_auditable_candidate_assignment_environment(port: FakeGitDataPort) -> str:
+    """Seed an active V2 taxonomy without migrating a non-empty V1 event ledger."""
+    v1_taxonomy_sha = seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+
+    # A new V2 EventLedger begins from the canonical immutable V1 draft,
+    # not from a pre-activated V1 snapshot.
+    v1_taxonomy = candidate_assignment_taxonomy()
+    v1_taxonomy.update({"status": "draft", "review": None})
+    v1_taxonomy_raw = canonical_json_bytes(v1_taxonomy)
+    v1_taxonomy_sha = content_digest(v1_taxonomy_raw)
+    snapshot["memory/v1/taxonomy/core-v1.json"] = v1_taxonomy_raw
+
+    taxonomy = candidate_assignment_taxonomy()
+    taxonomy.update({
+        "version": 2,
+        "created_at": "2026-12-09T09:45:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": v1_taxonomy_sha,
+        },
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T09:50:00Z",
+            "outcome": "approved",
+        },
+    })
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    taxonomy_path = (
+        "memory/v1/taxonomy/sfra.core-v2-active-"
+        f"{taxonomy_sha.split(':', 1)[1]}.json"
+    )
+    snapshot[taxonomy_path] = taxonomy_raw
+
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"] = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "path": taxonomy_path,
+        "sha256": taxonomy_sha,
+        "status": "active",
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    # The V2 writer may bootstrap only from the verified empty V1 ledger.
+    # This fixture deliberately provides the active taxonomy as an exact
+    # snapshot, rather than asking the V1 Store to append history that V2
+    # cannot safely adopt.
+    legacy_head = json.loads(snapshot[LEDGER])
+    assert legacy_head["sequence"] == 0
+    assert legacy_head["event_sha256"] is None
+    return taxonomy_sha
 
 def make_candidate_assignment(value="artifact.kind.one", *, state="proposed", origin="model",
                               created_at="2026-12-09T10:00:00Z", supersedes=None,
@@ -2863,6 +3699,7 @@ def test_v2_writer_deduplicates_reused_chunk_references_across_events_and_audits
 
 def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
     port = make_v2_fake_port()
+    original_event_ledger_head = port.snapshots[port.head][EVENT_LEDGER_HEAD_PATH]
     legacy = json.loads(port.snapshots[port.head][LEDGER])
     legacy.update({
         "sequence": 1,
@@ -2884,7 +3721,57 @@ def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
         )
     assert port.head == before
     assert len(port.snapshots) == 1
-    assert EVENT_LEDGER_HEAD_PATH not in port.snapshots[before]
+    assert port.snapshots[before][EVENT_LEDGER_HEAD_PATH] == original_event_ledger_head
+
+
+def test_v2_writer_rejects_legacy_history_even_when_v2_ledger_already_exists():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-33-existing-v2",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+
+    # The candidate already has a valid V2 HEAD and non-empty event graph.
+    assert first.sequence == 1
+    assert EVENT_LEDGER_HEAD_PATH in port.snapshots[port.head]
+
+    # Simulate a legacy V1 history appearing in the exact current snapshot.
+    # This is deliberately a post-bootstrap conflict: the writer must inspect
+    # the V1 head on every append, not only while creating the first V2 root.
+    legacy = json.loads(port.snapshots[port.head][LEDGER])
+    legacy.update({
+        "sequence": 1,
+        "event_id": "preexisting-v1-event",
+        "event_sha256": "sha256:" + ("a" * 64),
+    })
+    port.snapshots[port.head][LEDGER] = canonical_json_bytes(legacy)
+
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+    with pytest.raises(
+        MemoryStoreError,
+        match="only a verified empty candidate catalogue",
+    ):
+        store.append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-33-attempted-mixed-history",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:01:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
 
 
 def test_v2_idempotent_replay_requires_identical_event_metadata():
@@ -2913,16 +3800,17 @@ def test_v2_idempotent_replay_requires_identical_event_metadata():
     assert len(port.snapshots) == 2
 
 
-def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage() -> None:
+def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage(monkeypatch) -> None:
     from sfra_memory.facet_assignment_lineage import (
         FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         FacetAssignmentLineageIndex,
     )
 
     port = make_v2_fake_port()
-    taxonomy_sha = seed_candidate_assignment_environment(port)
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
     store = MemoryStore(port)
     proposal = make_candidate_assignment()
+    proposal["taxonomy"]["version"] = 2
     proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
     proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
 
@@ -2942,6 +3830,7 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     first_lineage_head = json.loads(first_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
     first_v2_head = json.loads(first_snapshot[EVENT_LEDGER_HEAD_PATH])
     assert first_lineage_head["event_count"] == 1
+    assert first_lineage_head["assignment_event_count"] == 1
     assert first_lineage_head["event_ledger_root_sha256"] == first_v2_head["root_sha256"]
 
     review_time = "2026-12-09T10:15:00Z"
@@ -2983,6 +3872,32 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     assert successor.assignment_sha256 == reviewed.object_sha256
     assert successor.sequence == 2
 
+    from sfra_memory import event_ledger
+    cardinality_calls = []
+    original_validator = event_ledger.validate_cardinality_one_assignment
+
+    def track_cardinality_mode(*args, **kwargs):
+        cardinality_calls.append(dict(kwargs))
+        return original_validator(*args, **kwargs)
+
+    monkeypatch.setattr(event_ledger, "validate_cardinality_one_assignment", track_cardinality_mode)
+    audited = event_ledger.audit_event_ledger_stream(
+        port,
+        reviewed.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.taxonomy_snapshots_verified == 2
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.facet_assignment_cardinality_groups_verified == 1
+    assert cardinality_calls
+    assert all(call.get("candidate_v3", False) is False for call in cardinality_calls)
+    assert all("current_sequence" not in call for call in cardinality_calls)
 
 def test_v2_writer_rejects_cardinality_conflict_and_second_review_successor() -> None:
     port = make_v2_fake_port()
@@ -3605,3 +4520,1402 @@ def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+
+def test_v2_auditor_accepts_new_value_after_all_proposals_are_rejected() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment("artifact.kind.one")
+    proposal["taxonomy"]["version"] = 2
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-first-proposal",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    review_time = "2026-12-09T10:15:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    reviewed = store.append_record_v2(
+        rejected,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-rejected-successor",
+        actor_type="user",
+        actor_id="owner",
+        created_at=review_time,
+        target_type="facet_assignment",
+    )
+    assert reviewed.sequence == 2
+
+    replacement = make_candidate_assignment(
+        "artifact.kind.two",
+        created_at="2026-12-09T10:20:00Z",
+    )
+    replacement["taxonomy"]["version"] = 2
+    replacement["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    replacement["assignment_id"] = logical_record_id(replacement, "assignment_id")
+    appended = store.append_record_v2(
+        replacement,
+        record_kind="facet_assignment",
+        event_id="facet-v2-audit-valid-replacement",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=replacement["created_at"],
+        target_type="facet_assignment",
+    )
+    assert appended.sequence == 3
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.taxonomy_snapshots_verified == 2
+    assert audited.facet_assignment_events_verified == 3
+    assert audited.facet_assignment_reviews_verified == 1
+
+
+def test_v2_writer_releases_cardinality_slot_only_after_all_parallel_proposals_are_rejected():
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+
+    def append(record, event_id, actor_type="assistant", actor_id="model"):
+        record["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+        record["assignment_id"] = logical_record_id(record, "assignment_id")
+        return store.append_record_v2(
+            record,
+            record_kind="facet_assignment",
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=record["created_at"],
+            target_type="facet_assignment",
+        )
+
+    def reject(proposal, timestamp, event_id):
+        child = dict(proposal)
+        child.update({
+            "state": "rejected",
+            "origin": "reviewer",
+            "created_at": timestamp,
+            "supersedes": proposal["assignment_id"],
+            "review": {
+                "reviewer": "owner",
+                "reviewed_at": timestamp,
+                "outcome": "rejected",
+            },
+        })
+        return append(child, event_id, actor_type="user", actor_id="owner")
+
+    first = make_candidate_assignment(
+        "artifact.kind.one",
+        created_at="2026-12-09T10:00:00Z",
+    )
+    second = make_candidate_assignment(
+        "artifact.kind.one",
+        created_at="2026-12-09T10:01:00Z",
+    )
+    append(first, "facet-cardinality-release-first")
+    append(second, "facet-cardinality-release-second")
+
+    reject(first, "2026-12-09T10:02:00Z", "facet-cardinality-release-reject-first")
+
+    different = make_candidate_assignment(
+        "artifact.kind.two",
+        created_at="2026-12-09T10:03:00Z",
+    )
+    before_conflict_head = port.head
+    before_conflict_snapshots = len(port.snapshots)
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        append(different, "facet-cardinality-release-blocked")
+    assert port.head == before_conflict_head
+    assert len(port.snapshots) == before_conflict_snapshots
+
+    reject(second, "2026-12-09T10:04:00Z", "facet-cardinality-release-reject-second")
+    released = append(different, "facet-cardinality-release-accepted")
+
+    assert released.sequence == 5
+    assert len(port.snapshots) == 6
+
+def test_store_rejects_duplicate_keys_in_current_taxonomy_snapshot():
+    port = FakeGitDataPort()
+    seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    raw = snapshot[taxonomy_path]
+    assert b'"version":1' in raw
+    ambiguous = raw.replace(
+        b'"version":1',
+        b'"version":2,"version":1',
+        1,
+    )
+    snapshot[taxonomy_path] = ambiguous
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"]["sha256"] = content_digest(ambiguous)
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    taxonomy_ref = store._taxonomy_ref(catalogue)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="current taxonomy snapshot is not canonical JSON",
+    ):
+        store._read_current_taxonomy(port.head, taxonomy_ref)
+
+def test_store_rejects_duplicate_keys_in_facet_taxonomy_schema():
+    port = FakeGitDataPort()
+    seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    raw = snapshot[schema_path]
+    assert b'"type":"object"' in raw
+    snapshot[schema_path] = raw.replace(
+        b'"type":"object"',
+        b'"type":"array","type":"object"',
+        1,
+    )
+
+    store = MemoryStore(port)
+    catalogue = json.loads(snapshot[CATALOGUE])
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet taxonomy schema is not canonical JSON",
+    ):
+        store._read_current_taxonomy(
+            port.head,
+            store._taxonomy_ref(catalogue),
+        )
+
+def test_store_taxonomy_event_replay_rejects_duplicate_keys_in_historical_snapshot():
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    initial = json.loads(snapshot["memory/v1/taxonomy/core-v1.json"])
+    initial_raw = snapshot["memory/v1/taxonomy/core-v1.json"]
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+        "description": "Synthetic historical taxonomy snapshot.",
+    })
+    raw = canonical_json_bytes(proposed)
+    assert b'"version":2' in raw
+    ambiguous = raw.replace(
+        b'"version":2',
+        b'"version":3,"version":2',
+        1,
+    )
+    digest = content_digest(ambiguous)
+    taxonomy_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{digest.split(':', 1)[1]}.json"
+    )
+    event_id = "taxonomy-replay-duplicate-key"
+    metadata = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "review",
+        "taxonomy_path": taxonomy_path,
+    }
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": 1,
+        "event_type": "facet_taxonomy_proposed",
+        "created_at": created_at,
+        "actor": {"actor_type": "user", "actor_id": "owner"},
+        "target": {
+            "target_type": "facet_taxonomy",
+            "target_id": "sfra.core@v2",
+        },
+        "payload_sha256": digest,
+        "previous_event_sha256": None,
+        "metadata": metadata,
+    }
+    snapshot[taxonomy_path] = ambiguous
+    snapshot[f"memory/v1/events/{event_id}.json"] = canonical_json_bytes(event)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="existing taxonomy snapshot is not canonical JSON",
+    ):
+        MemoryStore(port)._replay_taxonomy_event(
+            port.head,
+            event_id=event_id,
+            event_type="facet_taxonomy_proposed",
+            taxonomy_id="sfra.core",
+            version=2,
+            actor_type="user",
+            actor_id="owner",
+            expected_digest=digest,
+            expected_metadata=metadata,
+            expected_event_created_at=created_at,
+        )
+
+def test_store_taxonomy_event_replay_rejects_duplicate_keys_in_event_record():
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    initial = json.loads(port.snapshots[port.head]["memory/v1/taxonomy/core-v1.json"])
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+        "description": "Synthetic taxonomy event replay.",
+    })
+    taxonomy_raw = canonical_json_bytes(proposed)
+    digest = content_digest(taxonomy_raw)
+    taxonomy_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{digest.split(':', 1)[1]}.json"
+    )
+    event_id = "taxonomy-replay-duplicate-event-key"
+    metadata = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "review",
+        "taxonomy_path": taxonomy_path,
+    }
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": 1,
+        "event_type": "facet_taxonomy_proposed",
+        "created_at": created_at,
+        "actor": {"actor_type": "user", "actor_id": "owner"},
+        "target": {
+            "target_type": "facet_taxonomy",
+            "target_id": "sfra.core@v2",
+        },
+        "payload_sha256": digest,
+        "previous_event_sha256": None,
+        "metadata": metadata,
+    }
+    raw_event = canonical_json_bytes(event)
+    assert b'"version":2' in raw_event
+    ambiguous_event = raw_event.replace(
+        b'"version":2',
+        b'"version":3,"version":2',
+        1,
+    )
+    snapshot = port.snapshots[port.head]
+    snapshot[taxonomy_path] = taxonomy_raw
+    snapshot[f"memory/v1/events/{event_id}.json"] = ambiguous_event
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="existing taxonomy event is not canonical JSON",
+    ):
+        MemoryStore(port)._replay_taxonomy_event(
+            port.head,
+            event_id=event_id,
+            event_type="facet_taxonomy_proposed",
+            taxonomy_id="sfra.core",
+            version=2,
+            actor_type="user",
+            actor_id="owner",
+            expected_digest=digest,
+            expected_metadata=metadata,
+            expected_event_created_at=created_at,
+        )
+
+@pytest.mark.parametrize("state_file", ["catalogue", "legacy_event_head"])
+def test_v1_store_rejects_duplicate_keys_in_catalogue_or_event_head_before_write(
+    state_file: str,
+) -> None:
+    port = FakeGitDataPort()
+    original_head = port.head
+    path = CATALOGUE if state_file == "catalogue" else LEDGER
+    raw = port.snapshots[original_head][path]
+    key = b'"generation":0' if state_file == "catalogue" else b'"sequence":0'
+    replacement = (
+        b'"generation":1,"generation":0'
+        if state_file == "catalogue"
+        else b'"sequence":1,"sequence":0'
+    )
+    assert key in raw
+    port.snapshots[original_head][path] = raw.replace(key, replacement, 1)
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="catalogue is not canonical JSON|event head is not canonical JSON",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-duplicate-state-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+def test_v1_taxonomy_proposal_rejects_duplicate_keys_in_legacy_event_head() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    candidate = candidate_assignment_taxonomy()
+    created_at = "2026-12-09T10:00:00Z"
+    candidate.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+    })
+    original_head = port.head
+    raw = port.snapshots[original_head][LEDGER]
+    assert b'"sequence":0' in raw
+    port.snapshots[original_head][LEDGER] = raw.replace(
+        b'"sequence":0',
+        b'"sequence":1,"sequence":0',
+        1,
+    )
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(MemoryStoreError, match="event head is not canonical JSON"):
+        MemoryStore(port).propose_taxonomy(
+            candidate,
+            event_id="taxonomy-proposal-duplicate-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at=created_at,
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+def test_v1_taxonomy_activation_rejects_duplicate_keys_in_legacy_event_head() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    created_at = "2026-12-09T10:00:00Z"
+    candidate = candidate_assignment_taxonomy()
+    candidate.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+    })
+    proposed = store.propose_taxonomy(
+        candidate,
+        event_id="taxonomy-proposal-before-duplicate-head",
+        actor_type="user",
+        actor_id="owner",
+        created_at=created_at,
+    )
+    snapshot = port.snapshots[proposed.commit_sha]
+    raw = snapshot[LEDGER]
+    ledger = json.loads(raw)
+    assert ledger["sequence"] == 1
+    snapshot[LEDGER] = raw.replace(
+        b'"sequence":1',
+        b'"sequence":2,"sequence":1',
+        1,
+    )
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(MemoryStoreError, match="event head is not canonical JSON"):
+        store.activate_taxonomy(
+            taxonomy_id="sfra.core",
+            version=2,
+            reviewer="owner",
+            reviewed_at="2026-12-09T10:15:00Z",
+            event_id="taxonomy-activation-duplicate-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T10:15:00Z",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+def test_v1_store_rejects_duplicate_keys_in_record_schema_before_commit() -> None:
+    port = FakeGitDataPort()
+    original_head = port.head
+    raw = port.snapshots[original_head][SCHEMA]
+    assert b'"type":"object"' in raw
+    port.snapshots[original_head][SCHEMA] = raw.replace(
+        b'"type":"object"',
+        b'"type":"array","type":"object"',
+        1,
+    )
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="record schema is not canonical JSON: interaction-record.schema.json",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-duplicate-record-schema-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+def test_v1_facet_assignment_append_rejects_duplicate_keys_in_pinned_taxonomy_before_commit() -> None:
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    original_head = port.head
+    snapshot = port.snapshots[original_head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    raw = snapshot[taxonomy_path]
+    assert b'"version":1' in raw
+    ambiguous = raw.replace(
+        b'"version":1',
+        b'"version":2,"version":1',
+        1,
+    )
+    new_digest = content_digest(ambiguous)
+    snapshot[taxonomy_path] = ambiguous
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"]["sha256"] = new_digest
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    record = make_candidate_assignment()
+    record["taxonomy"]["taxonomy_sha256"] = new_digest
+    record["assignment_id"] = logical_record_id(record, "assignment_id")
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet assignment taxonomy is not canonical JSON",
+    ):
+        MemoryStore(port).append_record(
+            record,
+            record_kind="facet_assignment",
+            event_id="facet-assignment-duplicate-taxonomy-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T10:00:00Z",
+            target_type="facet_assignment",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+def test_facet_review_rejects_duplicate_keys_in_existing_assignment_object() -> None:
+    port = FakeGitDataPort()
+    record = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "assignment_id": "placeholder",
+    }
+    record["assignment_id"] = logical_record_id(record, "assignment_id")
+    raw = canonical_json_bytes(record)
+    assert b'"format":"sfra.facet-assignment.v1"' in raw
+    ambiguous = raw.replace(
+        b'"format":"sfra.facet-assignment.v1"',
+        b'"format":"sfra.legacy-facet-assignment.v1","format":"sfra.facet-assignment.v1"',
+        1,
+    )
+    digest = content_digest(ambiguous)
+    path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    port.snapshots[port.head][path] = ambiguous
+    catalogue = {"facet_assignments": [digest]}
+    incoming = {"state": "confirmed"}
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet review predecessor assignment is not canonical JSON",
+    ):
+        MemoryStore(port)._validate_facet_assignment_review_append(
+            port.head,
+            catalogue,
+            incoming,
+            actor_type="user",
+            actor_id="owner",
+            event_created_at="2026-12-09T12:00:00Z",
+        )
+
+def test_entity_registry_rejects_duplicate_keys_in_existing_knowledge_object() -> None:
+    port = FakeGitDataPort()
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "entity",
+        "record_id": "placeholder",
+    }
+    record["record_id"] = logical_record_id(record, "record_id")
+    raw = canonical_json_bytes(record)
+    assert b'"format":"sfra.knowledge-record.v1"' in raw
+    ambiguous = raw.replace(
+        b'"format":"sfra.knowledge-record.v1"',
+        b'"format":"sfra.legacy-knowledge-record.v1","format":"sfra.knowledge-record.v1"',
+        1,
+    )
+    digest = content_digest(ambiguous)
+    path = f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+    port.snapshots[port.head][path] = ambiguous
+    catalogue = {"knowledge_records": [digest]}
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="existing knowledge record is not canonical JSON",
+    ):
+        MemoryStore(port)._validate_entity_registry_append(
+            port.head,
+            catalogue,
+            {"record_kind": "entity"},
+        )
+
+def test_store_json_object_rejects_non_finite_json_numbers() -> None:
+    store = MemoryStore(FakeGitDataPort())
+    with pytest.raises(MemoryStoreError, match="is not valid UTF-8 JSON"):
+        store._json_object(b'{"value":NaN}', "synthetic object")
+    with pytest.raises(MemoryStoreError, match="is not valid UTF-8 JSON"):
+        store._json_object(b'{"value":1e10000}', "synthetic object")
+
+
+def test_v2_writer_rejects_noncanonical_candidate_catalogue_before_commit() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    raw = port.snapshots[original_head][CATALOGUE]
+    assert b'"generation":0' in raw
+    port.snapshots[original_head][CATALOGUE] = raw.replace(
+        b'"generation":0',
+        b'"generation":1,"generation":0',
+        1,
+    )
+    before_snapshots = len(port.snapshots)
+    before_commits = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v2 catalogue is not canonical JSON",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v2-noncanonical-catalogue",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T10:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshots
+    assert port.commits == before_commits
+
+
+
+def test_v2_writer_rejects_noncanonical_legacy_bootstrap_head_before_commit() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    raw = port.snapshots[original_head][LEDGER]
+    assert b'"sequence":0' in raw
+    port.snapshots[original_head][LEDGER] = raw.replace(
+        b'"sequence":0',
+        b'"sequence":1,"sequence":0',
+        1,
+    )
+    before_snapshots = len(port.snapshots)
+    before_commits = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="legacy event head is not canonical JSON",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v2-noncanonical-legacy-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T10:01:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshots
+    assert port.commits == before_commits
+
+
+
+def test_v2_writer_rejects_noncanonical_candidate_event_ledger_head_before_commit() -> None:
+    # Exercise the legacy V2 parser path rather than V3 root-attestation preflight.
+    port = make_v2_fake_port(height_metadata_enabled=False)
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="v2-canonical-head-first",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-27T10:02:00Z",
+        target_type="interaction",
+    )
+    original_head = port.head
+    raw = port.snapshots[original_head][EVENT_LEDGER_HEAD_PATH]
+    assert b'"sequence":1' in raw
+    port.snapshots[original_head][EVENT_LEDGER_HEAD_PATH] = raw.replace(
+        b'"sequence":1',
+        b'"sequence":2,"sequence":1',
+        1,
+    )
+    before_snapshots = len(port.snapshots)
+    before_commits = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate EventLedger HEAD is not canonical JSON",
+    ):
+        store.append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v2-noncanonical-event-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T10:03:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head == first.commit_sha
+    assert len(port.snapshots) == before_snapshots
+    assert port.commits == before_commits
+
+
+@pytest.mark.parametrize(
+    "attestation_mode",
+    [
+        "missing",
+        "raw_result",
+        "wrong_commit",
+        "unsealed_result",
+        "bootstrap_digest_mismatch",
+    ],
+)
+def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
+    attestation_mode: str,
+) -> None:
+    port = make_v2_fake_port()
+    port.catalogue_root_attestation_mode = attestation_mode
+    before_head = port.head
+    before_snapshots = len(port.snapshots)
+    before_commits = port.commits
+
+    with pytest.raises(MemoryStoreError, match="attestation|sealed"):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v3-trust-" + attestation_mode,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshots
+    assert port.commits == before_commits
+    assert len(port.catalogue_root_attestation_reads) == 1
+    assert port.index_node_reads_before_attestation == [0]
+    assert port.index_node_reads == []
+
+
+@pytest.mark.parametrize("corrupt_path_kind", ["event_head", "event_root"])
+def test_v3_store_rejects_sidecar_mutation_after_exact_root_attestation_before_lazy_reads(
+    corrupt_path_kind: str,
+) -> None:
+    port = make_v2_fake_port()
+    before_head = port.head
+    snapshot = port.snapshots[before_head]
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    path_to_corrupt = (
+        EVENT_LEDGER_HEAD_PATH
+        if corrupt_path_kind == "event_head"
+        else event_head["root_path"]
+    )
+
+    def corrupt_after_attestation(files):
+        files[path_to_corrupt] = files[path_to_corrupt] + b" "
+
+    port.after_catalogue_attestation = corrupt_after_attestation
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="sidecar bytes do not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v3-sidecar-race-" + corrupt_path_kind,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:01:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert port.commits == 0
+    assert len(port.catalogue_root_attestation_reads) == 1
+    assert port.index_node_reads_before_attestation == [0]
+    assert port.index_node_reads == []
+
+
+@pytest.mark.parametrize(
+    "attestation_mode",
+    ["wrong_event_head", "wrong_event_root"],
+)
+def test_v3_store_rejects_attestation_with_incorrect_event_ledger_bindings(
+    attestation_mode: str,
+) -> None:
+    port = make_v2_fake_port()
+    port.catalogue_root_attestation_mode = attestation_mode
+    before_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="sidecar bytes do not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v3-sidecar-digest-" + attestation_mode,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:02:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert port.commits == 0
+    assert port.index_node_reads == []
+
+
+
+@pytest.mark.parametrize("mutation", ["head", "root"])
+def test_v3_store_rejects_lineage_sidecar_mutation_after_attestation_before_node_reads(
+    mutation: str,
+) -> None:
+    from sfra_memory.facet_assignment_lineage import (
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        FacetAssignmentLineageIndex,
+        build_facet_assignment_lineage_head,
+        facet_assignment_lineage_node_path,
+        facet_assignment_lineage_root_path,
+    )
+
+    port = make_v2_fake_port()
+    original_head = port.head
+    snapshot = port.snapshots[original_head]
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    lineage = FacetAssignmentLineageIndex.create_empty(
+        commit_sha=original_head,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    lineage_root_bytes = lineage.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    lineage_root_path = facet_assignment_lineage_root_path(lineage_root_sha)
+    snapshot[lineage_root_path] = lineage_root_bytes
+    for tree in (
+        lineage.assignment_sequences,
+        lineage.assignment_ids,
+        lineage.reviewed_successors,
+        lineage.cardinality_groups,
+    ):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[facet_assignment_lineage_node_path(node_digest)] = node_bytes
+    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+        event_count=0,
+        event_ledger_root_sha256=event_head["root_sha256"],
+        lineage_root_bytes=lineage_root_bytes,
+    )
+
+    def mutate(files):
+        if mutation == "head":
+            files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = b"changed-after-attestation"
+        else:
+            lineage_head = json.loads(
+                files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH].decode("utf-8")
+            )
+            files[lineage_head["lineage_root_path"]] = b"changed-after-attestation"
+
+    port.after_catalogue_attestation = mutate
+    with pytest.raises(
+        MemoryStoreError,
+        match="sidecar bytes do not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id=f"v3-lineage-race-{mutation}",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T13:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.index_node_reads_before_attestation == [0]
+    assert port.index_node_reads == []
+
+
+@pytest.mark.parametrize("attestation_mode", ["wrong_lineage_head", "wrong_lineage_roots"])
+def test_v3_store_rejects_mismatched_lineage_attestation_before_index_node_reads_and_commit(
+    attestation_mode: str,
+) -> None:
+    from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_auditable_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["version"] = 2
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record_v2(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="v3-lineage-bootstrap-" + attestation_mode,
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+    assert first.sequence == 1
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in port.snapshots[first.commit_sha]
+
+    port.catalogue_root_attestation_mode = attestation_mode
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+    before_node_reads = len(port.index_node_reads)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="sidecar bytes do not match the exact-root audit attestation",
+    ):
+        store.append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v3-lineage-binding-" + attestation_mode,
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T12:06:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+    assert port.index_node_reads_before_attestation[-1] == before_node_reads
+    assert len(port.index_node_reads) == before_node_reads
+
+def test_v3_store_rejects_mixed_legacy_and_height_aware_catalogue_family_roots() -> None:
+    port = make_v2_fake_port()
+    snapshot = port.snapshots[port.head]
+    catalogue = json.loads(snapshot[CATALOGUE].decode("utf-8"))
+    family = "knowledge_records"
+    ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [],
+        height_metadata_enabled=False,
+    )
+    membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        [],
+        height_metadata_enabled=False,
+    )
+    legacy_root = CatalogueIndexPair(ordered, membership).root_descriptor()
+    legacy_sha = content_digest(legacy_root)
+    legacy_path = (
+        f"memory/v1/catalogue/index-roots/{family}/sha256/"
+        f"{legacy_sha.split(':', 1)[1]}.json"
+    )
+    snapshot[legacy_path] = legacy_root
+    for tree in (ordered, membership):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[catalogue_index_node_path(node_digest)] = node_bytes
+    catalogue["catalogue_indexes"][family] = {
+        "path": legacy_path,
+        "sha256": legacy_sha,
+        "count": 0,
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+    before_head = port.head
+
+    with pytest.raises(MemoryStoreError, match="cannot mix legacy and V3 family root formats"):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v3-mixed-family-formats",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:03:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert port.commits == 0
+    assert port.catalogue_root_attestation_reads == []
+    assert port.index_node_reads == []
+
+
+def test_v3_store_reverifies_each_exact_child_commit_instead_of_inheriting_parent_attestation() -> None:
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction("first exact-root attestation"),
+        record_kind="interaction_record",
+        event_id="v3-exact-child-first",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-20T12:04:00Z",
+        target_type="interaction",
+    )
+    # Reads made while completing the first append occur after its attestation.
+    # Start the second invocation's pre-attestation window at the first return.
+    port._read_path_index_at_last_attestation = len(port.read_paths)
+    port._index_node_reads_at_last_attestation = len(port.index_node_reads)
+    second = store.append_record_v2(
+        sample_interaction("second exact-root attestation"),
+        record_kind="interaction_record",
+        event_id="v3-exact-child-second",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-20T12:05:00Z",
+        target_type="interaction",
+    )
+
+    assert first.commit_sha != second.commit_sha
+    assert [subject.memory_commit_sha for subject, _budget in port.catalogue_root_attestation_reads] == [
+        HEAD_1,
+        first.commit_sha,
+    ]
+    assert len(port.catalogue_root_attestation_reads) == 2
+    assert len(port.read_paths_before_attestation) == 2
+    assert all(
+        not any(path.startswith(INDEX_NODE_PATH_PREFIX) for path in paths)
+        for paths in port.read_paths_before_attestation
+    )
+
+
+def test_verified_catalogue_attestation_deep_freezes_nested_predicate_aliases() -> None:
+    port = make_v2_fake_port()
+    subject = ExactCatalogueSubject.capture(
+        HEAD_1,
+        port.snapshots[HEAD_1][CATALOGUE],
+    )
+    nested_phases = ["events", "index_reconciliation"]
+    nested = {"completed_phases": nested_phases}
+    source = {"audit": nested}
+    verified = VerifiedCatalogueRootAttestation(
+        subject=subject,
+        predicate=MappingProxyType(source),
+        bundle_sha256="sha256:" + "a" * 64,
+        bootstrap_bundle_sha256="sha256:" + "a" * 64,
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
+    )
+
+    nested_phases.append("tampered-after-verification")
+    nested["injected"] = True
+    source["late"] = {"mutable": True}
+
+    assert verified.predicate["audit"]["completed_phases"] == (
+        "events",
+        "index_reconciliation",
+    )
+    assert "injected" not in verified.predicate["audit"]
+    assert "late" not in verified.predicate
+    with pytest.raises(TypeError):
+        verified.predicate["audit"]["late"] = True
+    with pytest.raises(AttributeError):
+        verified.predicate["audit"]["completed_phases"].append("mutable")
+
+
+def test_v2_writer_refuses_unbudgeted_branch_head_when_budgeted_reads_are_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    monkeypatch.setattr(port, "branch_head_with_budget", None)
+    monkeypatch.setattr(
+        port,
+        "branch_head",
+        lambda *_args, **_kwargs: pytest.fail(
+            "budget-capable candidate writer must not use an unbudgeted branch-ref read"
+        ),
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate index reads require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-unbudgeted-branch-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.catalogue_root_attestation_reads == []
+    assert port.index_node_reads == []
+
+
+def test_store_rejects_network_adapter_without_budgeted_file_reader_before_any_reads() -> None:
+    port = make_v2_fake_port()
+    port.network_backed = True
+    port.candidate_v2_write_enabled = True
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate V2 appends require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-network-budgeted-reader-required",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+def test_store_rejects_budgeted_v2_adapter_without_branch_head_budget_before_io() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    port.branch_head_with_budget = None
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-no-budgeted-branch-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+def test_store_v2_rejects_branch_budget_only_adapter_before_any_reads() -> None:
+    port = make_v2_fake_port()
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+    assert callable(port.branch_head_with_budget)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-branch-budget-reader-required",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+    assert port.budgeted_branch_head_reads == []
+
+
+def test_v3_store_rejects_mixed_family_root_formats_before_any_index_node_reads() -> None:
+    port = make_v2_fake_port(height_metadata_enabled=False)
+    snapshot = port.snapshots[port.head]
+    family = "knowledge_records"
+    ordered, membership, v3_root_bytes = build_catalogue_indexes([])
+    for tree in (ordered, membership):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[catalogue_index_node_path(node_digest)] = node_bytes
+    v3_root_digest = content_digest(v3_root_bytes)
+    v3_root_path = (
+        f"memory/v1/catalogue/index-roots/{family}/sha256/"
+        f"{v3_root_digest.split(':', 1)[1]}.json"
+    )
+    snapshot[v3_root_path] = v3_root_bytes
+    catalogue = json.loads(snapshot[CATALOGUE].decode("utf-8"))
+    catalogue["catalogue_indexes"][family] = {
+        "path": v3_root_path,
+        "sha256": v3_root_digest,
+        "count": 0,
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+    original_head = port.head
+
+    # The incoming interaction selects the still-legacy V2 family. A gate
+    # based only on the selected family would skip trust and continue.
+    with pytest.raises(
+        MemoryStoreError,
+        match="cannot mix legacy and V3 family root formats",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-mixed-family-root-formats",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.catalogue_root_attestation_reads == []
+    assert port.index_node_reads == []
+    assert port.catalogue_root_descriptor_reads
+    assert len(port.catalogue_root_descriptor_reads) == 4
+
+class _BudgetedNetworkFakeGitDataPort(FakeGitDataPort):
+    network_backed = True
+
+    def __init__(self):
+        super().__init__()
+        self.api_budgets = []
+        self.tree_budgets = []
+        self.commit_budgets = []
+        self.conflict_once = False
+
+    def branch_head(self, branch=BRANCH, *, request_budget=None):
+        self.api_budgets.append(request_budget)
+        return super().branch_head(branch, request_budget=request_budget)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        self.api_budgets.append(request_budget)
+        self.tree_budgets.append(tree_get_budget)
+        tree_get_budget.consume()
+        return super().read_file_streaming(commit_sha, path)
+
+    def commit_files(
+        self,
+        updates,
+        *,
+        expected_head,
+        message,
+        branch=BRANCH,
+        require_trusted_memory_commit=False,
+        request_budget=None,
+        tree_get_budget=None,
+        remove_paths=(),
+    ):
+        self.commit_budgets.append(request_budget)
+        if self.conflict_once:
+            self.conflict_once = False
+            raise BranchConflict("synthetic first-attempt conflict")
+        assert request_budget is not None
+        assert tree_get_budget is not None
+        # Commit publication is one API operation, not a Tree GET.
+        request_budget.consume()
+        return super().commit_files(
+            updates,
+            expected_head=expected_head,
+            message=message,
+            branch=branch,
+            require_trusted_memory_commit=require_trusted_memory_commit,
+            request_budget=request_budget,
+            tree_get_budget=tree_get_budget,
+            remove_paths=remove_paths,
+        )
+
+
+def test_authoritative_v1_writer_uses_one_shared_get_budget_per_outer_write() -> None:
+    port = _BudgetedNetworkFakeGitDataPort()
+    store = MemoryStore(port, max_api_gets=128)
+
+    first = store.append_interaction_record(
+        sample_interaction(),
+        event_id="v1-budgeted-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-27T13:00:00Z",
+    )
+    first_budget = port.commit_budgets[-1]
+    first_api_observations = tuple(port.api_budgets)
+    first_tree_observations = tuple(port.tree_budgets)
+
+    second = store.append_interaction_record(
+        sample_interaction("A second synthetic interaction."),
+        event_id="v1-budgeted-turn-2",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-27T13:01:00Z",
+    )
+    second_budget = port.commit_budgets[-1]
+    second_api_observations = tuple(port.api_budgets[len(first_api_observations):])
+    second_tree_observations = tuple(port.tree_budgets[len(first_tree_observations):])
+
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert port.commits == 2
+    assert first_budget is not second_budget
+    assert first_api_observations and all(x is first_budget for x in first_api_observations)
+    assert second_api_observations and all(x is second_budget for x in second_api_observations)
+    assert first_tree_observations and all(x.parent is first_budget for x in first_tree_observations)
+    assert second_tree_observations and all(x.parent is second_budget for x in second_tree_observations)
+    assert first_budget.used > 1 and first_budget.used <= first_budget.limit
+    assert second_budget.used > 1 and second_budget.used <= second_budget.limit
+    assert store.port is port
+
+
+def test_authoritative_v1_writer_keeps_same_budget_across_branch_conflict_retry() -> None:
+    port = _BudgetedNetworkFakeGitDataPort()
+    port.conflict_once = True
+    store = MemoryStore(port, max_api_gets=128)
+
+    result = store.append_record(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="v1-budgeted-retry",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-27T13:02:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.conflict_once is False
+    assert port.commits == 1
+    assert len(port.commit_budgets) == 2
+    budget = port.commit_budgets[0]
+    assert budget is not None
+    assert all(x is budget for x in port.commit_budgets)
+    assert port.api_budgets and all(x is budget for x in port.api_budgets)
+    assert port.tree_budgets and all(x.parent is budget for x in port.tree_budgets)
+    assert budget.used <= budget.limit
+    assert store.port is port
+
+
+def test_authoritative_v1_writer_stops_before_commit_when_shared_get_budget_exhausts() -> None:
+    port = _BudgetedNetworkFakeGitDataPort()
+    store = MemoryStore(port, max_api_gets=4)
+
+    with pytest.raises(MemoryStoreError, match="exact-path read failed or exceeded its shared GET budget"):
+        store.append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v1-budget-exhausted",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-27T13:03:00Z",
+            target_type="interaction",
+        )
+
+    assert port.commits == 0
+    assert port.commit_budgets == []
+    assert port.api_budgets and all(x is port.api_budgets[0] for x in port.api_budgets)
+    assert port.api_budgets[0].used == 4
+    assert port.tree_budgets and all(x.parent is port.api_budgets[0] for x in port.tree_budgets)
+    assert store.port is port
+
+
+@pytest.mark.parametrize("invalid_limit", [True, 0, -1, 4097, 1.5, "10"])
+def test_memory_store_rejects_invalid_shared_get_budget_before_any_write(invalid_limit) -> None:
+    port = _BudgetedNetworkFakeGitDataPort()
+    with pytest.raises(ValueError, match="maximum MemoryStore API GETs"):
+        MemoryStore(port, max_api_gets=invalid_limit)
+
+    assert port.api_budgets == []
+    assert port.tree_budgets == []

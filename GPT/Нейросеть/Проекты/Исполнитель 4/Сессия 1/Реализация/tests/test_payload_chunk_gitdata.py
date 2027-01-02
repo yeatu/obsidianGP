@@ -10,6 +10,7 @@ import pytest
 
 from sfra_memory.github_gitdata import (
     GitDataError,
+    GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
@@ -27,6 +28,23 @@ from sfra_memory.payload_chunks import (
 
 COMMIT_SHA = "a" * 40
 REPOSITORY = "yeatu/obsidianGP"
+
+
+def make_linked_budgets(
+    *,
+    tree_limit: int = 4096,
+    purpose: str = "synthetic payload-chunk API/Tree GET budget",
+):
+    api_budget = GitHubGetRequestBudget(
+        limit=4096,
+        purpose=f"{purpose} API",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=tree_limit,
+        purpose=purpose,
+        parent=api_budget,
+    )
+    return api_budget, tree_budget
 
 
 class FakeResponse:
@@ -144,13 +162,21 @@ def test_chunk_shard_inventory_uses_bounded_tree_walk_and_reads_blobs_by_sha(mon
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("payload chunk inventory must not build a global path index"),
+        lambda _sha, **_kwargs: pytest.fail("payload chunk inventory must not build a global path index"),
     )
 
     observed: dict[str, list] = {}
+    api_budget, invocation_tree_budget = make_linked_budgets(
+        purpose="synthetic 512-shard inventory"
+    )
     for namespace in ("interactions", "artifacts"):
         prefix = f"memory/v1/{namespace}/chunks/sha256/"
-        entries = list(port.iter_file_entries(COMMIT_SHA, prefix))
+        entries = list(port.iter_file_entries(
+            COMMIT_SHA,
+            prefix,
+            tree_get_budget=invocation_tree_budget,
+            request_budget=api_budget,
+        ))
         observed[namespace] = entries
         assert len(entries) == 256
         assert all(entry.commit_sha == COMMIT_SHA for entry in entries)
@@ -169,7 +195,7 @@ def test_chunk_shard_inventory_uses_bounded_tree_walk_and_reads_blobs_by_sha(mon
 
     for namespace, entries in observed.items():
         for entry in entries:
-            assert port.read_blob_entry(entry) == expected[namespace][entry.path]
+            assert port.read_blob_entry(entry, request_budget=api_budget) == expected[namespace][entry.path]
 
     tree_gets_after_blob_reads = sum(
         method == "GET" and "/git/trees/" in route
@@ -206,15 +232,24 @@ def test_payload_namespace_inventory_fails_before_the_263rd_tree_get(monkeypatch
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("payload chunk inventory must not build a global path index"),
+        lambda _sha, **_kwargs: pytest.fail("payload chunk inventory must not build a global path index"),
     )
 
     prefix = "memory/v1/interactions/chunks/"
+    api_budget, tree_budget = make_linked_budgets(
+        tree_limit=MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+        purpose="synthetic interactions namespace inventory",
+    )
     with pytest.raises(
         GitDataError,
         match=f"{MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS}-request non-recursive Git tree GET budget",
     ):
-        list(port.iter_file_entries(COMMIT_SHA, prefix))
+        list(port.iter_file_entries(
+            COMMIT_SHA,
+            prefix,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        ))
 
     tree_gets = sum(
         method == "GET" and "/git/trees/" in route
@@ -266,11 +301,22 @@ def test_one_shard_git_tree_enforces_the_20000_file_boundary(
     monkeypatch.setattr(
         port,
         "_tree_index",
-        lambda _sha: pytest.fail("payload chunk inventory must not build a global path index"),
+        lambda _sha, **_kwargs: pytest.fail("payload chunk inventory must not build a global path index"),
     )
 
     prefix = f"memory/v1/{namespace}/chunks/sha256/"
-    paths = (entry.path for entry in port.iter_file_entries(COMMIT_SHA, prefix))
+    api_budget, tree_budget = make_linked_budgets(
+        purpose="synthetic one-shard inventory"
+    )
+    paths = (
+        entry.path
+        for entry in port.iter_file_entries(
+            COMMIT_SHA,
+            prefix,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+    )
     if should_fail:
         with pytest.raises(PayloadChunkPathError, match="exceeds"):
             count_payload_chunk_shards(paths, namespace=namespace)
@@ -318,12 +364,12 @@ def test_tree_get_budget_counts_each_retry_attempt_before_urlopen(monkeypatch) -
         api_url="https://api.github.com",
         timeout=1.0,
     )
-    budget = _TreeGetBudget(limit=2)
-
+    api_budget, budget = make_linked_budgets(tree_limit=2)
     result = port._request(
         "GET",
         f"/repos/{REPOSITORY}/git/trees/{'a' * 40}",
         tree_get_budget=budget,
+        request_budget=api_budget,
     )
 
     assert result == {"tree": []}
@@ -354,13 +400,13 @@ def test_tree_get_retry_that_exceeds_budget_is_rejected_before_network_io(monkey
         api_url="https://api.github.com",
         timeout=1.0,
     )
-    budget = _TreeGetBudget(limit=1)
-
+    api_budget, budget = make_linked_budgets(tree_limit=1)
     with pytest.raises(GitDataError, match="1-request non-recursive Git tree GET budget"):
         port._request(
             "GET",
             f"/repos/{REPOSITORY}/git/trees/{'b' * 40}",
             tree_get_budget=budget,
+            request_budget=api_budget,
         )
 
     assert len(attempts) == 1
@@ -383,7 +429,7 @@ def test_cached_tree_entry_consumes_no_namespace_get_budget(monkeypatch) -> None
     },)
     port._tree_entry_cache[tree_sha] = (entries, 64)
     port._tree_entry_cache_bytes = 64
-    budget = _TreeGetBudget(limit=1)
+    api_budget, budget = make_linked_budgets(tree_limit=1)
     calls: list[str] = []
 
     def unexpected_urlopen(request, timeout):
@@ -398,6 +444,7 @@ def test_cached_tree_entry_consumes_no_namespace_get_budget(monkeypatch) -> None
     result = port._tree_entries(
         tree_sha,
         tree_get_budget=budget,
+        request_budget=api_budget,
     )
 
     assert result == list(entries)
@@ -446,7 +493,12 @@ def test_payload_namespace_tree_budget_counts_retry_attempts_and_ignores_warm_ca
 
     # The first actual tree GET receives a retryable 503; the retry consumes
     # the second slot and succeeds. Both attempts share the same traversal budget.
-    entries = port._tree_entries(tree_sha, tree_get_budget=budget)
+    api_budget, budget = make_linked_budgets(tree_limit=2)
+    entries = port._tree_entries(
+        tree_sha,
+        tree_get_budget=budget,
+        request_budget=api_budget,
+    )
     assert len(entries) == 1
     assert budget.used == 2
     assert attempts == 2
@@ -457,7 +509,11 @@ def test_payload_namespace_tree_budget_counts_retry_attempts_and_ignores_warm_ca
 
     # The immutable tree is now warm in the entry cache. Re-reading it must
     # not consume another network-attempt slot.
-    cached_entries = port._tree_entries(tree_sha, tree_get_budget=budget)
+    cached_entries = port._tree_entries(
+        tree_sha,
+        tree_get_budget=budget,
+        request_budget=api_budget,
+    )
     assert cached_entries == entries
     assert budget.used == 2
     assert attempts == 2
@@ -485,9 +541,8 @@ def test_shared_audit_budget_does_not_remove_per_namespace_262_get_ceiling(monke
         api_url="https://api.github.com",
         timeout=1.0,
     )
-    invocation_budget = GitTreeRequestBudget(
-        4096,
-        purpose="synthetic whole-audit budget",
+    api_budget, invocation_budget = make_linked_budgets(
+        purpose="synthetic whole-audit budget"
     )
 
     with pytest.raises(
@@ -499,6 +554,7 @@ def test_shared_audit_budget_does_not_remove_per_namespace_262_get_ceiling(monke
                 COMMIT_SHA,
                 "memory/v1/interactions/chunks/",
                 tree_get_budget=invocation_budget,
+                request_budget=api_budget,
             )
         )
 
@@ -529,9 +585,8 @@ def test_shared_audit_budget_preserves_263_get_descriptor_directory_ceiling(monk
         api_url="https://api.github.com",
         timeout=1.0,
     )
-    invocation_budget = GitTreeRequestBudget(
-        4096,
-        purpose="synthetic whole-audit budget",
+    api_budget, invocation_budget = make_linked_budgets(
+        purpose="synthetic whole-audit budget"
     )
 
     with pytest.raises(
@@ -543,6 +598,7 @@ def test_shared_audit_budget_preserves_263_get_descriptor_directory_ceiling(monk
                 COMMIT_SHA,
                 descriptor_prefix,
                 tree_get_budget=invocation_budget,
+                request_budget=api_budget,
             )
         )
 
@@ -583,9 +639,8 @@ def test_manifest_exact_path_reads_share_aggregate_budget_and_keep_per_namespace
         api_url="https://api.github.com",
         timeout=1.0,
     )
-    invocation_budget = GitTreeRequestBudget(
-        4096,
-        purpose="synthetic complete v3 audit",
+    api_budget, invocation_budget = make_linked_budgets(
+        purpose="synthetic complete v3 audit"
     )
     interaction_budget = invocation_budget.child(
         MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
@@ -609,6 +664,7 @@ def test_manifest_exact_path_reads_share_aggregate_budget_and_keep_per_namespace
             COMMIT_SHA,
             interaction_path,
             tree_get_budget=interaction_budget,
+            request_budget=api_budget,
         ) == interaction_payload
 
     assert interaction_budget.used == 259
@@ -621,6 +677,7 @@ def test_manifest_exact_path_reads_share_aggregate_budget_and_keep_per_namespace
             COMMIT_SHA,
             interaction_path,
             tree_get_budget=interaction_budget,
+            request_budget=api_budget,
         )
 
     tree_gets = [
@@ -642,6 +699,7 @@ def test_manifest_exact_path_reads_share_aggregate_budget_and_keep_per_namespace
         COMMIT_SHA,
         artifact_path,
         tree_get_budget=artifact_budget,
+        request_budget=api_budget,
     ) == artifact_payload
 
     all_tree_gets = [
@@ -673,8 +731,8 @@ def test_budgeted_exact_path_read_counts_tree_gets_separately_from_blob_get(monk
         api_url="https://api.github.com",
         timeout=1.0,
     )
-    budget = GitTreeRequestBudget(
-        8,
+    api_budget, budget = make_linked_budgets(
+        tree_limit=8,
         purpose="synthetic exact descriptor read",
     )
 
@@ -682,6 +740,7 @@ def test_budgeted_exact_path_read_counts_tree_gets_separately_from_blob_get(monk
         COMMIT_SHA,
         path,
         tree_get_budget=budget,
+        request_budget=api_budget,
     )
 
     tree_gets = [
@@ -711,8 +770,8 @@ def test_budgeted_exact_path_read_rejects_over_budget_before_blob_get(monkeypatc
         api_url="https://api.github.com",
         timeout=1.0,
     )
-    budget = GitTreeRequestBudget(
-        7,
+    api_budget, budget = make_linked_budgets(
+        tree_limit=7,
         purpose="synthetic exact descriptor read",
     )
 
@@ -724,6 +783,7 @@ def test_budgeted_exact_path_read_rejects_over_budget_before_blob_get(monkeypatc
             COMMIT_SHA,
             path,
             tree_get_budget=budget,
+            request_budget=api_budget,
         )
 
     tree_gets = [

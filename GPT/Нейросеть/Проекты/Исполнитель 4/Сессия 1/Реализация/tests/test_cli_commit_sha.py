@@ -20,7 +20,11 @@ class PinnedOnlyPort:
 
 class PinnedOnlyReader:
     def __init__(self, _port):
-        pass
+        self._port = _port
+
+    def resolve_commit_sha(self, requested_sha=None):
+        assert requested_sha == PINNED_SHA
+        return requested_sha
 
     def query_artifacts(self, **kwargs):
         assert kwargs["commit_sha"] == PINNED_SHA

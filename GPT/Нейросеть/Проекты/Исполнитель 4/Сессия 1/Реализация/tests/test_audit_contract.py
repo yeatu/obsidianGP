@@ -88,6 +88,33 @@ def test_event_ledger_profile_factory_binds_scan_phases_and_replay_budgets() -> 
     assert profile.path_traversal_contract == "sfra.memory.event-ledger-bplus-cursor.gitdata-iter-paths-dfs-nonlexical.v1"
 
 
+def test_event_ledger_profile_factory_binds_external_historical_reachability_phase() -> None:
+    base = AuditProfile.for_event_ledger_stream()
+    with_historical = AuditProfile.for_event_ledger_stream(
+        include_historical_index_reachability=True,
+    )
+
+    assert "historical_node_reachability" not in base.required_phases
+    assert with_historical.required_phases == (
+        "events",
+        "index_reconciliation",
+        "catalogue_taxonomy_reconciliation",
+        "historical_node_reachability",
+    )
+    assert with_historical.to_payload()["required_phases"] == list(
+        with_historical.required_phases
+    )
+    assert with_historical.sha256 != base.sha256
+
+    with pytest.raises(
+        AuditContractError,
+        match="historical_node_reachability scan option must be a boolean",
+    ):
+        AuditProfile.for_event_ledger_stream(
+            include_historical_index_reachability=1,
+        )
+
+
 def test_event_ledger_profile_factory_rejects_non_boolean_scan_options() -> None:
     with pytest.raises(AuditContractError, match="catalogue_objects scan option must be a boolean"):
         AuditProfile.for_event_ledger_stream(scan_catalogue_objects=1)
