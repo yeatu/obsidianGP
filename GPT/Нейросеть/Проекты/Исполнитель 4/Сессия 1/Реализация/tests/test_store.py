@@ -180,12 +180,16 @@ class FakeGitDataPort:
         self.trusted_commit_publications = 0
         self.catalogue_root_attestation_mode = "valid"
         self.catalogue_root_attestation_reads = []
+        self.catalogue_root_descriptor_reads = []
         self.index_node_reads = []
         self.read_paths = []
         self.index_node_reads_before_attestation = []
         self._index_node_reads_at_last_attestation = 0
+        self._read_path_index_at_last_attestation = 0
         self.root_descriptors_before_attestation = []
         self.read_paths_before_attestation = []
+        self.budgeted_branch_head_reads = []
+        self.candidate_v2_write_enabled = False
         self.after_catalogue_attestation = None
 
     def branch_head(self, branch=BRANCH, *, request_budget=None):
@@ -194,6 +198,10 @@ class FakeGitDataPort:
         if request_budget is not None:
             request_budget.consume()
         return self.head
+
+    def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+        self.budgeted_branch_head_reads.append((branch, request_budget))
+        return self.branch_head(branch, request_budget=request_budget)
 
     def verify_trusted_memory_commit(
         self,
@@ -214,15 +222,22 @@ class FakeGitDataPort:
         request_budget=None,
     ):
         self.catalogue_root_attestation_reads.append((subject, request_budget))
+        if request_budget is not None:
+            for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+                request_budget.consume()
         current_node_reads = len(self.index_node_reads)
         self.index_node_reads_before_attestation.append(
             current_node_reads - self._index_node_reads_at_last_attestation
         )
         self._index_node_reads_at_last_attestation = current_node_reads
+        paths_since_previous_attestation = self.read_paths[
+            self._read_path_index_at_last_attestation:
+        ]
         self.root_descriptors_before_attestation.append(
-            sum(path.startswith("memory/v1/catalogue/index-roots/") for path in self.read_paths)
+            sum(path.startswith("memory/v1/catalogue/index-roots/") for path in paths_since_previous_attestation)
         )
-        self.read_paths_before_attestation.append(tuple(self.read_paths))
+        self.read_paths_before_attestation.append(tuple(paths_since_previous_attestation))
+        self._read_path_index_at_last_attestation = len(self.read_paths)
         if self.catalogue_root_attestation_mode == "missing":
             return None
         if self.catalogue_root_attestation_mode == "raw_result":
@@ -329,6 +344,8 @@ class FakeGitDataPort:
 
     def read_file(self, commit_sha, path):
         self.read_paths.append(path)
+        if path.startswith("memory/v1/catalogue/index-roots/"):
+            self.catalogue_root_descriptor_reads.append((commit_sha, path))
         indexed_prefixes = (
             INDEX_NODE_PATH_PREFIX,
             EVENT_LEDGER_NODE_PATH_PREFIX,
@@ -1555,9 +1572,6 @@ def test_v1_store_snapshots_local_branch_read_and_commit_capabilities_once() -> 
                 raise RuntimeError("local streaming descriptor was resolved twice")
             return None
 
-        def __getattr__(self, name):
-            return getattr(delegate, name)
-
     port = OneShotLocalPort()
     result = MemoryStore(port).append_record(
         sample_interaction(),
@@ -1928,7 +1942,7 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     with pytest.raises(
         MemoryStoreError,
-        match="shared GitHub GET budget",
+        match="V3 catalogue append could not verify the exact parent commit provenance",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -1953,6 +1967,10 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
 def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
     port = make_v2_fake_port()
+    initial_event_nodes = {
+        item for item in port.snapshots[port.head]
+        if item.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+    }
     store = MemoryStore(port)
 
     result = store.append_record_v2(
@@ -2010,7 +2028,10 @@ def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
         path for path in snapshot
         if path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
     }
-    assert actual_event_nodes == expected_event_nodes
+    # The exact commit retains immutable parent nodes for historical roots.
+    # It must contain those plus every node reachable from the new four roots,
+    # without dropping historical objects or inventing extra blobs.
+    assert actual_event_nodes == initial_event_nodes | expected_event_nodes
     pair = EventLedgerIndexPair.from_root_descriptor(port, result.commit_sha, event_root)
     pair.verify_event("session-27-turn-1", result.event_sha256, 1)
 
@@ -5512,6 +5533,7 @@ def test_v2_writer_refuses_unbudgeted_branch_head_when_budgeted_reads_are_availa
 def test_store_rejects_network_adapter_without_budgeted_file_reader_before_any_reads() -> None:
     port = make_v2_fake_port()
     port.network_backed = True
+    port.candidate_v2_write_enabled = True
     port.read_file_streaming_with_budget = None
     original_head = port.head
 
@@ -5660,8 +5682,6 @@ class _BudgetedNetworkFakeGitDataPort(FakeGitDataPort):
         self.api_budgets.append(request_budget)
         self.tree_budgets.append(tree_get_budget)
         tree_get_budget.consume()
-        if request_budget is not None:
-            request_budget.consume()
         return super().read_file_streaming(commit_sha, path)
 
     def commit_files(
@@ -5682,8 +5702,8 @@ class _BudgetedNetworkFakeGitDataPort(FakeGitDataPort):
             raise BranchConflict("synthetic first-attempt conflict")
         assert request_budget is not None
         assert tree_get_budget is not None
+        # Commit publication is one API operation, not a Tree GET.
         request_budget.consume()
-        tree_get_budget.consume()
         return super().commit_files(
             updates,
             expected_head=expected_head,
