@@ -2074,6 +2074,54 @@ def test_memory_auditor_does_not_execute_inventory_descriptors_before_budget_che
     assert port.inventory_getter_reads == []
 
 
+def test_memory_auditor_does_not_execute_budgeted_reader_descriptors_before_budget_check() -> None:
+    class DescriptorBudgetPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.getter_reads: list[str] = []
+            self.local_reads = 0
+
+        @property
+        def branch_head_with_budget(self):
+            self.getter_reads.append("branch_head_with_budget")
+            return lambda *_args, **_kwargs: "a" * 40
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.getter_reads.append("read_file_streaming_with_budget")
+            return lambda *_args, **_kwargs: b"{}"
+
+        @property
+        def iter_file_entries(self):
+            self.getter_reads.append("iter_file_entries")
+            return lambda *_args, **_kwargs: ()
+
+        @property
+        def read_blob_entry(self):
+            self.getter_reads.append("read_blob_entry")
+            return lambda *_args, **_kwargs: b""
+
+        def branch_head(self, *_args, **_kwargs):
+            self.local_reads += 1
+            raise AssertionError("network-backed audit must not select local branch-head")
+
+        def list_paths(self, *_args, **_kwargs):
+            self.local_reads += 1
+            raise AssertionError("network-backed audit must not select local path inventory")
+
+        def read_file(self, *_args, **_kwargs):
+            self.local_reads += 1
+            raise AssertionError("network-backed audit must not select local exact reads")
+
+    port = DescriptorBudgetPort()
+    with pytest.raises(MemoryAuditError):
+        MemoryAuditor(port).audit("a" * 40)
+
+    assert port.getter_reads == []
+    assert port.local_reads == 0
+
+
 @pytest.mark.parametrize(
     "raw",
     [
