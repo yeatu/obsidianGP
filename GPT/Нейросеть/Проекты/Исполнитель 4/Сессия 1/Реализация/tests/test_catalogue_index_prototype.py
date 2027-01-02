@@ -3233,6 +3233,60 @@ def test_catalogue_root_loader_rejects_network_port_before_node_reads_without_bu
     assert port.calls == []
 
 
+def test_catalogue_root_loader_never_invokes_network_budget_reader_descriptor() -> None:
+    _values, _ordered, _membership, root_bytes, source_port, _reader = make_pinned_reader(17)
+
+    class DescriptorNetworkPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reader_getter_reads = 0
+            self.read_paths: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_getter_reads += 1
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ) -> bytes | None:
+            self.read_paths.append(exact_path)
+            tree_get_budget.consume()
+            return source_port.read_file(commit_sha, exact_path)
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append(exact_path)
+            return source_port.read_file(commit_sha, exact_path)
+
+    port = DescriptorNetworkPort()
+    api_budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="bounded Catalogue page reads require read_file_streaming_with_budget",
+    ):
+        CatalogueIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            root_bytes,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.reader_getter_reads == 0
+    assert port.read_paths == []
+    assert tree_budget.used == 0
+    assert api_budget.used == 0
+
+
 @pytest.mark.parametrize(
     ("budget_factory", "message"),
     [
