@@ -2481,4 +2481,3 @@ def test_network_v2_payload_scan_rejects_path_only_fallback_before_lookup() -> N
 
     assert iter_paths_accesses == []
 
-[executed on device: DESKTOP-TFAJCL6 (4935f5f1-8816-4e84-baa0-1c67f2debc51)]
