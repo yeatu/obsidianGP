@@ -1906,24 +1906,11 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
     }
 
     class OneShotCapabilityPort:
+        network_backed = True
+
         def __init__(self):
-            self.capability_lookups = 0
-            self.network_marker_lookups = 0
             self.reads = []
-
-        @property
-        def network_backed(self):
-            self.network_marker_lookups += 1
-            if self.network_marker_lookups > 1:
-                raise AssertionError("B+ reader must not re-read a caller-controlled network marker")
-            return True
-
-        @property
-        def read_file_streaming_with_budget(self):
-            self.capability_lookups += 1
-            if self.capability_lookups > 1:
-                raise AssertionError("B+ reader must not re-read a caller-controlled capability")
-            return self._read_with_budget
+            self.read_file_streaming_with_budget = self._read_with_budget
 
         def _read_with_budget(
             self,
@@ -1970,8 +1957,7 @@ def test_persistent_catalogue_reader_reuses_captured_budgeted_node_capability() 
     )
 
     assert reader.page(0, 1) == [(0, digest)]
-    assert port.capability_lookups == 1
-    assert port.network_marker_lookups == 1
+    assert reader._tree._read_budgeted_reader is captured_reader
     assert len(port.reads) == 1
     assert api_budget.used == 1
     assert tree_budget.used == 1

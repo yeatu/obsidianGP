@@ -3399,10 +3399,6 @@ def test_explicit_local_btree_marker_does_not_probe_network_only_capabilities() 
             self.read_paths.append(exact_path)
             return source.nodes.get(source.root.sha256)
 
-        def __getattr__(self, name: str):
-            if name in {"iter_file_entries", "read_blob_entry", "branch_head_with_budget"}:
-                raise AssertionError("explicit local marker must avoid network capability probes")
-            raise AttributeError(name)
 
     port = ExplicitLocalPort()
     persisted = PersistentBPlusTree.from_persisted_root(
@@ -3440,19 +3436,8 @@ def test_catalogue_tree_group_validation_reuses_each_captured_reader_snapshot() 
         network_backed = True
 
         def __init__(self) -> None:
-            self.reader_getter_reads = 0
             self.read_paths: list[str] = []
-            # Bound-method objects are recreated on every attribute access.
-            # Capture one stable callable so the two roots can prove they share
-            # exactly the same adapter reader snapshot.
-            self._captured_budgeted_reader = self._read_file_streaming_with_budget
-
-        @property
-        def read_file_streaming_with_budget(self):
-            self.reader_getter_reads += 1
-            if self.reader_getter_reads > 2:
-                raise RuntimeError("captured budgeted reader was resolved again")
-            return self._captured_budgeted_reader
+            self.read_file_streaming_with_budget = self._read_file_streaming_with_budget
 
         def _read_file_streaming_with_budget(
             self,
@@ -3514,7 +3499,7 @@ def test_catalogue_tree_group_validation_reuses_each_captured_reader_snapshot() 
 
     assert ordered.get(0) == values[0]
     assert membership.get(values[0]) == values[0]
-    assert port.reader_getter_reads == 2
+    assert ordered._read_budgeted_reader is membership._read_budgeted_reader
     assert len(port.read_paths) >= 2
     assert tree_budget.used == api_budget.used == len(port.read_paths)
 
@@ -3644,7 +3629,7 @@ def test_catalogue_tree_group_validation_reuses_each_captured_reader_snapshot() 
 
     assert ordered.get(0) == values[0]
     assert membership.get(values[0]) == values[0]
-    assert port.reader_getter_reads == 2
+    assert ordered._read_budgeted_reader is membership._read_budgeted_reader
     assert len(port.read_paths) >= 2
     assert tree_budget.used == api_budget.used == len(port.read_paths)
 

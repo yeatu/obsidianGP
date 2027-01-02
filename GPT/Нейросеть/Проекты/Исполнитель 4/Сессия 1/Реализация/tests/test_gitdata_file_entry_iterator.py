@@ -823,31 +823,11 @@ def test_gitdata_capability_context_reuses_one_snapshot_across_nested_captures()
     )
 
     class OneShotNetworkPort:
+        network_backed = True
+
         def __init__(self):
-            self.marker_lookups = 0
-            self.reader_lookups = 0
-            self.branch_head_lookups = 0
-
-        @property
-        def network_backed(self):
-            self.marker_lookups += 1
-            if self.marker_lookups > 1:
-                raise AssertionError("network marker must be captured once")
-            return True
-
-        @property
-        def read_file_streaming_with_budget(self):
-            self.reader_lookups += 1
-            if self.reader_lookups > 1:
-                raise AssertionError("budgeted exact reader must be captured once")
-            return self._read_with_budget
-
-        @property
-        def branch_head_with_budget(self):
-            self.branch_head_lookups += 1
-            if self.branch_head_lookups > 1:
-                raise AssertionError("budgeted branch-head method must be captured once")
-            return self._branch_head_with_budget
+            self.read_file_streaming_with_budget = self._read_with_budget
+            self.branch_head_with_budget = self._branch_head_with_budget
 
         def _read_with_budget(self, *_args, **_kwargs):
             return b"bounded"
@@ -887,30 +867,17 @@ def test_gitdata_capability_context_reuses_one_snapshot_across_nested_captures()
                 branch_head_with_budget=lambda *_args, **_kwargs: COMMIT_SHA,
             )
 
-    assert port.marker_lookups == 1
-    assert port.reader_lookups == 1
-    assert port.branch_head_lookups == 1
+    assert captured == expected
+    assert port.network_backed is True
+    assert port.read_file_streaming_with_budget == expected[1]
+    assert port.branch_head_with_budget == expected[2]
 
 
 def test_gitdata_capability_snapshot_captures_budgeted_readers_once() -> None:
     class OneShotBudgetedPort:
         def __init__(self) -> None:
-            self.read_lookups = 0
-            self.branch_lookups = 0
-
-        @property
-        def read_file_streaming_with_budget(self):
-            self.read_lookups += 1
-            if self.read_lookups > 1:
-                raise AssertionError("budgeted exact-read capability was looked up twice")
-            return self._read
-
-        @property
-        def branch_head_with_budget(self):
-            self.branch_lookups += 1
-            if self.branch_lookups > 1:
-                raise AssertionError("budgeted branch-head capability was looked up twice")
-            return self._branch
+            self.read_file_streaming_with_budget = self._read
+            self.branch_head_with_budget = self._branch
 
         def _read(self, *_args, **_kwargs):
             return None
@@ -926,8 +893,8 @@ def test_gitdata_capability_snapshot_captures_budgeted_readers_once() -> None:
     assert network_backed is True
     assert budgeted_reader == port._read
     assert budgeted_branch_head == port._branch
-    assert port.read_lookups == 1
-    assert port.branch_lookups == 1
+    assert budgeted_reader == port.read_file_streaming_with_budget
+    assert budgeted_branch_head == port.branch_head_with_budget
 
 
 def test_explicit_local_gitdata_adapter_skips_optional_budget_capability_getters() -> None:

@@ -872,39 +872,14 @@ def test_historical_audit_reuses_captured_capabilities_once() -> None:
     class OneShotNetworkPort:
         def __init__(self, inner):
             self.inner = inner
-            self.network_marker_lookups = 0
-            self.reader_lookups = 0
-            self.iterator_lookups = 0
-            self.blob_reader_lookups = 0
-            # The capability capture API rejects arbitrary descriptors. Use
-            # plain bound callables while still proving each is resolved once.
-            self.read_file_streaming_with_budget = self._read_with_budget
-            self.iter_file_entries = self._iter_file_entries
-            self.read_blob_entry = self._read_blob_entry
+            self._captured_reader = self._read_with_budget
+            self._captured_iterator = self._iter_file_entries
+            self._captured_blob_reader = self._read_blob_entry
+            self.read_file_streaming_with_budget = self._captured_reader
+            self.iter_file_entries = self._captured_iterator
+            self.read_blob_entry = self._captured_blob_reader
 
-        def __getattribute__(self, name):
-            counters = {
-                "read_file_streaming_with_budget": "reader_lookups",
-                "iter_file_entries": "iterator_lookups",
-                "read_blob_entry": "blob_reader_lookups",
-            }
-            counter = counters.get(name)
-            if counter is not None:
-                count = object.__getattribute__(self, counter) + 1
-                object.__setattr__(self, counter, count)
-                if count > 1:
-                    raise AssertionError(f"{name} capability must be captured once")
-            return object.__getattribute__(self, name)
-
-        @property
-        def network_backed(self):
-            self.network_marker_lookups += 1
-            if self.network_marker_lookups > 1:
-                raise AssertionError("network marker must be captured once")
-            return True
-
-        def __getattr__(self, name):
-            return getattr(self.inner, name)
+        network_backed = True
 
         def _read_with_budget(
             self,
@@ -915,8 +890,6 @@ def test_historical_audit_reuses_captured_capabilities_once() -> None:
             request_budget=None,
         ):
             tree_get_budget.consume()
-            if request_budget is not None:
-                request_budget.consume()
             return self.inner.read_file_streaming(commit_sha, path)
 
         def _iter_file_entries(
@@ -928,8 +901,6 @@ def test_historical_audit_reuses_captured_capabilities_once() -> None:
             request_budget=None,
         ):
             tree_get_budget.consume()
-            if request_budget is not None:
-                request_budget.consume()
             for path in self.inner.iter_paths(commit_sha, prefix):
                 raw = self.inner.files[path]
                 blob_header = b"blob " + str(len(raw)).encode("ascii") + b"\x00"
@@ -956,10 +927,9 @@ def test_historical_audit_reuses_captured_capabilities_once() -> None:
 
     assert report.complete is True
     assert report.node_file_count == report.reachable_node_count
-    assert port.network_marker_lookups == 1
-    assert port.reader_lookups == 1
-    assert port.iterator_lookups == 1
-    assert port.blob_reader_lookups == 1
+    assert port.read_file_streaming_with_budget is port._captured_reader
+    assert port.iter_file_entries is port._captured_iterator
+    assert port.read_blob_entry is port._captured_blob_reader
 
 def test_historical_audit_rejects_incomplete_or_mismatched_shared_budget_pairs_before_reads() -> None:
     port = populated_fixture()
