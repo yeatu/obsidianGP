@@ -1457,7 +1457,7 @@ def test_gitdata_tree_index_falls_back_to_bounded_non_recursive_walk_when_trunca
     v1_sha = "c" * 40
     events_sha = "d" * 40
     blob_sha = "e" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit, **_kwargs: root_sha)
 
     responses = {
         root_sha: {
@@ -1510,7 +1510,7 @@ def test_gitdata_tree_fallback_fails_closed_when_a_child_tree_is_truncated(monke
     root_sha = "a" * 40
     memory_sha = "b" * 40
     events_sha = "c" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit, **_kwargs: root_sha)
 
     def request(method, route, payload=None, **kwargs):
         assert method == "GET"
@@ -1532,7 +1532,7 @@ def test_gitdata_tree_fallback_fails_closed_when_a_child_tree_is_truncated(monke
 
     monkeypatch.setattr(port, "_request", request)
 
-    with pytest.raises(GitDataError, match="memory subtree response was truncated"):
+    with pytest.raises(GitDataError, match="incomplete or invalid memory subtree"):
         budgeted_list_paths(port, fake.branch_head, "memory/v1/")
     assert fake.branch_head not in port._tree_cache
 
@@ -1541,7 +1541,7 @@ def test_gitdata_tree_fallback_rejects_unsafe_child_names(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     root_sha = "a" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: root_sha)
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit, **_kwargs: root_sha)
 
     def request(method, route, payload=None, **kwargs):
         assert method == "GET"
@@ -1590,7 +1590,7 @@ def test_gitdata_iter_paths_walks_only_requested_prefix_without_full_index(monke
         nested_sha: [_tree_entry("event-2.json", "blob", "4" * 40)],
     }
     calls = []
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda sha: root_sha if sha == commit_sha else pytest.fail("wrong commit"))
+    monkeypatch.setattr(port, "_commit_tree_sha", lambda sha, **_kwargs: root_sha if sha == commit_sha else pytest.fail("wrong commit"))
     monkeypatch.setattr(port, "_tree_index", lambda _sha, **_kwargs: pytest.fail("full path index must not be constructed"))
 
     def request(method, route, payload=None, **kwargs):
@@ -1669,7 +1669,7 @@ def test_gitdata_iter_paths_rejects_truncated_single_subtrees(monkeypatch):
         raise AssertionError(route)
 
     monkeypatch.setattr(port, "_request", request)
-    with pytest.raises(GitDataError, match="memory subtree response was truncated"):
+    with pytest.raises(GitDataError, match="incomplete or invalid memory subtree"):
         list(budgeted_iter_paths(port, fake.branch_head, "memory/v1/"))
     assert fake.branch_head not in port._tree_cache
 
