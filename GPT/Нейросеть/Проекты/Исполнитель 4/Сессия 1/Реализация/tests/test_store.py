@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from types import MappingProxyType
 
@@ -49,10 +50,20 @@ from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_HEAD_PATH
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
-from sfra_memory.write_request import process_write_request
+from sfra_memory.write_request import (
+    _SUPPORTS_OPEN_DIR_FD,
+    _SUPPORTS_STAT_DIR_FD,
+    process_write_request,
+)
 
 
 BRANCH = "sfra-memory"
+_SECURE_INBOX_READS_SUPPORTED = (
+    _SUPPORTS_OPEN_DIR_FD
+    and _SUPPORTS_STAT_DIR_FD
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
 CATALOGUE = "memory/v1/catalogue/current.json"
 LEDGER = "memory/v1/ledger/HEAD.json"
 SCHEMA = "memory/v1/schemas/interaction-record.schema.json"
@@ -698,6 +709,10 @@ def test_large_interaction_transcript_is_chunked_and_restored_losslessly():
 
 
 
+@pytest.mark.skipif(
+    not _SECURE_INBOX_READS_SUPPORTED,
+    reason="secure descriptor-relative inbox reads require POSIX open/stat dir_fd support",
+)
 def test_interaction_inbox_round_trips_through_store_and_reader(tmp_path):
     created_at = "2026-12-09T12:30:00Z"
     session_id = "session-inbox-roundtrip"
@@ -916,6 +931,10 @@ def test_query_artifacts_rejects_invalid_filters():
 
 
 
+@pytest.mark.skipif(
+    not _SECURE_INBOX_READS_SUPPORTED,
+    reason="secure descriptor-relative inbox reads require POSIX open/stat dir_fd support",
+)
 def test_computation_artifact_inbox_round_trips_to_provenance_query(tmp_path):
     created_at = "2026-12-09T15:45:00Z"
     request_id = "b1-context-pack-inbox-e2e"
@@ -1030,6 +1049,10 @@ def _persist_capture_request(tmp_path, store, request, payload):
     return request["record"]["artifact_kind"], request["record"]["producer"]["component"], payload
 
 
+@pytest.mark.skipif(
+    not _SECURE_INBOX_READS_SUPPORTED,
+    reason="secure descriptor-relative inbox reads require POSIX open/stat dir_fd support",
+)
 def test_e1_e2_b1_capture_adapters_round_trip_through_store_and_reader(tmp_path):
     created_at = "2026-12-09T17:00:00Z"
     source_binding = _capture_source_binding()
