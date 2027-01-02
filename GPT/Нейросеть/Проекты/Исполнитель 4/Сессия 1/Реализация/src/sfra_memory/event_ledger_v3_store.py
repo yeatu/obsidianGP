@@ -478,11 +478,20 @@ def _catalogue_index(
                 "network_backed": read_context.network_backed,
                 "branch_head_with_budget": read_context.branch_head_with_budget,
             }
+        # A network-backed append always uses the captured, budgeted reader.
+        # Do not resolve the optional local streaming capability on that path:
+        # it is only a hint for explicit-local readers and a descriptor getter
+        # would have no request budget to receive.
+        read_path_streaming = False
+        if read_context is None or not read_context.network_backed:
+            read_path_streaming = callable(
+                getattr(store.port, "read_file_streaming", None)
+            )
         pair = CatalogueIndexPair.from_root_descriptor(
             store.port,
             head,
             root_bytes,
-            read_path_streaming=callable(getattr(store.port, "read_file_streaming", None)),
+            read_path_streaming=read_path_streaming,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
             **pair_kwargs,
