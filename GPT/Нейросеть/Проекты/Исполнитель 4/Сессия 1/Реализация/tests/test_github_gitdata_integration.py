@@ -1912,7 +1912,14 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     assert observed_head == empty_head
     root_doc = budgeted_read_file(port, snapshot_head, event_ledger_root_path(empty_root_sha))
     assert root_doc == empty_root
-    loaded = EventLedgerIndexPair.from_root_descriptor(port, snapshot_head, root_doc)
+    load_tree_budget, load_api_budget = new_read_budget_pair()
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        snapshot_head,
+        root_doc,
+        tree_get_budget=load_tree_budget,
+        request_budget=load_api_budget,
+    )
 
     transcript = canonical_json_bytes(
         [{
@@ -2180,7 +2187,14 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
     }
 
     root_bytes = budgeted_streaming_read(port, result.commit_sha, event_head["root_path"])
-    pair = EventLedgerIndexPair.from_root_descriptor(port, result.commit_sha, root_bytes)
+    pair_tree_budget, pair_api_budget = new_read_budget_pair()
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        result.commit_sha,
+        root_bytes,
+        tree_get_budget=pair_tree_budget,
+        request_budget=pair_api_budget,
+    )
     assert pair.event_count == 1
     assert pair.payload_chunk_count == len(manifest["parts"])
     pair.verify_event(result.event_id, result.event_sha256, 1)
