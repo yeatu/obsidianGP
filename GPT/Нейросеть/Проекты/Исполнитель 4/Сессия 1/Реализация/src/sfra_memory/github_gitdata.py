@@ -697,6 +697,20 @@ class GitHubGitDataPort:
             raise GitDataError("GitHub returned an invalid memory branch head")
         return sha
 
+    def branch_head_with_budget(
+        self,
+        branch: str = MEMORY_BRANCH,
+        *,
+        request_budget: GitHubGetRequestBudget,
+    ) -> str:
+        """Expose the budget-aware branch-head capability used by candidate Stores.
+
+        Keep the public branch-head transport and its validation in one place:
+        this named capability is captured by Store operations before any I/O,
+        then delegates to the same exact-budget implementation.
+        """
+        return self.branch_head(branch, request_budget=request_budget)
+
     def verify_trusted_memory_commit(
         self,
         commit_sha: str,
