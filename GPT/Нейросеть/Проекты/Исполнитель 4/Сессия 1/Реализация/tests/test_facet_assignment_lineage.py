@@ -1,5 +1,3 @@
-[Reading 1549 lines from start (total: 1549 lines, 0 remaining)]
-
 from __future__ import annotations
 
 import json
