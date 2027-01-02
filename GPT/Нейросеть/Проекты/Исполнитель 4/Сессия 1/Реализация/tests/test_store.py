@@ -1992,14 +1992,16 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     assert port.head == original_head
     assert port.commits == 0
-    # The branch-head GET consumes the sole request. The next schema-file GET
-    # is rejected by the shared API/Tree budget before reaching the adapter;
-    # neither catalogue nodes nor provenance endpoints can be fetched.
-    assert port.budgeted_reads == []
+    # The branch-head GET consumes the sole request. The next schema-file
+    # read reaches the budgeted adapter wrapper but is rejected by the shared
+    # API parent before the fake transport reads a path or any root/node data.
+    assert len(port.budgeted_reads) == 1
+    assert port.read_paths == []
     assert port.branch_head_reads
     api_budget = port.branch_head_reads[0][1]
     assert api_budget is not None
     assert all(budget is api_budget for _branch, budget in port.branch_head_reads)
+    assert port.budgeted_reads[0][3] is api_budget
     assert api_budget.used == 1
 
 
