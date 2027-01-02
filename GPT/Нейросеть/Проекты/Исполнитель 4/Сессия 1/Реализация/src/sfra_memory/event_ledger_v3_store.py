@@ -132,9 +132,14 @@ def _read_exact(
         except Exception:
             marker_lookup_failed = True
             break
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
     known_network_backed = (
         issubclass(type(store.port), GitHubGitDataPort)
         or marker_lookup_failed
+        or marker_values_invalid
         or any(value is True for value in marker_values)
     )
     explicitly_local = (
@@ -246,7 +251,15 @@ def _validate_catalogue(catalogue: dict[str, Any]) -> None:
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(schema)
         Draft202012Validator(schema, format_checker=FormatChecker()).validate(catalogue)
-    except (OSError, json.JSONDecodeError, SchemaError, ValidationError, TypeError, ValueError) as exc:
+    except (
+        OSError,
+        json.JSONDecodeError,
+        SchemaError,
+        ValidationError,
+        TypeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
         from .store import MemorySchemaError
         raise MemorySchemaError(
             f"catalogue failed validation against catalogue-v2.schema.json: {type(exc).__name__}"
@@ -355,12 +368,23 @@ def _verify_empty_ledger_namespace_inventory(
                 "empty candidate EventLedger namespace inventory requires the exact linked Tree/API GET budget pair"
             )
     else:
+        marker_values: list[object] = []
+        marker_lookup_failed = False
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                marker_values.append(getattr(store.port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+        marker_values_invalid = any(
+            value is not None and type(value) is not bool
+            for value in marker_values
+        )
         network_backed = (
             issubclass(type(store.port), GitHubGitDataPort)
-            or any(
-                getattr(store.port, marker, False) is True
-                for marker in ("network_backed", "is_network_backed")
-            )
+            or marker_lookup_failed
+            or marker_values_invalid
+            or any(value is True for value in marker_values)
             or callable(getattr(store.port, "read_file_streaming_with_budget", None))
             or callable(getattr(store.port, "branch_head_with_budget", None))
         )
@@ -1283,12 +1307,23 @@ def append_record_v3(
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
     budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(store.port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
     network_backed = (
         issubclass(type(store.port), GitHubGitDataPort)
-        or any(
-            getattr(store.port, marker, False) is True
-            for marker in ("network_backed", "is_network_backed")
-        )
+        or marker_lookup_failed
+        or marker_values_invalid
+        or any(value is True for value in marker_values)
         or callable(getattr(store.port, "branch_head_with_budget", None))
     )
     if network_backed and not callable(budgeted_reader):

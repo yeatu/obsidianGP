@@ -925,6 +925,44 @@ def test_historical_audit_rejects_tree_get_limit_above_contract_before_reads() -
 
 
 @pytest.mark.parametrize("marker", ("network_backed", "is_network_backed"))
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_historical_v3_audit_rejects_malformed_network_markers_before_local_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    delegate = populated_fixture()
+
+    class InvalidMarkerPort(FixturePort):
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self, files: dict[str, bytes]) -> None:
+            super().__init__(files)
+            self.path_scans = 0
+
+        def iter_paths(self, commit_sha: str, prefix: str) -> Iterator[str]:
+            self.path_scans += 1
+            yield from super().iter_paths(commit_sha, prefix)
+
+    port = InvalidMarkerPort(delegate.files)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.reads == []
+    assert port.path_scans == []
+
+
 def test_historical_audit_rejects_network_path_only_adapter_before_reads(marker: str) -> None:
     port = populated_fixture()
     setattr(port, marker, True)
