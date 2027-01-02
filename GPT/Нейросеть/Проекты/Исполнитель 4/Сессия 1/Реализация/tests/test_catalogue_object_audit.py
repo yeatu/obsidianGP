@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Iterator
 
@@ -893,7 +894,7 @@ def test_catalogue_object_audit_does_not_inspect_caller_controlled_port_class() 
 
     with pytest.raises(
         CatalogueObjectAuditError,
-        match="network-backed catalogue object audit requires a shared Tree GET budget",
+        match=r"network-backed catalogue object audit requires iter_file_entries\(\) and read_blob_entry\(\)",
     ):
         audit_catalogue_object_files(
             HostileClassProxy(wrapped),
@@ -1051,7 +1052,7 @@ def test_audit_catalogue_objects_rejects_missing_api_budget_for_network_reader_b
 
     with pytest.raises(
         CatalogueObjectAuditError,
-        match="network-backed catalogue object audit requires a linked API/Tree GET budget pair",
+        match=r"network-backed catalogue object audit requires a shared Tree GET budget and linked API/Tree GET budget pair plus read_file_streaming_with_budget\(\)",
     ):
         audit_catalogue_object_files(
             port,
@@ -1197,7 +1198,7 @@ def test_catalogue_object_audit_rejects_cyclic_tree_budget_before_any_reads() ->
 
     with pytest.raises(
         CatalogueObjectAuditError,
-        match="Git tree budget chain contains a cycle",
+        match="catalogue object audit budget ancestry is invalid",
     ):
         audit_catalogue_object_files(
             port,
@@ -1314,7 +1315,7 @@ def test_audit_catalogue_objects_normalizes_unreadable_capabilities_before_reads
     )
     with pytest.raises(
         CatalogueObjectAuditError,
-        match=expected_error,
+        match=re.escape(expected_error),
     ) as exc:
         audit_catalogue_object_files(
             port,
