@@ -734,6 +734,20 @@ def test_gitdata_branch_head_consumes_shared_get_budget(monkeypatch):
     assert budget.used == 1
 
 
+def test_gitdata_branch_head_with_budget_exposes_store_capability(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+
+    assert port.branch_head_with_budget(request_budget=budget) == fake.branch_head
+    assert budget.used == 1
+
+    with pytest.raises(GitDataError, match="exceeded its 1-request"):
+        port.branch_head_with_budget(request_budget=budget)
+
+    assert budget.used == 1
+
+
 def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(monkeypatch):
     # Existing trusted commits use the authenticated Actions bot as author
     # and GitHub web-flow as committer. Keep this exact verified identity pair.
