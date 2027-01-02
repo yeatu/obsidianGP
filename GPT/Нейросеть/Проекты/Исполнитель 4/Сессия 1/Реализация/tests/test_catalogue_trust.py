@@ -1693,7 +1693,7 @@ def test_catalogue_path_copy_requires_shared_budgets_for_network_backed_ports():
     port = NetworkBackedFixturePort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+        match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
     ):
         verify_catalogue_pair_path_copy(
             port,
@@ -2034,7 +2034,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     mismatched_child_report["snapshot"] = mismatched_child_snapshot
     with pytest.raises(
         CatalogueTrustError,
-        match="child audit report EventLedger/lineage snapshot is not bound",
+        match="child audit report EventLedger/Lineage snapshot is not bound to its exact commit roots",
     ):
         build_successor_predicate(
             parent_bundle,
@@ -2787,7 +2787,7 @@ def test_successor_rejects_lineage_namespace_changes_without_a_facet_assignment_
 
     with pytest.raises(
         CatalogueTrustError,
-        match="non-assignment successor changed the exact Lineage node/root/reference namespace",
+        match="successor changed facet-assignment lineage roots without an assignment event",
     ):
         build_successor_predicate(
             parent_bundle,
@@ -3753,7 +3753,7 @@ def test_trust_exact_commit_reader_rejects_network_unbudgeted_fallback() -> None
     with trust_module._catalogue_trust_read_context(port):
         with pytest.raises(
             CatalogueTrustError,
-            match="captured budgeted reader",
+            match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
         ):
             trust_module._read_exact_commit_file(
                 port,
@@ -5023,7 +5023,7 @@ def test_counting_path_copy_reader_rejects_missing_budgeted_adapter_before_initi
 
     with pytest.raises(
         CatalogueTrustError,
-        match="API budget must be an exact GitHubGetRequestBudget",
+        match="budgeted Catalogue transitions require an exact linked API/Tree pair and captured budgeted reader",
     ):
         trust_module._CountingReadPort(
             port,
@@ -5078,7 +5078,7 @@ def test_catalogue_path_copy_treats_budget_capable_adapter_as_network_backed() -
     port = BudgetCapableFixturePort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+        match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
     ):
         verify_catalogue_pair_path_copy(
             port,
@@ -5100,7 +5100,7 @@ def test_catalogue_path_copy_rejects_branch_budget_capability_without_file_budge
     port = BranchBudgetOnlyPort()
     with pytest.raises(
         CatalogueTrustError,
-        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+        match="network-backed Catalogue trust proofs require a captured budgeted exact reader",
     ):
         verify_catalogue_pair_path_copy(
             port,
@@ -5262,7 +5262,7 @@ def test_catalogue_trust_never_resolves_local_readers_for_network_adapters() -> 
     assert observed == b"{}"
     assert port.budgeted_reader_lookups == 1
     assert port.budgeted_reads == [(commit_sha, expected_path)]
-    # One exact-path lookup charges one Tree GET plus its commit-tree GET
-    # to the shared API parent. The Tree budget itself advances once.
-    assert request_budget.used == 2
+    # The synthetic exact-path reader performs one GET, and Tree.consume()
+    # charges that single request through the shared parent API budget.
+    assert request_budget.used == 1
     assert tree_get_budget.used == 1
