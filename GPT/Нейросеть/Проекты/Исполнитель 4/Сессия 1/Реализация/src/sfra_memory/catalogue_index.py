@@ -29,6 +29,7 @@ from .github_gitdata import (
     GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
+    _capture_gitdata_budget_capability,
     capture_gitdata_capabilities,
     capture_gitdata_local_readers,
     gitdata_capability_context,
@@ -1751,12 +1752,16 @@ class CatalogueIndexPair:
         if tree_get_budget is not None:
             if captured_reader is None:
                 try:
-                    captured_reader = getattr(
-                        port,
-                        "read_file_streaming_with_budget",
-                        None,
+                    # Use the same static descriptor preflight as the primary
+                    # GitData snapshot. A property/custom descriptor is
+                    # advertised-but-unavailable; never retry it with getattr.
+                    captured_reader, _reader_advertised = (
+                        _capture_gitdata_budget_capability(
+                            port,
+                            "read_file_streaming_with_budget",
+                        )
                     )
-                except Exception:
+                except GitDataError:
                     raise CatalogueIndexError(
                         "bounded Catalogue page read capability could not be captured"
                     ) from None
