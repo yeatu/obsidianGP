@@ -2965,6 +2965,38 @@ def test_gitdata_tree_retry_stops_before_request_when_aggregate_budget_is_exhaus
     assert tree_budget.used == 1
 
 
+@pytest.mark.parametrize("explicit_network_marker", [None, True])
+def test_gitdata_capability_snapshot_does_not_execute_budget_reader_descriptors(
+    explicit_network_marker,
+) -> None:
+    from sfra_memory.github_gitdata import capture_gitdata_capabilities
+
+    class DescriptorBudgetPort:
+        def __init__(self) -> None:
+            self.getter_reads: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.getter_reads.append("read_file_streaming_with_budget")
+            return lambda *_args, **_kwargs: b"{}"
+
+        @property
+        def branch_head_with_budget(self):
+            self.getter_reads.append("branch_head_with_budget")
+            return lambda *_args, **_kwargs: "a" * 40
+
+    if explicit_network_marker is not None:
+        DescriptorBudgetPort.network_backed = explicit_network_marker
+
+    port = DescriptorBudgetPort()
+    network_backed, budgeted_reader, budgeted_branch_head = capture_gitdata_capabilities(port)
+
+    assert network_backed is True
+    assert budgeted_reader is None
+    assert budgeted_branch_head is None
+    assert port.getter_reads == []
+
+
 def test_gitdata_capability_snapshot_classifies_unmarked_tree_and_blob_readers_fail_closed() -> None:
     from sfra_memory.github_gitdata import capture_gitdata_capabilities
 
