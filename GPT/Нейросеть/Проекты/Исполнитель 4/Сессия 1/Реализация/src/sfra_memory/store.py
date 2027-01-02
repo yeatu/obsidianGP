@@ -1478,6 +1478,68 @@ class _ValidatedLocalMemoryStorePort:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._port, name)
 
+def _capture_v1_memory_store_capability(port: Any, name: str) -> Any | None:
+    """Capture one required V1 transport method without invoking descriptors.
+
+    Plain methods and supported one-shot dynamic hooks are captured once.
+    Properties, cached-properties and custom descriptors are advertised as
+    unavailable and cause the outer network-backed operation to fail closed.
+    """
+    missing = object()
+    try:
+        static_candidate = inspect.getattr_static(port, name, missing)
+    except Exception:
+        raise MemoryStoreError(
+            "V1 MemoryStore adapter capability lookup failed"
+        ) from None
+
+    if static_candidate is missing:
+        try:
+            dynamic_getter = inspect.getattr_static(type(port), "__getattr__", missing)
+            dynamic_attribute = inspect.getattr_static(
+                type(port),
+                "__getattribute__",
+                object.__getattribute__,
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "V1 MemoryStore adapter capability lookup failed"
+            ) from None
+        if dynamic_getter is missing and dynamic_attribute is object.__getattribute__:
+            return None
+        try:
+            candidate = getattr(port, name, None)
+        except Exception:
+            raise MemoryStoreError(
+                "V1 MemoryStore adapter capability lookup failed"
+            ) from None
+    else:
+        try:
+            descriptor_getter = inspect.getattr_static(
+                type(static_candidate),
+                "__get__",
+                missing,
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "V1 MemoryStore adapter capability lookup failed"
+            ) from None
+        if descriptor_getter is not missing and not inspect.isroutine(static_candidate):
+            # Do not execute a property/custom descriptor before request budgets
+            # are created and supplied to the captured transport method.
+            return None
+        try:
+            candidate = getattr(port, name, None)
+        except Exception:
+            raise MemoryStoreError(
+                "V1 MemoryStore adapter capability lookup failed"
+            ) from None
+
+    if candidate is not None and not callable(candidate):
+        raise MemoryStoreError("V1 MemoryStore adapter capability is invalid")
+    return candidate
+
+
 def _budget_v1_memory_store_operation(method: Any) -> Any:
     """Give each outer V1 write one budget; nested helpers and retries share it."""
 
@@ -1507,16 +1569,24 @@ def _budget_v1_memory_store_operation(method: Any) -> Any:
             raise MemoryStoreError(
                 "network-backed V1 writes require a budget-aware exact-path reader"
             )
+        # Capture the required legacy V1 branch-head and commit methods
+        # without invoking property/custom descriptors before a GET budget exists.
         try:
-            branch_head_reader = getattr(self._base_port, "branch_head", None)
-            commit_writer = getattr(self._base_port, "commit_files", None)
-        except Exception:
+            branch_head_reader = _capture_v1_memory_store_capability(
+                self._base_port,
+                "branch_head",
+            )
+            commit_writer = _capture_v1_memory_store_capability(
+                self._base_port,
+                "commit_files",
+            )
+        except MemoryStoreError:
             raise MemoryStoreError(
-                "network-backed V1 writes require stable branch-head and commit capabilities"
+                "network-backed V1 writes require safely capturable branch-head and commit capabilities"
             ) from None
         if not callable(branch_head_reader) or not callable(commit_writer):
             raise MemoryStoreError(
-                "network-backed V1 writes require budget-aware branch-head, exact-path and commit capabilities"
+                "network-backed V1 writes require safely capturable branch-head and commit capabilities"
             )
         request_budget = GitHubGetRequestBudget(
             limit=self.max_api_gets,
