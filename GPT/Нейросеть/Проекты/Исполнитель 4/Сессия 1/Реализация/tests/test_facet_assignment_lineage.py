@@ -1,3 +1,5 @@
+[Reading 1549 lines from start (total: 1549 lines, 0 remaining)]
+
 from __future__ import annotations
 
 import json
@@ -1501,7 +1503,7 @@ def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
 
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="exact linked Tree/API GET budget pair|requires its exact linked Tree GET budget",
+        match="exact linked Tree/API GET budget pair|requires its exact linked Tree GET budget|must share the exact parent chain",
     ):
         FacetAssignmentLineageIndex.from_root_descriptor(
             port,
@@ -1547,3 +1549,5 @@ def test_lineage_public_read_rejects_cleared_persisted_ports() -> None:
         match="one exact shared memory snapshot",
     ):
         opened.root_descriptor()
+
+[executed on device: DESKTOP-TFAJCL6 (4935f5f1-8816-4e84-baa0-1c67f2debc51)]

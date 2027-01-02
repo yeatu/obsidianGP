@@ -1,3 +1,5 @@
+[Reading 2480 lines from start (total: 2480 lines, 0 remaining)]
+
 from __future__ import annotations
 
 import json
@@ -1292,6 +1294,7 @@ def test_public_auditor_rejects_v3_manifest_location_mismatch_before_chunk_read(
             root_bytes,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
+            budgeted_reader=budgeted_reader,
         )
         original_resolve = payload_index.resolve
 
@@ -2466,7 +2469,7 @@ def test_network_v2_payload_scan_rejects_path_only_fallback_before_lookup() -> N
     port = NetworkPathOnlyPort(inner)
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="network-backed payload-chunk scan requires iter_file_entries\(\) and read_blob_entry\(\) together",
+        match=r"network-backed payload inventory requires iter_file_entries\(\) and read_blob_entry\(\) together",
     ):
         audit_event_ledger_stream(
             port,
@@ -2477,3 +2480,5 @@ def test_network_v2_payload_scan_rejects_path_only_fallback_before_lookup() -> N
         )
 
     assert iter_paths_accesses == []
+
+[executed on device: DESKTOP-TFAJCL6 (4935f5f1-8816-4e84-baa0-1c67f2debc51)]
