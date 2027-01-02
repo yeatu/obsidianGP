@@ -10,6 +10,8 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
+    CatalogueIndexPair,
+    PersistentBPlusTree,
     build_catalogue_indexes,
     catalogue_index_node_path,
 )
@@ -2122,7 +2124,20 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         }),
     }
     for family in families:
-        ordered, membership, root_bytes = build_catalogue_indexes([])
+        # This is an explicitly V2 compatibility fixture. The shared builder
+        # defaults to V3 height metadata, which correctly activates the V3
+        # provenance/attestation gate and is not the scenario under test here.
+        ordered = PersistentBPlusTree.bulk_load(
+            "ordered",
+            [],
+            height_metadata_enabled=False,
+        )
+        membership = PersistentBPlusTree.bulk_load(
+            "membership",
+            [],
+            height_metadata_enabled=False,
+        )
+        root_bytes = CatalogueIndexPair(ordered, membership).root_descriptor()
         for tree in (ordered, membership):
             for digest, raw in tree.nodes.items():
                 seed_updates[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
@@ -2374,7 +2389,20 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         "facet_assignments",
         "computation_artifacts",
     ):
-        ordered, membership, root_bytes = build_catalogue_indexes([])
+        # This is an explicitly V2 compatibility fixture. The shared builder
+        # defaults to V3 height metadata, which correctly activates the V3
+        # provenance/attestation gate and is not the scenario under test here.
+        ordered = PersistentBPlusTree.bulk_load(
+            "ordered",
+            [],
+            height_metadata_enabled=False,
+        )
+        membership = PersistentBPlusTree.bulk_load(
+            "membership",
+            [],
+            height_metadata_enabled=False,
+        )
+        root_bytes = CatalogueIndexPair(ordered, membership).root_descriptor()
         for tree in (ordered, membership):
             for digest, raw in tree.nodes.items():
                 seed_updates[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
@@ -3193,7 +3221,7 @@ def test_network_budgeted_path_read_requires_api_parent_before_http(monkeypatch)
 
     with pytest.raises(
         ValueError,
-        match="network-backed GitHubGitDataPort reads require an exact linked API/Tree GET budget pair",
+        match="request_budget is required when tree_get_budget has a GitHub GET budget ancestor",
     ):
         port.read_file_streaming_with_budget(
             fake.branch_head,
