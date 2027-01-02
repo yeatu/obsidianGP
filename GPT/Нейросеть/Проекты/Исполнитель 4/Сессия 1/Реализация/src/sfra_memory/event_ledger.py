@@ -22,7 +22,7 @@ import json
 import re
 from datetime import datetime
 from dataclasses import dataclass
-from types import MappingProxyType
+from types import FunctionType, MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
@@ -2176,6 +2176,42 @@ def audit_event_ledger_stream(
         scan_catalogue_objects,
         include_historical_index_reachability,
     ))
+    original_port = port
+
+    def capture_plain_local_budgeted_reader() -> Any | None:
+        """Capture a plain local method without invoking an optional descriptor."""
+        try:
+            instance_dict = object.__getattribute__(original_port, "__dict__")
+        except Exception:
+            instance_dict = None
+        if type(instance_dict) is dict and dict.__contains__(
+            instance_dict,
+            "read_file_streaming_with_budget",
+        ):
+            candidate = dict.__getitem__(
+                instance_dict,
+                "read_file_streaming_with_budget",
+            )
+            return candidate if callable(candidate) else None
+
+        port_type = type(original_port)
+        mro = type.__getattribute__(port_type, "__mro__")
+        for owner in mro:
+            namespace = type.__getattribute__(owner, "__dict__")
+            if "read_file_streaming_with_budget" not in namespace:
+                continue
+            descriptor = namespace["read_file_streaming_with_budget"]
+            if type(descriptor) is FunctionType:
+                candidate = descriptor.__get__(original_port, port_type)
+                return candidate if callable(candidate) else None
+            if type(descriptor) in (staticmethod, classmethod):
+                candidate = descriptor.__get__(original_port, port_type)
+                return candidate if callable(candidate) else None
+            # A property/custom descriptor is optional for local V2.
+            return None
+        # Dynamic __getattr__ capabilities are optional for local V2.
+        return None
+
     capability_snapshot: dict[str, Any] = {
         "read_file_streaming": None,
         "read_file": None,
@@ -2187,36 +2223,50 @@ def audit_event_ledger_stream(
     }
     try:
         marker_values = (
-            getattr(port, "network_backed", None),
-            getattr(port, "is_network_backed", None),
+            getattr(original_port, "network_backed", None),
+            getattr(original_port, "is_network_backed", None),
         )
-        capability_snapshot["read_file_streaming_with_budget"] = getattr(
-            port, "read_file_streaming_with_budget", None
+        marker_values_invalid = any(
+            value is not None and type(value) is not bool
+            for value in marker_values
         )
-        explicit_network_marker = any(
+        explicit_network_marker = marker_values_invalid or any(
             value is True or value is False for value in marker_values
         )
-        if not explicit_network_marker or inventory_requested:
+        explicitly_local = (
+            not issubclass(type(original_port), GitHubGitDataPort)
+            and not marker_values_invalid
+            and not any(value is True for value in marker_values)
+            and any(value is False for value in marker_values)
+        )
+        capability_snapshot["read_file_streaming_with_budget"] = (
+            capture_plain_local_budgeted_reader()
+            if explicitly_local and not inventory_requested
+            else getattr(original_port, "read_file_streaming_with_budget", None)
+        )
+        if not explicitly_local and (
+            not explicit_network_marker or inventory_requested
+        ):
             capability_snapshot["branch_head_with_budget"] = getattr(
-                port, "branch_head_with_budget", None
+                original_port, "branch_head_with_budget", None
             )
+        if not explicit_network_marker or inventory_requested:
             capability_snapshot["iter_file_entries"] = getattr(
-                port, "iter_file_entries", None
+                original_port, "iter_file_entries", None
             )
-            capability_snapshot["read_blob_entry"] = getattr(
-                port, "read_blob_entry", None
-            )
+            if (
+                not explicitly_local
+                or callable(capability_snapshot["iter_file_entries"])
+            ):
+                capability_snapshot["read_blob_entry"] = getattr(
+                    original_port, "read_blob_entry", None
+                )
     except Exception:
         raise EventLedgerStreamAuditError(
             "EventLedger audit adapter capability lookup failed"
         ) from None
 
     budgeted_exact_read = capability_snapshot["read_file_streaming_with_budget"]
-    read_exact_file_legacy = (
-        capability_snapshot["read_file_streaming"]
-        if callable(capability_snapshot["read_file_streaming"])
-        else capability_snapshot["read_file"]
-    )
     network_backed = is_network_backed_gitdata_port(
         port,
         marker_values=marker_values,
@@ -2239,6 +2289,11 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 "EventLedger audit adapter capability lookup failed"
             ) from None
+    read_exact_file_legacy = (
+        capability_snapshot["read_file_streaming"]
+        if callable(capability_snapshot["read_file_streaming"])
+        else capability_snapshot["read_file"]
+    )
     if (
         inventory_requested
         and not network_backed
@@ -2463,6 +2518,44 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
+    if (
+        payload_root_contract.schema_version == 3
+        and not callable(budgeted_exact_read)
+        and explicitly_local
+    ):
+        # The local bootstrap can use read_file/read_file_streaming. Resolve
+        # the optional Tree-budgeted reader only after the root proves V3
+        # node/descriptor traversal needs it, then pin it in the audit proxy.
+        try:
+            budgeted_exact_read = getattr(
+                original_port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+        except Exception:
+            raise EventLedgerStreamAuditError(
+                "EventLedger audit adapter capability lookup failed"
+            ) from None
+        capability_snapshot["read_file_streaming_with_budget"] = budgeted_exact_read
+    if (
+        payload_root_contract.schema_version == 3
+        and not callable(budgeted_exact_read)
+        and explicitly_local
+    ):
+        # Local V2 bootstrap can use the captured ordinary exact reader. Only
+        # after the root proves V3 do we resolve the mandatory Tree-budgeted
+        # capability, then pin it into the shared audit snapshot.
+        try:
+            budgeted_exact_read = getattr(
+                original_port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+        except Exception:
+            raise EventLedgerStreamAuditError(
+                "EventLedger audit adapter capability lookup failed"
+            ) from None
+        capability_snapshot["read_file_streaming_with_budget"] = budgeted_exact_read
     if (
         payload_root_contract.schema_version == 3
         and not callable(budgeted_exact_read)
