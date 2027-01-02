@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,12 @@ import pytest
 from sfra_memory.catalogue_trust import CatalogueTrustError
 import sfra_memory.catalogue_trust_audit as trust_audit
 from sfra_memory import cli
+
+
+_DIR_FD_EVIDENCE_WRITES_SUPPORTED = all(
+    operation in getattr(os, "supports_dir_fd", set())
+    for operation in (os.open, os.stat, os.mkdir, os.unlink, os.rmdir)
+)
 
 
 COMMIT_SHA = "a" * 40
@@ -33,6 +40,10 @@ def _evidence():
     )
 
 
+@pytest.mark.skipif(
+    not _DIR_FD_EVIDENCE_WRITES_SUPPORTED,
+    reason="secure descriptor-relative evidence writes require POSIX dir_fd support",
+)
 def test_audit_catalogue_bootstrap_cli_writes_content_free_exact_commit_evidence(
     tmp_path,
     monkeypatch,
@@ -185,6 +196,10 @@ def _successor_evidence():
         proof_tree_get_attempts=8,
     )
 
+@pytest.mark.skipif(
+    not _DIR_FD_EVIDENCE_WRITES_SUPPORTED,
+    reason="secure descriptor-relative evidence writes require POSIX dir_fd support",
+)
 def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_during_file_creation(
     tmp_path,
     monkeypatch,
@@ -259,6 +274,10 @@ def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_during_file
     output_dir.unlink()
     moved_dir.rmdir()
 
+@pytest.mark.skipif(
+    not _DIR_FD_EVIDENCE_WRITES_SUPPORTED,
+    reason="secure descriptor-relative evidence writes require POSIX dir_fd support",
+)
 def test_audit_catalogue_successor_cli_rejects_output_directory_swap_during_file_creation(
     tmp_path,
     monkeypatch,
@@ -345,6 +364,10 @@ def test_audit_catalogue_successor_cli_rejects_output_directory_swap_during_file
     output_dir.unlink()
     moved_dir.rmdir()
 
+@pytest.mark.skipif(
+    not _DIR_FD_EVIDENCE_WRITES_SUPPORTED,
+    reason="secure descriptor-relative evidence writes require POSIX dir_fd support",
+)
 def test_audit_catalogue_successor_cli_writes_read_only_exact_child_evidence(
     tmp_path,
     monkeypatch,
