@@ -925,19 +925,25 @@ def test_explicit_local_gitdata_adapter_skips_optional_budget_capability_getters
     assert budgeted_branch_head is None
 
 
-def test_unmarked_gitdata_budget_capability_lookup_failure_fails_closed() -> None:
+def test_unmarked_gitdata_budget_reader_descriptor_is_not_executed_and_fails_closed() -> None:
     class RaisingBudgetCapability:
+        def __init__(self) -> None:
+            self.getter_reads = 0
+
         @property
         def read_file_streaming_with_budget(self):
+            self.getter_reads += 1
             raise RuntimeError("CALLER_CONTROLLED_BUDGET_CAPABILITY_DETAIL")
 
-    with pytest.raises(
-        GitDataError,
-        match="budget capability lookup failed",
-    ) as caught:
-        capture_gitdata_capabilities(RaisingBudgetCapability())
+    port = RaisingBudgetCapability()
+    network_backed, budgeted_reader, budgeted_branch_head = (
+        capture_gitdata_capabilities(port)
+    )
 
-    assert "CALLER_CONTROLLED_BUDGET_CAPABILITY_DETAIL" not in str(caught.value)
+    assert network_backed is True
+    assert budgeted_reader is None
+    assert budgeted_branch_head is None
+    assert port.getter_reads == 0
 
 
 def test_unmarked_gitdata_non_callable_budget_capability_fails_closed() -> None:

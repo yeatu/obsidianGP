@@ -2294,9 +2294,12 @@ def _capture_gitdata_budget_capability(
         advertised = is_descriptor or callable(candidate)
 
     if candidate is not None and not callable(candidate):
-        raise GitDataError(
-            "GitData adapter budget capability is invalid"
+        capability_label = (
+            "budgeted exact-read capability"
+            if name == "read_file_streaming_with_budget"
+            else "budgeted branch-head capability"
         )
+        raise GitDataError(f"GitData adapter {capability_label} is invalid")
     return candidate, advertised
 
 
