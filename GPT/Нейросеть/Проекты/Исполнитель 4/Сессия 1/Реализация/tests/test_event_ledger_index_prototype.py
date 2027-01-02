@@ -8480,7 +8480,7 @@ def test_event_ledger_constructor_requires_exact_linked_api_tree_budget_pair() -
     )
     with pytest.raises(
         EventLedgerIndexError,
-        match="exact matching API/Tree GET pair",
+        match="event-ledger indexes are not pinned to one exact shared memory snapshot",
     ):
         EventLedgerIndexPair(
             subclassed.ordered,
@@ -8495,14 +8495,18 @@ def test_event_ledger_constructor_requires_exact_linked_api_tree_budget_pair() -
             return None
 
     subclass_api_budget = SubclassedApiBudget(100)
-    subclass_tree_budget = GitTreeRequestBudget(50, parent=subclass_api_budget)
+    # Construct with a valid exact API parent, then forge the mutable parent
+    # reference. EventLedgerIndexPair must reject the inconsistent snapshot
+    # before any lazy persisted-node read.
+    subclass_tree_budget = GitTreeRequestBudget(50)
+    subclass_tree_budget.parent = subclass_api_budget
     subclassed, _port = make_persisted_group(
         subclass_tree_budget,
         subclass_api_budget,
     )
     with pytest.raises(
         EventLedgerIndexError,
-        match="exact matching API/Tree GET pair",
+        match="event-ledger indexes are not pinned to one exact shared memory snapshot",
     ):
         EventLedgerIndexPair(
             subclassed.ordered,
