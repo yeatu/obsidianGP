@@ -1778,9 +1778,10 @@ def test_v2_network_writer_uses_one_budgeted_snapshot_for_all_exact_reads() -> N
                 return read_head
             return object.__getattribute__(self, name)
 
-        def branch_head(self, *_args, **_kwargs):
+        @property
+        def branch_head(self):
             self.unbudgeted_heads += 1
-            raise AssertionError("network V2 append must use the captured budgeted branch-head reader")
+            raise AssertionError("network V2 append must not even resolve an unbudgeted branch-head descriptor")
 
         def read_file_streaming(self, *_args, **_kwargs):
             self.unbudgeted_reads += 1
@@ -1879,9 +1880,10 @@ def test_v2_network_writer_reuses_budget_context_for_lineage_sidecar_reads() -> 
                 return read_head
             return object.__getattribute__(self, name)
 
-        def branch_head(self, *_args, **_kwargs):
+        @property
+        def branch_head(self):
             self.unbudgeted_heads += 1
-            raise AssertionError("network V2 appends must not use unbudgeted branch-head reads")
+            raise AssertionError("network V2 appends must not even resolve unbudgeted branch-head descriptors")
 
         def read_file_streaming(self, *_args, **_kwargs):
             self.unbudgeted_reads += 1

@@ -1729,16 +1729,20 @@ def _candidate_v2_read_scope(method: Any) -> Any:
                 "network-backed candidate index reads require read_file_streaming_with_budget()"
             )
 
-        try:
-            branch_head_reader = getattr(port, "branch_head")
-        except Exception:
-            raise MemoryStoreError(
-                "candidate V2 branch-head capability lookup failed"
-            ) from None
-        if not callable(branch_head_reader):
-            raise MemoryStoreError(
-                "candidate V2 adapter does not expose branch_head()"
-            )
+        branch_head_reader = None
+        if not callable(branch_head_with_budget):
+            try:
+                # The network path uses only the captured budgeted reader.
+                # Resolve the legacy branch-head fallback only for local adapters.
+                branch_head_reader = getattr(port, "branch_head")
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate V2 branch-head capability lookup failed"
+                ) from None
+            if not callable(branch_head_reader):
+                raise MemoryStoreError(
+                    "candidate V2 adapter does not expose branch_head()"
+                )
 
         request_budget = None
         tree_get_budget = None
