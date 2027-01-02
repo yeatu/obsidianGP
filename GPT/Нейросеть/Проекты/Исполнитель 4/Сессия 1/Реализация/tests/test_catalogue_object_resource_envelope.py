@@ -24,8 +24,6 @@ BlobEntry = GitBlobEntry
 
 
 class StreamingCataloguePort:
-    network_backed = True
-
     """Pre-indexed exact-commit fixture with scalar-only audit instrumentation.
 
     The snapshot and sorted physical object paths are built before tracemalloc
@@ -33,6 +31,8 @@ class StreamingCataloguePort:
     a per-call path list or retains yielded entries. This isolates the
     Auditor's in-invocation Python working set from fixture construction.
     """
+
+    network_backed = True
 
     __slots__ = (
         "_files",
