@@ -2245,6 +2245,61 @@ def _capture_gitdata_inventory_capabilities(
     return capabilities, advertised
 
 
+def _capture_gitdata_budget_capability(
+    port: Any,
+    name: str,
+) -> tuple[Any | None, bool]:
+    """Capture a budgeted transport capability without executing descriptors.
+
+    Plain methods and one-shot dynamic getters remain supported. Properties,
+    cached-properties and custom descriptors are advertised as possible
+    network capabilities but are never invoked before a request budget exists.
+    """
+    missing = object()
+    try:
+        static_candidate = inspect.getattr_static(port, name, missing)
+    except Exception:
+        raise GitDataError(
+            "GitData adapter budget capability lookup failed"
+        ) from None
+
+    if static_candidate is missing:
+        try:
+            candidate = getattr(port, name, None)
+        except Exception:
+            raise GitDataError(
+                "GitData adapter budget capability lookup failed"
+            ) from None
+        advertised = _has_dynamic_attribute_hooks(port) or callable(candidate)
+    else:
+        try:
+            descriptor_getter = inspect.getattr_static(
+                type(static_candidate),
+                "__get__",
+                missing,
+            )
+        except Exception:
+            raise GitDataError(
+                "GitData adapter budget capability lookup failed"
+            ) from None
+        is_descriptor = descriptor_getter is not missing
+        if is_descriptor and not inspect.isroutine(static_candidate):
+            return None, True
+        try:
+            candidate = getattr(port, name, None)
+        except Exception:
+            raise GitDataError(
+                "GitData adapter budget capability lookup failed"
+            ) from None
+        advertised = is_descriptor or callable(candidate)
+
+    if candidate is not None and not callable(candidate):
+        raise GitDataError(
+            "GitData adapter budget capability is invalid"
+        )
+    return candidate, advertised
+
+
 def capture_gitdata_capabilities(
     port: Any,
     *,
@@ -2388,21 +2443,23 @@ def capture_gitdata_capabilities(
     else:
         known_network_backed = True
 
-    try:
-        budgeted_reader = (
-            getattr(port, "read_file_streaming_with_budget", None)
-            if read_file_streaming_with_budget is _GITDATA_CAPABILITY_UNSET
-            else read_file_streaming_with_budget
+    budgeted_capability_advertised = False
+    if read_file_streaming_with_budget is _GITDATA_CAPABILITY_UNSET:
+        budgeted_reader, advertised = _capture_gitdata_budget_capability(
+            port,
+            "read_file_streaming_with_budget",
         )
-        budgeted_branch_head = (
-            getattr(port, "branch_head_with_budget", None)
-            if branch_head_with_budget is _GITDATA_CAPABILITY_UNSET
-            else branch_head_with_budget
+        budgeted_capability_advertised = budgeted_capability_advertised or advertised
+    else:
+        budgeted_reader = read_file_streaming_with_budget
+    if branch_head_with_budget is _GITDATA_CAPABILITY_UNSET:
+        budgeted_branch_head, advertised = _capture_gitdata_budget_capability(
+            port,
+            "branch_head_with_budget",
         )
-    except Exception:
-        raise GitDataError(
-            "GitData adapter budget capability lookup failed"
-        ) from None
+        budgeted_capability_advertised = budgeted_capability_advertised or advertised
+    else:
+        budgeted_branch_head = branch_head_with_budget
 
     if budgeted_reader is not None and not callable(budgeted_reader):
         raise GitDataError(
@@ -2422,6 +2479,7 @@ def capture_gitdata_capabilities(
 
     network_backed = (
         known_network_backed
+        or budgeted_capability_advertised
         or callable(budgeted_reader)
         or callable(budgeted_branch_head)
         or inventory_capability
