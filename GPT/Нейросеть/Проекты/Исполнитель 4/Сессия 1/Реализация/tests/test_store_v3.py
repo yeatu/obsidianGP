@@ -6329,7 +6329,7 @@ def test_v3_network_branch_head_descriptor_is_rejected_before_any_io() -> None:
     port = DescriptorBranchHeadPort()
     with pytest.raises(
         MemoryStoreError,
-        match="network-backed candidate V3 appends require a safely capturable budget-aware branch-head capability",
+        match="network-backed candidate V3 appends require a safely captured budget-aware branch-head capability",
     ):
         MemoryStore(port).append_record_v3(
             **_append_args(
