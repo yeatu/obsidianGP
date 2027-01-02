@@ -8401,7 +8401,7 @@ def test_event_ledger_public_read_rejects_noncanonical_shared_path_mode() -> Non
 
     with pytest.raises(
         EventLedgerIndexError,
-        match="persisted path configuration is not canonical",
+        match="event-ledger indexes are not pinned to one exact shared memory snapshot",
     ):
         pair.page(0, 1)
 
