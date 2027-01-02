@@ -4991,7 +4991,7 @@ def test_catalogue_path_copy_rejects_budget_pair_without_budgeted_reader_before_
 
     with pytest.raises(
         CatalogueTrustError,
-        match="budgeted Catalogue transitions require an exact linked API/Tree pair and read_file_streaming_with_budget",
+        match="captured budgeted reader",
     ):
         verify_catalogue_pair_path_copy(
             port,
@@ -5049,7 +5049,7 @@ def test_exact_commit_reader_rejects_budget_pair_without_budgeted_adapter_before
 
     with pytest.raises(
         CatalogueTrustError,
-        match="budgeted Catalogue transitions require an exact linked API/Tree pair and read_file_streaming_with_budget",
+        match="captured budgeted reader",
     ):
         trust_module._read_exact_commit_file(
             port,
