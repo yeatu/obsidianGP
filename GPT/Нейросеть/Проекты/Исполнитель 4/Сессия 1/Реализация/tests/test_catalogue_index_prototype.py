@@ -3120,7 +3120,7 @@ def test_persisted_tree_captures_unmarked_network_budget_capability_once() -> No
     port = OneShotNetworkPort(source_port.files)
     with pytest.raises(
         CatalogueIndexError,
-        match="network-backed Catalogue pairs require linked API/Tree GET budgets",
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
     ):
         PersistentBPlusTree.from_persisted_root(
             "ordered",
@@ -3204,7 +3204,7 @@ def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
 
     with pytest.raises(
         CatalogueIndexError,
-        match="persisted B\+ tree lost its exact linked API/Tree GET budget pair",
+        match=r"persisted B\+ tree lost its exact linked API/Tree GET budget pair",
     ):
         tree.get(17)
 
@@ -3220,7 +3220,7 @@ def test_catalogue_root_loader_rejects_network_port_before_node_reads_without_bu
 
     with pytest.raises(
         CatalogueIndexError,
-        match="network-backed persisted index reads require linked Tree/API GET budgets",
+        match="network-backed Catalogue pairs require linked API/Tree GET budgets",
     ):
         CatalogueIndexPair.from_root_descriptor(
             port,
@@ -3248,7 +3248,7 @@ def test_catalogue_root_loader_rejects_network_port_before_node_reads_without_bu
         ),
         (
             "missing_api",
-            "network-backed Catalogue pairs require linked API/Tree GET budgets",
+            "network-backed persisted index reads require linked Tree/API GET budgets",
         ),
     ],
 )
@@ -3416,7 +3416,8 @@ def test_explicit_local_btree_marker_does_not_probe_network_only_capabilities() 
     assert port.read_paths
 
 
-def test_catalogue_tree_group_validation_reuses_each_captured_reader_snapshot() -> None:
+def test_catalogue_tree_group_validation_reuses_stable_budget_reader_instance() -> None:
+    from sfra_memory.catalogue_index import _validate_tree_group_snapshot_binding
     ordered_source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
     membership_source = PersistentBPlusTree("membership", leaf_capacity=2, fanout=3)
     values = [f"sha256:{index:064x}" for index in range(1, 5)]
@@ -3463,32 +3464,35 @@ def test_catalogue_tree_group_validation_reuses_each_captured_reader_snapshot() 
         parent=api_budget,
     )
 
-    ordered = PersistentBPlusTree.from_persisted_root(
-        "ordered",
-        ordered_source.root,
-        leaf_capacity=2,
-        fanout=3,
-        port=port,
-        commit_sha="a" * 40,
-        node_path_prefix=INDEX_NODE_PATH_PREFIX,
-        node_path_sharded=True,
-        read_path_streaming=True,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
-    membership = PersistentBPlusTree.from_persisted_root(
-        "membership",
-        membership_source.root,
-        leaf_capacity=2,
-        fanout=3,
-        port=port,
-        commit_sha="a" * 40,
-        node_path_prefix=INDEX_NODE_PATH_PREFIX,
-        node_path_sharded=True,
-        read_path_streaming=True,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
+    from sfra_memory.github_gitdata import gitdata_capability_context
+
+    with gitdata_capability_context(port):
+        ordered = PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered_source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+        membership = PersistentBPlusTree.from_persisted_root(
+            "membership",
+            membership_source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
     _validate_tree_group_snapshot_binding(
         (ordered, membership),
@@ -3593,32 +3597,35 @@ def test_catalogue_tree_group_validation_reuses_each_captured_reader_snapshot() 
         parent=api_budget,
     )
 
-    ordered = PersistentBPlusTree.from_persisted_root(
-        "ordered",
-        ordered_source.root,
-        leaf_capacity=2,
-        fanout=3,
-        port=port,
-        commit_sha="a" * 40,
-        node_path_prefix=INDEX_NODE_PATH_PREFIX,
-        node_path_sharded=True,
-        read_path_streaming=True,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
-    membership = PersistentBPlusTree.from_persisted_root(
-        "membership",
-        membership_source.root,
-        leaf_capacity=2,
-        fanout=3,
-        port=port,
-        commit_sha="a" * 40,
-        node_path_prefix=INDEX_NODE_PATH_PREFIX,
-        node_path_sharded=True,
-        read_path_streaming=True,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
+    from sfra_memory.github_gitdata import gitdata_capability_context
+
+    with gitdata_capability_context(port):
+        ordered = PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            ordered_source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+        membership = PersistentBPlusTree.from_persisted_root(
+            "membership",
+            membership_source.root,
+            leaf_capacity=2,
+            fanout=3,
+            port=port,
+            commit_sha="a" * 40,
+            node_path_prefix=INDEX_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
     _validate_tree_group_snapshot_binding(
         (ordered, membership),
