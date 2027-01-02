@@ -22,6 +22,7 @@ exact-child audit remain separate, not-yet-enabled integration work.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from contextlib import contextmanager
@@ -158,6 +159,64 @@ class CatalogueTrustError(RuntimeError):
     """An exact-root attestation or bounded transition proof is invalid."""
 
 
+def _capture_optional_catalogue_trust_capability(port: Any, name: str) -> Any | None:
+    """Capture an optional Trust method without invoking property/custom descriptors.
+
+    Plain methods and supported one-shot dynamic hooks are captured once.
+    Descriptor-backed capabilities are advertised as unavailable and are
+    handled by the caller's fail-closed requirement check.
+    """
+    missing = object()
+    try:
+        static_candidate = inspect.getattr_static(port, name, missing)
+    except Exception:
+        raise CatalogueTrustError(
+            "Catalogue Trust adapter capability lookup failed"
+        ) from None
+
+    if static_candidate is missing:
+        try:
+            dynamic_getter = inspect.getattr_static(type(port), "__getattr__", missing)
+            dynamic_attribute = inspect.getattr_static(
+                type(port),
+                "__getattribute__",
+                object.__getattribute__,
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                "Catalogue Trust adapter capability lookup failed"
+            ) from None
+        if dynamic_getter is missing and dynamic_attribute is object.__getattribute__:
+            return None
+    else:
+        try:
+            descriptor_getter = inspect.getattr_static(
+                type(static_candidate),
+                "__get__",
+                missing,
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                "Catalogue Trust adapter capability lookup failed"
+            ) from None
+        if descriptor_getter is not missing and not inspect.isroutine(static_candidate):
+            # Do not execute a property/custom descriptor while a proof is
+            # assembling the capability snapshot; the getter has no budget.
+            return None
+
+    try:
+        candidate = getattr(port, name, None)
+    except Exception:
+        raise CatalogueTrustError(
+            "Catalogue Trust adapter capability lookup failed"
+        ) from None
+    if candidate is not None and not callable(candidate):
+        raise CatalogueTrustError(
+            f"Catalogue Trust adapter capability {name} is invalid"
+        )
+    return candidate
+
+
 def _capture_catalogue_trust_capabilities(port: Any) -> tuple[Any, ...]:
     """Capture adapter-owned descriptors once, only when a proof begins reading."""
     from .github_gitdata import (
@@ -178,8 +237,14 @@ def _capture_catalogue_trust_capabilities(port: Any) -> tuple[Any, ...]:
             network_backed=network_backed,
             read_path_streaming=True,
         )
-        tree_comparer = getattr(port, "compare_commit_tree_paths", None)
-        trusted_commit_verifier = getattr(port, "verify_trusted_memory_commit", None)
+        tree_comparer = _capture_optional_catalogue_trust_capability(
+            port,
+            "compare_commit_tree_paths",
+        )
+        trusted_commit_verifier = _capture_optional_catalogue_trust_capability(
+            port,
+            "verify_trusted_memory_commit",
+        )
     except GitDataError:
         raise CatalogueTrustError(
             "Catalogue trust adapter capabilities could not be captured safely"
