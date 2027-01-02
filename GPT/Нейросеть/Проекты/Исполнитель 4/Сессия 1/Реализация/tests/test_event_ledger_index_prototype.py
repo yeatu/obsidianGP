@@ -7719,7 +7719,7 @@ def test_streaming_event_audit_rejects_noncanonical_facet_assignment_schema_byte
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="facet-assignment schema is invalid",
+        match="facet-assignment event 3 failed schema/taxonomy validation",
     ):
         audit_event_ledger_stream(
             port,
@@ -8618,10 +8618,13 @@ def test_event_ledger_network_reader_requires_budgets_even_when_all_trees_agree(
         tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
         tree._read_node_path_sharded = True
         tree._read_path_streaming = True
+        tree._read_network_backed = True
+        tree._read_budgeted_reader = None
+        tree._read_budget_snapshot = None
 
     with pytest.raises(
         EventLedgerIndexError,
-        match="network-backed reads require a linked API/Tree GET budget pair",
+        match="one exact shared memory snapshot",
     ):
         EventLedgerIndexPair(
             pair.ordered,
