@@ -6297,6 +6297,52 @@ def test_v3_append_captures_budgeted_branch_head_capability_once() -> None:
     assert all(item.parent is port.request_budgets[0] for item in port.tree_budgets)
 
 
+def test_v3_network_branch_head_descriptor_is_rejected_before_any_io() -> None:
+    delegate = _candidate_port()
+    record, chunks = _chunked_interaction()
+
+    class DescriptorBranchHeadPort:
+        network_backed = True
+        candidate_v3_write_enabled = True
+
+        def __init__(self) -> None:
+            self.branch_head_getter_reads = 0
+            self.exact_reads = 0
+
+        @property
+        def branch_head(self):
+            self.branch_head_getter_reads += 1
+            raise AssertionError("network branch-head descriptor must not execute")
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.exact_reads += 1
+            tree_get_budget.consume()
+            return delegate.read_file(commit_sha, path)
+
+    port = DescriptorBranchHeadPort()
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate V3 appends require a safely capturable budget-aware branch-head capability",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-branch-head-descriptor-preflight",
+                record,
+                chunks,
+            )
+        )
+
+    assert port.branch_head_getter_reads == 0
+    assert port.exact_reads == 0
+
+
 def test_v3_event_ledger_parse_object_rejects_noncanonical_json() -> None:
     from sfra_memory.event_ledger_v3_store import _parse_object
 
